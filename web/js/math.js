@@ -1,0 +1,191 @@
+// Academic Sequent & Mathematical Typography Formatter (`bussproofs.sty` style)
+// Uses exact offscreen Canvas text measurement so horizontal inference bars
+// and sibling subtrees never collide by even a single pixel.
+
+export const MATH_FAMILY_STR = '"STIX Two Math", "Latin Modern Math", "Cambria Math", "Times New Roman", Georgia, serif';
+export const RULE_FAMILY_STR = '"Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif';
+
+let typographyScale = 1;
+
+export function setTypographyScale(scale) {
+  const clamped = Math.max(0.75, Math.min(2.2, Number(scale) || 1));
+  if (Math.abs(clamped - typographyScale) > 0.001) {
+    typographyScale = clamped;
+    mathWidthCache.clear();
+    ruleWidthCache.clear();
+  }
+}
+
+export function getTypographyMetrics() {
+  const s = typographyScale;
+  const mathPx = 16 * s;
+  const stubPx = 14.2 * s;
+  const rulePx = 12.2 * s;
+  return {
+    scale: s,
+    mathPx,
+    stubPx,
+    rulePx,
+    nodeH: Math.round(25 * s),
+    levelStepY: Math.round(40 * s),
+    mathFont: `${mathPx.toFixed(2)}px ${MATH_FAMILY_STR}`,
+    ruleFont: `500 ${rulePx.toFixed(2)}px ${RULE_FAMILY_STR}`,
+  };
+}
+
+const KEYWORDS_SET = new Set([
+  'Prop', 'Type', 'Set', 'Even', 'Odd', 'Prime', 'Continuous', 'IsOpen',
+  'Group', 'Invariant', 'Coherent', 'False', 'True', 'Witness', 'range'
+]);
+const QUANTIFIERS_SET = new Set(['∀', '∃', '∑']);
+const OPERATORS_SET = new Set([
+  '→', '⇒', '↔', '∧', '∨', '¬', '⊢', '≤', '≥', '≠', '=', '∈', '⊆', '∩', '∪',
+  '+', '-', '*', '%', '^', '⁻¹\'', '⁻¹', '|', ';'
+]);
+
+const TOKEN_RE = /(\?[A-Za-z0-9_₀-₉']+|[A-Za-zα-ωΑ-Ωℕℤℝ][A-Za-z0-9_₀-₉']*|[∀∃∑→⇒↔∧∨¬⊢≤≥≠=∈⊆∩∪+\-*%^|;]+|[()⟨⟩\[\],:]|\d+|\s+|.)/g;
+
+let measureCtx = null;
+function getMeasureCtx() {
+  if (!measureCtx && typeof document !== 'undefined') {
+    const c = document.createElement('canvas');
+    measureCtx = c.getContext('2d');
+  }
+  return measureCtx;
+}
+
+export function escapeHTML(str) {
+  return String(str)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+// Formats a DerivationNode into a classic `bussproofs.sty` sequent string: `Γ, hp : P ⊢ Q`
+export function buildSequentParts(node, compactGamma = true) {
+  const hyps = node.hypotheses || [];
+  let lhs = '';
+
+  if (hyps.length === 0) {
+    lhs = '';
+  } else if (!compactGamma) {
+    lhs = hyps.map((h) => `${h.name} : ${h.type}`).join(', ');
+  } else {
+    let baseCount = 0;
+    const localHyps = [];
+    for (let i = 0; i < hyps.length; i++) {
+      if (hyps[i].isNew) localHyps.push(hyps[i]);
+      else baseCount++;
+    }
+    const parts = [];
+    if (baseCount > 0) parts.push('Γ');
+    for (let i = 0; i < localHyps.length; i++) {
+      const h = localHyps[i];
+      parts.push(`${h.name} : ${h.type}`);
+    }
+    lhs = parts.join(', ');
+  }
+
+  const rhs = node.goal || '⊤';
+  const fullText = lhs ? `${lhs} ⊢ ${rhs}` : `⊢ ${rhs}`;
+  return { lhs, rhs, fullText };
+}
+
+export function formatFormulaHTML(expr, highlightedSymbol = '') {
+  if (!expr) return '';
+  const tokens = String(expr).match(TOKEN_RE) || [String(expr)];
+  let html = '';
+
+  for (let i = 0; i < tokens.length; i++) {
+    const tok = tokens[i];
+    if (/^\s+$/.test(tok)) {
+      html += tok;
+      continue;
+    }
+    const safe = escapeHTML(tok);
+    if (tok.startsWith('?') && tok.length > 1) {
+      const active = highlightedSymbol === tok ? ' is-linked' : '';
+      html += `<span class="m-meta subexpr${active}" data-subexpr="${safe}" title="Shared Metavariable ${safe}">${safe}</span>`;
+    } else if (QUANTIFIERS_SET.has(tok)) {
+      html += `<span class="m-quant">${safe}</span>`;
+    } else if (OPERATORS_SET.has(tok)) {
+      html += `<span class="m-op">${safe}</span>`;
+    } else if (tok === 'ℕ' || tok === 'ℤ' || tok === 'ℝ' || tok === 'Γ' || KEYWORDS_SET.has(tok)) {
+      const active = highlightedSymbol === tok ? ' is-linked' : '';
+      html += `<span class="m-kw subexpr${active}" data-subexpr="${safe}">${safe}</span>`;
+    } else if (/^[()⟨⟩\[\],:]$/.test(tok)) {
+      html += `<span class="m-delim">${safe}</span>`;
+    } else if (/^\d+$/.test(tok)) {
+      html += `<span class="m-num">${safe}</span>`;
+    } else if (/^[A-Za-zα-ωΑ-Ω]/.test(tok)) {
+      const active = highlightedSymbol === tok ? ' is-linked' : '';
+      html += `<span class="m-var subexpr${active}" data-subexpr="${safe}">${safe}</span>`;
+    } else {
+      html += safe;
+    }
+  }
+  return html;
+}
+
+export function formatSequentHTML(node, compactGamma = true, highlightedSymbol = '') {
+  const { lhs, rhs } = buildSequentParts(node, compactGamma);
+  const lhsHtml = lhs ? `<span class="seq-ctx">${formatFormulaHTML(lhs, highlightedSymbol)}</span> ` : '';
+  return `${lhsHtml}<span class="seq-turnstile">⊢</span> <span class="seq-goal">${formatFormulaHTML(rhs, highlightedSymbol)}</span>`;
+}
+
+const mathWidthCache = new Map();
+const ruleWidthCache = new Map();
+
+export function measureSequentPx(text) {
+  const cached = mathWidthCache.get(text);
+  if (cached !== undefined) return cached;
+
+  const typo = getTypographyMetrics();
+  const ctx = getMeasureCtx();
+  let w;
+  if (ctx) {
+    ctx.font = typo.mathFont;
+    w = Math.ceil(ctx.measureText(text).width);
+  } else {
+    w = Math.ceil(String(text).length * 9.2 * typo.scale);
+  }
+  if (mathWidthCache.size > 6000) mathWidthCache.clear();
+  mathWidthCache.set(text, w);
+  return w;
+}
+
+export function measureRulePx(text) {
+  if (!text) return 0;
+  const cached = ruleWidthCache.get(text);
+  if (cached !== undefined) return cached;
+
+  const typo = getTypographyMetrics();
+  const ctx = getMeasureCtx();
+  let w;
+  if (ctx) {
+    ctx.font = typo.ruleFont;
+    w = Math.ceil(ctx.measureText(text).width);
+  } else {
+    w = Math.ceil(String(text).length * 7.2 * typo.scale);
+  }
+  if (ruleWidthCache.size > 3000) ruleWidthCache.clear();
+  ruleWidthCache.set(text, w);
+  return w;
+}
+
+export function statusBadgeMeta(node) {
+  if (node.hasError) {
+    return { icon: '!', label: 'KERNEL ERROR', tone: 'error' };
+  }
+  if (node.status === 'open') {
+    return { icon: '◌', label: 'OPEN GOAL (sorry)', tone: 'open' };
+  }
+  if (node.ruleKind === 'macro') {
+    return { icon: '•', label: `AUTO · ${node.kernelSteps || 32} kernel ops`, tone: 'macro' };
+  }
+  if (node.metaVars && node.metaVars.length > 0) {
+    return { icon: '•', label: `COUPLED ${node.metaVars[0]}`, tone: 'coupled' };
+  }
+  return { icon: '•', label: 'VERIFIED', tone: 'proven' };
+}

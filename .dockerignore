@@ -1,0 +1,6 @@
+# Exclude root host binaries and local metadata from Docker build contexts
+/prfrst
+/lean-worker
+/.git
+.DS_Store
+*.log

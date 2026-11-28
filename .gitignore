@@ -1,0 +1,12 @@
+# Compiled binaries
+/prfrst
+/lean-worker
+/genbench
+*.exe
+*.test
+*.out
+
+# OS & editor metadata
+.DS_Store
+*.swp
+*.log

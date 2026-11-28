@@ -1,0 +1,875 @@
+// Flat Modern `bussproofs.sty` Canvas2D + Virtualized Sequent DOM Renderer
+// Combines crisp typographic proof trees (frameless sequents + 1px fraction bars)
+// with R-Tree viewport culling and 3-tier LOD for locked 60-120 FPS at scale.
+
+import { formatSequentHTML, escapeHTML, getTypographyMetrics, MATH_FAMILY_STR, RULE_FAMILY_STR } from './math.js';
+
+const MATH_FAMILY = MATH_FAMILY_STR;
+const RULE_FAMILY = RULE_FAMILY_STR;
+
+const MAX_MOUNTED_DOM_NODES = 72;
+const DOM_LOD_ZOOM_THRESHOLD = 0.66;
+const SILHOUETTE_LOD_THRESHOLD = 0.28;
+
+const PALETTES = {
+  dark: {
+    bg: '#090b0e',
+    dot: 'rgba(255, 255, 255, 0.055)',
+    ink: '#f3f5f8',
+    inkCtx: '#9ca3af',
+    bar: '#d0d7de',
+    barSelected: '#18e299',
+    barOpen: '#eab308',
+    rule: '#8b949e',
+    ruleFolded: '#18e299',
+    selectFill: 'rgba(24, 226, 153, 0.10)',
+    hoverFill: 'rgba(255, 255, 255, 0.045)',
+    captionBg: '#12161c',
+    captionBorder: '#222831',
+    captionText: '#9ca3af',
+    mint: '#18e299',
+    amber: '#eab308',
+    error: '#f87171',
+    errorFill: 'rgba(239, 68, 68, 0.14)',
+    pinLine: 'rgba(139, 148, 158, 0.45)',
+    lemmaLine: 'rgba(24, 226, 153, 0.35)',
+    metaLine: 'rgba(56, 189, 248, 0.48)',
+    miniBg: '#0d1015',
+    miniNode: '#6e7781',
+    miniRoot: '#18e299',
+  },
+  light: {
+    bg: '#f8f9fb',
+    dot: 'rgba(15, 23, 42, 0.075)',
+    ink: '#111827',
+    inkCtx: '#4b5563',
+    bar: '#1f2937',
+    barSelected: '#059669',
+    barOpen: '#d97706',
+    rule: '#4b5563',
+    ruleFolded: '#059669',
+    selectFill: 'rgba(16, 185, 129, 0.12)',
+    hoverFill: 'rgba(15, 23, 42, 0.045)',
+    captionBg: '#ffffff',
+    captionBorder: '#e2e8f0',
+    captionText: '#475569',
+    mint: '#059669',
+    amber: '#d97706',
+    error: '#dc2626',
+    errorFill: 'rgba(220, 38, 38, 0.11)',
+    pinLine: 'rgba(100, 116, 139, 0.45)',
+    lemmaLine: 'rgba(5, 150, 105, 0.35)',
+    metaLine: 'rgba(2, 132, 199, 0.45)',
+    miniBg: '#f1f5f9',
+    miniNode: '#94a3b8',
+    miniRoot: '#059669',
+  },
+};
+
+export class ForestRenderer {
+  constructor(canvas, domOverlay, minimapCanvas) {
+    this.canvas = canvas;
+    this.ctx = canvas.getContext('2d', { alpha: false });
+    this.domOverlay = domOverlay;
+    this.minimapCanvas = minimapCanvas;
+    this.miniCtx = minimapCanvas.getContext('2d');
+
+    this.dpr = Math.min(window.devicePixelRatio || 1, 3);
+    this.width = 1;
+    this.height = 1;
+
+    this.mountedNodes = new Map(); // nodeId -> HTMLElement
+    this.mountedNotes = new Map(); // noteId -> HTMLElement
+    this.visibleScratch = [];
+    this.resizeEpoch = 0;
+
+    this.stats = {
+      lodTier: 'LOD-2',
+      culledVisible: 0,
+      mountedDom: 0,
+    };
+  }
+
+  resize() {
+    this.resizeEpoch++;
+    this.dpr = Math.min(window.devicePixelRatio || 1, 3);
+    const rect = this.canvas.parentElement.getBoundingClientRect();
+    this.width = Math.max(1, Math.floor(rect.width));
+    this.height = Math.max(1, Math.floor(rect.height));
+
+    this.canvas.width = Math.floor(this.width * this.dpr);
+    this.canvas.height = Math.floor(this.height * this.dpr);
+    this.canvas.style.width = `${this.width}px`;
+    this.canvas.style.height = `${this.height}px`;
+
+    const mRect = this.minimapCanvas.getBoundingClientRect();
+    if (mRect.width > 0 && mRect.height > 0) {
+      this.minimapCanvas.width = Math.floor(mRect.width * this.dpr);
+      this.minimapCanvas.height = Math.floor(mRect.height * this.dpr);
+    }
+  }
+
+  screenToWorld(sx, sy, camera) {
+    return {
+      x: (sx - this.width * 0.5) / camera.zoom + camera.x,
+      y: (sy - this.height * 0.5) / camera.zoom + camera.y,
+    };
+  }
+
+  getViewportWorldBox(camera, marginPx = 90) {
+    const halfW = (this.width * 0.5 + marginPx) / camera.zoom;
+    const halfH = (this.height * 0.5 + marginPx) / camera.zoom;
+    return {
+      minX: camera.x - halfW,
+      minY: camera.y - halfH,
+      maxX: camera.x + halfW,
+      maxY: camera.y + halfH,
+    };
+  }
+
+  render(scene, camera, uiState) {
+    const ctx = this.ctx;
+    const dpr = this.dpr;
+    const z = camera.zoom;
+    const pal = PALETTES[uiState.theme || 'dark'] || PALETTES.dark;
+
+    ctx.save();
+    ctx.scale(dpr, dpr);
+
+    // 1. Matte Minimal Background + Subtle Dot Grid
+    this._drawBackground(ctx, camera, pal);
+
+    if (!scene) {
+      ctx.restore();
+      return;
+    }
+
+    // 2. Spatial R-Tree Viewport Culling
+    const viewBox = this.getViewportWorldBox(camera, 100);
+    this.visibleScratch.length = 0;
+    scene.rtree.search(viewBox, this.visibleScratch);
+
+    const connsInView = [];
+    const barsInView = [];
+    const stubsInView = [];
+    const capsInView = [];
+    const nodesInView = [];
+    const notesInView = [];
+
+    for (let i = 0; i < this.visibleScratch.length; i++) {
+      const item = this.visibleScratch[i];
+      switch (item.kind) {
+        case 'connector': connsInView.push(item.ref); break;
+        case 'bar': barsInView.push(item.ref); break;
+        case 'stub': stubsInView.push(item.ref); break;
+        case 'caption': capsInView.push(item.ref); break;
+        case 'node': nodesInView.push(item.ref); break;
+        case 'note': notesInView.push(item.ref); break;
+      }
+    }
+
+    ctx.save();
+    ctx.translate(this.width * 0.5, this.height * 0.5);
+    ctx.scale(z, z);
+    ctx.translate(-camera.x, -camera.y);
+
+    // 3. Optional Dependency & Metavariable Arcs (only when toggled on or hovering ?m)
+    if (uiState.showLinks) {
+      for (let i = 0; i < scene.lemmaArcs.length; i++) {
+        this._drawLemmaArc(ctx, scene.lemmaArcs[i], z, pal);
+      }
+    }
+    if (uiState.showLinks || (uiState.hoveredSymbol && uiState.hoveredSymbol.startsWith('?'))) {
+      for (let i = 0; i < scene.metaArcs.length; i++) {
+        this._drawMetaArc(ctx, scene.metaArcs[i], z, uiState, pal);
+      }
+    }
+
+    // 4. Detached-Pin Leader Lines & Reference Stubs (preserve N-ary bar arity when premises are detached)
+    for (let i = 0; i < connsInView.length; i++) {
+      this._drawPinConnector(ctx, connsInView[i], uiState, pal);
+    }
+    for (let i = 0; i < stubsInView.length; i++) {
+      this._drawPremiseStub(ctx, stubsInView[i], z, uiState, pal);
+    }
+
+    // 5. `bussproofs.sty` Horizontal Inference Lines & Right Rule Labels
+    for (let i = 0; i < barsInView.length; i++) {
+      this._drawInferenceBar(ctx, barsInView[i], z, uiState, pal);
+    }
+
+    // 6. Theorem Captions Below Root Conclusions (+ Link Output Ports)
+    for (let i = 0; i < capsInView.length; i++) {
+      this._drawCaption(ctx, capsInView[i], z, uiState, pal);
+    }
+
+    // 7. Determine Virtualized DOM Candidate Set
+    const useDomOverlay = z >= DOM_LOD_ZOOM_THRESHOLD;
+    let lodLabel = 'LOD-2 SEQUENT DOM';
+    if (z < SILHOUETTE_LOD_THRESHOLD) lodLabel = 'LOD-0 ARCHITECTURAL';
+    else if (!useDomOverlay) lodLabel = 'LOD-1 VECTOR MATH';
+
+    const domCandidateSet = new Set();
+    if (useDomOverlay && nodesInView.length > 0) {
+      if (nodesInView.length <= MAX_MOUNTED_DOM_NODES) {
+        for (let i = 0; i < nodesInView.length; i++) domCandidateSet.add(nodesInView[i].id);
+      } else {
+        const sorted = nodesInView.slice().sort((a, b) => {
+          const da = (a.cx - camera.x) ** 2 + (a.cy - camera.y) ** 2;
+          const db = (b.cx - camera.x) ** 2 + (b.cy - camera.y) ** 2;
+          return da - db;
+        });
+        for (let i = 0; i < MAX_MOUNTED_DOM_NODES; i++) {
+          domCandidateSet.add(sorted[i].id);
+        }
+      }
+    }
+
+    // 8. Draw Node Highlights & LOD-0 Silhouettes in World Space
+    const canvasTextQueue = [];
+    for (let i = 0; i < nodesInView.length; i++) {
+      const n = nodesInView[i];
+      const hasDom = domCandidateSet.has(n.id);
+      this._drawSequentNode(ctx, n, z, hasDom, uiState, pal, canvasTextQueue);
+    }
+
+    if (z < 0.25) {
+      for (let i = 0; i < notesInView.length; i++) {
+        this._drawNoteFallback(ctx, notesInView[i], z, pal);
+      }
+    }
+
+    // Live Drag-to-Connect Lemma Wire
+    if (uiState.activeConnectDrag) {
+      this._drawConnectWire(ctx, uiState.activeConnectDrag, z, pal);
+    }
+
+    ctx.restore();
+
+    // 8b. Draw Screen-Space Crisp Vector Labels & LOD-1 Sequents (avoids WebKit/Blink scaled-ctx glyph blur)
+    this._drawScreenSpaceTypography(ctx, barsInView, stubsInView, capsInView, canvasTextQueue, scene.metaArcs, camera, uiState, pal);
+
+    ctx.restore();
+
+    // 9. Sync Virtualized Frameless Sequent DOM (keep notes interactive down to z >= 0.25)
+    this._syncVirtualizedDOM(nodesInView, domCandidateSet, z >= 0.25 ? notesInView : [], camera, uiState);
+
+    // 10. Render Flat Minimal Minimap (skip work when collapsed!)
+    if (uiState.minimapOpen !== false) {
+      this._renderMinimap(scene, viewBox, uiState, pal);
+    }
+
+    this.stats.lodTier = lodLabel;
+    this.stats.culledVisible = nodesInView.length;
+    this.stats.mountedDom = this.mountedNodes.size + this.mountedNotes.size;
+  }
+
+  _drawBackground(ctx, camera, pal) {
+    ctx.fillStyle = pal.bg;
+    ctx.fillRect(0, 0, this.width, this.height);
+
+    const z = camera.zoom;
+    let step = 28;
+    while (step * z < 18) step *= 2;
+    while (step * z > 52) step *= 0.5;
+
+    const spacing = step * z;
+    const ox = ((this.width * 0.5 - camera.x * z) % spacing + spacing) % spacing;
+    const oy = ((this.height * 0.5 - camera.y * z) % spacing + spacing) % spacing;
+
+    ctx.fillStyle = pal.dot;
+    for (let x = ox; x < this.width; x += spacing) {
+      for (let y = oy; y < this.height; y += spacing) {
+        ctx.fillRect(x, y, 1.25, 1.25);
+      }
+    }
+  }
+
+  _drawInferenceBar(ctx, bar, z, uiState, pal) {
+    ctx.save();
+    const isSelected = uiState.selectedNodeId === bar.nodeId;
+    const isHoveredBar = uiState.hoveredBarNodeId === bar.nodeId;
+    const isOpen = bar.status === 'open';
+
+    ctx.beginPath();
+    ctx.moveTo(bar.x1, bar.y);
+    ctx.lineTo(bar.x2, bar.y);
+
+    if (bar.hasError) {
+      ctx.strokeStyle = pal.error;
+    } else if (isOpen) {
+      ctx.setLineDash([4, 3]);
+      ctx.strokeStyle = pal.barOpen;
+    } else if (isSelected || bar.folded) {
+      ctx.strokeStyle = pal.barSelected;
+    } else {
+      ctx.strokeStyle = pal.bar;
+    }
+
+    // Keep rule crisp ~1.15 screen px across zoom levels without bloating
+    ctx.lineWidth = Math.max(0.9, (isSelected ? 1.6 : 1.15) / Math.min(1.15, Math.max(0.45, z)));
+    ctx.stroke();
+    ctx.setLineDash([]);
+
+    // Double bar visual cue when a subtree is folded (`===` in proof trees represents abbreviated derivation!)
+    if (bar.folded) {
+      ctx.beginPath();
+      ctx.moveTo(bar.x1, bar.y - 3);
+      ctx.lineTo(bar.x2, bar.y - 3);
+      ctx.strokeStyle = pal.barSelected;
+      ctx.lineWidth = 1 / Math.min(1.15, Math.max(0.45, z));
+      ctx.stroke();
+    }
+    ctx.restore();
+  }
+
+  _drawSequentNode(ctx, n, z, hasDom, uiState, pal, canvasTextQueue) {
+    const isSelected = uiState.selectedNodeId === n.id;
+    const isHovered = uiState.hoveredNodeId === n.id;
+    const isDropTarget = uiState.connectTargetNodeId === n.id;
+    const isLineMatch = uiState.activeSourceLine > 0 && uiState.activeSourceLine === n.sourceLine;
+    const isOpen = n.status === 'open';
+    const hasError = Boolean(n.hasError);
+
+    ctx.save();
+
+    // LOD-0: Clean Flat Architectural Lines (< 0.28x zoom)
+    if (z < SILHOUETTE_LOD_THRESHOLD) {
+      ctx.fillStyle = hasError
+        ? pal.error
+        : isOpen
+          ? pal.amber
+          : (isSelected || n.isRoot)
+            ? pal.mint
+            : pal.miniNode;
+      const barH = Math.max(2.5, 3.5 / Math.max(0.12, z));
+      ctx.fillRect(n.x + 4, n.cy - barH * 0.5, Math.max(8, n.w - 8), barH);
+      ctx.restore();
+      return;
+    }
+
+    // Drop target highlight when dragging a theorem link onto an open `sorry` goal
+    if (isDropTarget) {
+      ctx.beginPath();
+      ctx.roundRect(n.x - 5, n.y - 2, n.w + 10, n.h + 4, 6);
+      ctx.fillStyle = pal.selectFill;
+      ctx.fill();
+      ctx.strokeStyle = pal.mint;
+      ctx.lineWidth = 1.5 / Math.min(1.2, Math.max(0.5, z));
+      ctx.stroke();
+    } else if (hasError) {
+      ctx.beginPath();
+      ctx.roundRect(n.x - 3, n.y, n.w + 6, n.h, 5);
+      ctx.fillStyle = pal.errorFill;
+      ctx.fill();
+    } else if (isSelected || isLineMatch) {
+      ctx.beginPath();
+      ctx.roundRect(n.x - 3, n.y, n.w + 6, n.h, 5);
+      ctx.fillStyle = pal.selectFill;
+      ctx.fill();
+    } else if (isHovered) {
+      ctx.beginPath();
+      ctx.roundRect(n.x - 3, n.y, n.w + 6, n.h, 5);
+      ctx.fillStyle = pal.hoverFill;
+      ctx.fill();
+    }
+
+    // Small open-goal or kernel-error indicator dot to the left of conclusion
+    if (hasError || isOpen) {
+      ctx.beginPath();
+      ctx.arc(n.x - 6, n.cy, 2.6, 0, Math.PI * 2);
+      ctx.fillStyle = hasError ? pal.error : pal.amber;
+      ctx.fill();
+    }
+
+    // Queue LOD-1 text for native screen-space rasterization so glyphs are never bitmap-scaled
+    if (!hasDom) {
+      canvasTextQueue.push(n);
+    }
+
+    ctx.restore();
+  }
+
+  _drawCaption(ctx, cap, z, uiState, pal) {
+    if (z < 0.20) return;
+    ctx.save();
+    const isPortHot =
+      uiState.hoveredCapPortTreeId === cap.treeId ||
+      uiState.activeConnectDrag?.fromTreeId === cap.treeId;
+
+    ctx.beginPath();
+    ctx.roundRect(cap.x, cap.y, cap.w, cap.h, 6);
+    ctx.fillStyle = pal.captionBg;
+    ctx.fill();
+    ctx.strokeStyle = isPortHot ? pal.mint : pal.captionBorder;
+    ctx.lineWidth = 1 / Math.min(1.2, Math.max(0.5, z));
+    ctx.stroke();
+
+    // Status indicator dot
+    const dotX = cap.x + 11;
+    const dotY = cap.cy;
+    ctx.beginPath();
+    ctx.arc(dotX, dotY, 3, 0, Math.PI * 2);
+    ctx.fillStyle = cap.status === 'open' ? pal.amber : pal.mint;
+    ctx.fill();
+
+    // Right-side Link Output Port (drag onto another tree's `sorry` goal to apply this theorem)
+    if (cap.canConnect) {
+      ctx.beginPath();
+      ctx.moveTo(cap.portX - 10, cap.y + 5);
+      ctx.lineTo(cap.portX - 10, cap.y + cap.h - 5);
+      ctx.strokeStyle = pal.captionBorder;
+      ctx.lineWidth = 1 / Math.min(1.2, Math.max(0.5, z));
+      ctx.stroke();
+
+      if (isPortHot) {
+        ctx.beginPath();
+        ctx.arc(cap.portX, cap.portY, 6.5, 0, Math.PI * 2);
+        ctx.fillStyle = pal.selectFill;
+        ctx.fill();
+      }
+      ctx.beginPath();
+      ctx.arc(cap.portX, cap.portY, 3.2, 0, Math.PI * 2);
+      if (isPortHot) {
+        ctx.fillStyle = pal.mint;
+        ctx.fill();
+      } else {
+        ctx.strokeStyle = pal.rule;
+        ctx.lineWidth = 1.25 / Math.min(1.2, Math.max(0.5, z));
+        ctx.stroke();
+      }
+    }
+    ctx.restore();
+  }
+
+  _drawConnectWire(ctx, wire, z, pal) {
+    ctx.save();
+    const dx = wire.x2 - wire.x1;
+    const dy = wire.y2 - wire.y1;
+    ctx.beginPath();
+    ctx.moveTo(wire.x1, wire.y1);
+    if (Math.abs(dx) > Math.abs(dy)) {
+      const midX = (wire.x1 + wire.x2) * 0.5;
+      ctx.bezierCurveTo(midX, wire.y1, midX, wire.y2, wire.x2, wire.y2);
+    } else {
+      const midY = (wire.y1 + wire.y2) * 0.5;
+      ctx.bezierCurveTo(wire.x1, midY, wire.x2, midY, wire.x2, wire.y2);
+    }
+    ctx.setLineDash([5, 3.5]);
+    ctx.strokeStyle = pal.mint;
+    ctx.lineWidth = (wire.hasTarget ? 1.85 : 1.4) / Math.min(1.15, Math.max(0.45, z));
+    ctx.stroke();
+    ctx.setLineDash([]);
+
+    ctx.beginPath();
+    ctx.arc(wire.x2, wire.y2, wire.hasTarget ? 4 : 2.8, 0, Math.PI * 2);
+    ctx.fillStyle = pal.mint;
+    ctx.fill();
+    ctx.restore();
+  }
+
+  _drawPremiseStub(ctx, stub, z, uiState, pal) {
+    ctx.save();
+    const isOpen = stub.status === 'open';
+    const isHighlighted =
+      uiState.selectedNodeId === stub.targetNodeId ||
+      uiState.hoveredNodeId === stub.targetNodeId ||
+      uiState.hoveredStubTargetId === stub.targetNodeId;
+
+    if (z < SILHOUETTE_LOD_THRESHOLD) {
+      ctx.fillStyle = isOpen ? pal.amber : pal.mint;
+      const barH = Math.max(2, 3 / Math.max(0.12, z));
+      ctx.fillRect(stub.x + 4, stub.cy - barH * 0.5, Math.max(8, stub.w - 8), barH);
+      ctx.restore();
+      return;
+    }
+
+    ctx.beginPath();
+    ctx.roundRect(stub.x, stub.y + 1.5, stub.w, stub.h - 3, 5);
+    if (isHighlighted) {
+      ctx.fillStyle = pal.selectFill;
+      ctx.fill();
+    }
+    ctx.setLineDash([2.5, 2.5]);
+    ctx.strokeStyle = isOpen
+      ? pal.amber
+      : isHighlighted
+        ? pal.mint
+        : pal.pinLine;
+    ctx.lineWidth = 1 / Math.min(1.2, Math.max(0.5, z));
+    ctx.stroke();
+    ctx.setLineDash([]);
+
+    // Link port dot inside left edge of reference stub
+    ctx.beginPath();
+    ctx.arc(stub.x + 8, stub.cy, 2.3, 0, Math.PI * 2);
+    ctx.fillStyle = isOpen ? pal.amber : pal.mint;
+    ctx.fill();
+
+    ctx.restore();
+  }
+
+  // Renders all Canvas text at exact screen-space pixel sizes (`fontSize * zoom` under `dpr`)
+  // so zooming out and back in never triggers low-res glyph atlas caching in WebKit/Blink.
+  _drawScreenSpaceTypography(ctx, barsInView, stubsInView, capsInView, canvasTextQueue, metaArcs, camera, uiState, pal) {
+    const z = camera.zoom;
+    const halfW = this.width * 0.5;
+    const halfH = this.height * 0.5;
+    const toSx = (wx) => (wx - camera.x) * z + halfW;
+    const toSy = (wy) => (wy - camera.y) * z + halfH;
+
+    const typo = getTypographyMetrics();
+
+    ctx.save();
+    ctx.textBaseline = 'middle';
+
+    // 1. Right-hand `bussproofs` Inference Rule Names
+    if (z >= 0.32) {
+      const rulePx = (typo.rulePx * z).toFixed(2);
+      ctx.font = `500 ${rulePx}px ${RULE_FAMILY}`;
+      ctx.textAlign = 'left';
+
+      for (let i = 0; i < barsInView.length; i++) {
+        const bar = barsInView[i];
+        if (!bar.ruleName) continue;
+        const isOpen = bar.status === 'open';
+        const isHoveredBar = uiState.hoveredBarNodeId === bar.nodeId;
+        ctx.fillStyle = bar.hasError
+          ? pal.error
+          : isOpen
+            ? pal.amber
+            : (bar.folded || isHoveredBar)
+              ? pal.ruleFolded
+              : pal.rule;
+        const label = (isOpen && isHoveredBar) ? `${bar.ruleName} ▾` : bar.ruleName;
+        ctx.fillText(label, toSx(bar.x2 + 8), toSy(bar.y + 0.5));
+      }
+
+      // 2. Theorem Captions
+      for (let i = 0; i < capsInView.length; i++) {
+        const cap = capsInView[i];
+        ctx.fillStyle = pal.captionText;
+        ctx.fillText(cap.text, toSx(cap.x + 20), toSy(cap.cy + 0.5));
+      }
+
+      // 2b. Detached Premise Reference Stubs (`⊢ φ` above inference bar)
+      if (stubsInView.length > 0) {
+        const stubPx = (typo.stubPx * z).toFixed(2);
+        ctx.font = `${stubPx}px ${MATH_FAMILY}`;
+        ctx.textAlign = 'center';
+        for (let i = 0; i < stubsInView.length; i++) {
+          const st = stubsInView[i];
+          const isHighlighted =
+            uiState.selectedNodeId === st.targetNodeId ||
+            uiState.hoveredNodeId === st.targetNodeId ||
+            uiState.hoveredStubTargetId === st.targetNodeId;
+          ctx.fillStyle = st.status === 'open'
+            ? pal.amber
+            : isHighlighted
+              ? pal.mint
+              : pal.inkCtx;
+          ctx.fillText(st.text, toSx(st.cx + 4), toSy(st.cy + 0.5));
+        }
+        ctx.font = `500 ${rulePx}px ${RULE_FAMILY}`;
+      }
+
+      // 3. Coupled Metavariable Labels (when visible)
+      if (z >= 0.45 && (uiState.showLinks || (uiState.hoveredSymbol && uiState.hoveredSymbol.startsWith('?')))) {
+        ctx.textAlign = 'center';
+        ctx.fillStyle = pal.mint;
+        for (let i = 0; i < metaArcs.length; i++) {
+          const ml = metaArcs[i];
+          const midX = (ml.x1 + ml.x2) * 0.5;
+          const midY = Math.min(ml.y1, ml.y2) - 24;
+          ctx.fillText(ml.metaVar, toSx(midX), toSy(midY));
+        }
+      }
+    }
+
+    // 4. LOD-1 Mathematical Sequents
+    if (canvasTextQueue.length > 0) {
+      const mathPx = (typo.mathPx * z).toFixed(2);
+      ctx.font = `${mathPx}px ${MATH_FAMILY}`;
+      ctx.textAlign = 'center';
+      for (let i = 0; i < canvasTextQueue.length; i++) {
+        const n = canvasTextQueue[i];
+        ctx.fillStyle = n.status === 'open' ? pal.amber : pal.ink;
+        ctx.fillText(n.sequentText, toSx(n.cx), toSy(n.cy + 0.5));
+      }
+    }
+
+    ctx.restore();
+  }
+
+  _drawPinConnector(ctx, conn, uiState, pal) {
+    ctx.save();
+    const isHighlighted =
+      uiState.selectedNodeId === conn.toId ||
+      uiState.selectedNodeId === conn.fromId ||
+      uiState.hoveredNodeId === conn.toId ||
+      uiState.hoveredStubTargetId === conn.toId;
+
+    ctx.beginPath();
+    ctx.moveTo(conn.x1, conn.y1);
+    if (conn.orient === 'horizontal') {
+      const midX = (conn.x1 + conn.x2) * 0.5;
+      ctx.bezierCurveTo(midX, conn.y1, midX, conn.y2, conn.x2, conn.y2);
+    } else {
+      const midY = (conn.y1 + conn.y2) * 0.5;
+      ctx.bezierCurveTo(conn.x1, midY, conn.x2, midY, conn.x2, conn.y2);
+    }
+    ctx.setLineDash([3.5, 3]);
+    ctx.strokeStyle = conn.status === 'open'
+      ? pal.amber
+      : isHighlighted
+        ? pal.mint
+        : pal.pinLine;
+    ctx.lineWidth = isHighlighted ? 1.45 : 1.15;
+    ctx.stroke();
+    ctx.setLineDash([]);
+
+    ctx.beginPath();
+    ctx.arc(conn.x2, conn.y2, 2.2, 0, Math.PI * 2);
+    ctx.fillStyle = conn.status === 'open' ? pal.amber : (isHighlighted ? pal.mint : pal.pinLine);
+    ctx.fill();
+    ctx.restore();
+  }
+
+  _drawLemmaArc(ctx, arc, z, pal) {
+    ctx.save();
+    const midY = Math.max(arc.y1, arc.y2) + 64;
+    ctx.beginPath();
+    ctx.moveTo(arc.x1, arc.y1 + 12);
+    ctx.quadraticCurveTo((arc.x1 + arc.x2) * 0.5, midY, arc.x2, arc.y2 + 6);
+    ctx.setLineDash([4, 4]);
+    ctx.strokeStyle = pal.lemmaLine;
+    ctx.lineWidth = 1.2;
+    ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.restore();
+  }
+
+  _drawMetaArc(ctx, ml, z, uiState, pal) {
+    ctx.save();
+    const midX = (ml.x1 + ml.x2) * 0.5;
+    const midY = Math.min(ml.y1, ml.y2) - 34;
+    ctx.beginPath();
+    ctx.moveTo(ml.x1, ml.y1 - 8);
+    ctx.quadraticCurveTo(midX, midY, ml.x2, ml.y2 - 8);
+    ctx.setLineDash([2.5, 3]);
+    ctx.strokeStyle = uiState.hoveredSymbol === ml.metaVar ? pal.mint : pal.metaLine;
+    ctx.lineWidth = 1.25;
+    ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.restore();
+  }
+
+  _drawNoteFallback(ctx, nt, z, pal) {
+    ctx.save();
+    ctx.beginPath();
+    ctx.roundRect(nt.x, nt.y, nt.w, nt.h, 10);
+    ctx.fillStyle = pal.captionBg;
+    ctx.fill();
+    ctx.strokeStyle = pal.captionBorder;
+    ctx.lineWidth = 1;
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  _syncVirtualizedDOM(nodesInView, domCandidateSet, notesInView, camera, uiState) {
+    for (const [id, el] of this.mountedNodes.entries()) {
+      if (!domCandidateSet.has(id)) {
+        el.remove();
+        this.mountedNodes.delete(id);
+      }
+    }
+
+    const z = camera.zoom;
+    const typo = getTypographyMetrics();
+    const zKey = `${z.toFixed(3)}|${typo.scale.toFixed(3)}`;
+    const fontPx = `${(typo.mathPx * z).toFixed(2)}px`;
+    const linePx = `${(typo.nodeH * z).toFixed(2)}px`;
+    const halfW = this.width * 0.5;
+    const halfH = this.height * 0.5;
+
+    for (let i = 0; i < nodesInView.length; i++) {
+      const n = nodesInView[i];
+      if (!domCandidateSet.has(n.id)) continue;
+
+      let el = this.mountedNodes.get(n.id);
+      const sig = `${n.sequentText}|${n.status}|${Boolean(n.hasError)}|${uiState.compactGamma}|${uiState.hoveredSymbol}`;
+
+      if (!el) {
+        el = document.createElement('div');
+        el.className = 'v-sequent-row';
+        el.dataset.nodeId = n.id;
+        this.domOverlay.appendChild(el);
+        this.mountedNodes.set(n.id, el);
+      }
+
+      if (el.dataset.sig !== sig) {
+        el.dataset.sig = sig;
+        const stateCls = n.hasError ? ' is-error' : (n.status === 'open' ? ' is-open' : '');
+        el.className = `v-sequent-row${stateCls}`;
+        el.innerHTML = formatSequentHTML(n, uiState.compactGamma, uiState.hoveredSymbol);
+      }
+
+      // Render glyphs at native screen-space font size (no CSS `scale()` bitmap stretching!)
+      const sizeKey = `${n.w}|${n.h}|${zKey}`;
+      if (el.dataset.sizeKey !== sizeKey) {
+        el.dataset.sizeKey = sizeKey;
+        el.style.width = `${(n.w * z).toFixed(2)}px`;
+        el.style.height = `${(n.h * z).toFixed(2)}px`;
+        el.style.fontSize = fontPx;
+        el.style.lineHeight = linePx;
+      }
+
+      const sx = (n.x - camera.x) * z + halfW;
+      const sy = (n.y - camera.y) * z + halfH;
+      const posKey = `${sx.toFixed(2)},${sy.toFixed(2)}`;
+      if (el.dataset.posKey !== posKey) {
+        el.dataset.posKey = posKey;
+        el.style.transform = `translate(${sx.toFixed(2)}px, ${sy.toFixed(2)}px)`;
+      }
+    }
+
+    // Sync Flat Modern Whiteboard Notes at native screen-space font scale
+    const noteSet = new Set(notesInView.map((nt) => nt.id));
+    for (const [id, el] of this.mountedNotes.entries()) {
+      if (!noteSet.has(id)) {
+        el.remove();
+        this.mountedNotes.delete(id);
+      }
+    }
+    const noteZ = z.toFixed(4);
+    const noteScale = (z * typo.scale).toFixed(4);
+    const supportsFieldSizing = typeof CSS !== 'undefined' && CSS.supports?.('field-sizing', 'content');
+
+    for (const nt of notesInView) {
+      let el = this.mountedNotes.get(nt.id);
+      const color = nt.color || 'mint';
+      if (!el) {
+        el = document.createElement('div');
+        el.className = 'v-board-note';
+        el.dataset.noteId = nt.id;
+        el.dataset.color = color;
+        el.innerHTML = `
+          <div class="v-note-head" title="Drag to move comment">
+            <button type="button" class="v-note-dot" data-action="cycle-note-color" data-note-id="${escapeHTML(nt.id)}" aria-label="Switch note color" title="Switch note color"></button>
+            <span class="v-note-grip" aria-hidden="true"></span>
+            <button type="button" class="v-note-del" data-action="del-note" data-note-id="${escapeHTML(nt.id)}" aria-label="Delete note" title="Delete note">×</button>
+          </div>
+          <textarea class="v-note-body" data-note-id="${escapeHTML(nt.id)}" rows="2" placeholder="Write comment…" aria-label="Note comment" spellcheck="false"></textarea>
+          <div class="v-note-foot" aria-hidden="true">
+            <span>Drag top bar to move</span>
+            <span>Esc to finish</span>
+          </div>
+        `;
+        const bodyEl = el.querySelector('.v-note-body');
+        if (bodyEl) bodyEl.value = nt.body ?? '';
+        el.dataset.contentSig = `${color}|${nt.body ?? ''}`;
+        this.domOverlay.appendChild(el);
+        this.mountedNotes.set(nt.id, el);
+      } else {
+        const contentSig = `${color}|${nt.body ?? ''}`;
+        if (el.dataset.color !== color) {
+          el.dataset.color = color;
+        }
+        if (el.dataset.contentSig !== contentSig && !el.contains(document.activeElement)) {
+          el.dataset.contentSig = contentSig;
+          const bodyEl = el.querySelector('.v-note-body');
+          if (bodyEl && bodyEl.value !== (nt.body ?? '')) bodyEl.value = nt.body ?? '';
+        }
+      }
+
+      if (el.dataset.zKey !== zKey) {
+        el.dataset.zKey = zKey;
+        el.style.setProperty('--note-z', noteZ);
+        el.style.setProperty('--note-scale', noteScale);
+        el.style.width = `${(nt.w * z).toFixed(2)}px`;
+        if (!supportsFieldSizing) {
+          const bodyEl = el.querySelector('.v-note-body');
+          if (bodyEl) {
+            bodyEl.style.height = 'auto';
+            bodyEl.style.height = `${bodyEl.scrollHeight}px`;
+          }
+        }
+      }
+      const sx = (nt.x - camera.x) * z + halfW;
+      const sy = (nt.y - camera.y) * z + halfH;
+      const posKey = `${sx.toFixed(2)},${sy.toFixed(2)}`;
+      if (el.dataset.posKey !== posKey) {
+        el.dataset.posKey = posKey;
+        el.style.transform = `translate(${sx.toFixed(2)}px, ${sy.toFixed(2)}px)`;
+      }
+    }
+  }
+
+  _renderMinimap(scene, viewBox, uiState, pal) {
+    const mctx = this.miniCtx;
+    const mw = this.minimapCanvas.width;
+    const mh = this.minimapCanvas.height;
+    if (mw === 0 || mh === 0) return;
+
+    mctx.save();
+    mctx.clearRect(0, 0, mw, mh);
+    mctx.fillStyle = pal.miniBg;
+    mctx.fillRect(0, 0, mw, mh);
+
+    const b = scene.bounds;
+    const worldW = Math.max(400, b.maxX - b.minX + 200);
+    const worldH = Math.max(260, b.maxY - b.minY + 200);
+    const scale = Math.min(mw / worldW, mh / worldH);
+    const cx = (b.minX + b.maxX) * 0.5;
+    const cy = (b.minY + b.maxY) * 0.5;
+
+    const toMiniX = (wx) => (wx - cx) * scale + mw * 0.5;
+    const toMiniY = (wy) => (wy - cy) * scale + mh * 0.5;
+    this.minimapTransform = { scale, cx, cy, mw, mh };
+
+    // Draw inference bars in minimap for true `bussproofs` silhouette
+    for (let i = 0; i < scene.bars.length; i++) {
+      const bar = scene.bars[i];
+      mctx.fillStyle = bar.status === 'open'
+        ? pal.amber
+        : bar.nodeId === uiState.selectedNodeId
+          ? pal.mint
+          : pal.miniNode;
+      const x = toMiniX(bar.x1);
+      const y = toMiniY(bar.y);
+      const w = Math.max(2, (bar.x2 - bar.x1) * scale);
+      mctx.fillRect(x, y, w, Math.max(1.2, this.dpr));
+    }
+
+    // Draw whiteboard notes in minimap
+    if (scene.notes && scene.notes.length > 0) {
+      for (let i = 0; i < scene.notes.length; i++) {
+        const nt = scene.notes[i];
+        mctx.fillStyle = nt.color === 'amber'
+          ? pal.amber
+          : (nt.color === 'sky' || nt.color === 'cyan')
+            ? '#38bdf8'
+            : pal.mint;
+        mctx.globalAlpha = 0.55;
+        mctx.fillRect(
+          toMiniX(nt.x),
+          toMiniY(nt.y),
+          Math.max(3, nt.w * scale),
+          Math.max(2.5, nt.h * scale)
+        );
+      }
+      mctx.globalAlpha = 1;
+    }
+
+    // Active viewport box
+    const vx = toMiniX(viewBox.minX);
+    const vy = toMiniY(viewBox.minY);
+    const vw = (viewBox.maxX - viewBox.minX) * scale;
+    const vh = (viewBox.maxY - viewBox.minY) * scale;
+    mctx.strokeStyle = pal.mint;
+    mctx.lineWidth = Math.max(1.25, this.dpr);
+    mctx.strokeRect(vx, vy, vw, vh);
+
+    mctx.restore();
+  }
+}

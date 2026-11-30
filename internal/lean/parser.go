@@ -64,43 +64,64 @@ func EmbedLayoutComment(source string, layout *SidecarLayout) string {
 	return clean + "\n/-! @prfrst\n" + string(b) + "\n-/\n"
 }
 
-// ElaborateLeanSource elaborates a .lean file via:
+// ElaborateLeanSource elaborates a standalone .lean file without sibling workspace imports.
+func ElaborateLeanSource(filename, source string, layout *SidecarLayout) *ProofForest {
+	return ElaborateLeanSourceWithWorkspace(filename, source, layout, nil)
+}
+
+// ElaborateLeanSourceWithWorkspace elaborates a .lean file with optional intra-workspace `import`
+// resolution across sibling files in `workspaceFiles` via:
 //  1. Remote isolated `lean-worker` container (when LEAN_WORKER_URL / -lean-worker is set)
 //  2. Local host Lean 4 InfoTree worker (when `lean` is installed on host)
 //  3. Portable pure-Go AST elaborator fallback.
-func ElaborateLeanSource(filename, source string, layout *SidecarLayout) *ProofForest {
+func ElaborateLeanSourceWithWorkspace(filename, source string, layout *SidecarLayout, workspaceFiles map[string]string) *ProofForest {
 	if layout == nil {
 		layout = ExtractEmbeddedLayout(source)
 	}
 	clean := StripEmbeddedLayout(source)
+	res := ResolveWorkspaceImports(filename, clean, workspaceFiles)
+
+	finalize := func(forest *ProofForest) *ProofForest {
+		forest.Source = source
+		forest.ExternalTheorems = res.ExternalRefs
+		if len(res.CycleDiagnostics) > 0 {
+			forest.Diagnostics = append(append([]Diagnostic{}, res.CycleDiagnostics...), forest.Diagnostics...)
+		}
+		ApplySidecarLayout(forest, layout)
+		EnrichForestForEditingWithImports(forest, res.ImportedTheorems)
+		return forest
+	}
 
 	// Priority 1: Separated `lean-worker` container service
 	if workerURL := getRemoteWorkerURL(); workerURL != "" {
-		if forest, err := ElaborateViaRemoteWorker(workerURL, filename, clean); err == nil && (len(forest.Trees) > 0 || len(forest.Diagnostics) > 0) {
-			forest.Source = source
-			ApplySidecarLayout(forest, layout)
-			EnrichForestForEditing(forest)
-			return forest
+		if forest, err := ElaborateViaRemoteWorkerWithDeps(workerURL, filename, clean, res); err == nil &&
+			(len(forest.Trees) > 0 || len(forest.Diagnostics) > 0 || len(res.Deps) > 0 || strings.TrimSpace(clean) == "") {
+			return finalize(forest)
 		}
 	}
 
 	// Priority 2: Local host Lean 4 InfoTree subprocess
 	rt := DetectLocalLeanToolchain(runtime.GOOS + "/" + runtime.GOARCH)
 	if rt.LeanDetected && rt.LeanPath != "" {
-		if forest, err := globalWorker.elaborate(rt.LeanPath, filename, clean); err == nil && (len(forest.Trees) > 0 || len(forest.Diagnostics) > 0) {
-			forest.Source = source
-			ApplySidecarLayout(forest, layout)
-			EnrichForestForEditing(forest)
-			return forest
+		if forest, err := globalWorker.elaborateWithDeps(rt.LeanPath, filename, clean, res); err == nil &&
+			(len(forest.Trees) > 0 || len(forest.Diagnostics) > 0 || len(res.Deps) > 0 || strings.TrimSpace(clean) == "") {
+			return finalize(forest)
 		}
 	}
 
 	// Priority 3: Portable zero-dependency Go AST fallback
-	return ElaborateLeanSourceAST(filename, source, layout)
+	return ElaborateLeanSourceASTWithImports(filename, source, layout, res)
 }
 
 // ElaborateLeanSourceAST parses a .lean file purely in Go as a zero-dependency portable fallback.
 func ElaborateLeanSourceAST(filename, source string, layout *SidecarLayout) *ProofForest {
+	clean := StripEmbeddedLayout(source)
+	res := ResolveWorkspaceImports(filename, clean, nil)
+	return ElaborateLeanSourceASTWithImports(filename, source, layout, res)
+}
+
+// ElaborateLeanSourceASTWithImports parses a .lean file in Go while recognizing imported workspace theorems.
+func ElaborateLeanSourceASTWithImports(filename, source string, layout *SidecarLayout, res WorkspaceResolution) *ProofForest {
 	start := time.Now()
 	rt := DetectLeanToolchain(runtime.GOOS + "/" + runtime.GOARCH)
 
@@ -110,19 +131,32 @@ func ElaborateLeanSourceAST(filename, source string, layout *SidecarLayout) *Pro
 
 	decls := scanDeclarations(source)
 	knownTheorems := map[string]string{} // theoremName -> goal statement
+	for _, imp := range res.ImportedTheorems {
+		if imp.Name != "" {
+			knownTheorems[imp.Name] = imp.Statement
+			if dot := strings.LastIndex(imp.Name, "."); dot >= 0 {
+				short := imp.Name[dot+1:]
+				if _, exists := knownTheorems[short]; !exists {
+					knownTheorems[short] = imp.Statement
+				}
+			}
+		}
+	}
 
 	forest := &ProofForest{
-		Language:     "lean4",
-		FileExt:      ".lean",
-		Filename:     filename,
-		Source:       source,
-		EngineMode:   rt.EngineMode,
-		LeanDetected: rt.LeanDetected,
-		LeanVersion:  rt.LeanVersion,
-		Trees:        make([]DerivationTree, 0, len(decls)),
-		LemmaLinks:   []LemmaLink{},
-		MetaLinks:    []MetaLink{},
-		Notes:        []BoardNote{},
+		Language:         "lean4",
+		FileExt:          ".lean",
+		Filename:         filename,
+		Source:           source,
+		EngineMode:       rt.EngineMode,
+		LeanDetected:     rt.LeanDetected,
+		LeanVersion:      rt.LeanVersion,
+		Trees:            make([]DerivationTree, 0, len(decls)),
+		LemmaLinks:       []LemmaLink{},
+		MetaLinks:        []MetaLink{},
+		ExternalTheorems: res.ExternalRefs,
+		Diagnostics:      append([]Diagnostic{}, res.CycleDiagnostics...),
+		Notes:            []BoardNote{},
 	}
 
 	if layout != nil {
@@ -256,7 +290,7 @@ func ElaborateLeanSourceAST(filename, source string, layout *SidecarLayout) *Pro
 	}
 
 	forest.Stats.TotalTrees = len(forest.Trees)
-	EnrichForestForEditing(forest)
+	EnrichForestForEditingWithImports(forest, res.ImportedTheorems)
 	forest.ParseTimeUs = time.Since(start).Microseconds()
 	if forest.ParseTimeUs == 0 {
 		forest.ParseTimeUs = 1

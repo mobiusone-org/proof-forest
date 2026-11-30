@@ -5,24 +5,30 @@
 import { computeForestLayout } from './layout.js';
 import { ForestRenderer } from './renderer.js';
 import { formatFormulaHTML, escapeHTML, statusBadgeMeta, setTypographyScale } from './math.js';
+import { WorkspaceController, buildFolderTree } from './workspace.js';
+import { SourceStudio, attachMathAbbreviationInput } from './editor.js';
+import { resolveLanguageProfile } from './languages/index.js';
 
 const STORAGE_KEYS = {
+  fileDrawerWidth: 'prfrst.fileDrawerWidth',
+  filesOpen: 'prfrst.filesOpen',
+  inspectorOpen: 'prfrst.inspectorOpen',
   drawerWidth: 'prfrst.drawerWidth',
   inspectorRatio: 'prfrst.inspectorRatio',
-  dockSide: 'prfrst.inspectorDock', // Fresh key so default is strictly right-edge
   minimapOpen: 'prfrst.minimapOpen',
   fontScale: 'prfrst.fontScale',
   theme: 'prfrst.theme',
+  lastWorkspaceId: 'prfrst.lastWorkspaceId',
 };
 
 const state = {
   forest: null,
   scene: null,
-  presets: [],
   orientation: 'gentzen', // 'gentzen' | 'topdown'
   toolMode: 'select',     // 'select' | 'pan'
   deepFolded: false,
-  exportMode: 'sidecar',
+  exportScope: 'workspace', // 'workspace' | 'file'
+  exportMode: 'sidecar',    // 'sidecar' | 'embedded'
 
   camera: {
     x: 0,
@@ -68,10 +74,22 @@ const state = {
 
 // DOM References
 const workspaceLayout = document.getElementById('workspace-layout');
+const fileDrawer = document.getElementById('file-drawer');
+const fileResizer = document.getElementById('file-resizer');
 const sideDrawer = document.getElementById('side-drawer');
 const drawerResizer = document.getElementById('drawer-resizer');
 const paneResizer = document.getElementById('pane-resizer');
 const inspectorPane = document.getElementById('inspector-pane');
+
+const btnFullscreen = document.getElementById('btn-fullscreen');
+const fullscreenIconUse = document.getElementById('fullscreen-icon-use');
+const fullscreenBtnLabel = document.getElementById('fullscreen-btn-label');
+const btnCollapseFiles = document.getElementById('btn-collapse-files');
+const btnCollapseInspector = document.getElementById('btn-collapse-inspector');
+const btnReopenFiles = document.getElementById('btn-reopen-files');
+const btnReopenInspector = document.getElementById('btn-reopen-inspector');
+const statActiveFile = document.getElementById('stat-active-file');
+const statActiveFileDot = document.getElementById('stat-active-file-dot');
 
 const canvasStage = document.getElementById('canvas-stage');
 const forestCanvas = document.getElementById('forest-canvas');
@@ -79,7 +97,24 @@ const domOverlay = document.getElementById('dom-overlay');
 const minimapDetails = document.getElementById('minimap-details');
 const minimapCanvas = document.getElementById('minimap-canvas');
 
-const presetSelect = document.getElementById('preset-select');
+const btnWorkspaceMenu = document.getElementById('btn-workspace-menu');
+const workspacePopover = document.getElementById('workspace-popover');
+const topbarWsTitle = document.getElementById('topbar-ws-title');
+const workspaceListEl = document.getElementById('workspace-list');
+const templateListEl = document.getElementById('template-list');
+const wsRenameForm = document.getElementById('ws-rename-form');
+const wsRenameInput = document.getElementById('ws-rename-input');
+const topbarSyncState = document.getElementById('topbar-sync-state');
+const btnSaveCloud = document.getElementById('btn-save-cloud');
+
+const explorerInlineForm = document.getElementById('explorer-inline-form');
+const explorerInlineLabel = document.getElementById('explorer-inline-label');
+const explorerInlineInput = document.getElementById('explorer-inline-input');
+const explorerInlineError = document.getElementById('explorer-inline-error');
+const explorerInlineSubmit = document.getElementById('explorer-inline-submit');
+const fileTreeNav = document.getElementById('file-tree-nav');
+const explorerFileCount = document.getElementById('explorer-file-count');
+
 const engineBadge = document.getElementById('engine-badge');
 const btnFontSize = document.getElementById('btn-font-size');
 const fontSizePopover = document.getElementById('font-size-popover');
@@ -102,18 +137,42 @@ const liveStatus = document.getElementById('live-status');
 
 const inspectorBody = document.getElementById('inspector-body');
 const inspRuleKind = document.getElementById('insp-rule-kind');
-const editorFilename = document.getElementById('editor-filename');
 const leanEditor = document.getElementById('lean-editor');
 const lineGutter = document.getElementById('line-gutter');
+const editorHighlightLayer = document.getElementById('editor-highlight-layer');
+const editorBandLayer = document.getElementById('editor-band-layer');
+const editorThmBand = document.getElementById('editor-thm-band');
+const editorLineBand = document.getElementById('editor-line-band');
+const editorAbbrevHint = document.getElementById('editor-abbrev-hint');
+const btnSourceOutline = document.getElementById('btn-source-outline');
+const sourceOutlineDot = document.getElementById('source-outline-dot');
+const sourceOutlineLabel = document.getElementById('source-outline-label');
+const sourceOutlinePopover = document.getElementById('source-outline-popover');
+const sourceOutlineList = document.getElementById('source-outline-list');
+const btnSourceNextIssue = document.getElementById('btn-source-next-issue');
+const sourceIssueLabel = document.getElementById('source-issue-label');
 const diagDrawer = document.getElementById('diag-drawer');
 const fileOpenInput = document.getElementById('file-open-input');
+const folderOpenInput = document.getElementById('folder-open-input');
+const wsAddFilesInput = document.getElementById('workspace-add-files-input');
 
 const exportDialog = document.getElementById('export-dialog');
-const exportLeanPreview = document.getElementById('export-lean-preview');
-const exportSidecarPreview = document.getElementById('export-sidecar-preview');
+const exportLeanCode = document.getElementById('export-lean-code');
+const exportSidecarCode = document.getElementById('export-sidecar-code');
 const sidecarPreviewCol = document.getElementById('sidecar-preview-col');
 const exportPreviewGrid = document.querySelector('.export-preview-grid');
 const exportFeedback = document.getElementById('export-feedback');
+
+const confirmDialog = document.getElementById('confirm-dialog');
+const confirmDialogTitle = document.getElementById('confirm-dialog-title');
+const confirmDialogDesc = document.getElementById('confirm-dialog-desc');
+const confirmDialogNote = document.getElementById('confirm-dialog-note');
+const btnConfirmAccept = document.getElementById('btn-confirm-accept');
+
+const helpDialog = document.getElementById('help-dialog');
+const btnOpenHelp = document.getElementById('btn-open-help');
+const helpMathGrid = document.getElementById('help-math-grid');
+const helpMathNote = document.getElementById('help-math-note');
 
 const btnUndo = document.getElementById('btn-undo');
 const btnRedo = document.getElementById('btn-redo');
@@ -139,6 +198,158 @@ const btnSubmitThm = document.getElementById('btn-submit-thm');
 
 const renderer = new ForestRenderer(forestCanvas, domOverlay, minimapCanvas);
 
+const ws = new WorkspaceController({
+  onActivateFile(rec, { fitAfter = false } = {}) {
+    state.history.undoStack = rec.undoStack || [];
+    state.history.redoStack = rec.redoStack || [];
+    syncHistoryButtons();
+
+    const fileOrient = rec.layout?.orientation === 'topdown' ? 'topdown' : 'gentzen';
+    state.orientation = fileOrient;
+    document.getElementById('btn-orient-gentzen')?.setAttribute('aria-pressed', String(fileOrient === 'gentzen'));
+    document.getElementById('btn-orient-topdown')?.setAttribute('aria-pressed', String(fileOrient === 'topdown'));
+
+    if (rec.camera && !fitAfter) {
+      state.camera.x = state.camera.targetX = rec.camera.x;
+      state.camera.y = state.camera.targetY = rec.camera.y;
+      state.camera.zoom = state.camera.targetZoom = rec.camera.zoom;
+      state.camera.animating = false;
+    }
+
+    try {
+      if (ws.current.id) localStorage.setItem(STORAGE_KEYS.lastWorkspaceId, ws.current.id);
+    } catch {}
+
+    applyForest(rec.forest, fitAfter, rec.selectedNodeId);
+    syncCloudTopbarUI();
+  },
+
+  readLiveEditorAndBoardState() {
+    if (!state.forest) return null;
+    return {
+      source: leanEditor.value,
+      layout: structuredClone(collectCurrentLayout()),
+      camera: {
+        x: state.camera.x,
+        y: state.camera.y,
+        zoom: state.camera.zoom,
+      },
+      selectedNodeId: state.ui.selectedNodeId,
+      undoStack: state.history.undoStack,
+      redoStack: state.history.redoStack,
+    };
+  },
+
+  onTreeChanged() {
+    renderFileExplorerTree();
+    syncCloudTopbarUI();
+    sourceStudio?.refreshImports();
+  },
+
+  onWorkspaceListChanged() {
+    renderWorkspacePopoverLists();
+    syncCloudTopbarUI();
+  },
+
+  onSyncStatusChanged() {
+    syncCloudTopbarUI();
+    syncExplorerDirtyIndicators();
+  },
+});
+
+const sourceStudio = new SourceStudio({
+  textarea: leanEditor,
+  highlightPre: editorHighlightLayer,
+  bandLayer: editorBandLayer,
+  thmBandEl: editorThmBand,
+  lineBandEl: editorLineBand,
+  gutterEl: lineGutter,
+  abbrevHintEl: editorAbbrevHint,
+  outlineBtn: btnSourceOutline,
+  outlineDotEl: sourceOutlineDot,
+  outlineLabelEl: sourceOutlineLabel,
+  outlinePopover: sourceOutlinePopover,
+  outlineListEl: sourceOutlineList,
+  nextIssueBtn: btnSourceNextIssue,
+  issueLabelEl: sourceIssueLabel,
+  getWorkspacePathSet: () => new Set(ws.current.files.keys()),
+
+  onSourceEdited(nextSource) {
+    ws.markEditorEdited(nextSource, collectCurrentLayout());
+  },
+
+  onCursorNavigate({ line, treeId, panCanvas = false }) {
+    state.ui.activeSourceLine = line;
+    if (!state.scene) return;
+
+    let bestNode = null;
+    // 1. Exact sourceLine match within the containing theorem tree (or anywhere in scene)
+    for (const n of state.scene.visibleNodes) {
+      if (n.sourceLine === line && (!treeId || n.treeId === treeId)) {
+        bestNode = n;
+        break;
+      }
+    }
+    // 2. Fallback: nearest preceding step inside the containing theorem tree, or its root
+    if (!bestNode && treeId) {
+      let bestLine = -1;
+      for (const n of state.scene.visibleNodes) {
+        if (n.treeId !== treeId) continue;
+        if (n.sourceLine > 0 && n.sourceLine <= line && n.sourceLine >= bestLine) {
+          bestLine = n.sourceLine;
+          bestNode = n;
+        }
+      }
+      if (!bestNode) {
+        const rawTree = state.forest?.trees?.find((t) => t.id === treeId);
+        if (rawTree?.rootId) {
+          bestNode = state.scene.nodesById.get(rawTree.rootId) || null;
+        }
+      }
+    }
+
+    if (bestNode) {
+      selectNode(bestNode.id, panCanvas, false);
+    }
+  },
+
+  onSelectTree(treeId, { panCanvas = false } = {}) {
+    const rawTree = state.forest?.trees?.find((t) => t.id === treeId);
+    if (rawTree?.rootId && state.scene?.nodesById.has(rawTree.rootId)) {
+      selectNode(rawTree.rootId, panCanvas, false);
+    }
+  },
+
+  async onOpenImportPath(targetPath) {
+    try {
+      await ws.switchFile(targetPath);
+      announceStatus(`Opened imported module ${targetPath}`);
+    } catch (err) {
+      announceStatus(err.message);
+    }
+  },
+
+  async onJumpTheoremRef(ref) {
+    await jumpToTheoremDefinition(ref);
+  },
+
+  onJumpDiagnostic(target) {
+    if (!state.scene) return;
+    for (const n of state.scene.visibleNodes) {
+      if (n.sourceLine === target.line) {
+        selectNode(n.id, true, false);
+        announceStatus(`Jumped to ${target.kind} at L${target.line}`);
+        return;
+      }
+    }
+    const sp = sourceStudio.spans.find((s) => target.line >= s.startLine && target.line <= s.endLine);
+    if (sp?.rootId && state.scene.nodesById.has(sp.rootId)) {
+      selectNode(sp.rootId, true, false);
+    }
+    announceStatus(`Jumped to ${target.kind} at L${target.line}`);
+  },
+});
+
 async function init() {
   restoreWorkspacePreferences();
   installModernWebFallbacks();
@@ -148,7 +359,14 @@ async function init() {
     renderer.resize();
   });
 
+  window.addEventListener('beforeunload', (e) => {
+    if (ws.hasAnyUnsaved()) {
+      e.preventDefault();
+    }
+  });
+
   wireSplitResizers();
+  wireFileExplorerAndCloudMenu();
   wireMinimapDisclosure();
   wireCanvasInteractions();
   wireToolbarAndShortcuts();
@@ -157,11 +375,10 @@ async function init() {
   wireTheoremModalAndContextMenu();
 
   try {
-    const [statusRes, presetsRes] = await Promise.all([
-      fetch('/api/status').then((r) => r.json()),
-      fetch('/api/presets').then((r) => r.json()),
-    ]);
+    let savedWsId = '';
+    try { savedWsId = localStorage.getItem(STORAGE_KEYS.lastWorkspaceId) || ''; } catch {}
 
+    const statusRes = await fetch('/api/status').then((r) => r.json());
     if (statusRes.engineMode === 'lean4-container-worker' && statusRes.leanDetected) {
       engineBadge.textContent = `${formatShortLeanVersion(statusRes.leanVersion)} · CONTAINER KERNEL`;
       engineBadge.title = statusRes.leanVersion || '';
@@ -172,14 +389,7 @@ async function init() {
       engineBadge.textContent = `AST FALLBACK · ${statusRes.goArch}`;
     }
 
-    state.presets = presetsRes.presets || [];
-    presetSelect.innerHTML = state.presets
-      .map((p) => `<option value="${escapeHTML(p.id)}">${escapeHTML(p.Filename || p.filename)} — ${escapeHTML(p.subtitle)}</option>`)
-      .join('');
-
-    if (state.presets.length > 0) {
-      await loadPreset(state.presets[0].id);
-    }
+    await ws.bootstrap(savedWsId);
   } catch (err) {
     engineBadge.textContent = 'OFFLINE';
     console.error(err);
@@ -190,6 +400,18 @@ async function init() {
 
 function restoreWorkspacePreferences() {
   try {
+    const savedFilesW = Number(localStorage.getItem(STORAGE_KEYS.fileDrawerWidth));
+    if (Number.isFinite(savedFilesW) && savedFilesW >= 170 && savedFilesW <= 380) {
+      setFileDrawerWidth(savedFilesW, false);
+    }
+    const savedFilesOpen = localStorage.getItem(STORAGE_KEYS.filesOpen);
+    if (savedFilesOpen === 'false') {
+      workspaceLayout.classList.add('files-collapsed');
+    }
+    const savedInspOpen = localStorage.getItem(STORAGE_KEYS.inspectorOpen);
+    if (savedInspOpen === 'false') {
+      workspaceLayout.classList.add('drawer-collapsed');
+    }
     const savedWidth = Number(localStorage.getItem(STORAGE_KEYS.drawerWidth));
     if (Number.isFinite(savedWidth) && savedWidth >= 250 && savedWidth <= 900) {
       setDrawerWidth(savedWidth, false);
@@ -197,10 +419,6 @@ function restoreWorkspacePreferences() {
     const savedRatio = Number(localStorage.getItem(STORAGE_KEYS.inspectorRatio));
     if (Number.isFinite(savedRatio) && savedRatio >= 20 && savedRatio <= 80) {
       document.documentElement.style.setProperty('--inspector-ratio', `${savedRatio.toFixed(1)}%`);
-    }
-    const savedDock = localStorage.getItem(STORAGE_KEYS.dockSide);
-    if (savedDock === 'left' || savedDock === 'right') {
-      workspaceLayout.dataset.dock = savedDock;
     }
     const savedMini = localStorage.getItem(STORAGE_KEYS.minimapOpen);
     if (savedMini === 'false') {
@@ -244,7 +462,7 @@ function applyFontScale(pct, persist = true) {
 
   if (state.forest) {
     rebuildScene();
-    syncEditorGutter();
+    sourceStudio?.refreshMetrics();
   }
   if (typeof renderer !== 'undefined' && renderer) {
     renderer.resize();
@@ -288,12 +506,23 @@ function applyTheme(next, persist = true) {
 }
 
 function syncDocumentTitle(forest) {
-  const subject = (forest?.title && forest.title.trim()) || (forest?.filename && forest.filename.trim()) || '';
-  document.title = subject ? `${subject} - Proof Forest` : 'Proof Forest';
+  const filePart = (forest?.filename && forest.filename.trim()) || ws.current.activePath || '';
+  const wsPart = (ws.current.title && ws.current.title.trim()) || '';
+  const prefix = filePart && wsPart ? `${filePart} · ${wsPart}` : (filePart || wsPart);
+  document.title = prefix ? `${prefix} - Proof Forest` : 'Proof Forest';
+}
+
+function setFileDrawerWidth(px, persist = true) {
+  const clamped = clamp(Math.round(px), 170, 380);
+  document.documentElement.style.setProperty('--file-drawer-width', `${clamped}px`);
+  fileResizer?.setAttribute('aria-valuenow', String(clamped));
+  if (persist) {
+    try { localStorage.setItem(STORAGE_KEYS.fileDrawerWidth, String(clamped)); } catch {}
+  }
 }
 
 function setDrawerWidth(px, persist = true) {
-  const maxAllowed = Math.max(300, Math.floor(window.innerWidth * 0.65));
+  const maxAllowed = Math.max(300, Math.floor(window.innerWidth * 0.6));
   const clamped = clamp(Math.round(px), 250, maxAllowed);
   document.documentElement.style.setProperty('--drawer-width', `${clamped}px`);
   drawerResizer.setAttribute('aria-valuenow', String(clamped));
@@ -309,7 +538,52 @@ function clampDrawerWidthToViewport() {
 }
 
 function wireSplitResizers() {
-  // 1. Vertical Inspector Width Resizer (Drag + Double-Click Reset + Keyboard Arrows)
+  // 0. Vertical Left File Explorer Resizer
+  let draggingFiles = false;
+  fileResizer.addEventListener('pointerdown', (e) => {
+    e.preventDefault();
+    draggingFiles = true;
+    fileResizer.classList.add('is-active');
+    workspaceLayout.classList.add('is-resizing');
+    fileResizer.setPointerCapture(e.pointerId);
+  });
+
+  fileResizer.addEventListener('pointermove', (e) => {
+    if (!draggingFiles) return;
+    const layoutRect = workspaceLayout.getBoundingClientRect();
+    setFileDrawerWidth(e.clientX - layoutRect.left, false);
+    renderer.resize();
+  });
+
+  const finishFilesDrag = (e) => {
+    if (!draggingFiles) return;
+    draggingFiles = false;
+    fileResizer.classList.remove('is-active');
+    workspaceLayout.classList.remove('is-resizing');
+    try { fileResizer.releasePointerCapture(e.pointerId); } catch {}
+    setFileDrawerWidth(fileDrawer.getBoundingClientRect().width, true);
+    renderer.resize();
+  };
+  fileResizer.addEventListener('pointerup', finishFilesDrag);
+  fileResizer.addEventListener('pointercancel', finishFilesDrag);
+
+  fileResizer.addEventListener('dblclick', () => {
+    setFileDrawerWidth(220, true);
+    renderer.resize();
+    announceStatus('Files explorer width reset to default');
+  });
+
+  fileResizer.addEventListener('keydown', (e) => {
+    const step = e.shiftKey ? 48 : 20;
+    const cur = fileDrawer.getBoundingClientRect().width || 220;
+    if (e.key === 'ArrowRight' || e.key === 'ArrowLeft') {
+      e.preventDefault();
+      setFileDrawerWidth(cur + (e.key === 'ArrowRight' ? step : -step), true);
+      renderer.resize();
+    }
+  });
+
+  // 1. Vertical Right Inspector Width Resizer (Drag + Double-Click Reset + Keyboard Arrows)
   let draggingWidth = false;
 
   drawerResizer.addEventListener('pointerdown', (e) => {
@@ -323,11 +597,7 @@ function wireSplitResizers() {
   drawerResizer.addEventListener('pointermove', (e) => {
     if (!draggingWidth) return;
     const layoutRect = workspaceLayout.getBoundingClientRect();
-    const isRightDock = workspaceLayout.dataset.dock === 'right';
-    const nextW = isRightDock
-      ? layoutRect.right - e.clientX
-      : e.clientX - layoutRect.left;
-    setDrawerWidth(nextW, false);
+    setDrawerWidth(layoutRect.right - e.clientX, false);
     renderer.resize();
   });
 
@@ -351,15 +621,14 @@ function wireSplitResizers() {
 
   drawerResizer.addEventListener('keydown', (e) => {
     const step = e.shiftKey ? 64 : 24;
-    const isRightDock = workspaceLayout.dataset.dock === 'right';
     const cur = sideDrawer.getBoundingClientRect().width || 390;
     if (e.key === 'ArrowRight') {
       e.preventDefault();
-      setDrawerWidth(cur + (isRightDock ? -step : step), true);
+      setDrawerWidth(cur - step, true);
       renderer.resize();
     } else if (e.key === 'ArrowLeft') {
       e.preventDefault();
-      setDrawerWidth(cur + (isRightDock ? step : -step), true);
+      setDrawerWidth(cur + step, true);
       renderer.resize();
     }
   });
@@ -411,15 +680,6 @@ function wireSplitResizers() {
       try { localStorage.setItem(STORAGE_KEYS.inspectorRatio, next.toFixed(1)); } catch {}
     }
   });
-
-  // 3. Dock Left / Right Swap Button
-  document.getElementById('btn-dock-side').addEventListener('click', () => {
-    const next = workspaceLayout.dataset.dock === 'right' ? 'left' : 'right';
-    workspaceLayout.dataset.dock = next;
-    try { localStorage.setItem(STORAGE_KEYS.dockSide, next); } catch {}
-    renderer.resize();
-    announceStatus(`Inspector docked to ${next} side`);
-  });
 }
 
 function wireMinimapDisclosure() {
@@ -454,6 +714,9 @@ function installModernWebFallbacks() {
   theoremDialog.addEventListener('close', () => {
     theoremDialog.returnValue = '';
   });
+  helpDialog?.addEventListener('close', () => {
+    helpDialog.returnValue = '';
+  });
 
   installValidationAriaSync();
 
@@ -487,13 +750,552 @@ function installModernWebFallbacks() {
   }
 }
 
-async function loadPreset(presetId) {
-  if (!presetId || presetId === '__local__') return;
-  const forest = await fetch(`/api/preset/${encodeURIComponent(presetId)}`).then((r) => r.json());
-  const localOpt = presetSelect.querySelector('option[data-local-file="true"]');
-  if (localOpt) localOpt.remove();
-  clearHistory();
-  applyForest(forest, true);
+function askConfirmation({ title, desc, note = '', confirmLabel = 'Delete' }) {
+  confirmDialogTitle.textContent = title;
+  confirmDialogDesc.textContent = desc;
+  if (confirmDialogNote) {
+    confirmDialogNote.textContent = note;
+    confirmDialogNote.hidden = !note;
+  }
+  btnConfirmAccept.textContent = confirmLabel;
+  confirmDialog.returnValue = '';
+  return new Promise((resolve) => {
+    const onClose = () => {
+      const accepted = confirmDialog.returnValue === 'confirm';
+      confirmDialog.returnValue = '';
+      resolve(accepted);
+    };
+    confirmDialog.addEventListener('close', onClose, { once: true });
+    confirmDialog.showModal();
+  });
+}
+
+function hidePopoverSafe(popEl) {
+  if (!popEl) return;
+  if (typeof popEl.hidePopover === 'function') {
+    try { popEl.hidePopover(); } catch {}
+  }
+  popEl.classList.remove('is-manual-open');
+}
+
+// ============================================================================
+// Left File Explorer, Cloud Workspace Popover & Sync UI
+// ============================================================================
+
+let explorerFormMode = null; // { op: 'new-file' | 'rename-file', oldPath?: string }
+let pendingWsRenameId = '';
+
+function openExplorerInlineForm(op, { initialValue = '', oldPath = '' } = {}) {
+  explorerFormMode = { op, oldPath };
+  explorerInlineError.hidden = true;
+  explorerInlineError.textContent = '';
+
+  if (op === 'new-file') {
+    explorerInlineLabel.textContent = 'New .lean file path';
+    explorerInlineInput.placeholder = 'e.g. Modular/Helper.lean';
+    explorerInlineSubmit.textContent = 'Create';
+  } else if (op === 'rename-file') {
+    explorerInlineLabel.textContent = `Rename ${oldPath}`;
+    explorerInlineInput.placeholder = 'New relative .lean path';
+    explorerInlineSubmit.textContent = 'Rename';
+  }
+
+  explorerInlineInput.value = initialValue;
+  explorerInlineForm.hidden = false;
+
+  if (workspaceLayout.classList.contains('files-collapsed')) {
+    setPaneVisibility({ filesOpen: true });
+  }
+  explorerInlineInput.focus();
+  explorerInlineInput.select();
+}
+
+function closeExplorerInlineForm() {
+  explorerFormMode = null;
+  explorerInlineForm.hidden = true;
+  explorerInlineError.hidden = true;
+  explorerInlineError.textContent = '';
+}
+
+function openWorkspaceRenameForm(wsId, currentTitle) {
+  pendingWsRenameId = wsId;
+  if (!wsRenameForm || !wsRenameInput) return;
+  wsRenameInput.value = currentTitle || '';
+  wsRenameForm.hidden = false;
+  wsRenameInput.focus();
+  wsRenameInput.select();
+}
+
+function closeWorkspaceRenameForm() {
+  pendingWsRenameId = '';
+  if (wsRenameForm) wsRenameForm.hidden = true;
+}
+
+let preFullscreenPanes = { filesOpen: true, inspectorOpen: true };
+
+function setPaneVisibility({ filesOpen, inspectorOpen, persist = true } = {}) {
+  if (typeof filesOpen === 'boolean') {
+    workspaceLayout.classList.toggle('files-collapsed', !filesOpen);
+    if (persist) {
+      try { localStorage.setItem(STORAGE_KEYS.filesOpen, String(filesOpen)); } catch {}
+    }
+  }
+  if (typeof inspectorOpen === 'boolean') {
+    workspaceLayout.classList.toggle('drawer-collapsed', !inspectorOpen);
+    if (persist) {
+      try { localStorage.setItem(STORAGE_KEYS.inspectorOpen, String(inspectorOpen)); } catch {}
+    }
+  }
+  syncPaneLayoutControls();
+  renderer.resize();
+}
+
+function toggleFullscreenMode() {
+  const filesOpen = !workspaceLayout.classList.contains('files-collapsed');
+  const inspectorOpen = !workspaceLayout.classList.contains('drawer-collapsed');
+  const isFullscreen = !filesOpen && !inspectorOpen;
+
+  if (!isFullscreen) {
+    preFullscreenPanes = {
+      filesOpen: filesOpen || !inspectorOpen,
+      inspectorOpen: inspectorOpen || !filesOpen,
+    };
+    if (!filesOpen && !inspectorOpen) {
+      preFullscreenPanes = { filesOpen: true, inspectorOpen: true };
+    }
+    setPaneVisibility({ filesOpen: false, inspectorOpen: false });
+    announceStatus('Entered Fullscreen whiteboard');
+  } else {
+    const restoreFiles = preFullscreenPanes.filesOpen || (!preFullscreenPanes.filesOpen && !preFullscreenPanes.inspectorOpen);
+    const restoreInsp = preFullscreenPanes.inspectorOpen || (!preFullscreenPanes.filesOpen && !preFullscreenPanes.inspectorOpen);
+    setPaneVisibility({ filesOpen: restoreFiles, inspectorOpen: restoreInsp });
+    announceStatus('Exited Fullscreen whiteboard');
+  }
+}
+
+function syncPaneLayoutControls() {
+  const filesCollapsed = workspaceLayout.classList.contains('files-collapsed');
+  const inspCollapsed = workspaceLayout.classList.contains('drawer-collapsed');
+  const isFullscreen = filesCollapsed && inspCollapsed;
+
+  if (btnFullscreen) {
+    btnFullscreen.setAttribute('aria-pressed', String(isFullscreen));
+    fullscreenIconUse?.setAttribute('href', isFullscreen ? '#prfrst-ico-minimize' : '#prfrst-ico-maximize');
+    if (fullscreenBtnLabel) {
+      fullscreenBtnLabel.textContent = isFullscreen ? 'Exit Fullscreen' : 'Fullscreen';
+    }
+  }
+
+  // Show vertical-center edge `›` / `‹` handles whenever the corresponding pane is collapsed (including Fullscreen)
+  if (btnReopenFiles) {
+    btnReopenFiles.hidden = !filesCollapsed;
+  }
+  if (btnReopenInspector) {
+    btnReopenInspector.hidden = !inspCollapsed;
+  }
+
+  // Show active file path inside canvas top-left status ONLY when Files explorer is collapsed (zero duplication)
+  const activePath = ws.activeFile?.path || state.forest?.filename || '';
+  const showMetaFile = filesCollapsed && Boolean(activePath);
+  if (statActiveFile) {
+    statActiveFile.textContent = activePath;
+    statActiveFile.hidden = !showMetaFile;
+  }
+  if (statActiveFileDot) {
+    statActiveFileDot.hidden = !showMetaFile;
+  }
+}
+
+function syncCloudTopbarUI() {
+  const wsTitle = ws.current.title || ws.current.id || 'Workspace';
+  if (topbarWsTitle) topbarWsTitle.textContent = wsTitle;
+
+  syncPaneLayoutControls();
+
+  const count = ws.current.files.size;
+  if (explorerFileCount) {
+    explorerFileCount.textContent = String(count);
+  }
+
+  const active = ws.activeFile;
+  const btnElaborate = document.getElementById('btn-elaborate');
+  if (topbarSyncState) {
+    if (active?.saving) {
+      topbarSyncState.textContent = 'Saving…';
+      topbarSyncState.className = 'sync-state';
+    } else if (active?.dirty) {
+      topbarSyncState.textContent = '● Save ⌘S';
+      topbarSyncState.className = 'sync-state is-dirty';
+    } else {
+      topbarSyncState.textContent = 'Saved';
+      topbarSyncState.className = 'sync-state is-saved';
+    }
+  }
+  btnElaborate?.classList.toggle('is-dirty', Boolean(active?.dirty));
+
+  syncDocumentTitle(state.forest);
+}
+
+function syncExplorerDirtyIndicators() {
+  fileTreeNav.querySelectorAll('[data-file-path]').forEach((btn) => {
+    const rec = ws.current.files.get(btn.dataset.filePath);
+    const dot = btn.querySelector('.file-dirty-dot');
+    if (rec?.dirty && !dot) {
+      const span = document.createElement('span');
+      span.className = 'file-dirty-dot';
+      span.setAttribute('aria-label', 'Unsaved changes');
+      btn.appendChild(span);
+    } else if (!rec?.dirty && dot) {
+      dot.remove();
+    }
+  });
+}
+
+function renderWorkspacePopoverLists() {
+  if (workspaceListEl) {
+    workspaceListEl.innerHTML = ws.workspaces.map((item) => {
+      const isCurrent = item.id === ws.current.id;
+      const canDelete = ws.workspaces.length > 1;
+      const renBtn = `<button type="button" class="ws-pop-icon-btn" data-ws-rename="${escapeHTML(item.id)}" data-ws-title="${escapeHTML(item.title)}" aria-label="Rename workspace ${escapeHTML(item.title)}" title="Rename workspace">
+           <svg class="ui-icon" width="11" height="11" aria-hidden="true"><use href="#prfrst-ico-edit"></use></svg>
+         </button>`;
+      const delBtn = canDelete
+        ? `<button type="button" class="ws-pop-icon-btn is-danger" data-ws-del="${escapeHTML(item.id)}" data-ws-title="${escapeHTML(item.title)}" aria-label="Delete workspace ${escapeHTML(item.title)}" title="Delete workspace">
+             <svg class="ui-icon" width="12" height="12" aria-hidden="true"><use href="#prfrst-ico-trash"></use></svg>
+           </button>`
+        : '';
+      return `
+        <li class="ws-pop-row">
+          <button type="button" class="ws-pop-select" data-ws-open="${escapeHTML(item.id)}" aria-current="${isCurrent ? 'true' : 'false'}">
+            <span class="ws-pop-name">${escapeHTML(item.title)}</span>
+            <span class="ws-pop-badge">${item.fileCount} ${item.fileCount === 1 ? 'file' : 'files'}</span>
+          </button>
+          ${renBtn}
+          ${delBtn}
+        </li>
+      `;
+    }).join('');
+  }
+
+  if (templateListEl) {
+    templateListEl.innerHTML = ws.templates.map((t) => `
+      <button type="button" class="ws-tmpl-btn" data-tmpl-id="${escapeHTML(t.id)}">
+        <span class="ws-pop-name">${escapeHTML(t.title)}</span>
+        <span class="ws-pop-badge">${t.files.length > 1 ? `${t.files.length} files` : t.activeFile}</span>
+      </button>
+    `).join('');
+  }
+}
+
+function renderFileExplorerTree() {
+  if (!fileTreeNav) return;
+  const root = buildFolderTree(ws.fileList);
+
+  const renderNode = (folderNode) => {
+    let html = '';
+    for (const sub of folderNode.folders.values()) {
+      const isOpen = !ws.collapsedFolders.has(sub.path);
+      html += `
+        <details class="tree-folder" data-folder-path="${escapeHTML(sub.path)}" ${isOpen ? 'open' : ''}>
+          <summary class="tree-folder-summary">
+            <svg class="ui-icon tree-folder-chevron" width="10" height="10" aria-hidden="true"><use href="#prfrst-ico-chevron"></use></svg>
+            <svg class="ui-icon" width="13" height="13" aria-hidden="true"><use href="#prfrst-ico-folder"></use></svg>
+            <span class="file-tree-name">${escapeHTML(sub.name)}</span>
+          </summary>
+          <div class="tree-folder-children">
+            ${renderNode(sub)}
+          </div>
+        </details>
+      `;
+    }
+
+    if (folderNode.files.length > 0) {
+      html += `<ul class="file-tree-list" role="list">`;
+      for (const rec of folderNode.files) {
+        const baseName = rec.path.split('/').pop() || rec.path;
+        const isCurrent = rec.path === ws.current.activePath;
+        const modName = rec.path.replace(/\.lean$/i, '').replace(/\//g, '.');
+        const dirtyDot = rec.dirty ? `<span class="file-dirty-dot" aria-label="Unsaved changes"></span>` : '';
+        html += `
+          <li class="file-tree-row">
+            <button
+              type="button"
+              class="file-tree-item"
+              data-file-path="${escapeHTML(rec.path)}"
+              aria-current="${isCurrent ? 'true' : 'false'}"
+              title="${escapeHTML(rec.path)} (module ${escapeHTML(modName)})"
+            >
+              <svg class="ui-icon" width="12" height="12" aria-hidden="true"><use href="#prfrst-ico-file"></use></svg>
+              <span class="file-tree-name">${escapeHTML(baseName)}</span>
+              ${dirtyDot}
+            </button>
+            <span class="file-row-actions">
+              <button type="button" class="file-row-btn" data-file-rename="${escapeHTML(rec.path)}" aria-label="Rename ${escapeHTML(rec.path)}" title="Rename">
+                <svg class="ui-icon" width="11" height="11" aria-hidden="true"><use href="#prfrst-ico-edit"></use></svg>
+              </button>
+              <button type="button" class="file-row-btn is-danger" data-file-delete="${escapeHTML(rec.path)}" aria-label="Delete ${escapeHTML(rec.path)}" title="Delete">
+                <svg class="ui-icon" width="11" height="11" aria-hidden="true"><use href="#prfrst-ico-trash"></use></svg>
+              </button>
+            </span>
+          </li>
+        `;
+      }
+      html += `</ul>`;
+    }
+    return html;
+  };
+
+  fileTreeNav.innerHTML = renderNode(root);
+}
+
+function wireFileExplorerAndCloudMenu() {
+  if (btnWorkspaceMenu && workspacePopover && typeof workspacePopover.showPopover !== 'function') {
+    btnWorkspaceMenu.addEventListener('click', () => {
+      workspacePopover.classList.toggle('is-manual-open');
+    });
+  }
+
+  btnFullscreen?.addEventListener('click', () => {
+    toggleFullscreenMode();
+  });
+
+  btnCollapseFiles?.addEventListener('click', () => {
+    setPaneVisibility({ filesOpen: false });
+    announceStatus('Collapsed Files pane');
+  });
+
+  btnReopenFiles?.addEventListener('click', () => {
+    setPaneVisibility({ filesOpen: true });
+    announceStatus('Expanded Files pane');
+  });
+
+  btnCollapseInspector?.addEventListener('click', () => {
+    setPaneVisibility({ inspectorOpen: false });
+    announceStatus('Collapsed Inspector pane');
+  });
+
+  btnReopenInspector?.addEventListener('click', () => {
+    setPaneVisibility({ inspectorOpen: true });
+    announceStatus('Expanded Inspector pane');
+  });
+
+  syncPaneLayoutControls();
+
+  wsRenameForm?.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const nextTitle = wsRenameInput?.value.trim() || '';
+    if (!nextTitle || !pendingWsRenameId) return;
+    const targetId = pendingWsRenameId;
+    closeWorkspaceRenameForm();
+    await ws.renameWorkspace(nextTitle, targetId).catch((err) => announceStatus(err.message));
+    announceStatus(`Renamed workspace to ${nextTitle}`);
+  });
+
+  document.getElementById('ws-rename-cancel')?.addEventListener('click', () => {
+    closeWorkspaceRenameForm();
+  });
+
+  wsRenameInput?.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      e.stopPropagation();
+      closeWorkspaceRenameForm();
+    }
+  });
+
+  workspacePopover?.addEventListener('toggle', () => {
+    closeWorkspaceRenameForm();
+  });
+
+  workspacePopover?.addEventListener('click', async (e) => {
+    const renBtn = e.target.closest('[data-ws-rename]');
+    if (renBtn) {
+      e.stopPropagation();
+      openWorkspaceRenameForm(renBtn.dataset.wsRename, renBtn.dataset.wsTitle || '');
+      return;
+    }
+
+    const openBtn = e.target.closest('[data-ws-open]');
+    if (openBtn) {
+      const id = openBtn.dataset.wsOpen;
+      closeWorkspaceRenameForm();
+      hidePopoverSafe(workspacePopover);
+      if (id && id !== ws.current.id) {
+        await ws.openWorkspace(id).catch((err) => announceStatus(err.message));
+        announceStatus(`Opened workspace ${ws.current.title}`);
+      }
+      return;
+    }
+
+    const delBtn = e.target.closest('[data-ws-del]');
+    if (delBtn) {
+      const id = delBtn.dataset.wsDel;
+      const title = delBtn.dataset.wsTitle || id;
+      hidePopoverSafe(workspacePopover);
+      const ok = await askConfirmation({
+        title: 'Delete Server Workspace?',
+        desc: `Permanently delete "${title}" and all its .lean files from server workspaces?`,
+        note: 'Built-in templates remain available under New from Template.',
+        confirmLabel: 'Delete Workspace',
+      });
+      if (ok) {
+        await ws.deleteWorkspace(id).catch((err) => announceStatus(err.message));
+        announceStatus(`Deleted workspace ${title}`);
+      }
+      return;
+    }
+
+    const tmplBtn = e.target.closest('[data-tmpl-id]');
+    if (tmplBtn) {
+      const tmplId = tmplBtn.dataset.tmplId;
+      hidePopoverSafe(workspacePopover);
+      const snap = await ws.createWorkspace({ templateId: tmplId }).catch((err) => {
+        announceStatus(err.message);
+        return null;
+      });
+      if (snap) announceStatus(`Created workspace ${snap.title}`);
+    }
+  });
+
+  document.getElementById('btn-ws-new-blank')?.addEventListener('click', async () => {
+    const snap = await ws.createWorkspace({ title: 'Untitled Proof' }).catch((err) => {
+      announceStatus(err.message);
+      return null;
+    });
+    if (snap) {
+      announceStatus(`Created blank workspace ${snap.title}`);
+      openWorkspaceRenameForm(snap.id, snap.title);
+    }
+  });
+
+  document.getElementById('btn-ws-import-files')?.addEventListener('click', () => {
+    hidePopoverSafe(workspacePopover);
+    fileOpenInput.value = '';
+    fileOpenInput.click();
+  });
+
+  document.getElementById('btn-ws-import-folder')?.addEventListener('click', () => {
+    hidePopoverSafe(workspacePopover);
+    folderOpenInput.value = '';
+    folderOpenInput.click();
+  });
+
+  document.getElementById('btn-explorer-new-file')?.addEventListener('click', () => {
+    const activeDir = ws.current.activePath.includes('/')
+      ? ws.current.activePath.slice(0, ws.current.activePath.lastIndexOf('/') + 1)
+      : '';
+    openExplorerInlineForm('new-file', { initialValue: `${activeDir}Lemma.lean` });
+  });
+
+  document.getElementById('btn-explorer-import')?.addEventListener('click', () => {
+    wsAddFilesInput.value = '';
+    wsAddFilesInput.click();
+  });
+
+  document.getElementById('explorer-inline-cancel')?.addEventListener('click', () => {
+    closeExplorerInlineForm();
+  });
+
+  explorerInlineInput?.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      closeExplorerInlineForm();
+    }
+  });
+
+  explorerInlineForm?.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    if (!explorerFormMode) return;
+    const rawVal = explorerInlineInput.value.trim();
+    explorerInlineError.hidden = true;
+    explorerInlineSubmit.disabled = true;
+
+    try {
+      if (explorerFormMode.op === 'new-file') {
+        const created = await ws.createFile(rawVal);
+        closeExplorerInlineForm();
+        announceStatus(`Created ${created}`);
+      } else if (explorerFormMode.op === 'rename-file') {
+        const renamed = await ws.renameEntry(explorerFormMode.oldPath, rawVal);
+        closeExplorerInlineForm();
+        announceStatus(`Renamed to ${renamed}`);
+      }
+    } catch (err) {
+      explorerInlineError.textContent = err.message;
+      explorerInlineError.hidden = false;
+    } finally {
+      explorerInlineSubmit.disabled = false;
+    }
+  });
+
+  fileTreeNav?.addEventListener('toggle', (e) => {
+    const details = e.target.closest?.('details.tree-folder');
+    if (!details) return;
+    const p = details.dataset.folderPath;
+    if (!p) return;
+    if (details.open) ws.collapsedFolders.delete(p);
+    else ws.collapsedFolders.add(p);
+  }, true);
+
+  fileTreeNav?.addEventListener('click', async (e) => {
+    const renBtn = e.target.closest('[data-file-rename]');
+    if (renBtn) {
+      e.stopPropagation();
+      const targetPath = renBtn.dataset.fileRename;
+      openExplorerInlineForm('rename-file', { initialValue: targetPath, oldPath: targetPath });
+      return;
+    }
+
+    const delBtn = e.target.closest('[data-file-delete]');
+    if (delBtn) {
+      e.stopPropagation();
+      const targetPath = delBtn.dataset.fileDelete;
+      const isLast = ws.current.files.size <= 1;
+      const ok = await askConfirmation({
+        title: `Delete ${targetPath}?`,
+        desc: isLast
+          ? `Delete "${targetPath}" and reset this workspace to a fresh Main.lean file?`
+          : `Remove "${targetPath}" from workspace "${ws.current.title}" on the server?`,
+        confirmLabel: 'Delete File',
+      });
+      if (ok) {
+        await ws.deleteEntry(targetPath).catch((err) => announceStatus(err.message));
+        announceStatus(`Deleted ${targetPath}`);
+      }
+      return;
+    }
+
+    const fileBtn = e.target.closest('[data-file-path]');
+    if (fileBtn) {
+      const targetPath = fileBtn.dataset.filePath;
+      await ws.switchFile(targetPath).catch((err) => announceStatus(err.message));
+    }
+  });
+
+  // Drag & drop directly onto Left File Explorer adds/merges into current workspace
+  fileDrawer?.addEventListener('dragover', (e) => {
+    if (e.dataTransfer?.types?.includes('Files')) {
+      e.preventDefault();
+      fileDrawer.classList.add('is-drop-target');
+    }
+  });
+  fileDrawer?.addEventListener('dragleave', (e) => {
+    if (!fileDrawer.contains(e.relatedTarget)) {
+      fileDrawer.classList.remove('is-drop-target');
+    }
+  });
+  fileDrawer?.addEventListener('drop', async (e) => {
+    fileDrawer.classList.remove('is-drop-target');
+    if (!e.dataTransfer?.files?.length && !e.dataTransfer?.items?.length) return;
+    e.preventDefault();
+    e.stopPropagation();
+    try {
+      const snap = await ws.importDataTransfer(e.dataTransfer, { intoCurrent: true });
+      if (snap) announceStatus(`Imported files into ${snap.title}`);
+    } catch (err) {
+      announceStatus(`Import error: ${err.message}`);
+    }
+  });
 }
 
 function applyForest(forest, fitAfter = false, preferredNodeId = null) {
@@ -502,11 +1304,15 @@ function applyForest(forest, fitAfter = false, preferredNodeId = null) {
   rebuildScene();
 
   syncDocumentTitle(forest);
-  editorFilename.textContent = forest.filename || 'Scratchpad.lean';
-  leanEditor.value = forest.source || '';
-  renderedGutterCount = 0;
-  syncEditorGutter();
+  sourceStudio.setForest(forest, { filename: ws.activeFile?.path || forest.filename || '' });
   renderDiagnostics(forest.diagnostics || []);
+
+  const previewLeanLabel = document.getElementById('preview-lean-label');
+  if (previewLeanLabel) {
+    const prof = resolveLanguageProfile({ language: forest.language, filename: forest.filename });
+    const ext = forest.fileExt || prof.extensions?.[0] || '.lean';
+    previewLeanLabel.textContent = `Active ${prof.displayName} Source (${ext})`;
+  }
 
   if (forest.engineMode === 'lean4-container-worker') {
     engineBadge.textContent = `${formatShortLeanVersion(forest.leanVersion)} · CONTAINER KERNEL`;
@@ -681,7 +1487,7 @@ function wireCanvasInteractions() {
   }, { passive: false });
 
   canvasStage.addEventListener('dblclick', (e) => {
-    if (e.target.closest('.floating-toolbar') || e.target.closest('.minimap-card')) return;
+    if (e.target.closest('.floating-toolbar') || e.target.closest('.minimap-card') || e.target.closest('.perf-card') || e.target.closest('.stage-top-right') || e.target.closest('.stage-top-left') || e.target.closest('.pane-edge-reopen')) return;
     if (!state.scene) return;
     const rect = canvasStage.getBoundingClientRect();
     const world = renderer.screenToWorld(e.clientX - rect.left, e.clientY - rect.top, state.camera);
@@ -725,6 +1531,7 @@ function wireCanvasInteractions() {
       const card = actionBtn.closest('.v-board-note');
       if (card) card.dataset.color = nt.color;
       rebuildScene();
+      ws.scheduleLayoutAutoSave(collectCurrentLayout());
     }
   });
 
@@ -760,6 +1567,7 @@ function wireCanvasInteractions() {
     if (nt && activeNoteEdit && activeNoteEdit.noteId === nt.id) {
       if ((nt.body ?? '') !== activeNoteEdit.origBody) {
         commitUndoSnapshot(activeNoteEdit.snap);
+        ws.scheduleLayoutAutoSave(collectCurrentLayout());
       }
       if (card.offsetHeight > 0) {
         nt._worldH = Math.round(card.offsetHeight / state.camera.zoom);
@@ -816,7 +1624,7 @@ function wireCanvasInteractions() {
   });
 
   canvasStage.addEventListener('pointerdown', (e) => {
-    if (e.target.closest('.floating-toolbar') || e.target.closest('.minimap-card') || e.target.closest('.perf-card')) return;
+    if (e.target.closest('.floating-toolbar') || e.target.closest('.minimap-card') || e.target.closest('.perf-card') || e.target.closest('.stage-top-right') || e.target.closest('.stage-top-left') || e.target.closest('.pane-edge-reopen')) return;
     if (e.target.closest('[data-action]') || e.target.closest('textarea, input, [contenteditable="true"]')) return;
 
     const rect = canvasStage.getBoundingClientRect();
@@ -1157,6 +1965,7 @@ function wireCanvasInteractions() {
 
     if (wasMoved && dragKind !== 'pan' && preSnap) {
       commitUndoSnapshot(preSnap);
+      ws.scheduleLayoutAutoSave(collectCurrentLayout());
     }
     if (wasMoved && dragKind === 'branch' && state.ui.selectedNodeId) {
       const updated = state.scene?.nodesById.get(state.ui.selectedNodeId);
@@ -1171,7 +1980,7 @@ function wireCanvasInteractions() {
   // 2. Theorem Caption Pill -> Theorem Menu
   // 3. Empty Canvas -> Whiteboard Creation & View Menu (places new theorem/note right at cursor!)
   canvasStage.addEventListener('contextmenu', (e) => {
-    if (e.target.closest('.floating-toolbar') || e.target.closest('.minimap-card') || e.target.closest('.perf-card')) return;
+    if (e.target.closest('.floating-toolbar') || e.target.closest('.minimap-card') || e.target.closest('.perf-card') || e.target.closest('.stage-top-right') || e.target.closest('.stage-top-left') || e.target.closest('.pane-edge-reopen')) return;
     if (e.target.closest('textarea, input, [contenteditable="true"]')) return; // Preserve native Copy/Paste inside note fields!
     if (!state.scene) return;
 
@@ -1243,6 +2052,7 @@ function toggleFoldNode(nodeId) {
     if (n && n.premiseIds && n.premiseIds.length > 0) {
       n.folded = !n.folded;
       rebuildScene();
+      ws.scheduleLayoutAutoSave(collectCurrentLayout());
       const placed = state.scene?.nodesById.get(nodeId);
       if (placed && state.ui.selectedNodeId === nodeId) renderInspector(placed);
       announceStatus(n.folded ? 'Subtree folded' : 'Subtree unfolded');
@@ -1258,6 +2068,7 @@ function resetNodePin(nodeId) {
     if (n) {
       n.pinOffset = null;
       rebuildScene();
+      ws.scheduleLayoutAutoSave(collectCurrentLayout());
       const placed = state.scene?.nodesById.get(nodeId);
       if (placed) renderInspector(placed);
       announceStatus('Branch snapped back to tree');
@@ -1271,16 +2082,23 @@ function deleteBoardNote(noteId) {
   pushCurrentStateToUndo('Remove note');
   state.forest.notes = state.forest.notes.filter((n) => n.id !== noteId);
   rebuildScene();
+  ws.scheduleLayoutAutoSave(collectCurrentLayout());
   announceStatus('Note removed');
 }
 
-function selectNode(nodeId, fly = false) {
+function selectNode(nodeId, fly = false, syncSource = true) {
   state.ui.selectedNodeId = nodeId;
   const node = state.scene?.nodesById.get(nodeId);
   if (!node) return;
 
   state.ui.activeSourceLine = node.sourceLine || 0;
-  syncEditorGutter(true);
+  if (syncSource) {
+    sourceStudio.setFocusedContext({
+      treeId: node.treeId || null,
+      sourceLine: node.sourceLine || 0,
+      scroll: true,
+    });
+  }
   renderInspector(node);
 
   if (fly) {
@@ -1290,6 +2108,17 @@ function selectNode(nodeId, fly = false) {
 
 function wireInspectorActions() {
   inspectorBody.addEventListener('click', async (e) => {
+    const jumpChip = e.target.closest('[data-jump-thm-name]');
+    if (jumpChip) {
+      await jumpToTheoremDefinition({
+        name: jumpChip.dataset.jumpThmName || '',
+        filePath: jumpChip.dataset.jumpThmFile || '',
+        treeId: jumpChip.dataset.jumpThmTree || '',
+        startLine: Number(jumpChip.dataset.jumpThmLine) || 1,
+      });
+      return;
+    }
+
     const ruleBtn = e.target.closest('[data-rule-idx]');
     if (ruleBtn && state.ui.selectedNodeId) {
       const node = state.scene?.nodesById.get(state.ui.selectedNodeId);
@@ -1395,7 +2224,7 @@ function renderInspector(node) {
        </button>`
     : '';
   const pruneBtn = node.canPrune
-    ? `<button type="button" class="flat-btn compact danger-subtle" data-insp-action="prune" data-node-id="${escapeHTML(node.id)}" title="Reset this tactic step and its premises back to an open sorry goal">
+    ? `<button type="button" class="flat-btn compact danger" data-insp-action="prune" data-node-id="${escapeHTML(node.id)}" title="Reset this tactic step and its premises back to an open sorry goal">
          <svg class="ui-icon" width="12" height="12" aria-hidden="true"><use href="#prfrst-ico-reset"></use></svg>
          <span>Reset to sorry</span>
        </button>`
@@ -1505,6 +2334,25 @@ function renderInspector(node) {
     `;
   }
 
+  const lemmaRefsHtml = Array.isArray(node.lemmaRefs) && node.lemmaRefs.length > 0
+    ? `<div class="insp-lemma-refs">${node.lemmaRefs.map((ref) => {
+        const locLabel = ref.filePath ? `${ref.filePath}:${ref.startLine}` : `L${ref.startLine}`;
+        return `<button
+          type="button"
+          class="lemma-ref-chip"
+          data-jump-thm-name="${escapeHTML(ref.name)}"
+          data-jump-thm-file="${escapeHTML(ref.filePath || '')}"
+          data-jump-thm-tree="${escapeHTML(ref.treeId || '')}"
+          data-jump-thm-line="${ref.startLine || 1}"
+          title="Go to theorem definition ${escapeHTML(ref.name)} (${escapeHTML(locLabel)})"
+        >
+          <span aria-hidden="true">↗</span>
+          <span>${escapeHTML(ref.name)}</span>
+          <span class="lemma-ref-loc">${escapeHTML(locLabel)}</span>
+        </button>`;
+      }).join('')}</div>`
+    : '';
+
   inspectorBody.innerHTML = `
     <div class="insp-group">
       <span class="insp-k ${statusTone}">
@@ -1512,6 +2360,7 @@ function renderInspector(node) {
         <span>Rule · ${escapeHTML(meta.label)}</span>
       </span>
       <div class="insp-code">${escapeHTML(node.ruleName)} &nbsp;—&nbsp; ${escapeHTML(node.rawTactic)}</div>
+      ${lemmaRefsHtml}
       ${actionsRow}
     </div>
     ${errorBoxHtml}
@@ -1528,8 +2377,8 @@ function renderInspector(node) {
 }
 
 function wireToolbarAndShortcuts() {
-  presetSelect.addEventListener('change', () => {
-    loadPreset(presetSelect.value);
+  btnSaveCloud?.addEventListener('click', () => {
+    saveAndElaborateCloud();
   });
 
   // Font Size Setting Controls (`85%` – `150%` across UI, Editor, and Derivation Trees)
@@ -1580,6 +2429,7 @@ function wireToolbarAndShortcuts() {
       for (const t of state.forest.trees) t.rootOffset = null;
     }
     rebuildScene();
+    ws.scheduleLayoutAutoSave(collectCurrentLayout());
     fitForestToScreen(false);
   };
   btnGentzen.addEventListener('click', () => setOrientation('gentzen'));
@@ -1630,6 +2480,7 @@ function wireToolbarAndShortcuts() {
       }
     }
     rebuildScene();
+    ws.scheduleLayoutAutoSave(collectCurrentLayout());
     if (state.ui.selectedNodeId) {
       const sel = state.scene?.nodesById.get(state.ui.selectedNodeId);
       if (sel) renderInspector(sel);
@@ -1645,6 +2496,7 @@ function wireToolbarAndShortcuts() {
       t.rootOffset = null;
     }
     rebuildScene();
+    ws.scheduleLayoutAutoSave(collectCurrentLayout());
     fitForestToScreen(false);
     announceStatus('Arranged theorem trees without overlap');
   });
@@ -1654,16 +2506,18 @@ function wireToolbarAndShortcuts() {
     announceStatus('Fitted proof forest to viewport');
   });
 
-  const btnDrawer = document.getElementById('btn-toggle-drawer');
-  btnDrawer.addEventListener('click', () => {
-    const collapsed = workspaceLayout.classList.toggle('drawer-collapsed');
-    btnDrawer.setAttribute('aria-pressed', String(!collapsed));
-    renderer.resize();
+  btnOpenHelp?.addEventListener('click', () => {
+    openHelpDialog();
   });
 
   window.addEventListener('keydown', (e) => {
     if (e.code === 'Space' && !isEditingText(e.target)) {
       state.spaceHeld = true;
+    }
+    if ((e.metaKey || e.ctrlKey) && (e.key === 's' || e.key === 'S')) {
+      e.preventDefault();
+      saveAndElaborateCloud();
+      return;
     }
     if ((e.metaKey || e.ctrlKey) && !isEditingText(e.target) && (e.key === 'z' || e.key === 'Z')) {
       e.preventDefault();
@@ -1681,10 +2535,21 @@ function wireToolbarAndShortcuts() {
       elaborateEditorSource();
       return;
     }
-    if (isEditingText(e.target) || exportDialog.open || theoremDialog.open) return;
+    if (isEditingText(e.target) || exportDialog.open || theoremDialog.open || confirmDialog.open || helpDialog?.open) return;
+    if (e.metaKey || e.ctrlKey || e.altKey) return;
 
-    if (e.key === 'f' || e.key === 'F') fitForestToScreen(false);
-    else if (e.key === 'b' || e.key === 'B') btnDrawer.click();
+    if (e.key === '?') {
+      e.preventDefault();
+      openHelpDialog();
+    } else if (e.key === 'f' || e.key === 'F') fitForestToScreen(false);
+    else if (e.key === '\\') toggleFullscreenMode();
+    else if (e.key === 'e' || e.key === 'E') {
+      const open = workspaceLayout.classList.contains('files-collapsed');
+      setPaneVisibility({ filesOpen: open });
+    } else if (e.key === 'b' || e.key === 'B') {
+      const open = workspaceLayout.classList.contains('drawer-collapsed');
+      setPaneVisibility({ inspectorOpen: open });
+    }
     else if (e.key === 'v' || e.key === 'V') modeBtns[0].click();
     else if (e.key === 'h' || e.key === 'H') modeBtns[1].click();
     else if (e.key === 'n' || e.key === 'N') document.getElementById('btn-add-note').click();
@@ -1701,44 +2566,131 @@ function isEditingText(target) {
   return tag === 'TEXTAREA' || tag === 'INPUT' || target.isContentEditable;
 }
 
-function wireEditorAndExport() {
-  leanEditor.addEventListener('scroll', () => {
-    lineGutter.scrollTop = leanEditor.scrollTop;
-  });
+const CURATED_MATH_KEYS = [
+  'to', 'iff', 'forall', 'exists', 'and', 'or', 'not', 'vdash',
+  'top', 'bot', 'ne', 'le', 'ge', '.', 'langle', 'rangle',
+  'in', 'sub', 'cup', 'cap', 'alpha', 'beta', 'gamma', 'delta',
+  'phi', 'psi', 'omega', 'nat', 'int', 'real',
+];
 
-  leanEditor.addEventListener('input', () => {
-    syncEditorGutter();
-  });
-
-  leanEditor.addEventListener('click', () => {
-    const upto = leanEditor.value.slice(0, leanEditor.selectionStart);
-    const line = upto.split('\n').length;
-    state.ui.activeSourceLine = line;
-    syncEditorGutter();
-
-    if (state.scene) {
-      for (const n of state.scene.visibleNodes) {
-        if (n.sourceLine === line) {
-          selectNode(n.id, true);
-          break;
-        }
+function openHelpDialog() {
+  if (!helpDialog) return;
+  const prof = sourceStudio?.profile;
+  if (helpMathGrid) {
+    if (prof?.enableAbbreviations && prof.abbreviations) {
+      if (helpMathNote) {
+        helpMathNote.textContent = `Active profile (${prof.displayName}): type \\command in Source or New Theorem and press Space or Tab.`;
       }
+      const frag = document.createDocumentFragment();
+      const seenSyms = new Set();
+      for (const key of CURATED_MATH_KEYS) {
+        const sym = prof.abbreviations[key];
+        if (!sym || seenSyms.has(sym)) continue;
+        seenSyms.add(sym);
+        const cell = document.createElement('div');
+        cell.className = 'math-abbrev-cell';
+        const symEl = document.createElement('span');
+        symEl.className = 'math-abbrev-sym';
+        symEl.textContent = sym;
+        const cmdEl = document.createElement('code');
+        cmdEl.className = 'math-abbrev-cmd';
+        cmdEl.textContent = `\\${key}`;
+        cell.append(symEl, cmdEl);
+        frag.appendChild(cell);
+      }
+      helpMathGrid.replaceChildren(frag);
+    } else {
+      if (helpMathNote) {
+        helpMathNote.textContent = `Active profile (${prof?.displayName || 'Proof Source'}) uses native ASCII keywords without backslash expansion.`;
+      }
+      helpMathGrid.replaceChildren();
     }
-  });
+  }
+  helpDialog.showModal();
+}
+
+async function jumpToTheoremDefinition({ name = '', filePath = '', treeId = '', startLine = 1 } = {}) {
+  try {
+    const curPath = ws.activeFile?.path || '';
+    if (filePath && filePath !== curPath) {
+      await ws.switchFile(filePath);
+    }
+
+    const trees = state.forest?.trees || [];
+    const shortTarget = name.includes('.') ? name.slice(name.lastIndexOf('.') + 1) : name;
+    let targetTree = null;
+
+    if (treeId && !filePath) {
+      targetTree = trees.find((t) => t.id === treeId) || null;
+    }
+    if (!targetTree && name) {
+      targetTree = trees.find((t) => {
+        const shortCand = t.name?.includes('.') ? t.name.slice(t.name.lastIndexOf('.') + 1) : t.name;
+        return t.name === name || shortCand === shortTarget;
+      }) || null;
+    }
+    if (!targetTree && startLine > 0) {
+      targetTree = trees.find((t) => startLine >= t.startLine && startLine <= t.endLine) || null;
+    }
+
+    const line = targetTree?.startLine || startLine || 1;
+    if (targetTree?.rootId && state.scene?.nodesById.has(targetTree.rootId)) {
+      selectNode(targetTree.rootId, true, false);
+    }
+    sourceStudio.focusLineColumn(line, 1, { scroll: true, focusTextarea: false });
+    announceStatus(
+      filePath
+        ? `Opened ${name || 'definition'} in ${filePath} (L${line})`
+        : `Jumped to ${name || 'definition'} (L${line})`,
+    );
+  } catch (err) {
+    announceStatus(err.message || 'Could not open theorem definition');
+  }
+}
+
+function wireEditorAndExport() {
+  if (btnSourceOutline && sourceOutlinePopover && typeof sourceOutlinePopover.showPopover !== 'function') {
+    btnSourceOutline.addEventListener('click', () => {
+      sourceOutlinePopover.classList.toggle('is-manual-open');
+    });
+  }
+
+  attachMathAbbreviationInput(thmBindersInput, { getProfile: () => sourceStudio.profile });
+  attachMathAbbreviationInput(thmGoalInput, { getProfile: () => sourceStudio.profile });
 
   document.getElementById('btn-elaborate').addEventListener('click', () => {
     elaborateEditorSource();
   });
 
-  // Open any local .lean file (via button or drag & drop anywhere on window)
-  document.getElementById('btn-open-file').addEventListener('click', () => {
-    fileOpenInput.value = '';
-    fileOpenInput.click();
+  // Import files / .zip / folder into a new or active cloud workspace
+  fileOpenInput.addEventListener('change', async () => {
+    if (!fileOpenInput.files?.length) return;
+    try {
+      const snap = await ws.importBrowserFiles(fileOpenInput.files, { intoCurrent: false });
+      if (snap) announceStatus(`Imported workspace ${snap.title} (${snap.fileCount} files)`);
+    } catch (err) {
+      announceStatus(`Import error: ${err.message}`);
+    }
   });
 
-  fileOpenInput.addEventListener('change', async () => {
-    const file = fileOpenInput.files?.[0];
-    if (file) await importLocalLeanFile(file);
+  folderOpenInput.addEventListener('change', async () => {
+    if (!folderOpenInput.files?.length) return;
+    try {
+      const snap = await ws.importBrowserFiles(folderOpenInput.files, { intoCurrent: false });
+      if (snap) announceStatus(`Imported folder as workspace ${snap.title} (${snap.fileCount} files)`);
+    } catch (err) {
+      announceStatus(`Folder import error: ${err.message}`);
+    }
+  });
+
+  wsAddFilesInput.addEventListener('change', async () => {
+    if (!wsAddFilesInput.files?.length) return;
+    try {
+      const snap = await ws.importBrowserFiles(wsAddFilesInput.files, { intoCurrent: true });
+      if (snap) announceStatus(`Added files to ${snap.title}`);
+    } catch (err) {
+      announceStatus(`Import error: ${err.message}`);
+    }
   });
 
   window.addEventListener('dragover', (e) => {
@@ -1748,10 +2700,13 @@ function wireEditorAndExport() {
   });
 
   window.addEventListener('drop', async (e) => {
-    const file = e.dataTransfer?.files?.[0];
-    if (file && (file.name.endsWith('.lean') || file.type.startsWith('text/'))) {
-      e.preventDefault();
-      await importLocalLeanFile(file);
+    if (!e.dataTransfer?.files?.length && !e.dataTransfer?.items?.length) return;
+    e.preventDefault();
+    try {
+      const snap = await ws.importDataTransfer(e.dataTransfer, { intoCurrent: false });
+      if (snap) announceStatus(`Opened imported workspace ${snap.title}`);
+    } catch (err) {
+      announceStatus(`Drop import error: ${err.message}`);
     }
   });
 
@@ -1759,12 +2714,13 @@ function wireEditorAndExport() {
     const item = e.target.closest('[data-diag-line]');
     if (!item) return;
     const line = Number(item.dataset.diagLine) || 1;
+    const col = Number(item.dataset.diagCol) || 1;
     state.ui.activeSourceLine = line;
-    syncEditorGutter(true);
+    sourceStudio.focusLineColumn(line, col, { scroll: true, focusTextarea: true });
     if (state.scene) {
       for (const n of state.scene.visibleNodes) {
         if (n.sourceLine === line) {
-          selectNode(n.id, true);
+          selectNode(n.id, true, false);
           break;
         }
       }
@@ -1772,32 +2728,52 @@ function wireEditorAndExport() {
   });
 
   const btnOpenExport = document.getElementById('btn-open-export');
+  const scopeWorkspace = document.getElementById('scope-workspace');
+  const scopeFile = document.getElementById('scope-file');
   const modeSidecar = document.getElementById('mode-sidecar');
   const modeEmbedded = document.getElementById('mode-embedded');
+  const btnDownloadSidecar = document.getElementById('btn-download-sidecar');
+  const btnDownloadPrimary = document.getElementById('btn-download-primary');
+
+  const setExportScope = async (scope) => {
+    state.exportScope = scope;
+    scopeWorkspace.setAttribute('aria-pressed', String(scope === 'workspace'));
+    scopeFile.setAttribute('aria-pressed', String(scope === 'file'));
+    exportFeedback.textContent = '';
+    await refreshExportPreview();
+  };
 
   btnOpenExport.addEventListener('click', async () => {
     exportFeedback.textContent = '';
-    await refreshExportPreview(false);
+    await ws.flushPendingSave();
+    const defaultScope = ws.current.files.size > 1 ? 'workspace' : 'file';
+    state.exportScope = defaultScope;
+    scopeWorkspace.setAttribute('aria-pressed', String(defaultScope === 'workspace'));
+    scopeFile.setAttribute('aria-pressed', String(defaultScope === 'file'));
+    await refreshExportPreview();
     exportDialog.showModal();
   });
+
+  scopeWorkspace.addEventListener('click', () => setExportScope('workspace'));
+  scopeFile.addEventListener('click', () => setExportScope('file'));
 
   modeSidecar.addEventListener('click', async () => {
     state.exportMode = 'sidecar';
     modeSidecar.setAttribute('aria-pressed', 'true');
     modeEmbedded.setAttribute('aria-pressed', 'false');
-    await refreshExportPreview(false);
+    await refreshExportPreview();
   });
 
   modeEmbedded.addEventListener('click', async () => {
     state.exportMode = 'embedded';
     modeSidecar.setAttribute('aria-pressed', 'false');
     modeEmbedded.setAttribute('aria-pressed', 'true');
-    await refreshExportPreview(false);
+    await refreshExportPreview();
   });
 
   document.getElementById('btn-copy-lean').addEventListener('click', async () => {
     try {
-      await navigator.clipboard.writeText(exportLeanPreview.textContent || '');
+      await navigator.clipboard.writeText(exportLeanCode.textContent || '');
       exportFeedback.textContent = 'Copied .lean to clipboard';
       announceStatus('Copied Lean 4 source to clipboard');
     } catch {
@@ -1806,74 +2782,96 @@ function wireEditorAndExport() {
     }
   });
 
-  document.getElementById('btn-save-disk').addEventListener('click', async () => {
-    const res = await refreshExportPreview(true);
-    if (res?.savedPaths?.length) {
-      exportFeedback.textContent = `Saved ${res.savedPaths.map((p) => p.split('/').pop()).join(' + ')}`;
-      announceStatus('Saved Lean file and layout to workspace');
+  btnDownloadSidecar.addEventListener('click', async () => {
+    const data = await refreshExportPreview();
+    if (!data?.sidecarJson) return;
+    downloadTextBlob(data.sidecarName || 'Layout.prfrst.json', data.sidecarJson, 'application/json');
+    exportFeedback.textContent = `Downloaded ${data.sidecarName}`;
+    announceStatus(`Downloaded ${data.sidecarName}`);
+  });
+
+  btnDownloadPrimary.addEventListener('click', async () => {
+    if (state.exportScope === 'workspace') {
+      await ws.flushPendingSave();
+      triggerWorkspaceZipDownload(state.exportMode);
+      exportFeedback.textContent = `Downloading ${ws.current.id || 'workspace'}.zip`;
+      announceStatus('Downloaded workspace .zip archive');
+    } else {
+      const data = await refreshExportPreview();
+      if (!data) return;
+      downloadTextBlob(data.filename || 'Proof.lean', data.leanContent || '', 'text/plain;charset=utf-8');
+      exportFeedback.textContent = `Downloaded ${data.filename}`;
+      announceStatus(`Downloaded ${data.filename}`);
     }
   });
 }
 
-async function importLocalLeanFile(file) {
-  const text = await file.text();
-  const res = await fetch('/api/elaborate', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      filename: file.name,
-      source: text,
-    }),
-  }).then((r) => r.json());
+function downloadTextBlob(filename, textContent, mimeType) {
+  const blob = new Blob([textContent], { type: mimeType });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1500);
+}
 
-  let localOpt = presetSelect.querySelector('option[data-local-file="true"]');
-  if (!localOpt) {
-    localOpt = document.createElement('option');
-    localOpt.value = '__local__';
-    localOpt.dataset.localFile = 'true';
-    presetSelect.prepend(localOpt);
-  }
-  localOpt.textContent = `${file.name} — Local File`;
-  presetSelect.value = '__local__';
-
-  clearHistory();
-  applyForest(res, true);
-  announceStatus(`Loaded ${file.name} (${res.stats?.totalNodes || 0} nodes)`);
+function triggerWorkspaceZipDownload(mode = 'sidecar') {
+  if (!ws.current.id) return;
+  const a = document.createElement('a');
+  a.href = `/api/workspaces/${encodeURIComponent(ws.current.id)}/export-zip?mode=${encodeURIComponent(mode)}`;
+  a.download = `${ws.current.id}.zip`;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
 }
 
 function renderDiagnostics(diags) {
-  // Decorate gutter lines with error/warning markers
-  for (let i = 0; i < lineGutter.children.length; i++) {
-    lineGutter.children[i].classList.remove('has-error', 'has-warning');
-  }
   if (!diags || diags.length === 0) {
     diagDrawer.hidden = true;
     diagDrawer.innerHTML = '';
     return;
   }
 
-  for (const d of diags) {
-    if (d.line > 0 && d.line <= lineGutter.children.length) {
-      const el = lineGutter.children[d.line - 1];
-      if (d.severity === 'error') el.classList.add('has-error');
-      else if (d.severity === 'warning' && !el.classList.contains('has-error')) el.classList.add('has-warning');
-    }
-  }
-
   diagDrawer.hidden = false;
   diagDrawer.innerHTML = diags.map((d) => {
     const sev = d.severity === 'error' ? 'error' : d.severity === 'warning' ? 'warning' : 'info';
-    return `<button type="button" class="diag-item" data-diag-line="${d.line}" title="${escapeHTML(d.message)}">
-      <span class="diag-badge sev-${sev}">${escapeHTML(sev)} L${d.line}</span>
+    const col = Math.max(1, d.column || 1);
+    return `<button type="button" class="diag-item" data-diag-line="${d.line}" data-diag-col="${col}" title="${escapeHTML(d.message)}">
+      <span class="diag-badge sev-${sev}">${escapeHTML(sev)} L${d.line}:${col}</span>
       <span class="diag-msg">${escapeHTML(d.message)}</span>
     </button>`;
   }).join('');
 }
 
-async function elaborateEditorSource() {
+async function saveAndElaborateCloud() {
+  await elaborateEditorSource(true);
+}
+
+async function elaborateEditorSource(announceSaved = false) {
   if (!state.forest) return;
   const prevSnap = leanEditor.value !== state.forest.source ? captureSnapshot('Edit source') : null;
   const layout = collectCurrentLayout();
+  const active = ws.activeFile;
+
+  if (active && ws.current.id) {
+    active.source = leanEditor.value;
+    active.layout = layout;
+    const data = await ws.persistFileRecord(active, { elaborate: true, setActive: true });
+    if (prevSnap) commitUndoSnapshot(prevSnap);
+    if (data?.forest) {
+      applyForest(data.forest, false);
+      announceStatus(
+        announceSaved
+          ? `Saved ${active.path} (${data.forest.stats?.totalNodes || 0} nodes)`
+          : `Elaborated & saved ${data.forest.stats?.totalNodes || 0} nodes in ${data.forest.parseTimeUs} µs`
+      );
+    }
+    return;
+  }
+
   const res = await fetch('/api/elaborate', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -1937,18 +2935,27 @@ async function restoreSnapshot(snap) {
     const restored = structuredClone(snap.forestClone);
     applySidecarToClientForest(restored, snap.layout);
     applyForest(restored, false, snap.selectedNodeId);
-    return;
+  } else {
+    const res = await fetch('/api/elaborate', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        workspaceId: ws.current.id || undefined,
+        workspaceFiles: ws.buildSourceMap(snap.filename, snap.source),
+        filename: snap.filename,
+        source: snap.source,
+        layout: snap.layout,
+      }),
+    }).then((r) => r.json());
+    applyForest(res, false, snap.selectedNodeId);
   }
-  const res = await fetch('/api/elaborate', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      filename: snap.filename,
-      source: snap.source,
-      layout: snap.layout,
-    }),
-  }).then((r) => r.json());
-  applyForest(res, false, snap.selectedNodeId);
+
+  const active = ws.activeFile;
+  if (active) {
+    active.source = leanEditor.value;
+    active.layout = collectCurrentLayout();
+    ws.scheduleLayoutAutoSave(active.layout);
+  }
 }
 
 function applySidecarToClientForest(forest, layout) {
@@ -2000,11 +3007,14 @@ async function mutateProof(payload) {
   const layout = collectCurrentLayout();
 
   try {
+    const curFile = ws.current.activePath || state.forest.filename || 'Scratchpad.lean';
     const resp = await fetch('/api/mutate', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
-        filename: state.forest.filename || 'Scratchpad.lean',
+        workspaceId: ws.current.id || undefined,
+        workspaceFiles: ws.buildSourceMap(curFile, leanEditor.value),
+        filename: curFile,
         source: leanEditor.value,
         layout,
         ...payload,
@@ -2026,6 +3036,7 @@ async function mutateProof(payload) {
     state.ui.lastFailedTactic = null;
 
     applyForest(data.forest, false, data.selectedNodeId);
+    ws.recordServerMutatedResult(data.forest, collectCurrentLayout());
 
     const focusedNode = state.scene?.nodesById.get(state.ui.selectedNodeId);
     if (focusedNode?.hasError && focusedNode.errors?.length) {
@@ -2033,9 +3044,7 @@ async function mutateProof(payload) {
         state.ui.lastFailedTactic = { nodeId: focusedNode.id, tactic: submittedCustomTac };
         renderInspector(focusedNode);
       }
-      workspaceLayout.classList.remove('drawer-collapsed');
-      document.getElementById('btn-toggle-drawer')?.setAttribute('aria-pressed', 'true');
-      renderer.resize();
+      setPaneVisibility({ inspectorOpen: true });
       document.getElementById('insp-tactic-input')?.focus();
       announceStatus(`Kernel error on L${focusedNode.errors[0].line}: ${focusedNode.errors[0].message}`);
       return data;
@@ -2173,12 +3182,9 @@ function wireTheoremModalAndContextMenu() {
     if (op === 'thm-focus-source') {
       const rawTree = state.forest?.trees?.find((t) => t.id === treeId);
       if (rawTree) {
-        workspaceLayout.classList.remove('drawer-collapsed');
-        document.getElementById('btn-toggle-drawer')?.setAttribute('aria-pressed', 'true');
-        renderer.resize();
+        setPaneVisibility({ inspectorOpen: true });
         state.ui.activeSourceLine = rawTree.startLine || 1;
-        syncEditorGutter(true);
-        leanEditor.focus();
+        sourceStudio.focusLineColumn(rawTree.startLine || 1, 1, { scroll: true, focusTextarea: true });
       }
       return;
     }
@@ -2190,6 +3196,7 @@ function wireTheoremModalAndContextMenu() {
         pushCurrentStateToUndo(anyUnfolded ? 'Fold theorem subtrees' : 'Expand theorem subtrees');
         for (const n of foldable) n.folded = anyUnfolded;
         rebuildScene();
+        ws.scheduleLayoutAutoSave(collectCurrentLayout());
         announceStatus(anyUnfolded ? `Folded subtrees in ${rawTree.name}` : `Expanded subtrees in ${rawTree.name}`);
       }
       return;
@@ -2200,8 +3207,19 @@ function wireTheoremModalAndContextMenu() {
         pushCurrentStateToUndo('Snap theorem to grid');
         rawTree.rootOffset = null;
         rebuildScene();
+        ws.scheduleLayoutAutoSave(collectCurrentLayout());
         announceStatus(`Snapped ${rawTree.name} back to auto-layout`);
       }
+      return;
+    }
+
+    if (op === 'jump-thm-ref') {
+      await jumpToTheoremDefinition({
+        name: btn.dataset.thmName || '',
+        filePath: btn.dataset.thmFile || '',
+        treeId: btn.dataset.thmTree || '',
+        startLine: Number(btn.dataset.thmLine) || 1,
+      });
       return;
     }
 
@@ -2216,9 +3234,7 @@ function wireTheoremModalAndContextMenu() {
         selectNode(nid, false);
         state.ui.pendingParamAction = act;
         renderInspector(node);
-        workspaceLayout.classList.remove('drawer-collapsed');
-        document.getElementById('btn-toggle-drawer')?.setAttribute('aria-pressed', 'true');
-        renderer.resize();
+        setPaneVisibility({ inspectorOpen: true });
         document.getElementById('insp-param-input')?.focus();
         return;
       }
@@ -2243,12 +3259,9 @@ function wireTheoremModalAndContextMenu() {
     } else if (op === 'jump-detached') {
       selectNode(nid, true);
     } else if (op === 'node-focus-source') {
-      workspaceLayout.classList.remove('drawer-collapsed');
-      document.getElementById('btn-toggle-drawer')?.setAttribute('aria-pressed', 'true');
-      renderer.resize();
+      setPaneVisibility({ inspectorOpen: true });
       state.ui.activeSourceLine = node.sourceLine || 1;
-      syncEditorGutter(true);
-      leanEditor.focus();
+      sourceStudio.focusLineColumn(node.sourceLine || 1, 1, { scroll: true, focusTextarea: true });
     }
   });
 
@@ -2364,6 +3377,7 @@ function addBoardNoteAt(worldX, worldY, opts = {}) {
   }
 
   rebuildScene();
+  ws.scheduleLayoutAutoSave(collectCurrentLayout());
   // Mount the new note synchronously inside the user gesture so `.focus()` succeeds immediately
   renderer.render(state.scene, state.camera, state.ui);
   if (!focusNoteBody(noteId)) {
@@ -2519,7 +3533,7 @@ function openTheoremContextMenu(treeId, clientX, clientY) {
     <button type="button" class="popover-item" data-ctx-op="thm-focus-source" data-tree-id="${escapeHTML(rawTree.id)}">
       <span class="popover-item-main">
         <svg class="ui-icon popover-item-icon" width="13" height="13" aria-hidden="true"><use href="#prfrst-ico-code"></use></svg>
-        <span>Focus in Lean Editor</span>
+        <span>Focus in Source</span>
       </span>
       <span class="popover-item-code" aria-hidden="true">L${rawTree.startLine}</span>
     </button>
@@ -2624,9 +3638,28 @@ function openNodeContextMenu(nodeId, clientX, clientY, fromStub = false) {
         </button>
       `;
     }
+    if (Array.isArray(node.lemmaRefs) && node.lemmaRefs.length > 0) {
+      for (const ref of node.lemmaRefs) {
+        const loc = ref.filePath ? ref.filePath : `L${ref.startLine}`;
+        listHtml += `
+          <button
+            type="button"
+            class="popover-item"
+            data-ctx-op="jump-thm-ref"
+            data-thm-name="${escapeHTML(ref.name)}"
+            data-thm-file="${escapeHTML(ref.filePath || '')}"
+            data-thm-tree="${escapeHTML(ref.treeId || '')}"
+            data-thm-line="${ref.startLine || 1}"
+          >
+            <span>Go to ${escapeHTML(ref.name)}</span>
+            <span class="popover-item-code" aria-hidden="true">${escapeHTML(loc)}</span>
+          </button>
+        `;
+      }
+    }
     listHtml += `
       <button type="button" class="popover-item" data-ctx-op="node-focus-source" data-node-id="${escapeHTML(node.id)}">
-        <span>Focus in Lean Editor</span>
+        <span>Focus in Source</span>
         <span class="popover-item-code" aria-hidden="true">L${node.sourceLine || 1}</span>
       </button>
     `;
@@ -2833,68 +3866,84 @@ function collectCurrentLayout() {
   return out;
 }
 
-async function refreshExportPreview(persistDisk = false) {
+async function refreshExportPreview() {
   if (!state.forest) return null;
+  const activePath = ws.current.activePath || state.forest.filename || 'ExportedProof.lean';
   const layout = collectCurrentLayout();
   const data = await fetch('/api/export', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
-      filename: state.forest.filename || 'ExportedProof.lean',
+      filename: activePath,
       source: leanEditor.value,
       mode: state.exportMode,
-      persistDisk,
       layout,
     }),
   }).then((r) => r.json());
 
-  exportLeanPreview.textContent = data.leanContent || '';
-  exportSidecarPreview.textContent = data.sidecarJson || '{}';
+  const scopeFileLabel = document.getElementById('scope-file-label');
+  const previewLeanLabel = document.getElementById('preview-lean-label');
+  const previewSidecarLabel = document.getElementById('preview-sidecar-label');
+  const btnDownloadSidecar = document.getElementById('btn-download-sidecar');
+  const btnPrimaryLabel = document.getElementById('btn-download-primary-label');
 
-  if (state.exportMode === 'embedded') {
-    sidecarPreviewCol.style.display = 'none';
-    exportPreviewGrid.classList.add('single-col');
-  } else {
+  if (scopeFileLabel) {
+    scopeFileLabel.innerHTML = `Current File (<code>${escapeHTML(data.filename)}</code>)`;
+  }
+  if (previewLeanLabel) {
+    previewLeanLabel.textContent = `${activePath} (.lean)`;
+  }
+  exportLeanCode.textContent = data.leanContent || '';
+
+  if (state.exportScope === 'workspace') {
+    const rootSlug = ws.current.id || 'workspace';
+    const manifestLines = [];
+    for (const f of ws.fileList) {
+      manifestLines.push(`${rootSlug}/${f.path}`);
+      const fLayout = f.path === activePath ? layout : f.layout;
+      const hasLayout = fLayout && (
+        Object.keys(fLayout.treeOffsets || {}).length > 0 ||
+        Object.keys(fLayout.nodeOffsets || {}).length > 0 ||
+        Object.keys(fLayout.foldedNodes || {}).length > 0 ||
+        (fLayout.notes && fLayout.notes.length > 0)
+      );
+      if (state.exportMode === 'sidecar' && hasLayout) {
+        manifestLines.push(`${rootSlug}/${f.path.replace(/\.lean$/i, '.prfrst.json')}`);
+      }
+    }
+    if (previewSidecarLabel) {
+      previewSidecarLabel.textContent = `Archive Manifest (${rootSlug}.zip)`;
+    }
+    exportSidecarCode.textContent = manifestLines.join('\n');
     sidecarPreviewCol.style.display = 'flex';
     exportPreviewGrid.classList.remove('single-col');
+    if (btnDownloadSidecar) btnDownloadSidecar.hidden = true;
+    if (btnPrimaryLabel) btnPrimaryLabel.textContent = `Download ${rootSlug}.zip`;
+  } else {
+    if (previewSidecarLabel) {
+      previewSidecarLabel.textContent = `Layout Sidecar (${data.sidecarName})`;
+    }
+    exportSidecarCode.textContent = data.sidecarJson || '{}';
+    if (state.exportMode === 'embedded') {
+      sidecarPreviewCol.style.display = 'none';
+      exportPreviewGrid.classList.add('single-col');
+      if (btnDownloadSidecar) btnDownloadSidecar.hidden = true;
+    } else {
+      sidecarPreviewCol.style.display = 'flex';
+      exportPreviewGrid.classList.remove('single-col');
+      if (btnDownloadSidecar) btnDownloadSidecar.hidden = false;
+    }
+    if (btnPrimaryLabel) btnPrimaryLabel.textContent = `Download ${data.filename}`;
   }
+
   return data;
 }
 
-let renderedGutterCount = 0;
-let prevActiveGutterLine = 0;
-
 function syncEditorGutter(scrollToLine = false) {
-  const totalLines = (leanEditor.value || '').split('\n').length;
-  if (totalLines !== renderedGutterCount) {
-    let html = '';
-    for (let i = 1; i <= totalLines; i++) {
-      html += `<div class="gutter-line">${i}</div>`;
-    }
-    lineGutter.innerHTML = html;
-    renderedGutterCount = totalLines;
-    prevActiveGutterLine = 0;
-  }
-
-  if (prevActiveGutterLine > 0 && prevActiveGutterLine <= renderedGutterCount) {
-    lineGutter.children[prevActiveGutterLine - 1]?.classList.remove('is-active');
-  }
-  const active = state.ui.activeSourceLine;
-  if (active > 0 && active <= renderedGutterCount) {
-    lineGutter.children[active - 1]?.classList.add('is-active');
-    prevActiveGutterLine = active;
-
-    if (scrollToLine) {
-      const lineHeight = parseFloat(getComputedStyle(leanEditor).lineHeight) || 20;
-      const targetScroll = Math.max(0, (active - 4) * lineHeight);
-      if (targetScroll < leanEditor.scrollTop || targetScroll > leanEditor.scrollTop + leanEditor.clientHeight - 48) {
-        leanEditor.scrollTop = targetScroll;
-        lineGutter.scrollTop = targetScroll;
-      }
-    }
-  } else {
-    prevActiveGutterLine = 0;
-  }
+  sourceStudio.setFocusedContext({
+    sourceLine: state.ui.activeSourceLine || 0,
+    scroll: scrollToLine,
+  });
 }
 
 function announceStatus(msg) {

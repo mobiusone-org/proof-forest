@@ -8,8 +8,9 @@ services:
       - "127.0.0.1:8420:8420"
     environment:
       - LEAN_WORKER_URL=http://lean-worker:8421
+      - PRFRST_WORKSPACES_DIR=/app/workspaces
     volumes:
-      - ./examples:/app/examples
+      - ./workspaces:/app/workspaces
     depends_on:
       lean-worker:
         condition: service_healthy

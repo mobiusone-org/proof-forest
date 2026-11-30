@@ -52,12 +52,21 @@ func connectLemmaMutation(filename, cleanSource string, layout *SidecarLayout, r
 	if lemmaName == "" {
 		return nil, errors.New("source theorem name is required for connect_lemma")
 	}
-	curForest := ElaborateLeanSource(filename, cleanSource, layout)
+	curForest := ElaborateLeanSourceWithWorkspace(filename, cleanSource, layout, req.WorkspaceFiles)
 	var lemmaTree *DerivationTree
 	for i := range curForest.Trees {
 		if curForest.Trees[i].Name == lemmaName {
 			lemmaTree = &curForest.Trees[i]
 			break
+		}
+	}
+	if lemmaTree == nil && len(req.WorkspaceFiles) > 0 {
+		wsRes := ResolveWorkspaceImports(filename, cleanSource, req.WorkspaceFiles)
+		for i := range wsRes.ImportedTheorems {
+			if wsRes.ImportedTheorems[i].Name == lemmaName {
+				lemmaTree = &wsRes.ImportedTheorems[i]
+				break
+			}
 		}
 	}
 	if lemmaTree == nil {
@@ -81,7 +90,7 @@ func connectLemmaMutation(filename, cleanSource string, layout *SidecarLayout, r
 }
 
 func applyTacticMutation(filename, cleanSource string, layout *SidecarLayout, req MutateRequest) (*MutateResponse, error) {
-	curForest := ElaborateLeanSource(filename, cleanSource, layout)
+	curForest := ElaborateLeanSourceWithWorkspace(filename, cleanSource, layout, req.WorkspaceFiles)
 	tree, node := findNodeInForest(curForest, req.NodeID)
 	if tree == nil || node == nil {
 		return nil, fmt.Errorf("target node %q not found in proof forest", req.NodeID)
@@ -92,7 +101,7 @@ func applyTacticMutation(filename, cleanSource string, layout *SidecarLayout, re
 	if node.HasError && node.RuleKind != "open" {
 		if pruned, pErr := pruneSubtreeToSorry(cleanSource, tree.StartLine, tree.EndLine, node.SourceLine); pErr == nil {
 			cleanSource = pruned
-			curForest = ElaborateLeanSource(filename, cleanSource, layout)
+			curForest = ElaborateLeanSourceWithWorkspace(filename, cleanSource, layout, req.WorkspaceFiles)
 			tree, node = findNodeInForest(curForest, req.NodeID)
 			if tree == nil || node == nil {
 				return nil, fmt.Errorf("target node %q not found after resetting errored tactic", req.NodeID)
@@ -113,7 +122,7 @@ func applyTacticMutation(filename, cleanSource string, layout *SidecarLayout, re
 	}
 	if reordered {
 		cleanSource = reorderedSource
-		curForest = ElaborateLeanSource(filename, cleanSource, layout)
+		curForest = ElaborateLeanSourceWithWorkspace(filename, cleanSource, layout, req.WorkspaceFiles)
 		tree, node = findNodeInForest(curForest, req.NodeID)
 		if tree == nil || node == nil {
 			return nil, fmt.Errorf("target node %q lost after declaration reorder", req.NodeID)
@@ -125,7 +134,7 @@ func applyTacticMutation(filename, cleanSource string, layout *SidecarLayout, re
 		return nil, err
 	}
 
-	nextForest := ElaborateLeanSource(filename, patched, layout)
+	nextForest := ElaborateLeanSourceWithWorkspace(filename, patched, layout, req.WorkspaceFiles)
 
 	// Kernel-guided subgoal scaffolding:
 	// When the user enters a single-line or custom tactic (e.g. `apply h`, `constructor`, `rw [...]`, `simp`, `exists t`)
@@ -136,7 +145,7 @@ func applyTacticMutation(filename, cleanSource string, layout *SidecarLayout, re
 		if unsolved == 1 {
 			withOne, _, sErr := spliceLinesAtOpenGoal(cleanSource, tree.StartLine, tree.EndLine, node.SourceLine, append(append([]string{}, lines...), "sorry"))
 			if sErr == nil {
-				nextForest = ElaborateLeanSource(filename, withOne, layout)
+				nextForest = ElaborateLeanSourceWithWorkspace(filename, withOne, layout, req.WorkspaceFiles)
 			}
 		} else if unsolved >= 2 && unsolved <= 8 {
 			bullets := append([]string{}, lines...)
@@ -145,7 +154,7 @@ func applyTacticMutation(filename, cleanSource string, layout *SidecarLayout, re
 			}
 			withBullets, _, sErr := spliceLinesAtOpenGoal(cleanSource, tree.StartLine, tree.EndLine, node.SourceLine, bullets)
 			if sErr == nil {
-				nextForest = ElaborateLeanSource(filename, withBullets, layout)
+				nextForest = ElaborateLeanSourceWithWorkspace(filename, withBullets, layout, req.WorkspaceFiles)
 			}
 		}
 	}
@@ -159,7 +168,7 @@ func applyTacticMutation(filename, cleanSource string, layout *SidecarLayout, re
 }
 
 func pruneNodeMutation(filename, cleanSource string, layout *SidecarLayout, req MutateRequest) (*MutateResponse, error) {
-	curForest := ElaborateLeanSource(filename, cleanSource, layout)
+	curForest := ElaborateLeanSourceWithWorkspace(filename, cleanSource, layout, req.WorkspaceFiles)
 	tree, node := findNodeInForest(curForest, req.NodeID)
 	if tree == nil || node == nil {
 		return nil, fmt.Errorf("target node %q not found", req.NodeID)
@@ -178,7 +187,7 @@ func pruneNodeMutation(filename, cleanSource string, layout *SidecarLayout, req 
 		delete(layout.FoldedNodes, node.ID)
 	}
 
-	nextForest := ElaborateLeanSource(filename, patched, layout)
+	nextForest := ElaborateLeanSourceWithWorkspace(filename, patched, layout, req.WorkspaceFiles)
 	selectedID := node.ID
 	if _, found := findNodeInForest(nextForest, selectedID); found == nil {
 		selectedID = pickNextFocusNode(nextForest, tree.Name, "")
@@ -233,7 +242,7 @@ func addTheoremMutation(filename, cleanSource string, layout *SidecarLayout, req
 		layout.TreeOffsets[name] = *req.Position
 	}
 
-	nextForest := ElaborateLeanSource(filename, patched, layout)
+	nextForest := ElaborateLeanSourceWithWorkspace(filename, patched, layout, req.WorkspaceFiles)
 	var createdTreeID, selectedID string
 	if len(nextForest.Trees) > 0 {
 		last := nextForest.Trees[len(nextForest.Trees)-1]
@@ -258,7 +267,7 @@ func addTheoremMutation(filename, cleanSource string, layout *SidecarLayout, req
 }
 
 func extractLemmaMutation(filename, cleanSource string, layout *SidecarLayout, req MutateRequest) (*MutateResponse, error) {
-	curForest := ElaborateLeanSource(filename, cleanSource, layout)
+	curForest := ElaborateLeanSourceWithWorkspace(filename, cleanSource, layout, req.WorkspaceFiles)
 	tree, node := findNodeInForest(curForest, req.NodeID)
 	if tree == nil || node == nil {
 		return nil, fmt.Errorf("target node %q not found", req.NodeID)
@@ -344,7 +353,7 @@ func extractLemmaMutation(filename, cleanSource string, layout *SidecarLayout, r
 		layout.TreeOffsets[lemmaName] = *req.Position
 	}
 
-	nextForest := ElaborateLeanSource(filename, finalSource, layout)
+	nextForest := ElaborateLeanSourceWithWorkspace(filename, finalSource, layout, req.WorkspaceFiles)
 	createdTreeID := "tree_" + sanitizeID(lemmaName)
 	selectedID := createdTreeID + "_r"
 	for _, t := range nextForest.Trees {

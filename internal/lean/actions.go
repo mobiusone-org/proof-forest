@@ -8,6 +8,12 @@ import (
 // EnrichForestForEditing annotates a ProofForest with prover metadata, editability flags,
 // and context-aware rule suggestions for open subgoals.
 func EnrichForestForEditing(forest *ProofForest) {
+	EnrichForestForEditingWithImports(forest, nil)
+}
+
+// EnrichForestForEditingWithImports annotates a ProofForest while also surfacing theorems
+// imported from sibling `.lean` files in the same workspace.
+func EnrichForestForEditingWithImports(forest *ProofForest, imported []DerivationTree) {
 	if forest == nil {
 		return
 	}
@@ -31,8 +37,12 @@ func EnrichForestForEditing(forest *ProofForest) {
 	for tIdx := range forest.Trees {
 		tree := &forest.Trees[tIdx]
 		callableTheorems := collectAcyclicCallableTheorems(forest.Trees, tree.ID, callees)
+		if len(imported) > 0 {
+			callableTheorems = append(callableTheorems, imported...)
+		}
 		for _, n := range tree.Nodes {
 			isUnifyLeaf := strings.HasPrefix(n.RuleName, "unify")
+			n.LemmaRefs = collectNodeLemmaRefs(n, tree, forest.Trees, imported)
 			if n.RuleKind == "open" || n.Status == "open" || n.HasError {
 				n.CanEdit = n.SourceLine > 0
 				n.CanPrune = n.HasError && n.RuleKind != "open" && n.SourceLine > 0 && !isUnifyLeaf
@@ -45,6 +55,102 @@ func EnrichForestForEditing(forest *ProofForest) {
 			}
 		}
 	}
+}
+
+func collectNodeLemmaRefs(node *DerivationNode, ownerTree *DerivationTree, localTrees []DerivationTree, imported []DerivationTree) []TheoremRefTarget {
+	raw := strings.TrimSpace(node.RawTactic)
+	if raw == "" {
+		raw = strings.TrimSpace(node.Tactic)
+	}
+	if raw == "" || node.RuleKind == "open" {
+		return nil
+	}
+
+	words := extractTacticIdentTokens(raw)
+	if len(words) == 0 {
+		return nil
+	}
+
+	seen := map[string]bool{}
+	var out []TheoremRefTarget
+
+	for _, w := range words {
+		if ownerTree != nil && w == ownerTree.Name {
+			continue
+		}
+		for _, loc := range localTrees {
+			if loc.ID == ownerTree.ID || loc.Name == "" || strings.HasPrefix(loc.Name, "example") {
+				continue
+			}
+			shortLoc := loc.Name
+			if dot := strings.LastIndex(loc.Name, "."); dot >= 0 {
+				shortLoc = loc.Name[dot+1:]
+			}
+			if w == loc.Name || w == shortLoc {
+				key := "local:" + loc.ID
+				if !seen[key] {
+					seen[key] = true
+					out = append(out, TheoremRefTarget{
+						Name:      loc.Name,
+						TreeID:    loc.ID,
+						StartLine: loc.StartLine,
+					})
+				}
+			}
+		}
+		for _, ext := range imported {
+			if ext.Name == "" || ext.OriginFile == "" {
+				continue
+			}
+			shortExt := ext.Name
+			if dot := strings.LastIndex(ext.Name, "."); dot >= 0 {
+				shortExt = ext.Name[dot+1:]
+			}
+			if w == ext.Name || w == shortExt {
+				key := "ext:" + ext.OriginFile + ":" + ext.Name
+				if !seen[key] {
+					seen[key] = true
+					out = append(out, TheoremRefTarget{
+						Name:      ext.Name,
+						FilePath:  ext.OriginFile,
+						StartLine: ext.StartLine,
+					})
+				}
+			}
+		}
+	}
+	return out
+}
+
+func extractTacticIdentTokens(s string) []string {
+	var out []string
+	runes := []rune(s)
+	n := len(runes)
+	isStart := func(r rune) bool {
+		return (r >= 'A' && r <= 'Z') || (r >= 'a' && r <= 'z') || r == '_' || (r >= 0x0370 && r <= 0x03FF)
+	}
+	isPart := func(r rune) bool {
+		return isStart(r) || (r >= '0' && r <= '9') || r == '\'' || r == '?' || r == '!'
+	}
+	for i := 0; i < n; {
+		if isStart(runes[i]) {
+			start := i
+			i++
+			for i < n {
+				if isPart(runes[i]) {
+					i++
+				} else if runes[i] == '.' && i+1 < n && isStart(runes[i+1]) {
+					i++
+				} else {
+					break
+				}
+			}
+			out = append(out, string(runes[start:i]))
+		} else {
+			i++
+		}
+	}
+	return out
 }
 
 func collectAcyclicCallableTheorems(allTrees []DerivationTree, consumerTreeID string, callees map[string][]string) []DerivationTree {
@@ -313,13 +419,17 @@ func synthesizeLeanActions(tree *DerivationTree, node *DerivationNode, priorTheo
 		arity, concl := inspectTheoremForApply(thm)
 		if conclusionCompatible(concl, goalNorm) {
 			strict := normalizeFormula(concl) == goalNorm
+			desc := fmt.Sprintf("Apply theorem %s : %s", thm.Name, thm.Statement)
+			if thm.OriginModule != "" {
+				desc = fmt.Sprintf("Apply imported theorem %s (from %s) : %s", thm.Name, thm.OriginModule, thm.Statement)
+			}
 			actions = append(actions, RuleAction{
 				ID:          "lemma_" + thm.Name,
 				RuleSymbol:  "Lem",
 				Label:       fmt.Sprintf("Lem (%s)", truncateStr(thm.Name, 20)),
 				Category:    "apply",
 				Tactic:      buildApplyScaffold(thm.Name, arity),
-				Description: fmt.Sprintf("Apply theorem %s : %s", thm.Name, thm.Statement),
+				Description: desc,
 				Recommended: strict && !exactMatched,
 			})
 		}

@@ -50,8 +50,12 @@ func main() {
 
 	mux.HandleFunc("POST /elaborate", func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
-			Filename string `json:"filename"`
-			Source   string `json:"source"`
+			Module         string              `json:"module,omitempty"`
+			Filename       string              `json:"filename"`
+			Source         string              `json:"source"`
+			StdlibImports  []lean.StdlibImport `json:"stdlibImports,omitempty"`
+			Deps           []lean.WorkspaceDep `json:"deps,omitempty"`
+			WorkspaceFiles map[string]string   `json:"workspaceFiles,omitempty"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			http.Error(w, `{"error":"invalid JSON request"}`, http.StatusBadRequest)
@@ -61,7 +65,22 @@ func main() {
 			req.Filename = "Scratchpad.lean"
 		}
 
-		forest, err := lean.ElaborateWithLocalWorker(req.Filename, req.Source)
+		clean := lean.StripEmbeddedLayout(req.Source)
+		var res lean.WorkspaceResolution
+		if len(req.Deps) > 0 || len(req.StdlibImports) > 0 || req.Module != "" {
+			res = lean.WorkspaceResolution{
+				MainModule:    req.Module,
+				StdlibImports: req.StdlibImports,
+				Deps:          req.Deps,
+			}
+			if res.MainModule == "" {
+				res.MainModule = lean.PathToModuleName(req.Filename)
+			}
+		} else {
+			res = lean.ResolveWorkspaceImports(req.Filename, clean, req.WorkspaceFiles)
+		}
+
+		forest, err := lean.ElaborateWithLocalWorkerDeps(req.Filename, clean, res)
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
 		if err != nil {
 			w.WriteHeader(http.StatusInternalServerError)

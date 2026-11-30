@@ -1,11 +1,14 @@
 package main
 
 import (
+	"archive/zip"
 	"bytes"
 	"encoding/json"
 	"io/fs"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -23,7 +26,7 @@ func TestPresetsAndElaboratorRoundTrip(t *testing.T) {
 	srv.RegisterRoutes(mux, webSub)
 
 	// 1. Verify embedded index.html & JS modules are served
-	for _, path := range []string{"/", "/styles.css", "/js/app.js", "/js/rtree.js", "/js/layout.js", "/js/renderer.js"} {
+	for _, path := range []string{"/", "/styles.css", "/js/app.js", "/js/workspace.js", "/js/rtree.js", "/js/layout.js", "/js/renderer.js"} {
 		req := httptest.NewRequest(http.MethodGet, path, nil)
 		rec := httptest.NewRecorder()
 		mux.ServeHTTP(rec, req)
@@ -443,4 +446,315 @@ func findTestNode(f *lean.ProofForest, id string) (*lean.DerivationTree, *lean.D
 		}
 	}
 	return nil, nil
+}
+
+func TestCloudWorkspaceStoreCRUDAndPersistence(t *testing.T) {
+	wsDir := t.TempDir()
+	webSub, err := fs.Sub(embeddedAssets, "web")
+	if err != nil {
+		t.Fatalf("failed to sub web fs: %v", err)
+	}
+	srv := server.NewWithWorkspaces(embeddedAssets, "", wsDir)
+	mux := http.NewServeMux()
+	srv.RegisterRoutes(mux, webSub)
+
+	// 1. Verify all 5 seeded project directories exist on server disk (1-file and multi-file)
+	recList := httptest.NewRecorder()
+	mux.ServeHTTP(recList, httptest.NewRequest(http.MethodGet, "/api/workspaces", nil))
+	if recList.Code != http.StatusOK {
+		t.Fatalf("GET /api/workspaces status=%d body=%s", recList.Code, recList.Body.String())
+	}
+	var listResp struct {
+		Workspaces []server.WorkspaceMeta `json:"workspaces"`
+	}
+	if err := json.Unmarshal(recList.Body.Bytes(), &listResp); err != nil {
+		t.Fatalf("unmarshal workspaces: %v", err)
+	}
+	if len(listResp.Workspaces) != 5 {
+		t.Fatalf("expected 5 seeded server workspaces, got %d", len(listResp.Workspaces))
+	}
+
+	// 2. Create a new server workspace, add nested file + layout, rename, and verify disk persistence
+	createBody, _ := json.Marshal(map[string]string{"title": "Algebra Study"})
+	recCreate := httptest.NewRecorder()
+	mux.ServeHTTP(recCreate, httptest.NewRequest(http.MethodPost, "/api/workspaces", bytes.NewReader(createBody)))
+	if recCreate.Code != http.StatusCreated {
+		t.Fatalf("POST /api/workspaces status=%d body=%s", recCreate.Code, recCreate.Body.String())
+	}
+	var created server.WorkspaceSnapshot
+	_ = json.Unmarshal(recCreate.Body.Bytes(), &created)
+	if created.ID != "algebra-study" {
+		t.Fatalf("expected workspace slug algebra-study, got %q", created.ID)
+	}
+
+	filePayload, _ := json.Marshal(map[string]any{
+		"path":      "Algebra/Monoid.lean",
+		"source":    "theorem id_refl (x : Nat) : x = x := by\n  rfl\n",
+		"elaborate": true,
+		"setActive": true,
+		"layout": &lean.SidecarLayout{
+			Version:     1,
+			TreeOffsets: map[string]lean.Vec2{"id_refl": {X: 180, Y: -90}},
+		},
+	})
+	recSave := httptest.NewRecorder()
+	mux.ServeHTTP(recSave, httptest.NewRequest(http.MethodPut, "/api/workspaces/algebra-study/file", bytes.NewReader(filePayload)))
+	if recSave.Code != http.StatusOK {
+		t.Fatalf("PUT file failed: %d %s", recSave.Code, recSave.Body.String())
+	}
+	if _, err := os.Stat(filepath.Join(wsDir, "algebra-study", "Algebra", "Monoid.lean")); err != nil {
+		t.Fatalf("expected persisted Monoid.lean on disk: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(wsDir, "algebra-study", "Algebra", "Monoid.prfrst.json")); err != nil {
+		t.Fatalf("expected persisted Monoid.prfrst.json on disk: %v", err)
+	}
+
+	// Rename Algebra/Monoid.lean -> Algebra/Group.lean and verify sidecar moves with it
+	renPayload, _ := json.Marshal(map[string]string{
+		"oldPath": "Algebra/Monoid.lean",
+		"newPath": "Algebra/Group.lean",
+	})
+	recRen := httptest.NewRecorder()
+	mux.ServeHTTP(recRen, httptest.NewRequest(http.MethodPost, "/api/workspaces/algebra-study/rename", bytes.NewReader(renPayload)))
+	if recRen.Code != http.StatusOK {
+		t.Fatalf("POST rename failed: %d %s", recRen.Code, recRen.Body.String())
+	}
+	if _, err := os.Stat(filepath.Join(wsDir, "algebra-study", "Algebra", "Group.prfrst.json")); err != nil {
+		t.Fatalf("expected sidecar renamed to Group.prfrst.json: %v", err)
+	}
+
+	// Reject path traversal (`../escape.lean`)
+	badPayload, _ := json.Marshal(map[string]any{
+		"path":   "../escape.lean",
+		"source": "theorem bad : True := by trivial\n",
+	})
+	recBad := httptest.NewRecorder()
+	mux.ServeHTTP(recBad, httptest.NewRequest(http.MethodPut, "/api/workspaces/algebra-study/file", bytes.NewReader(badPayload)))
+	if recBad.Code == http.StatusOK {
+		t.Fatalf("expected path traversal '../escape.lean' to be rejected")
+	}
+
+	// Delete the created workspace and verify removal from disk
+	recDelWs := httptest.NewRecorder()
+	mux.ServeHTTP(recDelWs, httptest.NewRequest(http.MethodDelete, "/api/workspaces/algebra-study", nil))
+	if recDelWs.Code != http.StatusOK {
+		t.Fatalf("DELETE /api/workspaces/algebra-study failed: %d %s", recDelWs.Code, recDelWs.Body.String())
+	}
+	if _, err := os.Stat(filepath.Join(wsDir, "algebra-study")); !os.IsNotExist(err) {
+		t.Fatalf("expected algebra-study directory removed from disk after delete")
+	}
+}
+
+func TestWorkspaceImportResolutionAndCrossFileMutations(t *testing.T) {
+	wsDir := t.TempDir()
+	webSub, err := fs.Sub(embeddedAssets, "web")
+	if err != nil {
+		t.Fatalf("failed to sub web fs: %v", err)
+	}
+	srv := server.NewWithWorkspaces(embeddedAssets, "", wsDir)
+	mux := http.NewServeMux()
+	srv.RegisterRoutes(mux, webSub)
+
+	// 1. Open seeded multi-file `04-modular` workspace (`Modular/Basic.lean` + `Modular/Main.lean`)
+	recWs := httptest.NewRecorder()
+	mux.ServeHTTP(recWs, httptest.NewRequest(http.MethodGet, "/api/workspaces/04-modular", nil))
+	if recWs.Code != http.StatusOK {
+		t.Fatalf("GET /api/workspaces/04-modular status=%d body=%s", recWs.Code, recWs.Body.String())
+	}
+	var modSnap server.WorkspaceSnapshot
+	if err := json.Unmarshal(recWs.Body.Bytes(), &modSnap); err != nil {
+		t.Fatalf("unmarshal 04-modular: %v", err)
+	}
+	if modSnap.Forest == nil || len(modSnap.Forest.Trees) != 3 {
+		t.Fatalf("expected 3 elaborated trees in Modular/Main.lean, got %+v", modSnap.Forest)
+	}
+	for _, d := range modSnap.Forest.Diagnostics {
+		if d.Severity == "error" {
+			t.Fatalf("unexpected error in Modular/Main.lean with `import Modular.Basic`: %+v", d)
+		}
+	}
+
+	// 2. Verify imported `or_elim_step` from `Modular.Basic` is suggested on `tree_modular_open_frontier_r`
+	_, openRoot := findTestNode(modSnap.Forest, "tree_modular_open_frontier_r")
+	if openRoot == nil {
+		t.Fatalf("missing open root tree_modular_open_frontier_r")
+	}
+	foundImportedAction := false
+	for _, act := range openRoot.Actions {
+		if act.ID == "lemma_or_elim_step" && strings.Contains(act.Description, "Modular.Basic") {
+			foundImportedAction = true
+			break
+		}
+	}
+	if !foundImportedAction {
+		t.Fatalf("expected imported lemma_or_elim_step from Modular.Basic in actions, got %+v", openRoot.Actions)
+	}
+
+	// 3. Connect/apply imported `or_elim_step` via POST /api/mutate and verify cloud persistence
+	mutBody, _ := json.Marshal(lean.MutateRequest{
+		WorkspaceID: "04-modular",
+		Filename:    "Modular/Main.lean",
+		Source:      modSnap.Forest.Source,
+		Operation:   "connect_lemma",
+		DeclName:    "or_elim_step",
+		NodeID:      "tree_modular_open_frontier_r",
+	})
+	recMut := httptest.NewRecorder()
+	mux.ServeHTTP(recMut, httptest.NewRequest(http.MethodPost, "/api/mutate", bytes.NewReader(mutBody)))
+	if recMut.Code != http.StatusOK {
+		t.Fatalf("connect_lemma with imported theorem failed: %d %s", recMut.Code, recMut.Body.String())
+	}
+	var mutRes lean.MutateResponse
+	_ = json.Unmarshal(recMut.Body.Bytes(), &mutRes)
+	for _, d := range mutRes.Forest.Diagnostics {
+		if d.Severity == "error" {
+			t.Fatalf("unexpected compiler error after applying imported lemma: %+v\nsource:\n%s", d, mutRes.Forest.Source)
+		}
+	}
+	persistedBytes, err := os.ReadFile(filepath.Join(wsDir, "04-modular", "Modular", "Main.lean"))
+	if err != nil || !strings.Contains(string(persistedBytes), "apply or_elim_step") {
+		t.Fatalf("expected mutated Main.lean persisted on server disk, got %q (err=%v)", string(persistedBytes), err)
+	}
+
+	// Verify cross-file ExternalTheorems and node-level LemmaRefs point back to `Modular/Basic.lean`
+	if len(mutRes.Forest.ExternalTheorems) == 0 {
+		t.Fatalf("expected ExternalTheorems populated on Modular/Main.lean")
+	}
+	foundCrossRef := false
+	for _, tr := range mutRes.Forest.Trees {
+		for _, n := range tr.Nodes {
+			for _, ref := range n.LemmaRefs {
+				if ref.Name == "or_elim_step" && ref.FilePath == "Modular/Basic.lean" && ref.StartLine > 0 {
+					foundCrossRef = true
+				}
+			}
+		}
+	}
+	if !foundCrossRef {
+		t.Fatalf("expected DerivationNode LemmaRefs to link or_elim_step -> Modular/Basic.lean")
+	}
+
+	// 4. Verify circular workspace imports (`A -> B -> A`) emit a clean error diagnostic without hanging
+	cyclePayload, _ := json.Marshal(map[string]any{
+		"filename": "Cycle/A.lean",
+		"source":   "import Cycle.B\n\ntheorem ta (P : Prop) (hp : P) : P := by exact hp\n",
+		"workspaceFiles": map[string]string{
+			"Cycle/A.lean": "import Cycle.B\n\ntheorem ta (P : Prop) (hp : P) : P := by exact hp\n",
+			"Cycle/B.lean": "import Cycle.A\n\ntheorem tb (P : Prop) (hp : P) : P := by exact hp\n",
+		},
+	})
+	recCycle := httptest.NewRecorder()
+	mux.ServeHTTP(recCycle, httptest.NewRequest(http.MethodPost, "/api/elaborate", bytes.NewReader(cyclePayload)))
+	if recCycle.Code != http.StatusOK {
+		t.Fatalf("cycle elaborate status=%d", recCycle.Code)
+	}
+	var cycleForest lean.ProofForest
+	_ = json.Unmarshal(recCycle.Body.Bytes(), &cycleForest)
+	hasCycleDiag := false
+	for _, d := range cycleForest.Diagnostics {
+		if d.Severity == "error" && strings.Contains(d.Message, "circular workspace import") {
+			hasCycleDiag = true
+			break
+		}
+	}
+	if !hasCycleDiag {
+		t.Fatalf("expected circular workspace import diagnostic, got %+v", cycleForest.Diagnostics)
+	}
+}
+
+func TestWorkspaceZipExportAndImportRoundTrip(t *testing.T) {
+	wsDir := t.TempDir()
+	webSub, err := fs.Sub(embeddedAssets, "web")
+	if err != nil {
+		t.Fatalf("failed to sub web fs: %v", err)
+	}
+	srv := server.NewWithWorkspaces(embeddedAssets, "", wsDir)
+	mux := http.NewServeMux()
+	srv.RegisterRoutes(mux, webSub)
+
+	// Attach custom layout + note to Modular/Main.lean inside `04-modular`
+	recGet := httptest.NewRecorder()
+	mux.ServeHTTP(recGet, httptest.NewRequest(http.MethodGet, "/api/workspaces/04-modular", nil))
+	var origSnap server.WorkspaceSnapshot
+	_ = json.Unmarshal(recGet.Body.Bytes(), &origSnap)
+
+	var mainSrc string
+	for _, f := range origSnap.Files {
+		if f.Path == "Modular/Main.lean" {
+			mainSrc = f.Source
+		}
+	}
+	saveBody, _ := json.Marshal(map[string]any{
+		"path":   "Modular/Main.lean",
+		"source": mainSrc,
+		"layout": &lean.SidecarLayout{
+			Version:     1,
+			TreeOffsets: map[string]lean.Vec2{"composed_pipeline": {X: 410, Y: -220}},
+			Notes: []lean.BoardNote{{
+				ID:    "note_zip_1",
+				Body:  "Preserved across ZIP round-trip",
+				Color: "amber",
+				X:     120,
+				Y:     80,
+			}},
+		},
+	})
+	recSave := httptest.NewRecorder()
+	mux.ServeHTTP(recSave, httptest.NewRequest(http.MethodPut, "/api/workspaces/04-modular/file", bytes.NewReader(saveBody)))
+	if recSave.Code != http.StatusOK {
+		t.Fatalf("PUT layout failed: %d", recSave.Code)
+	}
+
+	for _, mode := range []string{"sidecar", "embedded"} {
+		recZip := httptest.NewRecorder()
+		mux.ServeHTTP(recZip, httptest.NewRequest(http.MethodGet, "/api/workspaces/04-modular/export-zip?mode="+mode, nil))
+		if recZip.Code != http.StatusOK || recZip.Body.Len() == 0 {
+			t.Fatalf("export-zip (%s) failed: code=%d", mode, recZip.Code)
+		}
+
+		reqImp := httptest.NewRequest(http.MethodPost, "/api/workspaces/import?title=reimported-"+mode, bytes.NewReader(recZip.Body.Bytes()))
+		reqImp.Header.Set("Content-Type", "application/zip")
+		recImp := httptest.NewRecorder()
+		mux.ServeHTTP(recImp, reqImp)
+		if recImp.Code != http.StatusCreated {
+			t.Fatalf("import-zip (%s) failed: code=%d body=%s", mode, recImp.Code, recImp.Body.String())
+		}
+		var imported server.WorkspaceSnapshot
+		if err := json.Unmarshal(recImp.Body.Bytes(), &imported); err != nil {
+			t.Fatalf("unmarshal imported (%s): %v", mode, err)
+		}
+		if len(imported.Files) != 2 {
+			t.Fatalf("expected 2 files in reimported (%s), got %d", mode, len(imported.Files))
+		}
+		var gotMain *server.WorkspaceFileEntry
+		for i := range imported.Files {
+			if imported.Files[i].Path == "Modular/Main.lean" {
+				gotMain = &imported.Files[i]
+			}
+		}
+		if gotMain == nil || gotMain.Layout == nil {
+			t.Fatalf("missing Modular/Main.lean layout after %s round-trip: %+v", mode, gotMain)
+		}
+		if gotMain.Layout.TreeOffsets["composed_pipeline"].X != 410 || len(gotMain.Layout.Notes) != 1 {
+			t.Fatalf("layout mismatch after %s round-trip: %+v", mode, gotMain.Layout)
+		}
+		if strings.Contains(gotMain.Source, "@prfrst") {
+			t.Fatalf("expected pure .lean source without embedded @prfrst clutter on server disk in %s mode", mode)
+		}
+	}
+
+	// Verify Zip-Slip archive (`../../evil.lean`) is rejected
+	var slipBuf bytes.Buffer
+	zw := zip.NewWriter(&slipBuf)
+	w, _ := zw.Create("../../evil.lean")
+	_, _ = w.Write([]byte("theorem evil : True := by trivial\n"))
+	_ = zw.Close()
+
+	reqSlip := httptest.NewRequest(http.MethodPost, "/api/workspaces/import", bytes.NewReader(slipBuf.Bytes()))
+	reqSlip.Header.Set("Content-Type", "application/zip")
+	recSlip := httptest.NewRecorder()
+	mux.ServeHTTP(recSlip, reqSlip)
+	if recSlip.Code == http.StatusCreated || recSlip.Code == http.StatusOK {
+		t.Fatalf("expected Zip-Slip archive to be rejected, got %d", recSlip.Code)
+	}
 }

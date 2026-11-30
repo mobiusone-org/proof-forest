@@ -13,7 +13,7 @@ type ProverDriver interface {
 	LanguageID() string
 	DisplayName() string
 	FileExtensions() []string
-	Elaborate(filename, source string, layout *SidecarLayout) *ProofForest
+	Elaborate(filename, source string, layout *SidecarLayout, workspaceFiles map[string]string) *ProofForest
 	Mutate(req MutateRequest) (*MutateResponse, error)
 	ExtractEmbeddedLayout(source string) *SidecarLayout
 	StripEmbeddedLayout(source string) string
@@ -24,16 +24,31 @@ type LeanDriver struct{}
 
 var defaultLeanDriver ProverDriver = &LeanDriver{}
 
+var registeredDrivers = []ProverDriver{
+	defaultLeanDriver,
+}
+
+// SupportedExtensions returns all file extensions handled by registered ProverDrivers.
+func SupportedExtensions() []string {
+	var out []string
+	for _, drv := range registeredDrivers {
+		out = append(out, drv.FileExtensions()...)
+	}
+	return out
+}
+
 // DriverForFilename selects the appropriate ProverDriver based on file extension.
 func DriverForFilename(filename string) ProverDriver {
 	ext := strings.ToLower(filepath.Ext(strings.TrimSpace(filename)))
-	switch ext {
-	case ".lean":
-		return defaultLeanDriver
-	default:
-		// Default to Lean 4 driver until additional worker drivers (e.g. Rocq `.v`) are registered.
-		return defaultLeanDriver
+	for _, drv := range registeredDrivers {
+		for _, candidate := range drv.FileExtensions() {
+			if strings.EqualFold(ext, candidate) {
+				return drv
+			}
+		}
 	}
+	// Default to Lean 4 driver until additional worker drivers (e.g. Rocq `.v`) are registered.
+	return defaultLeanDriver
 }
 
 func (d *LeanDriver) LanguageID() string {
@@ -48,8 +63,8 @@ func (d *LeanDriver) FileExtensions() []string {
 	return []string{".lean"}
 }
 
-func (d *LeanDriver) Elaborate(filename, source string, layout *SidecarLayout) *ProofForest {
-	return ElaborateLeanSource(filename, source, layout)
+func (d *LeanDriver) Elaborate(filename, source string, layout *SidecarLayout, workspaceFiles map[string]string) *ProofForest {
+	return ElaborateLeanSourceWithWorkspace(filename, source, layout, workspaceFiles)
 }
 
 func (d *LeanDriver) Mutate(req MutateRequest) (*MutateResponse, error) {

@@ -21,6 +21,7 @@ var embeddedAssets embed.FS
 func main() {
 	addr := flag.String("addr", "127.0.0.1:8420", "HTTP listen address")
 	workerURL := flag.String("lean-worker", "", "Optional URL of isolated lean-worker container (or set LEAN_WORKER_URL)")
+	workspacesFlag := flag.String("workspaces", "", "Persistent server workspaces root directory (or set PRFRST_WORKSPACES_DIR)")
 	flag.Parse()
 
 	if *workerURL != "" {
@@ -28,6 +29,14 @@ func main() {
 	}
 
 	workDir, _ := os.Getwd()
+	wsRoot := *workspacesFlag
+	if wsRoot == "" {
+		wsRoot = os.Getenv("PRFRST_WORKSPACES_DIR")
+	}
+	if wsRoot == "" && workDir != "" {
+		wsRoot = workDir + "/workspaces"
+	}
+
 	webSub, err := fs.Sub(embeddedAssets, "web")
 	if err != nil {
 		log.Fatalf("failed to mount embedded web assets: %v", err)
@@ -35,7 +44,7 @@ func main() {
 
 	st := lean.DetectLeanToolchain(runtime.GOOS + "/" + runtime.GOARCH)
 	lean.WarmupWorker()
-	srv := server.New(embeddedAssets, workDir)
+	srv := server.NewWithWorkspaces(embeddedAssets, workDir, wsRoot)
 	mux := http.NewServeMux()
 	srv.RegisterRoutes(mux, webSub)
 

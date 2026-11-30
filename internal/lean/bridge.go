@@ -180,19 +180,34 @@ func WarmupLocalWorkerSync() error {
 
 // ElaborateWithLocalWorker runs elaboration directly on the local persistent Lean 4 subprocess.
 func ElaborateWithLocalWorker(filename, source string) (*ProofForest, error) {
+	clean := StripEmbeddedLayout(source)
+	res := ResolveWorkspaceImports(filename, clean, nil)
+	return ElaborateWithLocalWorkerDeps(filename, clean, res)
+}
+
+// ElaborateWithLocalWorkerDeps runs elaboration with pre-resolved workspace dependencies.
+func ElaborateWithLocalWorkerDeps(filename, cleanSource string, res WorkspaceResolution) (*ProofForest, error) {
 	st := DetectLocalLeanToolchain(runtime.GOOS + "/" + runtime.GOARCH)
 	if !st.LeanDetected || st.LeanPath == "" {
 		return nil, errors.New("local lean binary not available")
 	}
-	clean := StripEmbeddedLayout(source)
-	return globalWorker.elaborate(st.LeanPath, filename, clean)
+	return globalWorker.elaborateWithDeps(st.LeanPath, filename, cleanSource, res)
 }
 
 // ElaborateViaRemoteWorker delegates elaboration to the isolated `lean-worker` container over HTTP.
 func ElaborateViaRemoteWorker(workerURL, filename, cleanSource string) (*ProofForest, error) {
-	bodyBytes, err := json.Marshal(map[string]string{
-		"filename": filename,
-		"source":   cleanSource,
+	res := ResolveWorkspaceImports(filename, cleanSource, nil)
+	return ElaborateViaRemoteWorkerWithDeps(workerURL, filename, cleanSource, res)
+}
+
+// ElaborateViaRemoteWorkerWithDeps delegates elaboration and workspace dependency context to `lean-worker`.
+func ElaborateViaRemoteWorkerWithDeps(workerURL, filename, cleanSource string, res WorkspaceResolution) (*ProofForest, error) {
+	bodyBytes, err := json.Marshal(map[string]any{
+		"module":        res.MainModule,
+		"filename":      filename,
+		"source":        cleanSource,
+		"stdlibImports": res.StdlibImports,
+		"deps":          res.Deps,
 	})
 	if err != nil {
 		return nil, err
@@ -312,6 +327,11 @@ func (w *leanWorker) ensureStartedLocked(leanBin string) error {
 }
 
 func (w *leanWorker) elaborate(leanBin, filename, cleanSource string) (*ProofForest, error) {
+	res := ResolveWorkspaceImports(filename, cleanSource, nil)
+	return w.elaborateWithDeps(leanBin, filename, cleanSource, res)
+}
+
+func (w *leanWorker) elaborateWithDeps(leanBin, filename, cleanSource string, res WorkspaceResolution) (*ProofForest, error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 
@@ -321,10 +341,25 @@ func (w *leanWorker) elaborate(leanBin, filename, cleanSource string) (*ProofFor
 
 	w.reqSeq++
 	reqID := w.reqSeq
+	mainMod := res.MainModule
+	if mainMod == "" {
+		mainMod = PathToModuleName(filename)
+	}
+	stdImps := res.StdlibImports
+	if stdImps == nil {
+		stdImps = []StdlibImport{}
+	}
+	deps := res.Deps
+	if deps == nil {
+		deps = []WorkspaceDep{}
+	}
 	payload, err := json.Marshal(map[string]any{
-		"id":       reqID,
-		"filename": filename,
-		"source":   cleanSource,
+		"id":            reqID,
+		"module":        mainMod,
+		"filename":      filename,
+		"source":        cleanSource,
+		"stdlibImports": stdImps,
+		"deps":          deps,
 	})
 	if err != nil {
 		return nil, err

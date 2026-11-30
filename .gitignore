@@ -6,6 +6,9 @@
 *.test
 *.out
 
+# Server-persisted cloud workspaces
+/workspaces/
+
 # OS & editor metadata
 .DS_Store
 *.swp

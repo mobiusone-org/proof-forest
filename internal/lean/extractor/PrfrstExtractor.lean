@@ -30,17 +30,42 @@ structure StepRecord where
   mctxAfter    : MetavarContext
 
 structure DiagnosticOut where
-  line     : Nat
-  column   : Nat
-  severity : String
-  message  : String
+  line      : Nat
+  column    : Nat
+  endLine   : Nat := 0
+  endColumn : Nat := 0
+  severity  : String
+  message   : String
   deriving ToJson, FromJson
 
-structure ReqMsg where
-  id       : Nat := 0
-  filename : String := "Scratchpad.lean"
+structure DepMod where
+  module   : String := ""
+  filename : String := ""
   source   : String := ""
+  hash     : String := ""
   deriving FromJson
+
+structure StdImport where
+  module : String := ""
+  line   : Nat := 1
+  deriving FromJson
+
+structure ReqMsg where
+  id            : Nat := 0
+  module        : String := "Scratchpad"
+  filename      : String := "Scratchpad.lean"
+  source        : String := ""
+  stdlibImports : List StdImport := []
+  deps          : List DepMod := []
+  deriving FromJson
+
+def strToLeanName (s : String) : Name :=
+  let clean := s.trimAscii.toString
+  if clean.isEmpty then `Scratchpad
+  else (clean.splitOn ".").foldl (fun acc part =>
+    let p := part.trimAscii.toString
+    if p.isEmpty then acc else Name.str acc p
+  ) Name.anonymous
 
 def firstLineClean (s : String) : String :=
   let line := (s.trimAscii.toString.splitOn "\n").headD ""
@@ -319,9 +344,32 @@ def extractDeclHeader (stx : Syntax) : Option (String × String) := do
     let nm := idNode.getId.toString
     if nm.isEmpty || nm == "[anonymous]" then none else some (declKind, nm)
 
+structure CacheEntry where
+  key : String
+  env : Environment
+
 structure EnvCache where
-  headerKey : String := ""
-  env       : Option Environment := none
+  initEnv : Option Environment := none
+  entries : List CacheEntry := []
+
+def lookupEnvCache (cacheRef : IO.Ref EnvCache) (key : String) : IO (Option Environment) := do
+  let cur ← cacheRef.get
+  if key.isEmpty then
+    return cur.initEnv
+  match cur.entries.find? (fun e => e.key == key) with
+  | none => return none
+  | some hit =>
+    let rest := cur.entries.filter (fun e => e.key != key)
+    cacheRef.set { cur with entries := hit :: rest }
+    return some hit.env
+
+def insertEnvCache (cacheRef : IO.Ref EnvCache) (key : String) (env : Environment) : IO Unit := do
+  let cur ← cacheRef.get
+  if key.isEmpty then
+    cacheRef.set { cur with initEnv := some env }
+  else
+    let rest := cur.entries.filter (fun e => e.key != key)
+    cacheRef.set { cur with entries := ({ key := key, env := env } :: rest).take 24 }
 
 unsafe def elaborateToJson
     (cacheRef : IO.Ref EnvCache)
@@ -329,39 +377,124 @@ unsafe def elaborateToJson
     : IO Json := do
   let t0 ← IO.monoNanosNow
   let inputCtx := Parser.mkInputContext req.source req.filename
-  let (header, parserState, messages) ← Parser.parseHeader inputCtx
-  let headerKey := (header.raw.reprint.getD "").trimAscii.toString
+  let (header, parserState, hdrParseMsgs) ← Parser.parseHeader inputCtx
 
-  let cached ← cacheRef.get
-  let (baseEnv, messages) ← match cached.env with
-    | some env =>
-      if cached.headerKey == headerKey then
-        pure (env, messages)
-      else
-        let (e, m) ← processHeader header {} messages inputCtx
-        cacheRef.set { headerKey := headerKey, env := some e }
-        pure (e, m)
+  let mut preDiags : List DiagnosticOut := []
+  let mut curEnv : Environment ← match (← cacheRef.get).initEnv with
+    | some e => pure e
     | none =>
-      let (e, m) ← processHeader header {} messages inputCtx
-      cacheRef.set { headerKey := headerKey, env := some e }
-      pure (e, m)
+      let warmCtx := Parser.mkInputContext "" "<warmup>"
+      let (whdr, _, wmsgs) ← Parser.parseHeader warmCtx
+      let (we, _) ← processHeader whdr {} wmsgs warmCtx
+      insertEnvCache cacheRef "" we
+      pure we
 
-  let cmdState : Command.State := { Command.mkState baseEnv messages {} with infoState := { enabled := true } }
+  let mut initCmdMsgs : MessageLog := hdrParseMsgs
+
+  if req.deps.isEmpty then
+    -- Single-file fast path: process the file's own header directly
+    let headerKey := (header.raw.reprint.getD "").trimAscii.toString
+    match (← lookupEnvCache cacheRef headerKey) with
+    | some cachedEnv =>
+      curEnv := cachedEnv
+    | none =>
+      let (e, m) ← processHeader header {} hdrParseMsgs inputCtx
+      curEnv := e
+      initCmdMsgs := m
+      let hasHdrErr := m.toList.any (fun msg => msg.severity == .error)
+      if !hasHdrErr then
+        insertEnvCache cacheRef headerKey e
+  else
+    -- Multi-file workspace path:
+    -- 1. Load external/stdlib imports first
+    let mut chainKey := "init"
+    if !req.stdlibImports.isEmpty then
+      let stdHeaderSrc := req.stdlibImports.foldl (fun acc si =>
+        let line := s!"import {si.module}"
+        if acc.isEmpty then line else acc ++ "\n" ++ line
+      ) ""
+      let stdCacheKey := s!"std:{stdHeaderSrc}"
+      chainKey := stdCacheKey
+      match (← lookupEnvCache cacheRef stdCacheKey) with
+      | some cachedStdEnv =>
+        curEnv := cachedStdEnv
+      | none =>
+        let stdCtx := Parser.mkInputContext (stdHeaderSrc ++ "\n") req.filename
+        let (stdHdr, _, stdParseMsgs) ← Parser.parseHeader stdCtx
+        let (stdEnv, stdMsgs) ← processHeader stdHdr {} stdParseMsgs stdCtx
+        curEnv := stdEnv
+        let hasStdErr := stdMsgs.toList.any (fun msg => msg.severity == .error)
+        if hasStdErr then
+          for msg in stdMsgs.toList do
+            let sev := match msg.severity with
+              | .error => "error"
+              | .warning => "warning"
+              | .information => "info"
+            let txt ← msg.data.toString
+            let mappedLine := match req.stdlibImports[msg.pos.line - 1]? with
+              | some si => si.line
+              | none => 1
+            preDiags := preDiags ++ [{
+              line     := mappedLine
+              column   := 1
+              severity := sev
+              message  := txt.trimAscii.toString
+            }]
+        else
+          insertEnvCache cacheRef stdCacheKey stdEnv
+
+    -- 2. Layer workspace dependencies in topological order with prefix LRU caching
+    let mut chainHasErr := !preDiags.isEmpty
+    for dep in req.deps do
+      chainKey := s!"{chainKey}|dep:{dep.module}:{dep.hash}"
+      let cachedDepOpt ← if !chainHasErr then lookupEnvCache cacheRef chainKey else pure none
+      match cachedDepOpt with
+      | some cachedDepEnv =>
+        curEnv := cachedDepEnv
+      | none =>
+        let depCtx := Parser.mkInputContext dep.source dep.filename
+        let (_, depParserState, depHdrMsgs) ← Parser.parseHeader depCtx
+        let depEnvIn := curEnv.setMainModule (strToLeanName dep.module)
+        let depCmdState : Command.State := Command.mkState depEnvIn depHdrMsgs {}
+        let depAfter ← IO.processCommands depCtx depParserState depCmdState
+        curEnv := depAfter.commandState.env
+        let depHasErr := depAfter.commandState.messages.toList.any (fun m => m.severity == .error)
+        if depHasErr then
+          chainHasErr := true
+          for dmsg in depAfter.commandState.messages.toList do
+            if dmsg.severity == .error then
+              let dtxt ← dmsg.data.toString
+              preDiags := preDiags ++ [{
+                line     := 1
+                column   := 1
+                severity := "error"
+                message  := s!"In imported {dep.filename}:{dmsg.pos.line}: {dtxt.trimAscii.toString}"
+              }]
+        else if !chainHasErr then
+          insertEnvCache cacheRef chainKey curEnv
+
+  let mainEnv := curEnv.setMainModule (strToLeanName req.module)
+  let cmdState : Command.State := { Command.mkState mainEnv initCmdMsgs {} with infoState := { enabled := true } }
   let s ← IO.processCommands inputCtx parserState cmdState
 
   -- Collect Lean compiler diagnostics
-  let mut diags : List DiagnosticOut := []
+  let mut diags : List DiagnosticOut := preDiags
   for msg in s.commandState.messages.toList do
     let sev := match msg.severity with
       | .error => "error"
       | .warning => "warning"
       | .information => "info"
     let txt ← msg.data.toString
+    let (eLine, eCol) := match msg.endPos with
+      | some ep => (ep.line, ep.column + 1)
+      | none    => (0, 0)
     diags := diags ++ [{
-      line     := msg.pos.line
-      column   := msg.pos.column
-      severity := sev
-      message  := txt.trimAscii.toString
+      line      := msg.pos.line
+      column    := msg.pos.column + 1
+      endLine   := eLine
+      endColumn := eCol
+      severity  := sev
+      message   := txt.trimAscii.toString
     }]
 
   -- Extract DerivationTrees per top-level theorem/declaration containing a `by` block
@@ -656,7 +789,7 @@ unsafe def workerLoop : IO Unit := do
   let warmCtx := Parser.mkInputContext "" "<warmup>"
   let (hdr, _, msgs) ← Parser.parseHeader warmCtx
   let (env, _) ← processHeader hdr {} msgs warmCtx
-  cacheRef.set { headerKey := "", env := some env }
+  cacheRef.set { initEnv := some env, entries := [] }
 
   stdout.putStrLn "{\"ready\":true}"
   stdout.flush

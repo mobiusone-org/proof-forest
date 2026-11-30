@@ -29,8 +29,9 @@ const PALETTES = {
     captionText: '#9ca3af',
     mint: '#18e299',
     amber: '#eab308',
+    sky: '#38bdf8',
     error: '#f87171',
-    errorFill: 'rgba(239, 68, 68, 0.14)',
+    errorFill: 'rgba(248, 113, 113, 0.14)',
     pinLine: 'rgba(139, 148, 158, 0.45)',
     lemmaLine: 'rgba(24, 226, 153, 0.35)',
     metaLine: 'rgba(56, 189, 248, 0.48)',
@@ -44,19 +45,20 @@ const PALETTES = {
     ink: '#111827',
     inkCtx: '#4b5563',
     bar: '#1f2937',
-    barSelected: '#059669',
-    barOpen: '#d97706',
-    rule: '#4b5563',
-    ruleFolded: '#059669',
-    selectFill: 'rgba(16, 185, 129, 0.12)',
+    barSelected: '#047857',
+    barOpen: '#b45309',
+    rule: '#475569',
+    ruleFolded: '#047857',
+    selectFill: 'rgba(4, 120, 87, 0.10)',
     hoverFill: 'rgba(15, 23, 42, 0.045)',
     captionBg: '#ffffff',
     captionBorder: '#e2e8f0',
     captionText: '#475569',
-    mint: '#059669',
-    amber: '#d97706',
-    error: '#dc2626',
-    errorFill: 'rgba(220, 38, 38, 0.11)',
+    mint: '#047857',
+    amber: '#b45309',
+    sky: '#0369a1',
+    error: '#b91c1c',
+    errorFill: 'rgba(185, 28, 28, 0.10)',
     pinLine: 'rgba(100, 116, 139, 0.45)',
     lemmaLine: 'rgba(5, 150, 105, 0.35)',
     metaLine: 'rgba(2, 132, 199, 0.45)',
@@ -848,7 +850,7 @@ export class ForestRenderer {
         mctx.fillStyle = nt.color === 'amber'
           ? pal.amber
           : (nt.color === 'sky' || nt.color === 'cyan')
-            ? '#38bdf8'
+            ? pal.sky
             : pal.mint;
         mctx.globalAlpha = 0.55;
         mctx.fillRect(

@@ -1,15 +1,14 @@
 package lean
 
-// ProofForest represents a collection of derivation trees and whiteboard artifacts
-// extracted from a proof source file (e.g. .lean, with future multi-kernel support for .v).
+// ProofForest represents the kernel-verified derivation forest and diagnostics for a source file.
+// Spatial layout (offsets, folds, notes) lives exclusively in SidecarLayout and never inside ProofForest.
 type ProofForest struct {
 	Language         string               `json:"language"`
 	FileExt          string               `json:"fileExt"`
-	Title            string               `json:"title,omitempty"`
 	Filename         string               `json:"filename"`
 	Source           string               `json:"source"`
+	SourceHash       string               `json:"sourceHash"`
 	EngineMode       string               `json:"engineMode"`
-	LeanDetected     bool                 `json:"leanDetected"`
 	LeanVersion      string               `json:"leanVersion,omitempty"`
 	ParseTimeUs      int64                `json:"parseTimeUs"`
 	Trees            []DerivationTree     `json:"trees"`
@@ -17,8 +16,32 @@ type ProofForest struct {
 	MetaLinks        []MetaLink           `json:"metaLinks"`
 	ExternalTheorems []ExternalTheoremRef `json:"externalTheorems,omitempty"`
 	Diagnostics      []Diagnostic         `json:"diagnostics,omitempty"`
-	Notes            []BoardNote          `json:"notes"`
 	Stats            ForestStats          `json:"stats"`
+}
+
+// SyntaxRange identifies a half-open UTF-8 byte span [StartByte, EndByte) and 1-based line/column coordinates
+// in clean source (without embedded @prfrst doc-comments).
+type SyntaxRange struct {
+	StartByte int `json:"startByte"`
+	EndByte   int `json:"endByte"`
+	StartLine int `json:"startLine"`
+	StartCol  int `json:"startCol"`
+	EndLine   int `json:"endLine"`
+	EndCol    int `json:"endCol"`
+}
+
+// GoalHole describes how an open goal maps to clean source:
+//   - Kind == "sorry": [StartByte, EndByte) is the exact `sorry` / `admit` tactic span.
+//   - Kind == "unsolved": StartByte == EndByte is the tail of the innermost enclosing tactic sequence
+//     where `scaffold` appends remaining `sorry` placeholders at `Indent` (0-based visual column).
+type GoalHole struct {
+	Kind       string `json:"kind"` // sorry | unsolved
+	StartByte  int    `json:"startByte"`
+	EndByte    int    `json:"endByte"`
+	Indent     int    `json:"indent"`
+	GoalIndex  int    `json:"goalIndex,omitempty"`
+	GoalCount  int    `json:"goalCount,omitempty"`
+	UseBullets bool   `json:"useBullets,omitempty"`
 }
 
 // ExternalTheoremRef describes an imported declaration from another file in the same workspace
@@ -44,6 +67,8 @@ type TheoremRefTarget struct {
 }
 
 type Diagnostic struct {
+	StartByte int    `json:"startByte,omitempty"`
+	EndByte   int    `json:"endByte,omitempty"`
 	Line      int    `json:"line"`
 	Column    int    `json:"column"`
 	EndLine   int    `json:"endLine,omitempty"`
@@ -53,13 +78,12 @@ type Diagnostic struct {
 }
 
 type ForestStats struct {
-	TotalTrees      int `json:"totalTrees"`
-	TotalNodes      int `json:"totalNodes"`
-	ProvenNodes     int `json:"provenNodes"`
-	OpenGoals       int `json:"openGoals"`
-	MacroNodes      int `json:"macroNodes"`
-	HiddenKernelOps int `json:"hiddenKernelOps"`
-	CoupledPairs    int `json:"coupledPairs"`
+	TotalTrees   int `json:"totalTrees"`
+	TotalNodes   int `json:"totalNodes"`
+	ProvenNodes  int `json:"provenNodes"`
+	OpenGoals    int `json:"openGoals"`
+	MacroNodes   int `json:"macroNodes"`
+	CoupledPairs int `json:"coupledPairs"`
 }
 
 type DerivationTree struct {
@@ -67,16 +91,14 @@ type DerivationTree struct {
 	Name         string            `json:"name"`
 	OriginModule string            `json:"originModule,omitempty"`
 	OriginFile   string            `json:"originFile,omitempty"`
-	DeclKind     string            `json:"declKind"` // theorem | lemma | example
+	DeclKind     string            `json:"declKind"` // theorem | lemma | example | def
 	Statement    string            `json:"statement"`
-	Status       string            `json:"status"` // proven | open
+	Verdict      string            `json:"verdict"` // verified | incomplete | error | unchecked
+	Range        *SyntaxRange      `json:"range,omitempty"`
 	StartLine    int               `json:"startLine"`
 	EndLine      int               `json:"endLine"`
 	RootID       string            `json:"rootId"`
-	RootOffset   *Vec2             `json:"rootOffset,omitempty"`
 	Nodes        []*DerivationNode `json:"nodes"`
-	Scopes       []ScopeBox        `json:"scopes"`
-	UsedLemmas   []string          `json:"usedLemmas,omitempty"`
 }
 
 type Hypothesis struct {
@@ -111,30 +133,20 @@ type DerivationNode struct {
 	RawTactic   string             `json:"rawTactic"`
 	RuleName    string             `json:"ruleName"`
 	RuleKind    string             `json:"ruleKind"` // intro | structural | rewrite | apply | macro | axiom | open
-	Status      string             `json:"status"`   // proven | open | coupled
+	Status      string             `json:"status"`   // closed | open | error
+	Range       *SyntaxRange       `json:"range,omitempty"`
+	Hole        *GoalHole          `json:"hole,omitempty"`
 	Hypotheses  []Hypothesis       `json:"hypotheses"`
 	AddedHyps   []Hypothesis       `json:"addedHyps,omitempty"`
 	MetaVars    []string           `json:"metaVars,omitempty"`
-	KernelSteps int                `json:"kernelSteps,omitempty"`
 	Depth       int                `json:"depth"`
 	SourceLine  int                `json:"sourceLine"`
-	Folded      bool               `json:"folded,omitempty"`
-	PinOffset   *Vec2              `json:"pinOffset,omitempty"`
 	CanEdit     bool               `json:"canEdit,omitempty"`
 	CanPrune    bool               `json:"canPrune,omitempty"`
 	HasError    bool               `json:"hasError,omitempty"`
 	Errors      []Diagnostic       `json:"errors,omitempty"`
 	LemmaRefs   []TheoremRefTarget `json:"lemmaRefs,omitempty"`
 	Actions     []RuleAction       `json:"actions,omitempty"`
-}
-
-type ScopeBox struct {
-	ID        string   `json:"id"`
-	TreeID    string   `json:"treeId"`
-	Label     string   `json:"label"`
-	AnchorID  string   `json:"anchorId"`
-	NodeIDs   []string `json:"nodeIds"`
-	NestLevel int      `json:"nestLevel"`
 }
 
 type LemmaLink struct {
@@ -168,7 +180,7 @@ type Vec2 struct {
 }
 
 // SidecarLayout preserves freeform whiteboard spatial arrangement (.prfrst.json or embedded comment)
-// without polluting standard prover syntax.
+// completely decoupled from kernel ProofForest state.
 type SidecarLayout struct {
 	Version     int             `json:"version"`
 	Title       string          `json:"title,omitempty"`
@@ -192,23 +204,20 @@ type StdlibImport struct {
 }
 
 // MutateRequest describes an interactive GUI proof mutation sent from the whiteboard.
-// All prover-specific CST/indentation code generation stays inside the backend ProverDriver.
 type MutateRequest struct {
-	WorkspaceID    string            `json:"workspaceId,omitempty"`
-	WorkspaceFiles map[string]string `json:"workspaceFiles,omitempty"`
-	Filename       string            `json:"filename"`
-	Source         string            `json:"source"`
-	Layout         *SidecarLayout    `json:"layout,omitempty"`
-	Operation      string            `json:"operation"` // apply_tactic | prune_node | add_theorem | extract_lemma
-	NodeID         string            `json:"nodeId,omitempty"`
-	ActionID       string            `json:"actionId,omitempty"`
-	Tactic         string            `json:"tactic,omitempty"`
-	UserInput      string            `json:"userInput,omitempty"`
-	DeclKind       string            `json:"declKind,omitempty"` // theorem | example
-	DeclName       string            `json:"declName,omitempty"`
-	Binders        string            `json:"binders,omitempty"`
-	Goal           string            `json:"goal,omitempty"`
-	Position       *Vec2             `json:"position,omitempty"`
+	WorkspaceID string `json:"workspaceId,omitempty"`
+	Filename    string `json:"filename"`
+	Source      string `json:"source"`
+	SourceHash  string `json:"sourceHash,omitempty"`
+	Operation   string `json:"operation"` // apply_tactic | connect_lemma | prune_node | add_theorem | extract_lemma
+	NodeID      string `json:"nodeId,omitempty"`
+	ActionID    string `json:"actionId,omitempty"`
+	Tactic      string `json:"tactic,omitempty"`
+	UserInput   string `json:"userInput,omitempty"`
+	DeclKind    string `json:"declKind,omitempty"` // theorem | example
+	DeclName    string `json:"declName,omitempty"`
+	Binders     string `json:"binders,omitempty"`
+	Goal        string `json:"goal,omitempty"`
 }
 
 type MutateResponse struct {

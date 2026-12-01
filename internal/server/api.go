@@ -3,34 +3,34 @@ package server
 import (
 	"embed"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
+	"net"
 	"net/http"
+	"net/url"
 	"path/filepath"
 	"runtime"
-	"strconv"
 	"strings"
 
 	"prfrst/internal/lean"
 )
 
-type PresetMeta struct {
-	ID          string `json:"id"`
-	Title       string `json:"title"`
-	Subtitle    string `json:"subtitle"`
-	Filename    string `json:"filename"`
-	Description string `json:"description"`
-}
+const (
+	maxJSONRequestBytes   = 8 << 20                  // 8 MiB
+	maxImportRequestBytes = maxZipTotalBytes + 1<<20 // 33 MiB
+)
 
 type Server struct {
-	examplesFS embed.FS
-	workDir    string
-	store      *WorkspaceStore
-	presets    []PresetMeta
+	examplesFS  embed.FS
+	workDir     string
+	store       *WorkspaceStore
+	allowedHost string
 }
 
-func New(examplesFS embed.FS, workDir string) *Server {
+// New creates an ephemeral Server backed by a temporary workspace directory (used in tests).
+func New(examplesFS embed.FS, workDir string) (*Server, error) {
 	var wsRoot string
 	if strings.TrimSpace(workDir) != "" {
 		wsRoot = filepath.Join(workDir, "workspaces")
@@ -38,73 +38,130 @@ func New(examplesFS embed.FS, workDir string) *Server {
 	return NewWithWorkspaces(examplesFS, workDir, wsRoot)
 }
 
-func NewWithWorkspaces(examplesFS embed.FS, workDir, workspacesDir string) *Server {
+// NewWithWorkspaces initializes a Server backed by workspacesDir.
+// Unlike before, if workspacesDir is explicitly configured and cannot be created or written,
+// it returns an error immediately instead of silently falling back to an ephemeral temp directory.
+func NewWithWorkspaces(examplesFS embed.FS, workDir, workspacesDir string) (*Server, error) {
 	store, err := NewWorkspaceStore(examplesFS, workspacesDir)
 	if err != nil {
-		// Fall back to an ephemeral temp workspace store if preferred directory is unwritable
-		store, _ = NewWorkspaceStore(examplesFS, "")
+		return nil, err
 	}
-
 	return &Server{
 		examplesFS: examplesFS,
 		workDir:    workDir,
 		store:      store,
-		presets: []PresetMeta{
-			{
-				ID:          "logic",
-				Title:       "01 // Constructive Logic & Coupled ?m",
-				Subtitle:    "Natural Deduction Forest",
-				Filename:    "LogicForest.lean",
-				Description: "Forward `have` cuts, modus ponens lemma reuse, coupled existential witness `?w`, and an open `sorry` frontier.",
-			},
-			{
-				ID:          "nat",
-				Title:       "02 // Peano Arithmetic & Macro Folding",
-				Subtitle:    "Induction + Rewrite + omega",
-				Filename:    "NatArithmetic.lean",
-				Description: "Structural `induction` with `zero`/`succ` scopes, equational `rw` chains, and collapsed `omega`/`simp` macro leaves.",
-			},
-			{
-				ID:          "topology",
-				Title:       "03 // Continuity & Preimage Forest",
-				Subtitle:    "Set & Filter Reasoning",
-				Filename:    "TopologySets.lean",
-				Description: "Multi-lemma topological proof forest linking open-set intersection preservation to continuous composition.",
-			},
-			{
-				ID:          "stress",
-				Title:       "04 // Large-Scale Benchmark (~1,400 Nodes)",
-				Subtitle:    "1,400-Node Stress Forest",
-				Filename:    "StressBenchmark.lean",
-				Description: "Auto-generated 29-theorem valid Lean 4 file (~1,400 derivation nodes) parsed through the standard pipeline.",
-			},
-		},
+	}, nil
+}
+
+// SetAllowedHost registers the host component of `-addr` so non-loopback explicit bindings work
+// while cross-site / DNS-rebinding requests to arbitrary Host headers are rejected.
+func (s *Server) SetAllowedHost(listenAddr string) {
+	host, _, err := net.SplitHostPort(strings.TrimSpace(listenAddr))
+	if err != nil {
+		host = strings.TrimSpace(listenAddr)
+	}
+	host = strings.Trim(host, "[]")
+	if host != "" && host != "0.0.0.0" && host != "::" {
+		s.allowedHost = strings.ToLower(host)
 	}
 }
 
 func (s *Server) RegisterRoutes(mux *http.ServeMux, webFS fs.FS) {
-	mux.HandleFunc("GET /api/status", s.handleStatus)
-	mux.HandleFunc("GET /api/presets", s.handlePresets)
-	mux.HandleFunc("GET /api/preset/{id}", s.handleLoadPreset)
-	mux.HandleFunc("POST /api/elaborate", s.handleElaborate)
-	mux.HandleFunc("POST /api/mutate", s.handleMutate)
-	mux.HandleFunc("GET /api/stress", s.handleStress)
-	mux.HandleFunc("POST /api/export", s.handleExport)
-	mux.HandleFunc("POST /api/export-zip", s.handleExportZip)
+	api := func(pattern string, h http.HandlerFunc) {
+		mux.HandleFunc(pattern, s.guardAPI(h))
+	}
 
-	// Server-Backed Cloud Workspace & Project Directory Endpoints
-	mux.HandleFunc("GET /api/workspaces", s.handleListWorkspaces)
-	mux.HandleFunc("POST /api/workspaces", s.handleCreateWorkspace)
-	mux.HandleFunc("POST /api/workspaces/import", s.handleImportWorkspace)
-	mux.HandleFunc("GET /api/workspaces/{ws}", s.handleGetWorkspace)
-	mux.HandleFunc("PATCH /api/workspaces/{ws}", s.handleUpdateWorkspace)
-	mux.HandleFunc("DELETE /api/workspaces/{ws}", s.handleDeleteWorkspace)
-	mux.HandleFunc("PUT /api/workspaces/{ws}/file", s.handleSaveWorkspaceFile)
-	mux.HandleFunc("POST /api/workspaces/{ws}/rename", s.handleRenameWorkspaceEntry)
-	mux.HandleFunc("DELETE /api/workspaces/{ws}/file", s.handleDeleteWorkspaceEntry)
-	mux.HandleFunc("GET /api/workspaces/{ws}/export-zip", s.handleExportWorkspaceZip)
+	api("GET /api/status", s.handleStatus)
+	api("POST /api/elaborate", s.handleElaborate)
+	api("POST /api/mutate", s.handleMutate)
+	api("POST /api/export", s.handleExport)
+
+	api("GET /api/workspaces", s.handleListWorkspaces)
+	api("POST /api/workspaces", s.handleCreateWorkspace)
+	api("POST /api/workspaces/import", s.handleImportWorkspace)
+	api("GET /api/workspaces/{ws}", s.handleGetWorkspace)
+	api("PATCH /api/workspaces/{ws}", s.handleUpdateWorkspace)
+	api("DELETE /api/workspaces/{ws}", s.handleDeleteWorkspace)
+	api("PUT /api/workspaces/{ws}/file", s.handleSaveWorkspaceFile)
+	api("POST /api/workspaces/{ws}/rename", s.handleRenameWorkspaceEntry)
+	api("DELETE /api/workspaces/{ws}/file", s.handleDeleteWorkspaceEntry)
+	api("GET /api/workspaces/{ws}/export-zip", s.handleExportWorkspaceZip)
 
 	mux.Handle("/", http.FileServer(http.FS(webFS)))
+}
+
+// guardAPI enforces same-origin / loopback boundaries, Content-Type checks, and body size caps
+// across every `/api/` route in a single place.
+func (s *Server) guardAPI(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if !s.isAllowedRequestHost(r.Host) {
+			writeError(w, http.StatusForbidden, "forbidden Host header")
+			return
+		}
+
+		if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" {
+			u, err := url.Parse(origin)
+			if err != nil || !strings.EqualFold(u.Host, r.Host) {
+				writeError(w, http.StatusForbidden, "cross-origin API request rejected")
+				return
+			}
+		}
+
+		isImport := r.URL.Path == "/api/workspaces/import"
+		maxBytes := int64(maxJSONRequestBytes)
+		if isImport {
+			maxBytes = int64(maxImportRequestBytes)
+		}
+		if r.Body != nil {
+			r.Body = http.MaxBytesReader(w, r.Body, maxBytes)
+		}
+
+		switch r.Method {
+		case http.MethodPost, http.MethodPut, http.MethodPatch:
+			ct := strings.ToLower(strings.TrimSpace(r.Header.Get("Content-Type")))
+			if isImport {
+				if !strings.HasPrefix(ct, "application/json") &&
+					!strings.HasPrefix(ct, "application/zip") &&
+					!strings.HasPrefix(ct, "application/octet-stream") &&
+					!strings.HasPrefix(ct, "multipart/form-data") {
+					writeError(w, http.StatusUnsupportedMediaType, "unsupported Content-Type for workspace import")
+					return
+				}
+			} else if !strings.HasPrefix(ct, "application/json") {
+				writeError(w, http.StatusUnsupportedMediaType, "Content-Type must be application/json")
+				return
+			}
+		case http.MethodDelete:
+			if r.ContentLength > 0 {
+				ct := strings.ToLower(strings.TrimSpace(r.Header.Get("Content-Type")))
+				if !strings.HasPrefix(ct, "application/json") {
+					writeError(w, http.StatusUnsupportedMediaType, "Content-Type must be application/json")
+					return
+				}
+			}
+		}
+
+		next(w, r)
+	}
+}
+
+func (s *Server) isAllowedRequestHost(rawHost string) bool {
+	h := strings.TrimSpace(rawHost)
+	if h == "" {
+		return false
+	}
+	if splitH, _, err := net.SplitHostPort(h); err == nil {
+		h = splitH
+	}
+	h = strings.ToLower(strings.Trim(h, "[]"))
+	switch h {
+	case "127.0.0.1", "localhost", "::1":
+		return true
+	}
+	if s.allowedHost != "" && h == s.allowedHost {
+		return true
+	}
+	return false
 }
 
 func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
@@ -112,61 +169,23 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, st)
 }
 
-func (s *Server) handlePresets(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, http.StatusOK, map[string]any{
-		"presets":   s.presets,
-		"templates": s.store.Templates(),
-	})
-}
-
-func (s *Server) handleLoadPreset(w http.ResponseWriter, r *http.Request) {
-	id := r.PathValue("id")
-	var chosen *PresetMeta
-	for i := range s.presets {
-		if s.presets[i].ID == id {
-			chosen = &s.presets[i]
-			break
-		}
+func (s *Server) readDiskSources(workspaceID string) map[string]string {
+	wsID := strings.TrimSpace(workspaceID)
+	if wsID == "" || s.store == nil {
+		return nil
 	}
-	if chosen == nil {
-		writeError(w, http.StatusNotFound, "unknown preset id")
-		return
-	}
-
-	b, err := s.examplesFS.ReadFile("examples/" + chosen.Filename)
+	m, err := s.store.ReadSourceMap(wsID)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "missing embedded preset")
-		return
+		return nil
 	}
-	forest := lean.ElaborateLeanSource(chosen.Filename, string(b), nil)
-	writeJSON(w, http.StatusOK, forest)
-}
-
-func (s *Server) mergedWorkspaceSources(workspaceID string, overrides map[string]string) map[string]string {
-	var merged map[string]string
-	if strings.TrimSpace(workspaceID) != "" && s.store != nil {
-		if diskMap, err := s.store.ReadSourceMap(workspaceID); err == nil {
-			merged = diskMap
-		}
-	}
-	if len(overrides) > 0 {
-		if merged == nil {
-			merged = make(map[string]string, len(overrides))
-		}
-		for k, v := range overrides {
-			merged[k] = v
-		}
-	}
-	return merged
+	return m
 }
 
 func (s *Server) handleElaborate(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		WorkspaceID    string              `json:"workspaceId,omitempty"`
-		WorkspaceFiles map[string]string   `json:"workspaceFiles,omitempty"`
-		Filename       string              `json:"filename"`
-		Source         string              `json:"source"`
-		Layout         *lean.SidecarLayout `json:"layout,omitempty"`
+		WorkspaceID string `json:"workspaceId,omitempty"`
+		Filename    string `json:"filename"`
+		Source      string `json:"source"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid JSON payload")
@@ -175,9 +194,9 @@ func (s *Server) handleElaborate(w http.ResponseWriter, r *http.Request) {
 	if strings.TrimSpace(req.Filename) == "" {
 		req.Filename = "Scratchpad.lean"
 	}
-	wsFiles := s.mergedWorkspaceSources(req.WorkspaceID, req.WorkspaceFiles)
+	wsFiles := s.readDiskSources(req.WorkspaceID)
 	drv := lean.DriverForFilename(req.Filename)
-	forest := drv.Elaborate(req.Filename, req.Source, req.Layout, wsFiles)
+	forest := drv.Elaborate(req.Filename, req.Source, wsFiles)
 	writeJSON(w, http.StatusOK, forest)
 }
 
@@ -190,71 +209,27 @@ func (s *Server) handleMutate(w http.ResponseWriter, r *http.Request) {
 	if strings.TrimSpace(req.Filename) == "" {
 		req.Filename = "Scratchpad.lean"
 	}
-	req.WorkspaceFiles = s.mergedWorkspaceSources(req.WorkspaceID, req.WorkspaceFiles)
+	wsFiles := s.readDiskSources(req.WorkspaceID)
 
 	drv := lean.DriverForFilename(req.Filename)
-	res, err := drv.Mutate(req)
+	res, err := drv.Mutate(req, wsFiles)
 	if err != nil {
+		if errors.Is(err, lean.ErrStaleSourceHash) {
+			writeError(w, http.StatusConflict, err.Error())
+			return
+		}
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 
-	// Persist mutated source & updated layout directly into the server workspace when workspaceId is provided
 	if strings.TrimSpace(req.WorkspaceID) != "" && s.store != nil && res.Forest != nil {
-		persistedLayout := extractLayoutFromForest(res.Forest, req.Layout)
-		_, _, _ = s.store.SaveFile(req.WorkspaceID, req.Filename, res.Forest.Source, persistedLayout, true)
+		if _, _, saveErr := s.store.SaveSourceOnly(req.WorkspaceID, req.Filename, res.Forest.Source, true); saveErr != nil {
+			writeError(w, http.StatusInternalServerError, "failed to save mutated file: "+saveErr.Error())
+			return
+		}
 	}
 
 	writeJSON(w, http.StatusOK, res)
-}
-
-func extractLayoutFromForest(forest *lean.ProofForest, base *lean.SidecarLayout) *lean.SidecarLayout {
-	out := &lean.SidecarLayout{
-		Version:     1,
-		Orientation: "gentzen",
-		TreeOffsets: map[string]lean.Vec2{},
-		NodeOffsets: map[string]lean.Vec2{},
-		FoldedNodes: map[string]bool{},
-	}
-	if base != nil {
-		if base.Orientation != "" {
-			out.Orientation = base.Orientation
-		}
-		if base.Title != "" {
-			out.Title = base.Title
-		}
-	}
-	if forest == nil {
-		return out
-	}
-	if len(forest.Notes) > 0 {
-		out.Notes = append([]lean.BoardNote{}, forest.Notes...)
-	}
-	for _, t := range forest.Trees {
-		if t.RootOffset != nil {
-			out.TreeOffsets[t.Name] = *t.RootOffset
-		}
-		for _, n := range t.Nodes {
-			if n.PinOffset != nil {
-				out.NodeOffsets[n.ID] = *n.PinOffset
-			}
-			if n.Folded {
-				out.FoldedNodes[n.ID] = true
-			}
-		}
-	}
-	return out
-}
-
-func (s *Server) handleStress(w http.ResponseWriter, r *http.Request) {
-	nodes := 1400
-	if raw := r.URL.Query().Get("nodes"); raw != "" {
-		if parsed, err := strconv.Atoi(raw); err == nil {
-			nodes = parsed
-		}
-	}
-	forest := lean.GenerateStressForest(nodes)
-	writeJSON(w, http.StatusOK, forest)
 }
 
 func (s *Server) handleExport(w http.ResponseWriter, r *http.Request) {
@@ -273,61 +248,27 @@ func (s *Server) handleExport(w http.ResponseWriter, r *http.Request) {
 	if baseName == "." || baseName == "/" || baseName == "" {
 		baseName = "ExportedProof.lean"
 	}
-	if !strings.HasSuffix(strings.ToLower(baseName), ".lean") {
+	if !lean.HasSupportedExtension(baseName) {
 		baseName += ".lean"
 	}
 
 	drv := lean.DriverForFilename(baseName)
-	cleanLean := drv.StripEmbeddedLayout(req.Source)
+	cleanSrc := drv.StripEmbeddedLayout(req.Source)
 	sidecarName := strings.TrimSuffix(baseName, filepath.Ext(baseName)) + ".prfrst.json"
 	sidecarBytes, _ := json.MarshalIndent(req.Layout, "", "  ")
 
-	outLean := cleanLean
+	outSrc := cleanSrc
 	if req.Mode == "embedded" {
-		outLean = drv.EmbedLayoutComment(cleanLean, req.Layout)
+		outSrc = drv.EmbedLayoutComment(cleanSrc, req.Layout)
 	}
 
 	writeJSON(w, http.StatusOK, map[string]any{
 		"filename":    baseName,
 		"sidecarName": sidecarName,
-		"leanContent": outLean,
+		"leanContent": outSrc,
 		"sidecarJson": string(sidecarBytes),
 	})
 }
-
-func (s *Server) handleExportZip(w http.ResponseWriter, r *http.Request) {
-	var req struct {
-		WorkspaceName string               `json:"workspaceName"`
-		Mode          string               `json:"mode"` // sidecar | embedded
-		Files         []WorkspaceFileEntry `json:"files"`
-	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid export-zip payload")
-		return
-	}
-	if len(req.Files) == 0 {
-		writeError(w, http.StatusBadRequest, "no files provided for zip export")
-		return
-	}
-	wsName := strings.TrimSpace(req.WorkspaceName)
-	if wsName == "" {
-		wsName = "proof-forest-workspace"
-	}
-	zipBytes, err := BuildZipArchive(req.Files, wsName, req.Mode)
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	dlName := slugifyWorkspaceID(wsName) + ".zip"
-	w.Header().Set("Content-Type", "application/zip")
-	w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q", dlName))
-	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write(zipBytes)
-}
-
-// ============================================================================
-// Server-Backed Cloud Workspace Handlers
-// ============================================================================
 
 func (s *Server) elaborateActiveSnapshot(snap *WorkspaceSnapshot) {
 	if snap == nil || len(snap.Files) == 0 {
@@ -347,7 +288,7 @@ func (s *Server) elaborateActiveSnapshot(snap *WorkspaceSnapshot) {
 		snap.ActiveFile = activeEntry.Path
 	}
 	drv := lean.DriverForFilename(activeEntry.Path)
-	snap.Forest = drv.Elaborate(activeEntry.Path, activeEntry.Source, activeEntry.Layout, wsMap)
+	snap.Forest = drv.Elaborate(activeEntry.Path, activeEntry.Source, wsMap)
 }
 
 func (s *Server) handleListWorkspaces(w http.ResponseWriter, r *http.Request) {
@@ -420,7 +361,11 @@ func (s *Server) handleDeleteWorkspace(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	list, _ := s.store.ListWorkspaces()
+	list, err := s.store.ListWorkspaces()
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"deleted":    wsID,
 		"workspaces": list,
@@ -442,7 +387,7 @@ func (s *Server) handleSaveWorkspaceFile(w http.ResponseWriter, r *http.Request)
 	}
 	snap, normPath, err := s.store.SaveFile(wsID, req.Path, req.Source, req.Layout, req.SetActive)
 	if err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
+		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
 
@@ -453,7 +398,7 @@ func (s *Server) handleSaveWorkspaceFile(w http.ResponseWriter, r *http.Request)
 			wsMap[f.Path] = f.Source
 		}
 		drv := lean.DriverForFilename(normPath)
-		forest = drv.Elaborate(normPath, req.Source, req.Layout, wsMap)
+		forest = drv.Elaborate(normPath, req.Source, wsMap)
 	}
 
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -488,7 +433,7 @@ func (s *Server) handleRenameWorkspaceEntry(w http.ResponseWriter, r *http.Reque
 func (s *Server) handleDeleteWorkspaceEntry(w http.ResponseWriter, r *http.Request) {
 	wsID := r.PathValue("ws")
 	targetPath := strings.TrimSpace(r.URL.Query().Get("path"))
-	if targetPath == "" {
+	if targetPath == "" && r.ContentLength > 0 {
 		var body struct {
 			Path string `json:"path"`
 		}
@@ -581,7 +526,6 @@ func (s *Server) handleImportWorkspace(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Default: JSON batch import (`{ title, targetWorkspaceId, files: [{ path, content }] }`)
 	var req struct {
 		Title             string          `json:"title"`
 		TargetWorkspaceID string          `json:"targetWorkspaceId,omitempty"`

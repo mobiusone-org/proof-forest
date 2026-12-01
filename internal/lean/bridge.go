@@ -17,11 +17,18 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
 //go:embed extractor/PrfrstExtractor.lean
 var embeddedExtractorLean []byte
+
+const workerRequestTimeout = 25 * time.Second
+
+// ErrWorkerTimeout indicates a single Lean elaboration exceeded workerRequestTimeout
+// and the persistent subprocess was terminated so the next call starts clean.
+var ErrWorkerTimeout = errors.New("Lean 4 elaboration timed out")
 
 type RuntimeStatus struct {
 	EngineMode   string `json:"engineMode"`
@@ -29,7 +36,6 @@ type RuntimeStatus struct {
 	WorkerActive bool   `json:"workerActive"`
 	WorkerURL    string `json:"workerUrl,omitempty"`
 	LeanPath     string `json:"leanPath,omitempty"`
-	LakePath     string `json:"lakePath,omitempty"`
 	LeanVersion  string `json:"leanVersion,omitempty"`
 	GoArch       string `json:"goArch"`
 }
@@ -43,7 +49,7 @@ var (
 	globalWorker = &leanWorker{}
 
 	httpClient = &http.Client{
-		Timeout: 45 * time.Second,
+		Timeout: workerRequestTimeout + 5*time.Second,
 	}
 	healthClient = &http.Client{
 		Timeout: 2 * time.Second,
@@ -77,7 +83,7 @@ func DetectLeanToolchain(goArch string) RuntimeStatus {
 
 	if workerURL := getRemoteWorkerURL(); workerURL != "" {
 		st := RuntimeStatus{
-			EngineMode: "lean4-container-worker",
+			EngineMode: "lean4-kernel",
 			WorkerURL:  workerURL,
 			GoArch:     goArch,
 		}
@@ -96,8 +102,7 @@ func DetectLeanToolchain(goArch string) RuntimeStatus {
 				return st
 			}
 		}
-		// Remote worker configured but temporarily unreachable -> fall back gracefully
-		st.EngineMode = "portable-ast-fallback"
+		st.EngineMode = "no-kernel"
 		return st
 	}
 
@@ -111,7 +116,7 @@ func DetectLocalLeanToolchain(goArch string) RuntimeStatus {
 			goArch = runtime.GOOS + "/" + runtime.GOARCH
 		}
 		cachedLocal = RuntimeStatus{
-			EngineMode: "portable-ast-fallback",
+			EngineMode: "no-kernel",
 			GoArch:     goArch,
 		}
 
@@ -138,15 +143,9 @@ func DetectLocalLeanToolchain(goArch string) RuntimeStatus {
 				cachedLocal.LeanDetected = true
 				cachedLocal.LeanPath = leanBin
 				cachedLocal.LeanVersion = line
-				cachedLocal.EngineMode = "lean4-infotree-kernel"
+				cachedLocal.EngineMode = "lean4-kernel"
 				break
 			}
-		}
-
-		if lakeBin, err := exec.LookPath("lake"); err == nil {
-			cachedLocal.LakePath = lakeBin
-		} else if _, err := os.Stat("/opt/homebrew/bin/lake"); err == nil {
-			cachedLocal.LakePath = "/opt/homebrew/bin/lake"
 		}
 	})
 
@@ -178,13 +177,6 @@ func WarmupLocalWorkerSync() error {
 	return globalWorker.ensureStarted(st.LeanPath)
 }
 
-// ElaborateWithLocalWorker runs elaboration directly on the local persistent Lean 4 subprocess.
-func ElaborateWithLocalWorker(filename, source string) (*ProofForest, error) {
-	clean := StripEmbeddedLayout(source)
-	res := ResolveWorkspaceImports(filename, clean, nil)
-	return ElaborateWithLocalWorkerDeps(filename, clean, res)
-}
-
 // ElaborateWithLocalWorkerDeps runs elaboration with pre-resolved workspace dependencies.
 func ElaborateWithLocalWorkerDeps(filename, cleanSource string, res WorkspaceResolution) (*ProofForest, error) {
 	st := DetectLocalLeanToolchain(runtime.GOOS + "/" + runtime.GOARCH)
@@ -192,12 +184,6 @@ func ElaborateWithLocalWorkerDeps(filename, cleanSource string, res WorkspaceRes
 		return nil, errors.New("local lean binary not available")
 	}
 	return globalWorker.elaborateWithDeps(st.LeanPath, filename, cleanSource, res)
-}
-
-// ElaborateViaRemoteWorker delegates elaboration to the isolated `lean-worker` container over HTTP.
-func ElaborateViaRemoteWorker(workerURL, filename, cleanSource string) (*ProofForest, error) {
-	res := ResolveWorkspaceImports(filename, cleanSource, nil)
-	return ElaborateViaRemoteWorkerWithDeps(workerURL, filename, cleanSource, res)
 }
 
 // ElaborateViaRemoteWorkerWithDeps delegates elaboration and workspace dependency context to `lean-worker`.
@@ -231,8 +217,34 @@ func ElaborateViaRemoteWorkerWithDeps(workerURL, filename, cleanSource string, r
 	if env.Forest == nil {
 		return nil, errors.New("empty forest from remote lean-worker")
 	}
-	env.Forest.EngineMode = "lean4-container-worker"
+	env.Forest.EngineMode = "lean4-kernel"
 	return env.Forest, nil
+}
+
+// ringTailBuffer retains up to maxBytes of the most recent process stderr output.
+type ringTailBuffer struct {
+	mu       sync.Mutex
+	buf      []byte
+	maxBytes int
+}
+
+func (r *ringTailBuffer) Write(p []byte) (int, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.buf = append(r.buf, p...)
+	if len(r.buf) > r.maxBytes {
+		r.buf = append([]byte(nil), r.buf[len(r.buf)-r.maxBytes:]...)
+	}
+	return len(p), nil
+}
+
+func (r *ringTailBuffer) String() string {
+	if r == nil {
+		return ""
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return strings.TrimSpace(string(r.buf))
 }
 
 type leanWorker struct {
@@ -240,15 +252,15 @@ type leanWorker struct {
 	cmd        *exec.Cmd
 	stdin      io.WriteCloser
 	stdout     *bufio.Reader
+	stderrTail *ringTailBuffer
 	reqSeq     int
 	scriptPath string
-	alive      bool
+	alive      atomic.Bool
 }
 
+// isAlive is lock-free so /api/status and /healthz never stall behind a long elaboration.
 func (w *leanWorker) isAlive() bool {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	return w.alive
+	return w.alive.Load()
 }
 
 func (w *leanWorker) ensureStarted(leanBin string) error {
@@ -258,7 +270,7 @@ func (w *leanWorker) ensureStarted(leanBin string) error {
 }
 
 func (w *leanWorker) ensureStartedLocked(leanBin string) error {
-	if w.alive && w.cmd != nil && w.stdin != nil && w.stdout != nil {
+	if w.alive.Load() && w.cmd != nil && w.stdin != nil && w.stdout != nil {
 		return nil
 	}
 	if leanBin == "" {
@@ -275,6 +287,7 @@ func (w *leanWorker) ensureStartedLocked(leanBin string) error {
 	}
 	w.scriptPath = scriptPath
 
+	stderrTail := &ringTailBuffer{maxBytes: 4096}
 	cmd := exec.Command(leanBin, "--run", scriptPath)
 	stdinPipe, err := cmd.StdinPipe()
 	if err != nil {
@@ -284,7 +297,7 @@ func (w *leanWorker) ensureStartedLocked(leanBin string) error {
 	if err != nil {
 		return err
 	}
-	cmd.Stderr = io.Discard
+	cmd.Stderr = stderrTail
 
 	if err := cmd.Start(); err != nil {
 		return err
@@ -311,24 +324,20 @@ func (w *leanWorker) ensureStartedLocked(leanBin string) error {
 		if err != nil {
 			_ = cmd.Process.Kill()
 			_ = cmd.Wait()
-			return err
+			return w.wrapWithStderr(err, stderrTail)
 		}
-	case <-time.After(20 * time.Second):
+	case <-time.After(25 * time.Second):
 		_ = cmd.Process.Kill()
 		_ = cmd.Wait()
-		return errors.New("lean worker startup timed out")
+		return w.wrapWithStderr(errors.New("lean worker startup timed out"), stderrTail)
 	}
 
 	w.cmd = cmd
 	w.stdin = stdinPipe
 	w.stdout = reader
-	w.alive = true
+	w.stderrTail = stderrTail
+	w.alive.Store(true)
 	return nil
-}
-
-func (w *leanWorker) elaborate(leanBin, filename, cleanSource string) (*ProofForest, error) {
-	res := ResolveWorkspaceImports(filename, cleanSource, nil)
-	return w.elaborateWithDeps(leanBin, filename, cleanSource, res)
 }
 
 func (w *leanWorker) elaborateWithDeps(leanBin, filename, cleanSource string, res WorkspaceResolution) (*ProofForest, error) {
@@ -366,26 +375,51 @@ func (w *leanWorker) elaborateWithDeps(leanBin, filename, cleanSource string, re
 	}
 	payload = append(payload, '\n')
 
+	stderrSnap := w.stderrTail
 	if _, err := w.stdin.Write(payload); err != nil {
 		w.shutdownLocked()
-		return nil, err
+		return nil, w.wrapWithStderr(err, stderrSnap)
 	}
 
-	type respEnvelope struct {
+	type readResult struct {
+		line []byte
+		err  error
+	}
+	readCh := make(chan readResult, 1)
+	reader := w.stdout
+	go func() {
+		line, rErr := reader.ReadBytes('\n')
+		readCh <- readResult{line: line, err: rErr}
+	}()
+
+	var line []byte
+	select {
+	case out := <-readCh:
+		if out.err != nil {
+			w.shutdownLocked()
+			return nil, w.wrapWithStderr(out.err, stderrSnap)
+		}
+		line = out.line
+	case <-time.After(workerRequestTimeout):
+		// Kill the runaway worker process; this closes stdout so the reader goroutine exits immediately,
+		// and the next elaboration call cleanly spawns a fresh warm worker.
+		w.shutdownLocked()
+		<-readCh
+		return nil, fmt.Errorf("%w (exceeded %s); worker restarted", ErrWorkerTimeout, workerRequestTimeout)
+	}
+
+	var env struct {
 		ID     int          `json:"id"`
 		Error  string       `json:"error,omitempty"`
 		Forest *ProofForest `json:"forest,omitempty"`
 	}
-
-	line, err := w.stdout.ReadBytes('\n')
-	if err != nil {
-		w.shutdownLocked()
-		return nil, err
-	}
-
-	var env respEnvelope
 	if err := json.Unmarshal(line, &env); err != nil {
-		return nil, fmt.Errorf("invalid worker JSON: %w", err)
+		w.shutdownLocked()
+		return nil, w.wrapWithStderr(fmt.Errorf("invalid worker JSON: %w", err), stderrSnap)
+	}
+	if env.ID != reqID {
+		w.shutdownLocked()
+		return nil, fmt.Errorf("worker response ID mismatch (got %d, want %d)", env.ID, reqID)
 	}
 	if env.Error != "" {
 		return nil, errors.New(env.Error)
@@ -396,8 +430,19 @@ func (w *leanWorker) elaborateWithDeps(leanBin, filename, cleanSource string, re
 	return env.Forest, nil
 }
 
+func (w *leanWorker) wrapWithStderr(err error, tail *ringTailBuffer) error {
+	if err == nil {
+		return nil
+	}
+	extra := tail.String()
+	if extra == "" {
+		return err
+	}
+	return fmt.Errorf("%w (stderr: %s)", err, extra)
+}
+
 func (w *leanWorker) shutdownLocked() {
-	w.alive = false
+	w.alive.Store(false)
 	if w.stdin != nil {
 		_ = w.stdin.Close()
 	}
@@ -408,40 +453,5 @@ func (w *leanWorker) shutdownLocked() {
 	w.cmd = nil
 	w.stdin = nil
 	w.stdout = nil
-}
-
-// ApplySidecarLayout overlays saved whiteboard coordinates, pins, folds, and notes onto a ProofForest.
-func ApplySidecarLayout(forest *ProofForest, layout *SidecarLayout) {
-	if forest == nil || layout == nil {
-		return
-	}
-	if strings.TrimSpace(layout.Title) != "" {
-		forest.Title = strings.TrimSpace(layout.Title)
-	}
-	if len(layout.Notes) > 0 {
-		forest.Notes = append([]BoardNote{}, layout.Notes...)
-	}
-	for i := range forest.Trees {
-		t := &forest.Trees[i]
-		if layout.TreeOffsets != nil {
-			if off, ok := layout.TreeOffsets[t.Name]; ok {
-				offCopy := off
-				t.RootOffset = &offCopy
-			} else if offByID, ok := layout.TreeOffsets[t.ID]; ok {
-				offCopy := offByID
-				t.RootOffset = &offCopy
-			}
-		}
-		for _, n := range t.Nodes {
-			if layout.FoldedNodes != nil && layout.FoldedNodes[n.ID] {
-				n.Folded = true
-			}
-			if layout.NodeOffsets != nil {
-				if off, ok := layout.NodeOffsets[n.ID]; ok {
-					offCopy := off
-					n.PinOffset = &offCopy
-				}
-			}
-		}
-	}
+	w.stderrTail = nil
 }

@@ -24,18 +24,34 @@ func EnrichForestForEditingWithImports(forest *ProofForest, imported []Derivatio
 		forest.FileExt = ".lean"
 	}
 
-	// Build theorem call graph so any theorem in the Proof Forest (even one currently placed
-	// later in the `.lean` file via `+ Theorem`) can be suggested if it creates no dependency cycle.
-	callees := map[string][]string{} // treeID -> used lemma treeIDs
+	callees := map[string][]string{}
 	for _, lk := range forest.LemmaLinks {
 		callees[lk.ToTreeID] = appendUnique(callees[lk.ToTreeID], lk.FromTreeID)
 	}
 
-	// Map compiler error diagnostics onto their owning trees and derivation nodes
 	attachDiagnosticsToNodes(forest)
 
 	for tIdx := range forest.Trees {
 		tree := &forest.Trees[tIdx]
+		if tree.Verdict == "" {
+			if forest.EngineMode == "no-kernel" {
+				tree.Verdict = "unchecked"
+			} else {
+				hasOpen := false
+				for _, n := range tree.Nodes {
+					if n.Status == "open" {
+						hasOpen = true
+						break
+					}
+				}
+				if hasOpen {
+					tree.Verdict = "incomplete"
+				} else {
+					tree.Verdict = "verified"
+				}
+			}
+		}
+
 		callableTheorems := collectAcyclicCallableTheorems(forest.Trees, tree.ID, callees)
 		if len(imported) > 0 {
 			callableTheorems = append(callableTheorems, imported...)
@@ -43,18 +59,85 @@ func EnrichForestForEditingWithImports(forest *ProofForest, imported []Derivatio
 		for _, n := range tree.Nodes {
 			isUnifyLeaf := strings.HasPrefix(n.RuleName, "unify")
 			n.LemmaRefs = collectNodeLemmaRefs(n, tree, forest.Trees, imported)
+			_, subtreeOK := ComputeSubtreeRange(tree, n)
+
 			if n.RuleKind == "open" || n.Status == "open" || n.HasError {
-				n.CanEdit = n.SourceLine > 0
-				n.CanPrune = n.HasError && n.RuleKind != "open" && n.SourceLine > 0 && !isUnifyLeaf
+				n.CanEdit = (n.Hole != nil) || (n.HasError && subtreeOK && !isUnifyLeaf)
+				n.CanPrune = n.HasError && n.RuleKind != "open" && subtreeOK && !isUnifyLeaf
 				if n.CanEdit {
 					n.Actions = synthesizeLeanActions(tree, n, callableTheorems)
 				}
 			} else {
 				n.CanEdit = false
-				n.CanPrune = n.SourceLine > 0 && !isUnifyLeaf
+				n.CanPrune = subtreeOK && !isUnifyLeaf
 			}
 		}
 	}
+}
+
+// ComputeSubtreeRange computes the contiguous byte span [minStart, maxEnd) covering `node`
+// and all of its descendants, returning (_, false) if `node` lacks a syntax range or if
+// any sibling/unrelated node's syntax range overlaps `[minStart, maxEnd)` (e.g. `<;>` / `all_goals`).
+func ComputeSubtreeRange(tree *DerivationTree, node *DerivationNode) (*SyntaxRange, bool) {
+	if tree == nil || node == nil || node.Range == nil {
+		return nil, false
+	}
+
+	byID := make(map[string]*DerivationNode, len(tree.Nodes))
+	for _, n := range tree.Nodes {
+		byID[n.ID] = n
+	}
+
+	descendants := map[string]bool{node.ID: true}
+	outRange := *node.Range
+
+	var expand func(cur *DerivationNode)
+	expand = func(cur *DerivationNode) {
+		if cur.Range != nil {
+			if cur.Range.StartByte < outRange.StartByte {
+				outRange.StartByte = cur.Range.StartByte
+				outRange.StartLine = cur.Range.StartLine
+				outRange.StartCol = cur.Range.StartCol
+			}
+			if cur.Range.EndByte > outRange.EndByte {
+				outRange.EndByte = cur.Range.EndByte
+				outRange.EndLine = cur.Range.EndLine
+				outRange.EndCol = cur.Range.EndCol
+			}
+		}
+		if cur.Hole != nil && cur.Hole.Kind == "sorry" && cur.Hole.EndByte > outRange.EndByte {
+			outRange.EndByte = cur.Hole.EndByte
+		}
+		for _, pid := range cur.PremiseIDs {
+			if ch, ok := byID[pid]; ok && !descendants[ch.ID] {
+				descendants[ch.ID] = true
+				expand(ch)
+			}
+		}
+	}
+	expand(node)
+
+	ancestors := map[string]bool{}
+	curParent := node.ParentID
+	for curParent != "" && !ancestors[curParent] {
+		ancestors[curParent] = true
+		if pNode, ok := byID[curParent]; ok {
+			curParent = pNode.ParentID
+		} else {
+			break
+		}
+	}
+
+	for _, other := range tree.Nodes {
+		if descendants[other.ID] || ancestors[other.ID] || other.Range == nil {
+			continue
+		}
+		if other.Range.StartByte < outRange.EndByte && other.Range.EndByte > outRange.StartByte {
+			return nil, false
+		}
+	}
+
+	return &outRange, outRange.EndByte >= outRange.StartByte
 }
 
 func collectNodeLemmaRefs(node *DerivationNode, ownerTree *DerivationTree, localTrees []DerivationTree, imported []DerivationTree) []TheoremRefTarget {
@@ -187,6 +270,28 @@ func treeTransitivelyCalls(startID, targetID string, callees map[string][]string
 	return dfs(startID)
 }
 
+func diagOverlapsRange(d Diagnostic, r *SyntaxRange) bool {
+	if r == nil {
+		return false
+	}
+	if d.EndByte > 0 || d.StartByte > 0 {
+		dEnd := d.EndByte
+		if dEnd <= d.StartByte {
+			dEnd = d.StartByte + 1
+		}
+		rEnd := r.EndByte
+		if rEnd <= r.StartByte {
+			rEnd = r.StartByte + 1
+		}
+		return d.StartByte < rEnd && dEnd > r.StartByte
+	}
+	return d.Line >= r.StartLine && d.Line <= r.EndLine
+}
+
+// attachDiagnosticsToNodes maps rejected-step kernel errors (`Severity == "error"`) onto the
+// innermost attempted tactic node whose byte span overlaps the diagnostic.
+// Open proof obligations (`Status == "open"` / `RuleKind == "open"`) represent unattempted subgoals
+// rather than rejected tactic steps, so they are never overwritten with `Status = "error"`.
 func attachDiagnosticsToNodes(forest *ProofForest) {
 	if forest == nil || len(forest.Diagnostics) == 0 {
 		return
@@ -197,24 +302,53 @@ func attachDiagnosticsToNodes(forest *ProofForest) {
 		}
 		for tIdx := range forest.Trees {
 			tr := &forest.Trees[tIdx]
-			if d.Line < tr.StartLine || d.Line > tr.EndLine+1 {
+			inTree := false
+			if tr.Range != nil && (d.StartByte > 0 || d.EndByte > 0) {
+				inTree = diagOverlapsRange(d, tr.Range)
+			} else {
+				inTree = d.Line >= tr.StartLine && d.Line <= tr.EndLine+1
+			}
+			if !inTree {
 				continue
 			}
-			tr.Status = "open"
+
+			tr.Verdict = "error"
 			var best *DerivationNode
+			bestSpanLen := int(^uint(0) >> 1)
+
+			isAttemptedStep := func(n *DerivationNode) bool {
+				return n != nil && n.Status != "open" && n.RuleKind != "open"
+			}
+
 			for _, n := range tr.Nodes {
-				if n.SourceLine == d.Line {
-					best = n
-					break
+				if !isAttemptedStep(n) {
+					continue
 				}
-				if n.SourceLine <= d.Line && (best == nil || n.SourceLine >= best.SourceLine) {
-					best = n
+				if n.Range != nil && diagOverlapsRange(d, n.Range) {
+					spanLen := n.Range.EndByte - n.Range.StartByte
+					if spanLen <= bestSpanLen {
+						bestSpanLen = spanLen
+						best = n
+					}
 				}
 			}
-			if best == nil && len(tr.Nodes) > 0 {
-				best = tr.Nodes[0]
+			// Fallback to line proximity among attempted steps if diagnostic fell outside tactic sub-ranges
+			if best == nil {
+				for _, n := range tr.Nodes {
+					if !isAttemptedStep(n) {
+						continue
+					}
+					if n.SourceLine == d.Line {
+						best = n
+						break
+					}
+					if n.SourceLine <= d.Line && (best == nil || n.SourceLine >= best.SourceLine) {
+						best = n
+					}
+				}
 			}
 			if best != nil {
+				best.Status = "error"
 				best.HasError = true
 				best.Errors = append(best.Errors, d)
 			}
@@ -330,7 +464,7 @@ func synthesizeLeanActions(tree *DerivationTree, node *DerivationNode, priorTheo
 			RuleSymbol:  "∧I",
 			Label:       "∧I (constructor)",
 			Category:    "intro",
-			Tactic:      "constructor\n· sorry\n· sorry",
+			Tactic:      "constructor",
 			Description: fmt.Sprintf("Split conjunction into ⊢ %s and ⊢ %s", lConj, rConj),
 			Recommended: true,
 		})
@@ -340,7 +474,7 @@ func synthesizeLeanActions(tree *DerivationTree, node *DerivationNode, priorTheo
 			RuleSymbol:  "↔I",
 			Label:       "↔I (constructor)",
 			Category:    "intro",
-			Tactic:      "constructor\n· sorry\n· sorry",
+			Tactic:      "constructor",
 			Description: "Split bi-implication into forward and backward directions",
 			Recommended: true,
 		})
@@ -353,7 +487,7 @@ func synthesizeLeanActions(tree *DerivationTree, node *DerivationNode, priorTheo
 				RuleSymbol:  "∨I₁",
 				Label:       "∨I₁ (left)",
 				Category:    "intro",
-				Tactic:      "left\nsorry",
+				Tactic:      "left",
 				Description: "Prove left disjunct: " + lDisj,
 			},
 			RuleAction{
@@ -361,7 +495,7 @@ func synthesizeLeanActions(tree *DerivationTree, node *DerivationNode, priorTheo
 				RuleSymbol:  "∨I₂",
 				Label:       "∨I₂ (right)",
 				Category:    "intro",
-				Tactic:      "right\nsorry",
+				Tactic:      "right",
 				Description: "Prove right disjunct: " + rDisj,
 			},
 		)
@@ -374,7 +508,7 @@ func synthesizeLeanActions(tree *DerivationTree, node *DerivationNode, priorTheo
 				RuleSymbol:  "∃I",
 				Label:       "∃I (Exists.intro ?m)",
 				Category:    "intro",
-				Tactic:      "apply Exists.intro\nsorry",
+				Tactic:      "apply Exists.intro",
 				Description: "Defer witness choice via coupled metavariable ?w",
 				Recommended: true,
 			},
@@ -405,7 +539,7 @@ func synthesizeLeanActions(tree *DerivationTree, node *DerivationNode, priorTheo
 				RuleSymbol:  "App",
 				Label:       fmt.Sprintf("App (%s)", h.Name),
 				Category:    "apply",
-				Tactic:      buildApplyScaffold(h.Name, arity),
+				Tactic:      "apply " + h.Name,
 				Description: fmt.Sprintf("Backward chaining via %s : %s", h.Name, h.Type),
 				Recommended: strict && !exactMatched,
 			})
@@ -423,12 +557,16 @@ func synthesizeLeanActions(tree *DerivationTree, node *DerivationNode, priorTheo
 			if thm.OriginModule != "" {
 				desc = fmt.Sprintf("Apply imported theorem %s (from %s) : %s", thm.Name, thm.OriginModule, thm.Statement)
 			}
+			tac := "apply " + thm.Name
+			if arity == 0 {
+				tac = "exact " + thm.Name
+			}
 			actions = append(actions, RuleAction{
 				ID:          "lemma_" + thm.Name,
 				RuleSymbol:  "Lem",
 				Label:       fmt.Sprintf("Lem (%s)", truncateStr(thm.Name, 20)),
 				Category:    "apply",
-				Tactic:      buildApplyScaffold(thm.Name, arity),
+				Tactic:      tac,
 				Description: desc,
 				Recommended: strict && !exactMatched,
 			})
@@ -492,7 +630,7 @@ func synthesizeLeanActions(tree *DerivationTree, node *DerivationNode, priorTheo
 				Label:       fmt.Sprintf("Ind (induction %s)", h.Name),
 				Category:    "elim",
 				Tactic:      fmt.Sprintf("induction %s with\n| zero =>\n  sorry\n| succ %s %s =>\n  sorry", h.Name, k, ih),
-				Description: fmt.Sprintf("Structural induction on %s : ℕ", h.Name),
+				Description: fmt.Sprintf("Structural induction on %s : Nat", h.Name),
 			})
 		} else if lhs, rhs := splitBinaryOp(ht, "="); lhs != "" && rhs != "" {
 			if strings.Contains(goalNorm, lhs) {
@@ -534,8 +672,7 @@ func synthesizeLeanActions(tree *DerivationTree, node *DerivationNode, priorTheo
 	})
 
 	// 6. Kernel Automation Macros
-	isArith := isArithmeticContext(goalNorm, node.Hypotheses)
-	if isArith {
+	if isArithmeticContext(goalNorm, node.Hypotheses) {
 		actions = append(actions, RuleAction{
 			ID:          "omega",
 			RuleSymbol:  "Auto",
@@ -569,10 +706,7 @@ func synthesizeLeanActions(tree *DerivationTree, node *DerivationNode, priorTheo
 }
 
 func normalizeFormula(s string) string {
-	n := prettifyMath(strings.TrimSpace(s))
-	n = strings.ReplaceAll(n, "Nat", "ℕ")
-	n = strings.ReplaceAll(n, "Int", "ℤ")
-	return stripOuterParens(n)
+	return stripOuterParens(normalizeLogicalOps(strings.TrimSpace(s)))
 }
 
 func isUsableIdent(name string) bool {
@@ -624,7 +758,7 @@ func suggestBinderName(forallGoal string, used map[string]bool, fallback string)
 func suggestHypNameFromProp(prop string, used map[string]bool) string {
 	p := stripOuterParens(strings.TrimSpace(prop))
 	fields := strings.FieldsFunc(p, func(r rune) bool {
-		return !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9')
+		return !((r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9'))
 	})
 	if len(fields) > 0 && len(fields[0]) <= 4 {
 		cand := "h" + strings.ToLower(fields[0])
@@ -679,14 +813,12 @@ func conclusionCompatible(concl, goal string) bool {
 	if c == g {
 		return true
 	}
-	// Head predicate match (e.g. `Q x` matches `Q a₀`, `IsOpen X ...` matches `IsOpen X ...`)
 	cHead := strings.Fields(c)
 	gHead := strings.Fields(g)
 	if len(cHead) > 0 && len(gHead) > 0 {
 		if cHead[0] == gHead[0] && len(cHead[0]) > 1 {
 			return true
 		}
-		// Single polymorphic variable conclusion (like `R` in `imp_trans_step : ... → R`)
 		if len(cHead) == 1 && len(cHead[0]) <= 2 && cHead[0][0] >= 'A' && cHead[0][0] <= 'Z' {
 			return true
 		}
@@ -694,27 +826,8 @@ func conclusionCompatible(concl, goal string) bool {
 	return false
 }
 
-func buildApplyScaffold(ident string, arity int) string {
-	if arity <= 0 {
-		return "exact " + ident
-	}
-	if arity == 1 {
-		return "apply " + ident + "\nsorry"
-	}
-	if arity > 6 {
-		arity = 6
-	}
-	var b strings.Builder
-	b.WriteString("apply ")
-	b.WriteString(ident)
-	for i := 0; i < arity; i++ {
-		b.WriteString("\n· sorry")
-	}
-	return b.String()
-}
-
 func isArithmeticContext(goal string, hyps []Hypothesis) bool {
-	if strings.ContainsAny(goal, "ℕℤ+-*≤≥<>") || strings.Contains(goal, "Nat") || strings.Contains(goal, "Int") {
+	if strings.ContainsAny(goal, "ℕℤ+-*≤≥<>") || containsIdentifier(goal, "Nat") || containsIdentifier(goal, "Int") {
 		return true
 	}
 	for _, h := range hyps {

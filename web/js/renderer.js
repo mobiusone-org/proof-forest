@@ -407,12 +407,18 @@ export class ForestRenderer {
     ctx.lineWidth = 1 / Math.min(1.2, Math.max(0.5, z));
     ctx.stroke();
 
-    // Status indicator dot
+    // Declaration verdict indicator dot (`verified` | `incomplete` | `error` | `unchecked`)
     const dotX = cap.x + 11;
     const dotY = cap.cy;
     ctx.beginPath();
     ctx.arc(dotX, dotY, 3, 0, Math.PI * 2);
-    ctx.fillStyle = cap.status === 'open' ? pal.amber : pal.mint;
+    ctx.fillStyle = cap.verdict === 'error'
+      ? pal.error
+      : cap.verdict === 'incomplete'
+        ? pal.amber
+        : cap.verdict === 'unchecked'
+          ? pal.rule
+          : pal.mint;
     ctx.fill();
 
     // Right-side Link Output Port (drag onto another tree's `sorry` goal to apply this theorem)

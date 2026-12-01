@@ -1286,6 +1286,26 @@ summary:focus-visible,
   color: var(--mint);
 }
 
+.insp-stale-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid color-mix(in oklab, var(--amber) 42%, var(--border-subtle));
+  background: var(--amber-tint);
+  color: var(--amber);
+  font-size: var(--fs-xs);
+  line-height: 1.4;
+}
+
+.rule-chip[aria-disabled="true"],
+.flat-btn[aria-disabled="true"] {
+  opacity: 0.48;
+  cursor: not-allowed;
+}
+
 .insp-error-box {
   display: flex;
   flex-direction: column;
@@ -1975,7 +1995,7 @@ hr.popover-sep {
 }
 
 .line-gutter {
-  padding: 12px 0;
+  position: relative;
   text-align: right;
   font-family: var(--font-mono);
   font-size: var(--fs-sm);
@@ -1986,13 +2006,19 @@ hr.popover-sep {
   user-select: none;
 }
 
+.line-gutter-track {
+  padding: 12px 0;
+  will-change: transform;
+}
+
 .gutter-line {
   position: relative;
   display: flex;
   align-items: center;
   justify-content: flex-end;
   gap: 3px;
-  padding-inline: 10px 8px;
+  padding-inline: 10px 6px;
+  border-inline-end: 2px solid transparent;
   cursor: pointer;
 }
 
@@ -2041,12 +2067,22 @@ hr.popover-sep {
 .gutter-line.has-error {
   color: var(--danger);
   font-weight: 700;
-  box-shadow: inset -2px 0 0 var(--danger);
+  border-inline-end-color: var(--danger);
 }
 
 .gutter-line.has-warning {
   color: var(--amber);
-  box-shadow: inset -2px 0 0 var(--amber);
+  border-inline-end-color: var(--amber);
+}
+
+@media (forced-colors: active) {
+  .gutter-line.in-focused-span::before {
+    border-inline-start: 3px solid Highlight;
+  }
+  .gutter-line.has-error,
+  .gutter-line.has-warning {
+    border-inline-end-color: Mark;
+  }
 }
 
 .gutter-import-btn {

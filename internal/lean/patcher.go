@@ -4,84 +4,172 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
-	"runtime"
+	"sort"
 	"strings"
 )
 
 var leanIdentRe = regexp.MustCompile(`^[A-Za-z_α-ωΑ-Ω][A-Za-z0-9_'₀-₉α-ωΑ-Ω]*$`)
 
-// MutateLeanProof executes an interactive GUI proof mutation against a Lean 4 file,
-// preserving layout metadata and verifying the result via the active Lean 4 kernel (or fallback).
-func MutateLeanProof(req MutateRequest) (*MutateResponse, error) {
+// ErrStaleSourceHash indicates the client attempted to mutate an outdated ProofForest
+// whose source no longer matches the un-elaborated editor text.
+var ErrStaleSourceHash = errors.New("proof board is out of sync with un-elaborated source edits; press Elaborate (⌘↵) first")
+
+// MutateLeanProof executes a span-based proof mutation against a Lean 4 file
+// using only two edit primitives (`replaceByteRange` and `scaffoldHole`) backed by kernel spans.
+func MutateLeanProof(req MutateRequest, workspaceFiles map[string]string) (*MutateResponse, error) {
 	filename := strings.TrimSpace(req.Filename)
 	if filename == "" {
 		filename = "Scratchpad.lean"
 	}
 
-	layout := req.Layout
-	if layout == nil {
-		layout = ExtractEmbeddedLayout(req.Source)
-	}
-	if layout == nil {
-		layout = &SidecarLayout{Version: 1}
-	}
-	if layout.TreeOffsets == nil {
-		layout.TreeOffsets = map[string]Vec2{}
-	}
-
 	cleanSource := StripEmbeddedLayout(req.Source)
+	if strings.TrimSpace(req.SourceHash) != "" {
+		actualHash := ComputeSourceHash(cleanSource)
+		if req.SourceHash != actualHash {
+			return nil, ErrStaleSourceHash
+		}
+	}
 
 	switch req.Operation {
 	case "apply_tactic":
-		return applyTacticMutation(filename, cleanSource, layout, req)
+		return applyTacticMutation(filename, cleanSource, req, workspaceFiles)
 	case "connect_lemma":
-		return connectLemmaMutation(filename, cleanSource, layout, req)
+		return connectLemmaMutation(filename, cleanSource, req, workspaceFiles)
 	case "prune_node":
-		return pruneNodeMutation(filename, cleanSource, layout, req)
+		return pruneNodeMutation(filename, cleanSource, req, workspaceFiles)
 	case "add_theorem":
-		return addTheoremMutation(filename, cleanSource, layout, req)
+		return addTheoremMutation(filename, cleanSource, req, workspaceFiles)
 	case "extract_lemma":
-		return extractLemmaMutation(filename, cleanSource, layout, req)
+		return extractLemmaMutation(filename, cleanSource, req, workspaceFiles)
 	default:
 		return nil, fmt.Errorf("unsupported proof mutation operation: %q", req.Operation)
 	}
 }
 
-func connectLemmaMutation(filename, cleanSource string, layout *SidecarLayout, req MutateRequest) (*MutateResponse, error) {
+// replaceByteRange replaces `[startByte, endByte)` in `cleanSource` with `text`,
+// indenting lines 2..N to `indent` (the 0-based visual column of the replaced span).
+func replaceByteRange(cleanSource string, startByte, endByte, indent int, text string) (string, error) {
+	if startByte < 0 || endByte < startByte || endByte > len(cleanSource) {
+		return "", fmt.Errorf("invalid syntax byte range [%d..%d] (len=%d)", startByte, endByte, len(cleanSource))
+	}
+	if indent < 0 {
+		indent = 0
+	}
+	lines := strings.Split(strings.TrimRight(text, "\n"), "\n")
+	if len(lines) == 0 {
+		return "", errors.New("empty replacement text")
+	}
+	pad := strings.Repeat(" ", indent)
+	var b strings.Builder
+	b.WriteString(lines[0])
+	for _, ln := range lines[1:] {
+		b.WriteByte('\n')
+		if strings.TrimSpace(ln) != "" {
+			b.WriteString(pad)
+			b.WriteString(ln)
+		}
+	}
+	return cleanSource[:startByte] + b.String() + cleanSource[endByte:], nil
+}
+
+type sorrySpan struct {
+	startByte int
+	endByte   int
+	indent    int
+}
+
+// scaffoldHole ensures an open GoalHole has a concrete `sorry` token in `cleanSource`
+// and returns the patched source together with the target `sorry` token's byte span and indent.
+func scaffoldHole(cleanSource string, hole *GoalHole) (string, sorrySpan, error) {
+	if hole == nil {
+		return "", sorrySpan{}, errors.New("target goal has no editable syntax hole")
+	}
+	if hole.Kind == "sorry" {
+		if hole.StartByte < 0 || hole.EndByte < hole.StartByte || hole.EndByte > len(cleanSource) {
+			return "", sorrySpan{}, fmt.Errorf("invalid sorry byte range [%d..%d]", hole.StartByte, hole.EndByte)
+		}
+		return cleanSource, sorrySpan{
+			startByte: hole.StartByte,
+			endByte:   hole.EndByte,
+			indent:    hole.Indent,
+		}, nil
+	}
+
+	if hole.EndByte < 0 || hole.EndByte > len(cleanSource) {
+		return "", sorrySpan{}, fmt.Errorf("invalid block tail position %d", hole.EndByte)
+	}
+	count := hole.GoalCount
+	if count <= 0 {
+		count = 1
+	}
+	targetIdx := hole.GoalIndex
+	if targetIdx < 0 || targetIdx >= count {
+		targetIdx = 0
+	}
+
+	indent := hole.Indent
+	if indent < 0 {
+		indent = 0
+	}
+	useBullets := hole.UseBullets || count >= 2
+	pad := strings.Repeat(" ", indent)
+
+	var ins strings.Builder
+	var chosen sorrySpan
+	for i := 0; i < count; i++ {
+		ins.WriteByte('\n')
+		ins.WriteString(pad)
+		lineIndent := indent
+		if useBullets {
+			ins.WriteString("· ")
+			lineIndent = indent + 2
+		}
+		sStart := hole.EndByte + ins.Len()
+		ins.WriteString("sorry")
+		sEnd := hole.EndByte + ins.Len()
+		if i == targetIdx {
+			chosen = sorrySpan{
+				startByte: sStart,
+				endByte:   sEnd,
+				indent:    lineIndent,
+			}
+		}
+	}
+
+	patched := cleanSource[:hole.EndByte] + ins.String() + cleanSource[hole.EndByte:]
+	return patched, chosen, nil
+}
+
+func connectLemmaMutation(filename, cleanSource string, req MutateRequest, workspaceFiles map[string]string) (*MutateResponse, error) {
 	lemmaName := strings.TrimSpace(req.DeclName)
 	if lemmaName == "" {
 		return nil, errors.New("source theorem name is required for connect_lemma")
 	}
-	curForest := ElaborateLeanSourceWithWorkspace(filename, cleanSource, layout, req.WorkspaceFiles)
-	var lemmaTree *DerivationTree
+	curForest := ElaborateLeanSourceWithWorkspace(filename, cleanSource, workspaceFiles)
+	found := false
 	for i := range curForest.Trees {
 		if curForest.Trees[i].Name == lemmaName {
-			lemmaTree = &curForest.Trees[i]
+			found = true
 			break
 		}
 	}
-	if lemmaTree == nil && len(req.WorkspaceFiles) > 0 {
-		wsRes := ResolveWorkspaceImports(filename, cleanSource, req.WorkspaceFiles)
+	if !found && len(workspaceFiles) > 0 {
+		wsRes := ResolveWorkspaceImports(filename, cleanSource, workspaceFiles)
 		for i := range wsRes.ImportedTheorems {
 			if wsRes.ImportedTheorems[i].Name == lemmaName {
-				lemmaTree = &wsRes.ImportedTheorems[i]
+				found = true
 				break
 			}
 		}
 	}
-	if lemmaTree == nil {
+	if !found {
 		return nil, fmt.Errorf("theorem %q not found in proof forest", lemmaName)
 	}
 
-	tac := "apply " + lemmaName
-	if !hasLiveLeanKernel() {
-		arity, _ := inspectTheoremForApply(*lemmaTree)
-		tac = buildApplyScaffold(lemmaName, arity)
-	}
 	req.Operation = "apply_tactic"
 	req.ActionID = "lemma_" + lemmaName
-	req.Tactic = tac
-	res, err := applyTacticMutation(filename, cleanSource, layout, req)
+	req.Tactic = "apply " + lemmaName
+	res, err := applyTacticMutation(filename, cleanSource, req, workspaceFiles)
 	if err != nil {
 		return nil, err
 	}
@@ -89,73 +177,74 @@ func connectLemmaMutation(filename, cleanSource string, layout *SidecarLayout, r
 	return res, nil
 }
 
-func applyTacticMutation(filename, cleanSource string, layout *SidecarLayout, req MutateRequest) (*MutateResponse, error) {
-	curForest := ElaborateLeanSourceWithWorkspace(filename, cleanSource, layout, req.WorkspaceFiles)
+func applyTacticMutation(filename, cleanSource string, req MutateRequest, workspaceFiles map[string]string) (*MutateResponse, error) {
+	curForest := ElaborateLeanSourceWithWorkspace(filename, cleanSource, workspaceFiles)
+	if curForest.EngineMode == "no-kernel" {
+		return nil, errors.New("Lean 4 kernel is required for interactive proof editing")
+	}
+
 	tree, node := findNodeInForest(curForest, req.NodeID)
 	if tree == nil || node == nil {
 		return nil, fmt.Errorf("target node %q not found in proof forest", req.NodeID)
 	}
 	if node.RuleKind != "open" && node.Status != "open" && !node.HasError {
-		return nil, errors.New("selected sequent is already justified; prune it to `sorry` first to replace its proof")
+		return nil, errors.New("selected sequent is already closed; reset it to `sorry` first to replace its proof")
 	}
+
+	// If replacing an errored tactic step, first replace its subtree span with `sorry`
 	if node.HasError && node.RuleKind != "open" {
-		if pruned, pErr := pruneSubtreeToSorry(cleanSource, tree.StartLine, tree.EndLine, node.SourceLine); pErr == nil {
-			cleanSource = pruned
-			curForest = ElaborateLeanSourceWithWorkspace(filename, cleanSource, layout, req.WorkspaceFiles)
-			tree, node = findNodeInForest(curForest, req.NodeID)
-			if tree == nil || node == nil {
-				return nil, fmt.Errorf("target node %q not found after resetting errored tactic", req.NodeID)
-			}
+		subRange, ok := ComputeSubtreeRange(tree, node)
+		if !ok || subRange == nil {
+			return nil, errors.New("cannot replace errored tactic without a distinct syntax span")
+		}
+		resetSrc, rErr := replaceByteRange(cleanSource, subRange.StartByte, subRange.EndByte, subRange.StartCol-1, "sorry")
+		if rErr != nil {
+			return nil, rErr
+		}
+		cleanSource = resetSrc
+		curForest = ElaborateLeanSourceWithWorkspace(filename, cleanSource, workspaceFiles)
+		tree, node = findNodeInForest(curForest, req.NodeID)
+		if tree == nil || node == nil {
+			return nil, fmt.Errorf("target node %q not found after resetting errored tactic", req.NodeID)
 		}
 	}
 
-	lines, summary, isStructured, err := resolveTacticTemplate(node, req)
+	tacticText, summary, err := resolveTacticTemplate(node, req)
 	if err != nil {
 		return nil, err
 	}
 
 	// Automatically hoist any referenced theorem that currently sits below `tree.Name` in `.lean`
-	// so bottom-up whiteboard theorems work regardless of creation order!
-	reorderedSource, reordered, hErr := ensureReferencedTheoremsPrecede(cleanSource, tree.Name, strings.Join(lines, "\n"))
+	reorderedSource, reordered, hErr := ensureReferencedTheoremsPrecede(cleanSource, tree.Name, tacticText)
 	if hErr != nil {
 		return nil, hErr
 	}
 	if reordered {
 		cleanSource = reorderedSource
-		curForest = ElaborateLeanSourceWithWorkspace(filename, cleanSource, layout, req.WorkspaceFiles)
+		curForest = ElaborateLeanSourceWithWorkspace(filename, cleanSource, workspaceFiles)
 		tree, node = findNodeInForest(curForest, req.NodeID)
 		if tree == nil || node == nil {
 			return nil, fmt.Errorf("target node %q lost after declaration reorder", req.NodeID)
 		}
 	}
 
-	patched, _, err := spliceLinesAtOpenGoal(cleanSource, tree.StartLine, tree.EndLine, node.SourceLine, lines)
+	srcWithHole, span, err := scaffoldHole(cleanSource, node.Hole)
 	if err != nil {
 		return nil, err
 	}
 
-	nextForest := ElaborateLeanSourceWithWorkspace(filename, patched, layout, req.WorkspaceFiles)
+	patched, err := replaceByteRange(srcWithHole, span.startByte, span.endByte, span.indent, tacticText)
+	if err != nil {
+		return nil, err
+	}
 
-	// Kernel-guided subgoal scaffolding:
-	// When the user enters a single-line or custom tactic (e.g. `apply h`, `constructor`, `rw [...]`, `simp`, `exists t`)
-	// and a live Lean 4 kernel is active, inspect whether the tactic closed the goal (0 unsolved subgoals),
-	// left 1 subgoal (`\nsorry`), or split into k >= 2 subgoals (`\n· sorry` x k)!
-	if !isStructured && hasLiveLeanKernel() && !hasSyntaxErrors(nextForest.Diagnostics) {
-		unsolved := countUnsolvedDescendants(nextForest, node.ID)
-		if unsolved == 1 {
-			withOne, _, sErr := spliceLinesAtOpenGoal(cleanSource, tree.StartLine, tree.EndLine, node.SourceLine, append(append([]string{}, lines...), "sorry"))
-			if sErr == nil {
-				nextForest = ElaborateLeanSourceWithWorkspace(filename, withOne, layout, req.WorkspaceFiles)
-			}
-		} else if unsolved >= 2 && unsolved <= 8 {
-			bullets := append([]string{}, lines...)
-			for i := 0; i < unsolved; i++ {
-				bullets = append(bullets, "· sorry")
-			}
-			withBullets, _, sErr := spliceLinesAtOpenGoal(cleanSource, tree.StartLine, tree.EndLine, node.SourceLine, bullets)
-			if sErr == nil {
-				nextForest = ElaborateLeanSourceWithWorkspace(filename, withBullets, layout, req.WorkspaceFiles)
-			}
+	nextForest := ElaborateLeanSourceWithWorkspace(filename, patched, workspaceFiles)
+
+	// If the tactic succeeded without errors and left unsolved goals (without `sorry` tokens),
+	// scaffold explicit `sorry` / `· sorry` placeholders at each enclosing block tail.
+	if !treeHasError(nextForest, tree.Name) {
+		if scaffolded, changed := scaffoldUnsolvedDescendants(patched, nextForest, node.ID); changed {
+			nextForest = ElaborateLeanSourceWithWorkspace(filename, scaffolded, workspaceFiles)
 		}
 	}
 
@@ -167,27 +256,94 @@ func applyTacticMutation(filename, cleanSource string, layout *SidecarLayout, re
 	}, nil
 }
 
-func pruneNodeMutation(filename, cleanSource string, layout *SidecarLayout, req MutateRequest) (*MutateResponse, error) {
-	curForest := ElaborateLeanSourceWithWorkspace(filename, cleanSource, layout, req.WorkspaceFiles)
+func scaffoldUnsolvedDescendants(cleanSource string, forest *ProofForest, ancestorID string) (string, bool) {
+	if forest == nil {
+		return cleanSource, false
+	}
+	var holes []*GoalHole
+	seenEnd := map[int]bool{}
+
+	for i := range forest.Trees {
+		t := &forest.Trees[i]
+		byID := make(map[string]*DerivationNode, len(t.Nodes))
+		for _, n := range t.Nodes {
+			byID[n.ID] = n
+		}
+		root, ok := byID[ancestorID]
+		if !ok {
+			continue
+		}
+		var walk func(n *DerivationNode)
+		walk = func(n *DerivationNode) {
+			if n.Hole != nil && n.Hole.Kind == "unsolved" && !seenEnd[n.Hole.EndByte] {
+				seenEnd[n.Hole.EndByte] = true
+				holes = append(holes, n.Hole)
+			}
+			for _, pid := range n.PremiseIDs {
+				if ch, ok := byID[pid]; ok {
+					walk(ch)
+				}
+			}
+		}
+		walk(root)
+		break
+	}
+
+	if len(holes) == 0 {
+		return cleanSource, false
+	}
+
+	// Apply from largest EndByte to smallest so earlier byte offsets remain untouched
+	sort.Slice(holes, func(i, j int) bool {
+		return holes[i].EndByte > holes[j].EndByte
+	})
+
+	cur := cleanSource
+	changed := false
+	for _, h := range holes {
+		next, _, err := scaffoldHole(cur, h)
+		if err == nil && next != cur {
+			cur = next
+			changed = true
+		}
+	}
+	return cur, changed
+}
+
+func treeHasError(forest *ProofForest, treeName string) bool {
+	if forest == nil {
+		return false
+	}
+	for _, t := range forest.Trees {
+		if t.Name == treeName {
+			return t.Verdict == "error"
+		}
+	}
+	return false
+}
+
+func pruneNodeMutation(filename, cleanSource string, req MutateRequest, workspaceFiles map[string]string) (*MutateResponse, error) {
+	curForest := ElaborateLeanSourceWithWorkspace(filename, cleanSource, workspaceFiles)
+	if curForest.EngineMode == "no-kernel" {
+		return nil, errors.New("Lean 4 kernel is required for interactive proof editing")
+	}
+
 	tree, node := findNodeInForest(curForest, req.NodeID)
 	if tree == nil || node == nil {
 		return nil, fmt.Errorf("target node %q not found", req.NodeID)
 	}
-	if node.SourceLine <= 0 {
-		return nil, errors.New("cannot prune node without source line")
+
+	subRange, ok := ComputeSubtreeRange(tree, node)
+	if !ok || subRange == nil {
+		return nil, errors.New("cannot reset tactic whose syntax overlaps another branch")
 	}
 
-	patched, err := pruneSubtreeToSorry(cleanSource, tree.StartLine, tree.EndLine, node.SourceLine)
+	patched, err := replaceByteRange(cleanSource, subRange.StartByte, subRange.EndByte, subRange.StartCol-1, "sorry")
 	if err != nil {
 		return nil, err
 	}
 
-	// Clean any stale folded flag on the pruned node
-	if layout.FoldedNodes != nil {
-		delete(layout.FoldedNodes, node.ID)
-	}
-
-	nextForest := ElaborateLeanSourceWithWorkspace(filename, patched, layout, req.WorkspaceFiles)
+	nextForest := ElaborateLeanSourceWithWorkspace(filename, patched, workspaceFiles)
 	selectedID := node.ID
 	if _, found := findNodeInForest(nextForest, selectedID); found == nil {
 		selectedID = pickNextFocusNode(nextForest, tree.Name, "")
@@ -200,7 +356,7 @@ func pruneNodeMutation(filename, cleanSource string, layout *SidecarLayout, req 
 	}, nil
 }
 
-func addTheoremMutation(filename, cleanSource string, layout *SidecarLayout, req MutateRequest) (*MutateResponse, error) {
+func addTheoremMutation(filename, cleanSource string, req MutateRequest, workspaceFiles map[string]string) (*MutateResponse, error) {
 	kind := strings.TrimSpace(req.DeclKind)
 	if kind != "example" {
 		kind = "theorem"
@@ -238,20 +394,12 @@ func addTheoremMutation(filename, cleanSource string, layout *SidecarLayout, req
 
 	patched := strings.TrimRight(cleanSource, " \t\n") + "\n\n" + decl.String()
 
-	if req.Position != nil && name != "" {
-		layout.TreeOffsets[name] = *req.Position
-	}
-
-	nextForest := ElaborateLeanSourceWithWorkspace(filename, patched, layout, req.WorkspaceFiles)
+	nextForest := ElaborateLeanSourceWithWorkspace(filename, patched, workspaceFiles)
 	var createdTreeID, selectedID string
 	if len(nextForest.Trees) > 0 {
 		last := nextForest.Trees[len(nextForest.Trees)-1]
 		createdTreeID = last.ID
 		selectedID = last.RootID
-		if req.Position != nil && last.Name != "" {
-			layout.TreeOffsets[last.Name] = *req.Position
-			ApplySidecarLayout(nextForest, layout)
-		}
 	}
 
 	label := name
@@ -266,8 +414,12 @@ func addTheoremMutation(filename, cleanSource string, layout *SidecarLayout, req
 	}, nil
 }
 
-func extractLemmaMutation(filename, cleanSource string, layout *SidecarLayout, req MutateRequest) (*MutateResponse, error) {
-	curForest := ElaborateLeanSourceWithWorkspace(filename, cleanSource, layout, req.WorkspaceFiles)
+func extractLemmaMutation(filename, cleanSource string, req MutateRequest, workspaceFiles map[string]string) (*MutateResponse, error) {
+	curForest := ElaborateLeanSourceWithWorkspace(filename, cleanSource, workspaceFiles)
+	if curForest.EngineMode == "no-kernel" {
+		return nil, errors.New("Lean 4 kernel is required for interactive proof editing")
+	}
+
 	tree, node := findNodeInForest(curForest, req.NodeID)
 	if tree == nil || node == nil {
 		return nil, fmt.Errorf("target node %q not found", req.NodeID)
@@ -289,7 +441,6 @@ func extractLemmaMutation(filename, cleanSource string, layout *SidecarLayout, r
 		}
 	}
 
-	// Collect explicit context hypotheses in Γ with clean names
 	explicitBinders := []string{}
 	argNames := []string{}
 	typeCorpus := node.Goal
@@ -301,7 +452,6 @@ func extractLemmaMutation(filename, cleanSource string, layout *SidecarLayout, r
 		}
 	}
 
-	// Collect implicit Sort/Type parameters from parent theorem header that appear in `typeCorpus`
 	implicitBinders := extractNeededSortBinders(cleanSource, tree.Name, typeCorpus, argNames)
 
 	var sigParts []string
@@ -317,7 +467,7 @@ func extractLemmaMutation(filename, cleanSource string, layout *SidecarLayout, r
 	}
 	lemmaDecl.WriteString(" : ")
 	lemmaDecl.WriteString(node.Goal)
-	lemmaDecl.WriteString(" := by\n  sorry")
+	lemmaDecl.WriteString(" := by\n  sorry\n\n")
 
 	exactCall := "exact " + lemmaName
 	if len(argNames) > 0 {
@@ -325,35 +475,27 @@ func extractLemmaMutation(filename, cleanSource string, layout *SidecarLayout, r
 	}
 
 	// 1. Replace the open goal inside `tree` with `exact <lemmaName> <args...>`
-	stepSource, _, err := spliceLinesAtOpenGoal(cleanSource, tree.StartLine, tree.EndLine, node.SourceLine, []string{exactCall})
+	srcWithHole, span, err := scaffoldHole(cleanSource, node.Hole)
+	if err != nil {
+		return nil, err
+	}
+	stepSource, err := replaceByteRange(srcWithHole, span.startByte, span.endByte, span.indent, exactCall)
 	if err != nil {
 		return nil, err
 	}
 
-	// 2. Insert `lemmaDecl` immediately above `tree.StartLine` so Lean 4 can reference it in `tree`!
-	srcLines := strings.Split(stepSource, "\n")
-	insertIdx := tree.StartLine - 1
-	if insertIdx < 0 {
-		insertIdx = 0
+	// 2. Insert `lemmaDecl` immediately before `tree`'s declaration start byte
+	insertByte := 0
+	if tree.Range != nil && tree.Range.StartByte >= 0 && tree.Range.StartByte <= len(stepSource) {
+		insertByte = tree.Range.StartByte
+		// Step back to line start so indentation/preceding newline stays clean
+		for insertByte > 0 && stepSource[insertByte-1] != '\n' {
+			insertByte--
+		}
 	}
-	if insertIdx > len(srcLines) {
-		insertIdx = len(srcLines)
-	}
+	finalSource := strings.TrimRight(stepSource[:insertByte]+lemmaDecl.String()+stepSource[insertByte:], " \t\n") + "\n"
 
-	lemmaLines := strings.Split(lemmaDecl.String(), "\n")
-	lemmaLines = append(lemmaLines, "")
-
-	combined := make([]string, 0, len(srcLines)+len(lemmaLines))
-	combined = append(combined, srcLines[:insertIdx]...)
-	combined = append(combined, lemmaLines...)
-	combined = append(combined, srcLines[insertIdx:]...)
-	finalSource := strings.TrimRight(strings.Join(combined, "\n"), " \t\n") + "\n"
-
-	if req.Position != nil {
-		layout.TreeOffsets[lemmaName] = *req.Position
-	}
-
-	nextForest := ElaborateLeanSourceWithWorkspace(filename, finalSource, layout, req.WorkspaceFiles)
+	nextForest := ElaborateLeanSourceWithWorkspace(filename, finalSource, workspaceFiles)
 	createdTreeID := "tree_" + sanitizeID(lemmaName)
 	selectedID := createdTreeID + "_r"
 	for _, t := range nextForest.Trees {
@@ -372,14 +514,14 @@ func extractLemmaMutation(filename, cleanSource string, layout *SidecarLayout, r
 	}, nil
 }
 
-func resolveTacticTemplate(node *DerivationNode, req MutateRequest) (lines []string, summary string, isStructured bool, err error) {
+func resolveTacticTemplate(node *DerivationNode, req MutateRequest) (tacticText string, summary string, err error) {
 	actID := strings.TrimSpace(req.ActionID)
 	rawTac := strings.TrimSpace(req.Tactic)
 	input := strings.TrimSpace(req.UserInput)
 
 	if actID == "have_cut" {
 		if input == "" {
-			return nil, "", false, errors.New("intermediate cut proposition is required (e.g. `hq : Q`)")
+			return "", "", errors.New("intermediate cut proposition is required (e.g. `hq : Q`)")
 		}
 		used := map[string]bool{}
 		for _, h := range node.Hypotheses {
@@ -395,217 +537,23 @@ func resolveTacticTemplate(node *DerivationNode, req MutateRequest) (lines []str
 				hProp = candProp
 			}
 		}
-		return []string{
-			fmt.Sprintf("have %s : %s := by", hName, hProp),
-			"  sorry",
-			"sorry",
-		}, fmt.Sprintf("Introduced forward cut `have %s : %s`", hName, hProp), true, nil
+		return fmt.Sprintf("have %s : %s := by\n  sorry\nsorry", hName, hProp),
+			fmt.Sprintf("Introduced forward cut `have %s : %s`", hName, hProp), nil
 	}
 
 	if actID == "exists_witness" {
 		if input == "" {
-			return nil, "", false, errors.New("witness term is required (e.g. `a₀` or `0`)")
+			return "", "", errors.New("witness term is required (e.g. `a₀` or `0`)")
 		}
-		if hasLiveLeanKernel() {
-			return []string{"exists " + input}, fmt.Sprintf("Applied existential witness `exists %s`", input), false, nil
-		}
-		return []string{"exists " + input, "sorry"}, fmt.Sprintf("Applied existential witness `exists %s`", input), true, nil
+		return "exists " + input, fmt.Sprintf("Applied existential witness `exists %s`", input), nil
 	}
 
 	if rawTac == "" {
-		return nil, "", false, errors.New("tactic cannot be empty")
+		return "", "", errors.New("tactic cannot be empty")
 	}
 
-	if strings.Contains(rawTac, "\n") {
-		parts := strings.Split(rawTac, "\n")
-		first := strings.TrimSpace(parts[0])
-		return parts, fmt.Sprintf("Applied `%s`", first), true, nil
-	}
-
-	// Single-line tactic (either from palette or custom input)
-	head := strings.Fields(rawTac)[0]
-	if head == "intro" || head == "intros" || head == "left" || head == "right" {
-		return []string{rawTac, "sorry"}, fmt.Sprintf("Applied `%s`", rawTac), true, nil
-	}
-
-	if hasLiveLeanKernel() {
-		return []string{rawTac}, fmt.Sprintf("Applied `%s`", rawTac), false, nil
-	}
-
-	// Portable AST fallback static expansion
-	if isTerminalTactic(rawTac) {
-		return []string{rawTac}, fmt.Sprintf("Closed goal with `%s`", rawTac), true, nil
-	}
-	if rawTac == "constructor" {
-		return []string{"constructor", "· sorry", "· sorry"}, "Applied `constructor`", true, nil
-	}
-	return []string{rawTac, "sorry"}, fmt.Sprintf("Applied `%s`", rawTac), true, nil
-}
-
-// spliceLinesAtOpenGoal replaces an open `sorry` / `admit` (or appends under an unsolved header)
-// while respecting Lean 4 indentation, `:= by`, `| tag =>`, and `· ` bullet alignment.
-func spliceLinesAtOpenGoal(cleanSource string, declStart, declEnd, targetLine int, newLines []string) (string, int, error) {
-	if len(newLines) == 0 {
-		return cleanSource, targetLine, errors.New("empty replacement lines")
-	}
-	srcLines := strings.Split(cleanSource, "\n")
-	if targetLine < 1 || targetLine > len(srcLines) {
-		return "", 0, fmt.Errorf("source line %d out of range (1..%d)", targetLine, len(srcLines))
-	}
-
-	idx := targetLine - 1
-	raw := srcLines[idx]
-	codePart, _ := splitCodeAndLineComment(raw)
-	trimmed := strings.TrimSpace(codePart)
-	indent := countVisualIndent(raw)
-
-	var replacement []string
-	insertedFirstLine := targetLine
-
-	switch {
-	case findByAssign(codePart) >= 0 && (strings.HasSuffix(trimmed, "sorry") || strings.HasSuffix(trimmed, "admit") || strings.HasSuffix(trimmed, "by")):
-		// Shape 1: `theorem foo : P := by sorry` or `theorem foo : P := by`
-		byIdx := findByAssign(codePart)
-		byEnd := byIdx + len(":= by")
-		headerLine := strings.TrimRight(codePart[:byEnd], " \t")
-		subPad := strings.Repeat(" ", indent+2)
-		replacement = append(replacement, headerLine)
-		for _, nl := range newLines {
-			replacement = append(replacement, subPad+nl)
-		}
-		insertedFirstLine = targetLine + 1
-
-	case strings.HasPrefix(trimmed, "|") && (strings.Contains(trimmed, "=>") || strings.Contains(trimmed, "↦")):
-		// Shape 2: `| inr hq => sorry` or `| inr hq =>`
-		arrowIdx := strings.Index(codePart, "=>")
-		arrowLen := 2
-		if arrowIdx < 0 {
-			arrowIdx = strings.Index(codePart, "↦")
-			arrowLen = len("↦")
-		}
-		branchHead := strings.TrimRight(codePart[:arrowIdx+arrowLen], " \t")
-		subPad := strings.Repeat(" ", indent+2)
-		replacement = append(replacement, branchHead)
-		for _, nl := range newLines {
-			replacement = append(replacement, subPad+nl)
-		}
-		insertedFirstLine = targetLine + 1
-
-	case hasLeadingBullet(trimmed) && (isSorryAfterBullet(trimmed)):
-		// Shape 3: `  · sorry` -> keep `  · ` on line 0 and align subsequent lines at `indent + 2`!
-		bulletPad := strings.Repeat(" ", indent)
-		contPad := strings.Repeat(" ", indent+2)
-		replacement = append(replacement, bulletPad+"· "+newLines[0])
-		for _, nl := range newLines[1:] {
-			replacement = append(replacement, contPad+nl)
-		}
-
-	case trimmed == "sorry" || trimmed == "admit":
-		// Shape 4: Plain indented `sorry` line
-		pad := strings.Repeat(" ", indent)
-		for _, nl := range newLines {
-			replacement = append(replacement, pad+nl)
-		}
-
-	default:
-		// Shape 5: Unsolved goal beneath an existing tactic line at `targetLine`
-		subIndent := indent
-		if hasLeadingBullet(trimmed) {
-			subIndent = indent + 2
-		}
-		pad := strings.Repeat(" ", subIndent)
-		replacement = append(replacement, raw)
-		for _, nl := range newLines {
-			replacement = append(replacement, pad+nl)
-		}
-		insertedFirstLine = targetLine + 1
-	}
-
-	out := make([]string, 0, len(srcLines)-1+len(replacement))
-	out = append(out, srcLines[:idx]...)
-	out = append(out, replacement...)
-	out = append(out, srcLines[idx+1:]...)
-	return strings.Join(out, "\n"), insertedFirstLine, nil
-}
-
-// pruneSubtreeToSorry replaces a tactic at `targetLine` and its enclosed sub-derivation block
-// with `sorry`, keeping sibling `·` bullets and sibling `| tag =>` case branches intact.
-func pruneSubtreeToSorry(cleanSource string, declStart, declEnd, targetLine int) (string, error) {
-	srcLines := strings.Split(cleanSource, "\n")
-	if targetLine < 1 || targetLine > len(srcLines) {
-		return "", fmt.Errorf("line %d out of range", targetLine)
-	}
-	maxIdx := len(srcLines) - 1
-	if declEnd > 0 && declEnd-1 < maxIdx {
-		maxIdx = declEnd - 1
-	}
-
-	idx := targetLine - 1
-	raw := srcLines[idx]
-	codePart, _ := splitCodeAndLineComment(raw)
-	trimmed := strings.TrimSpace(codePart)
-	indent := countVisualIndent(raw)
-
-	// Case A: Inline `:= by <tactic>` on declaration header line
-	if byIdx := findByAssign(codePart); byIdx >= 0 && countVisualIndent(raw) == 0 {
-		byEnd := byIdx + len(":= by")
-		headerLine := strings.TrimRight(codePart[:byEnd], " \t")
-		replacement := []string{headerLine, "  sorry"}
-		out := make([]string, 0, len(srcLines))
-		out = append(out, srcLines[:idx]...)
-		out = append(out, replacement...)
-		out = append(out, srcLines[maxIdx+1:]...)
-		return strings.Join(out, "\n"), nil
-	}
-
-	// Case B: Focused bullet `  · <tactic>` -> replace everything inside this bullet block with `  · sorry`
-	if hasLeadingBullet(trimmed) {
-		endIdx := idx
-		for j := idx + 1; j <= maxIdx; j++ {
-			jCode, _ := splitCodeAndLineComment(srcLines[j])
-			jTrim := strings.TrimSpace(jCode)
-			if jTrim == "" {
-				continue
-			}
-			jInd := countVisualIndent(srcLines[j])
-			if jInd > indent {
-				endIdx = j
-			} else {
-				break
-			}
-		}
-		sorryLine := strings.Repeat(" ", indent) + "· sorry"
-		out := make([]string, 0, len(srcLines))
-		out = append(out, srcLines[:idx]...)
-		out = append(out, sorryLine)
-		out = append(out, srcLines[endIdx+1:]...)
-		return strings.Join(out, "\n"), nil
-	}
-
-	// Case C: Standard tactic line inside `by`, `have := by`, `· `, or `| tag =>`
-	endIdx := idx
-	for j := idx + 1; j <= maxIdx; j++ {
-		jCode, _ := splitCodeAndLineComment(srcLines[j])
-		jTrim := strings.TrimSpace(jCode)
-		if jTrim == "" {
-			continue
-		}
-		jInd := countVisualIndent(srcLines[j])
-		if jInd < indent {
-			break
-		}
-		if jInd == indent && (strings.HasPrefix(jTrim, "|") || hasLeadingBullet(jTrim)) {
-			break
-		}
-		endIdx = j
-	}
-
-	sorryLine := strings.Repeat(" ", indent) + "sorry"
-	out := make([]string, 0, len(srcLines))
-	out = append(out, srcLines[:idx]...)
-	out = append(out, sorryLine)
-	out = append(out, srcLines[endIdx+1:]...)
-	return strings.Join(out, "\n"), nil
+	firstLine := strings.TrimSpace(strings.Split(rawTac, "\n")[0])
+	return rawTac, fmt.Sprintf("Applied `%s`", firstLine), nil
 }
 
 func findNodeInForest(forest *ProofForest, nodeID string) (*DerivationTree, *DerivationNode) {
@@ -623,38 +571,6 @@ func findNodeInForest(forest *ProofForest, nodeID string) (*DerivationTree, *Der
 	return nil, nil
 }
 
-func countUnsolvedDescendants(forest *ProofForest, ancestorID string) int {
-	if forest == nil {
-		return 0
-	}
-	for i := range forest.Trees {
-		t := &forest.Trees[i]
-		byID := make(map[string]*DerivationNode, len(t.Nodes))
-		for _, n := range t.Nodes {
-			byID[n.ID] = n
-		}
-		root, ok := byID[ancestorID]
-		if !ok {
-			continue
-		}
-		count := 0
-		var walk func(n *DerivationNode)
-		walk = func(n *DerivationNode) {
-			if n.Tactic == "unsolved" || n.RawTactic == "-- unsolved goal" {
-				count++
-			}
-			for _, pid := range n.PremiseIDs {
-				if ch, ok := byID[pid]; ok {
-					walk(ch)
-				}
-			}
-		}
-		walk(root)
-		return count
-	}
-	return 0
-}
-
 func pickNextFocusNode(forest *ProofForest, treeName, editedNodeID string) string {
 	if forest == nil {
 		return ""
@@ -668,29 +584,24 @@ func pickNextFocusNode(forest *ProofForest, treeName, editedNodeID string) strin
 		for _, n := range t.Nodes {
 			byID[n.ID] = n
 		}
-		// 0. If the edited step (or a descendant) triggered a Lean kernel error, keep focus right there!
 		if edited, ok := byID[editedNodeID]; ok {
 			if errNode := findFirstErrorInSubtree(edited, byID); errNode != "" {
 				return errNode
 			}
-			// 1. Prefer the first open descendant spawned under `editedNodeID`
 			if openDesc := findFirstOpenInSubtree(edited, byID); openDesc != "" {
 				return openDesc
 			}
 		}
-		// If the theorem itself has an error attached to another node, focus that error node
 		for _, n := range t.Nodes {
 			if n.HasError {
 				return n.ID
 			}
 		}
-		// 2. Otherwise step automatically to the next open goal anywhere in the same theorem!
 		if root, ok := byID[t.RootID]; ok {
 			if nextOpen := findFirstOpenInSubtree(root, byID); nextOpen != "" {
 				return nextOpen
 			}
 		}
-		// 3. Theorem is completely proven! Keep focus on `editedNodeID` (or `t.RootID`).
 		if _, ok := byID[editedNodeID]; ok {
 			return editedNodeID
 		}
@@ -716,10 +627,23 @@ func findFirstErrorInSubtree(cur *DerivationNode, byID map[string]*DerivationNod
 	return ""
 }
 
-// ensureReferencedTheoremsPrecede checks if `tacticSnippet` inside `targetThmName` references
-// any theorem declared later in `cleanSource`. If no dependency cycle exists, it hoists those
-// theorem declaration blocks (and any transitive dependencies also below `targetThmName`)
-// cleanly above `targetThmName` so Lean 4 accepts the bottom-up proof without forward-ref errors.
+func findFirstOpenInSubtree(cur *DerivationNode, byID map[string]*DerivationNode) string {
+	if cur == nil {
+		return ""
+	}
+	if cur.RuleKind == "open" || cur.Status == "open" {
+		return cur.ID
+	}
+	for _, pid := range cur.PremiseIDs {
+		if ch, ok := byID[pid]; ok {
+			if found := findFirstOpenInSubtree(ch, byID); found != "" {
+				return found
+			}
+		}
+	}
+	return ""
+}
+
 func ensureReferencedTheoremsPrecede(cleanSource, targetThmName, tacticSnippet string) (string, bool, error) {
 	decls := scanDeclarations(cleanSource)
 	if len(decls) <= 1 {
@@ -739,7 +663,6 @@ func ensureReferencedTheoremsPrecede(cleanSource, targetThmName, tacticSnippet s
 		return cleanSource, false, nil
 	}
 
-	// Build full identifier dependency graph across declarations: `a` -> theorems referenced inside `a`
 	deps := map[string][]string{}
 	for _, d := range decls {
 		if d.name == "" {
@@ -761,7 +684,6 @@ func ensureReferencedTheoremsPrecede(cleanSource, targetThmName, tacticSnippet s
 		}
 	}
 
-	// Identify theorems referenced by `tacticSnippet`
 	directRefs := []string{}
 	for candName := range declIdxByName {
 		if candName == targetThmName {
@@ -782,8 +704,6 @@ func ensureReferencedTheoremsPrecede(cleanSource, targetThmName, tacticSnippet s
 		return cleanSource, false, nil
 	}
 
-	// Collect all declarations currently after `targetIdx` that must precede `targetThmName`,
-	// ordered topologically (dependencies first).
 	needHoist := map[string]bool{}
 	var orderedHoist []int
 	visited := map[string]bool{}
@@ -813,7 +733,6 @@ func ensureReferencedTheoremsPrecede(cleanSource, targetThmName, tacticSnippet s
 		return cleanSource, false, nil
 	}
 
-	// Compute exact line slices `[spanStart, spanEnd]` (0-indexed inclusive) including leading `--` comments
 	spanStart := func(d declBlock) int {
 		s := d.startLine - 1
 		for s > 0 {
@@ -840,7 +759,6 @@ func ensureReferencedTheoremsPrecede(cleanSource, targetThmName, tacticSnippet s
 		for k := s; k <= e; k++ {
 			removedLine[k] = true
 		}
-		// Also strip a single trailing blank line to avoid double gaps
 		if e+1 < len(srcLines) && strings.TrimSpace(srcLines[e+1]) == "" {
 			removedLine[e+1] = true
 		}
@@ -861,23 +779,6 @@ func ensureReferencedTheoremsPrecede(cleanSource, targetThmName, tacticSnippet s
 
 	rebuilt := strings.TrimRight(strings.Join(outLines, "\n"), " \t\n") + "\n"
 	return rebuilt, true, nil
-}
-
-func findFirstOpenInSubtree(cur *DerivationNode, byID map[string]*DerivationNode) string {
-	if cur == nil {
-		return ""
-	}
-	if cur.RuleKind == "open" || cur.Status == "open" {
-		return cur.ID
-	}
-	for _, pid := range cur.PremiseIDs {
-		if ch, ok := byID[pid]; ok {
-			if found := findFirstOpenInSubtree(ch, byID); found != "" {
-				return found
-			}
-		}
-	}
-	return ""
 }
 
 func suggestExtractedLemmaName(forest *ProofForest, baseTheorem string) string {
@@ -918,60 +819,10 @@ func extractNeededSortBinders(cleanSource, theoremName, typeCorpus string, expli
 				continue
 			}
 			if containsIdentifier(typeCorpus, p.Name) {
-				out = append(out, fmt.Sprintf("{%s : %s}", p.Name, unprettifyLeanSort(p.Type)))
+				out = append(out, fmt.Sprintf("{%s : %s}", p.Name, p.Type))
 			}
 		}
 		return out
 	}
 	return nil
-}
-
-func unprettifyLeanSort(t string) string {
-	s := strings.ReplaceAll(t, "ℕ", "Nat")
-	s = strings.ReplaceAll(s, "ℤ", "Int")
-	return s
-}
-
-func hasLiveLeanKernel() bool {
-	st := DetectLeanToolchain(runtime.GOOS + "/" + runtime.GOARCH)
-	return st.LeanDetected && st.EngineMode != "portable-ast-fallback"
-}
-
-func hasSyntaxErrors(diags []Diagnostic) bool {
-	for _, d := range diags {
-		if d.Severity == "error" && (strings.Contains(d.Message, "unexpected") || strings.Contains(d.Message, "expected")) {
-			return true
-		}
-	}
-	return false
-}
-
-func splitCodeAndLineComment(raw string) (code, comment string) {
-	if idx := strings.Index(raw, "--"); idx >= 0 {
-		return raw[:idx], raw[idx:]
-	}
-	return raw, ""
-}
-
-func countVisualIndent(s string) int {
-	cols := 0
-	for _, r := range s {
-		if r == ' ' {
-			cols++
-		} else if r == '\t' {
-			cols += 2
-		} else {
-			break
-		}
-	}
-	return cols
-}
-
-func hasLeadingBullet(trimmed string) bool {
-	return strings.HasPrefix(trimmed, "· ") || trimmed == "·" || strings.HasPrefix(trimmed, ". ")
-}
-
-func isSorryAfterBullet(trimmed string) bool {
-	rest := strings.TrimSpace(strings.TrimPrefix(strings.TrimPrefix(strings.TrimPrefix(trimmed, "·"), "."), " "))
-	return rest == "sorry" || rest == "admit" || rest == ""
 }

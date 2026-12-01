@@ -2,9 +2,11 @@
 // Supports resizable left/right Inspector panel, collapsible Overview minimap,
 // R-Tree spatial culling, and round-trip .lean elaboration.
 
+import { api } from './api.js';
+import { HistoryController, createEmptyLayout, normalizeLayout } from './history.js';
 import { computeForestLayout } from './layout.js';
 import { ForestRenderer } from './renderer.js';
-import { formatFormulaHTML, escapeHTML, statusBadgeMeta, setTypographyScale } from './math.js';
+import { formatFormulaHTML, escapeHTML, statusBadgeMeta, verdictBadgeMeta, setTypographyScale } from './math.js';
 import { WorkspaceController, buildFolderTree } from './workspace.js';
 import { SourceStudio, attachMathAbbreviationInput } from './editor.js';
 import { resolveLanguageProfile } from './languages/index.js';
@@ -21,8 +23,11 @@ const STORAGE_KEYS = {
   lastWorkspaceId: 'prfrst.lastWorkspaceId',
 };
 
+const history = new HistoryController(50);
+
 const state = {
   forest: null,
+  layout: createEmptyLayout('gentzen'),
   scene: null,
   orientation: 'gentzen', // 'gentzen' | 'topdown'
   toolMode: 'select',     // 'select' | 'pan'
@@ -46,6 +51,7 @@ const state = {
     compactGamma: true,
     showLinks: false,
     minimapOpen: true,
+    boardStale: false,
     selectedNodeId: null,
     hoveredNodeId: null,
     hoveredBarNodeId: null,
@@ -55,19 +61,14 @@ const state = {
     activeConnectDrag: null,
     hoveredSymbol: '',
     activeSourceLine: 0,
-    pendingParamAction: null, // RuleAction currently awaiting inline parameter input
-    pendingTheoremPos: null,  // Optional { x, y } world position when creating theorem from canvas right-click
-    lastFailedTactic: null,   // { nodeId, tactic } preserved on kernel error for quick edit
-  },
-
-  history: {
-    undoStack: [],
-    redoStack: [],
-    maxDepth: 50,
+    pendingParamAction: null,
+    pendingTheoremPos: null,
+    lastFailedTactic: null,
   },
 
   mutating: false,
   drag: null,
+  draggingPinnedId: null,
   spaceHeld: false,
   reducedMotion: window.matchMedia('(prefers-reduced-motion: reduce)').matches,
 };
@@ -200,12 +201,13 @@ const renderer = new ForestRenderer(forestCanvas, domOverlay, minimapCanvas);
 
 const ws = new WorkspaceController({
   onActivateFile(rec, { fitAfter = false } = {}) {
-    state.history.undoStack = rec.undoStack || [];
-    state.history.redoStack = rec.redoStack || [];
+    history.loadStacks(rec.undoStack, rec.redoStack);
     syncHistoryButtons();
 
-    const fileOrient = rec.layout?.orientation === 'topdown' ? 'topdown' : 'gentzen';
+    state.layout = normalizeLayout(rec.layout);
+    const fileOrient = state.layout.orientation === 'topdown' ? 'topdown' : 'gentzen';
     state.orientation = fileOrient;
+    state.layout.orientation = fileOrient;
     document.getElementById('btn-orient-gentzen')?.setAttribute('aria-pressed', String(fileOrient === 'gentzen'));
     document.getElementById('btn-orient-topdown')?.setAttribute('aria-pressed', String(fileOrient === 'topdown'));
 
@@ -226,17 +228,18 @@ const ws = new WorkspaceController({
 
   readLiveEditorAndBoardState() {
     if (!state.forest) return null;
+    state.layout.orientation = state.orientation;
     return {
       source: leanEditor.value,
-      layout: structuredClone(collectCurrentLayout()),
+      layout: normalizeLayout(state.layout, state.orientation),
       camera: {
         x: state.camera.x,
         y: state.camera.y,
         zoom: state.camera.zoom,
       },
       selectedNodeId: state.ui.selectedNodeId,
-      undoStack: state.history.undoStack,
-      redoStack: state.history.redoStack,
+      undoStack: history.undoStack,
+      redoStack: history.redoStack,
     };
   },
 
@@ -254,6 +257,10 @@ const ws = new WorkspaceController({
   onSyncStatusChanged() {
     syncCloudTopbarUI();
     syncExplorerDirtyIndicators();
+  },
+
+  onSaveError(err) {
+    announceStatus(`Save failed: ${err.message}`);
   },
 });
 
@@ -275,7 +282,8 @@ const sourceStudio = new SourceStudio({
   getWorkspacePathSet: () => new Set(ws.current.files.keys()),
 
   onSourceEdited(nextSource) {
-    ws.markEditorEdited(nextSource, collectCurrentLayout());
+    ws.markEditorEdited(nextSource, state.layout);
+    syncBoardStaleState();
   },
 
   onCursorNavigate({ line, treeId, panCanvas = false }) {
@@ -378,21 +386,13 @@ async function init() {
     let savedWsId = '';
     try { savedWsId = localStorage.getItem(STORAGE_KEYS.lastWorkspaceId) || ''; } catch {}
 
-    const statusRes = await fetch('/api/status').then((r) => r.json());
-    if (statusRes.engineMode === 'lean4-container-worker' && statusRes.leanDetected) {
-      engineBadge.textContent = `${formatShortLeanVersion(statusRes.leanVersion)} · CONTAINER KERNEL`;
-      engineBadge.title = statusRes.leanVersion || '';
-    } else if (statusRes.leanDetected) {
-      engineBadge.textContent = `${formatShortLeanVersion(statusRes.leanVersion)} · INFOTREE KERNEL`;
-      engineBadge.title = statusRes.leanVersion || '';
-    } else {
-      engineBadge.textContent = `AST FALLBACK · ${statusRes.goArch}`;
-    }
+    const statusRes = await api.fetchStatus();
+    syncEngineBadge(statusRes);
 
     await ws.bootstrap(savedWsId);
   } catch (err) {
     engineBadge.textContent = 'OFFLINE';
-    console.error(err);
+    announceStatus(err.message || 'Server offline');
   }
 
   startRenderLoop();
@@ -1298,9 +1298,46 @@ function wireFileExplorerAndCloudMenu() {
   });
 }
 
+function normalizeSourceForHashCheck(src) {
+  return String(src || '').replace(/\r\n/g, '\n').trimEnd();
+}
+
+function isBoardStale() {
+  if (!state.forest) return false;
+  return normalizeSourceForHashCheck(leanEditor.value) !== normalizeSourceForHashCheck(state.forest.source);
+}
+
+function syncBoardStaleState() {
+  const stale = isBoardStale();
+  if (state.ui.boardStale === stale) return;
+  state.ui.boardStale = stale;
+  canvasStage?.classList.toggle('is-board-stale', stale);
+  if (state.ui.selectedNodeId) {
+    const curNode = state.scene?.nodesById.get(state.ui.selectedNodeId);
+    if (curNode) renderInspector(curNode);
+  }
+}
+
+function syncEngineBadge({ engineMode = '', leanVersion = '', language = '' } = {}) {
+  if (!engineBadge) return;
+  if (engineMode === 'lean4-kernel') {
+    engineBadge.textContent = `${formatShortLeanVersion(leanVersion)} · KERNEL`;
+    engineBadge.title = leanVersion || '';
+  } else if (language && language !== 'lean4') {
+    const prof = resolveLanguageProfile({ language });
+    engineBadge.textContent = `${prof.displayName.toUpperCase()} · SOURCE ONLY`;
+    engineBadge.title = 'No kernel worker configured for this language';
+  } else {
+    engineBadge.textContent = 'NO LEAN KERNEL';
+    engineBadge.title = 'Lean 4 toolchain not detected';
+  }
+}
+
 function applyForest(forest, fitAfter = false, preferredNodeId = null) {
   state.forest = forest;
   state.ui.pendingParamAction = null;
+  state.ui.boardStale = false;
+  canvasStage?.classList.remove('is-board-stale');
   rebuildScene();
 
   syncDocumentTitle(forest);
@@ -1314,20 +1351,18 @@ function applyForest(forest, fitAfter = false, preferredNodeId = null) {
     previewLeanLabel.textContent = `Active ${prof.displayName} Source (${ext})`;
   }
 
-  if (forest.engineMode === 'lean4-container-worker') {
-    engineBadge.textContent = `${formatShortLeanVersion(forest.leanVersion)} · CONTAINER KERNEL`;
-    engineBadge.title = forest.leanVersion || '';
-  } else if (forest.engineMode === 'lean4-infotree-kernel') {
-    engineBadge.textContent = `${formatShortLeanVersion(forest.leanVersion)} · INFOTREE KERNEL`;
-    engineBadge.title = forest.leanVersion || '';
-  } else if (forest.engineMode) {
-    engineBadge.textContent = `PORTABLE AST FALLBACK`;
-  }
+  syncEngineBadge(forest);
 
   const treeCount = forest.trees?.length ?? 0;
   const openCount = forest.stats?.openGoals ?? 0;
+  const hasIncompleteOrErr = (forest.trees || []).some((t) => t.verdict !== 'verified');
   if (statForestSummary) {
-    statForestSummary.textContent = `${treeCount} ${treeCount === 1 ? 'theorem' : 'theorems'} · ${openCount === 0 ? 'proven' : `${openCount} open`}`;
+    const summaryRight = openCount > 0
+      ? `${openCount} open`
+      : hasIncompleteOrErr
+        ? 'incomplete'
+        : 'verified';
+    statForestSummary.textContent = `${treeCount} ${treeCount === 1 ? 'theorem' : 'theorems'} · ${summaryRight}`;
   }
   statNodes.textContent = String(forest.stats?.totalNodes ?? 0);
   const us = forest.parseTimeUs ?? 1;
@@ -1359,14 +1394,16 @@ function syncToolbarState() {
 
   let totalDeep = 0;
   let foldedDeep = 0;
+  const treeOffsets = state.layout?.treeOffsets || {};
+  const foldedMap = state.layout?.foldedNodes || {};
   let hasManualTreeOffsets = false;
 
   for (const t of state.forest?.trees || []) {
-    if (t.rootOffset != null) hasManualTreeOffsets = true;
+    if (treeOffsets[t.name] || treeOffsets[t.id]) hasManualTreeOffsets = true;
     for (const n of t.nodes || []) {
       if (n.depth >= 2 && n.premiseIds && n.premiseIds.length > 0) {
         totalDeep++;
-        if (n.folded) foldedDeep++;
+        if (foldedMap[n.id]) foldedDeep++;
       }
     }
   }
@@ -1402,9 +1439,11 @@ function syncToolbarState() {
 function rebuildScene() {
   if (!state.forest) return;
   sceneEpoch++;
-  state.scene = computeForestLayout(state.forest, {
+  state.layout.orientation = state.orientation;
+  state.scene = computeForestLayout(state.forest, state.layout, {
     orientation: state.orientation,
     compactGamma: state.ui.compactGamma,
+    draggingPinnedId: state.draggingPinnedId,
   });
   syncToolbarState();
 }
@@ -1523,7 +1562,7 @@ function wireCanvasInteractions() {
       deleteBoardNote(actionBtn.dataset.noteId);
     } else if (actionBtn.dataset.action === 'cycle-note-color') {
       e.stopPropagation();
-      const nt = state.forest?.notes?.find((n) => n.id === actionBtn.dataset.noteId);
+      const nt = state.layout.notes.find((n) => n.id === actionBtn.dataset.noteId);
       if (!nt) return;
       pushCurrentStateToUndo('Change note color');
       const curIdx = NOTE_COLOR_CYCLE.indexOf(nt.color || 'mint');
@@ -1531,7 +1570,7 @@ function wireCanvasInteractions() {
       const card = actionBtn.closest('.v-board-note');
       if (card) card.dataset.color = nt.color;
       rebuildScene();
-      ws.scheduleLayoutAutoSave(collectCurrentLayout());
+      ws.scheduleLayoutAutoSave(state.layout);
     }
   });
 
@@ -1547,10 +1586,10 @@ function wireCanvasInteractions() {
 
   domOverlay.addEventListener('focusin', (e) => {
     const card = e.target.closest('.v-board-note');
-    if (!card || !state.forest?.notes) return;
+    if (!card || !state.layout.notes) return;
     const noteId = card.dataset.noteId;
     if (activeNoteEdit && activeNoteEdit.noteId === noteId) return;
-    const nt = state.forest.notes.find((n) => n.id === noteId);
+    const nt = state.layout.notes.find((n) => n.id === noteId);
     if (!nt) return;
     activeNoteEdit = {
       noteId,
@@ -1563,11 +1602,11 @@ function wireCanvasInteractions() {
     const card = e.target.closest('.v-board-note');
     if (!card) return;
     if (e.relatedTarget && card.contains(e.relatedTarget)) return;
-    const nt = state.forest?.notes?.find((n) => n.id === card.dataset.noteId);
+    const nt = state.layout.notes?.find((n) => n.id === card.dataset.noteId);
     if (nt && activeNoteEdit && activeNoteEdit.noteId === nt.id) {
       if ((nt.body ?? '') !== activeNoteEdit.origBody) {
         commitUndoSnapshot(activeNoteEdit.snap);
-        ws.scheduleLayoutAutoSave(collectCurrentLayout());
+        ws.scheduleLayoutAutoSave(state.layout);
       }
       if (card.offsetHeight > 0) {
         nt._worldH = Math.round(card.offsetHeight / state.camera.zoom);
@@ -1604,8 +1643,8 @@ function wireCanvasInteractions() {
 
   domOverlay.addEventListener('input', (e) => {
     const noteBody = e.target.closest('.v-note-body');
-    if (noteBody && state.forest?.notes) {
-      const nt = state.forest.notes.find((n) => n.id === noteBody.dataset.noteId);
+    if (noteBody && state.layout.notes) {
+      const nt = state.layout.notes.find((n) => n.id === noteBody.dataset.noteId);
       if (nt) {
         nt.body = noteBody.value || '';
         if (!supportsFieldSizing) {
@@ -1644,7 +1683,7 @@ function wireCanvasInteractions() {
     if (!forcePan && state.scene) {
       const noteCard = e.target.closest('.v-board-note');
       if (noteCard) {
-        const nt = state.forest.notes.find((x) => x.id === noteCard.dataset.noteId);
+        const nt = state.layout.notes.find((x) => x.id === noteCard.dataset.noteId);
         if (nt) {
           state.drag = {
             kind: 'note',
@@ -1688,6 +1727,10 @@ function wireCanvasInteractions() {
         const onPort = cap.canConnect && Math.hypot(world.x - cap.portX, world.y - cap.portY) <= 13;
 
         if (rawTree && layoutTree && (onPort || (e.shiftKey && cap.canConnect))) {
+          if (isBoardStale()) {
+            announceStatus('Source has un-elaborated edits — press Elaborate (⌘↵) before connecting theorems');
+            return;
+          }
           if (layoutTree.rootPlaced) selectNode(layoutTree.rootPlaced.id, false);
           state.drag = {
             kind: 'connect-lemma',
@@ -1736,6 +1779,10 @@ function wireCanvasInteractions() {
         const rawTree = state.forest.trees.find((t) => t.id === placedNode.treeId);
 
         if (placedNode.isRoot && rawTree && e.shiftKey && rawTree.declKind !== 'example') {
+          if (isBoardStale()) {
+            announceStatus('Source has un-elaborated edits — press Elaborate (⌘↵) before connecting theorems');
+            return;
+          }
           state.drag = {
             kind: 'connect-lemma',
             fromTreeId: rawTree.id,
@@ -1872,13 +1919,18 @@ function wireCanvasInteractions() {
         state.drag.moved = true;
         if (state.drag.kind === 'tree') {
           materializeAllAutoTreeOffsets();
-          state.drag.origX = state.drag.treeRef.rootOffset.x;
-          state.drag.origY = state.drag.treeRef.rootOffset.y;
+          const tName = state.drag.treeRef.name;
+          const curOff = state.layout.treeOffsets[tName] || { x: 0, y: 0 };
+          state.layout.treeOffsets[tName] = { ...curOff };
+          state.drag.origX = curOff.x;
+          state.drag.origY = curOff.y;
         } else if (state.drag.kind === 'branch') {
           materializeAllAutoTreeOffsets();
-          if (!state.drag.nodeRef.pinOffset) state.drag.nodeRef.pinOffset = { x: 0, y: 0 };
-          state.drag.origX = state.drag.nodeRef.pinOffset.x;
-          state.drag.origY = state.drag.nodeRef.pinOffset.y;
+          const nid = state.drag.nodeRef.id;
+          const curPin = state.layout.nodeOffsets[nid] || { x: 0, y: 0 };
+          state.layout.nodeOffsets[nid] = { ...curPin };
+          state.drag.origX = curPin.x;
+          state.drag.origY = curPin.y;
         }
       }
     }
@@ -1891,33 +1943,41 @@ function wireCanvasInteractions() {
       state.camera.x = state.drag.origX - dxWorld;
       state.camera.y = state.drag.origY - dyWorld;
     } else if (state.drag.kind === 'tree') {
-      state.drag.treeRef.rootOffset.x = state.drag.origX + dxWorld;
-      state.drag.treeRef.rootOffset.y = state.drag.origY + dyWorld;
+      const tName = state.drag.treeRef.name;
+      state.layout.treeOffsets[tName] = {
+        x: Math.round(state.drag.origX + dxWorld),
+        y: Math.round(state.drag.origY + dyWorld),
+      };
       rebuildScene();
     } else if (state.drag.kind === 'branch') {
-      state.drag.nodeRef._draggingPinned = true;
+      const nid = state.drag.nodeRef.id;
+      state.draggingPinnedId = nid;
       const targetWorldCx = state.drag.origWorldCx + dxWorld;
       const targetWorldCy = state.drag.origWorldCy + dyWorld;
-      state.drag.nodeRef.pinOffset.x = state.drag.origX + dxWorld;
-      state.drag.nodeRef.pinOffset.y = state.drag.origY + dyWorld;
+      state.layout.nodeOffsets[nid] = {
+        x: Math.round(state.drag.origX + dxWorld),
+        y: Math.round(state.drag.origY + dyWorld),
+      };
       rebuildScene();
 
       // Compensate for any parent width collapse on detach so the dragged premise stays glued to the cursor
-      const placedAfter = state.scene?.nodesById.get(state.drag.nodeRef.id);
+      const placedAfter = state.scene?.nodesById.get(nid);
       if (placedAfter) {
         const driftX = targetWorldCx - placedAfter.cx;
         const driftY = targetWorldCy - placedAfter.cy;
         if (Math.abs(driftX) > 0.1 || Math.abs(driftY) > 0.1) {
           state.drag.origX += driftX;
           state.drag.origY += driftY;
-          state.drag.nodeRef.pinOffset.x = state.drag.origX + dxWorld;
-          state.drag.nodeRef.pinOffset.y = state.drag.origY + dyWorld;
+          state.layout.nodeOffsets[nid] = {
+            x: Math.round(state.drag.origX + dxWorld),
+            y: Math.round(state.drag.origY + dyWorld),
+          };
           rebuildScene();
         }
       }
     } else if (state.drag.kind === 'note') {
-      state.drag.noteRef.x = state.drag.origX + dxWorld;
-      state.drag.noteRef.y = state.drag.origY + dyWorld;
+      state.drag.noteRef.x = Math.round(state.drag.origX + dxWorld);
+      state.drag.noteRef.y = Math.round(state.drag.origY + dyWorld);
       rebuildScene();
     }
   });
@@ -1930,9 +1990,7 @@ function wireCanvasInteractions() {
     const connectFromName = state.drag.fromTreeName;
     const connectTargetId = state.drag.targetNodeId;
     const preSnap = state.drag.preSnap;
-    if (draggedNodeRef) {
-      delete draggedNodeRef._draggingPinned;
-    }
+    state.draggingPinnedId = null;
     state.ui.activeConnectDrag = null;
     state.ui.connectTargetNodeId = null;
     canvasStage.classList.remove('is-dragging');
@@ -1957,7 +2015,7 @@ function wireCanvasInteractions() {
       const curPlaced = state.scene.nodesById.get(draggedNodeRef.id);
       const ownStub = state.scene.stubs.find((s) => s.targetNodeId === draggedNodeRef.id);
       if (curPlaced && ownStub && Math.hypot(curPlaced.cx - ownStub.cx, curPlaced.cy - ownStub.cy) < 28) {
-        draggedNodeRef.pinOffset = null;
+        delete state.layout.nodeOffsets[draggedNodeRef.id];
         rebuildScene();
         announceStatus('Branch snapped back into tree');
       }
@@ -1965,7 +2023,7 @@ function wireCanvasInteractions() {
 
     if (wasMoved && dragKind !== 'pan' && preSnap) {
       commitUndoSnapshot(preSnap);
-      ws.scheduleLayoutAutoSave(collectCurrentLayout());
+      ws.scheduleLayoutAutoSave(state.layout);
     }
     if (wasMoved && dragKind === 'branch' && state.ui.selectedNodeId) {
       const updated = state.scene?.nodesById.get(state.ui.selectedNodeId);
@@ -2036,10 +2094,13 @@ function wireCanvasInteractions() {
 function materializeAllAutoTreeOffsets() {
   if (!state.forest || !state.scene) return;
   for (const t of state.forest.trees) {
-    if (!t.rootOffset) {
+    if (!state.layout.treeOffsets[t.name] && !state.layout.treeOffsets[t.id]) {
       const placed = state.scene.treesById.get(t.id);
-      if (placed) {
-        t.rootOffset = { x: placed.baseX, y: placed.baseY };
+      if (placed && t.name) {
+        state.layout.treeOffsets[t.name] = {
+          x: Math.round(placed.baseX),
+          y: Math.round(placed.baseY),
+        };
       }
     }
   }
@@ -2050,12 +2111,14 @@ function toggleFoldNode(nodeId) {
   for (const t of state.forest.trees) {
     const n = t.nodes.find((x) => x.id === nodeId);
     if (n && n.premiseIds && n.premiseIds.length > 0) {
-      n.folded = !n.folded;
+      const nextFolded = !state.layout.foldedNodes[nodeId];
+      if (nextFolded) state.layout.foldedNodes[nodeId] = true;
+      else delete state.layout.foldedNodes[nodeId];
       rebuildScene();
-      ws.scheduleLayoutAutoSave(collectCurrentLayout());
+      ws.scheduleLayoutAutoSave(state.layout);
       const placed = state.scene?.nodesById.get(nodeId);
       if (placed && state.ui.selectedNodeId === nodeId) renderInspector(placed);
-      announceStatus(n.folded ? 'Subtree folded' : 'Subtree unfolded');
+      announceStatus(nextFolded ? 'Subtree folded' : 'Subtree unfolded');
       return;
     }
   }
@@ -2063,26 +2126,20 @@ function toggleFoldNode(nodeId) {
 
 function resetNodePin(nodeId) {
   if (!state.forest) return;
-  for (const t of state.forest.trees) {
-    const n = t.nodes.find((x) => x.id === nodeId);
-    if (n) {
-      n.pinOffset = null;
-      rebuildScene();
-      ws.scheduleLayoutAutoSave(collectCurrentLayout());
-      const placed = state.scene?.nodesById.get(nodeId);
-      if (placed) renderInspector(placed);
-      announceStatus('Branch snapped back to tree');
-      return;
-    }
-  }
+  delete state.layout.nodeOffsets[nodeId];
+  rebuildScene();
+  ws.scheduleLayoutAutoSave(state.layout);
+  const placed = state.scene?.nodesById.get(nodeId);
+  if (placed) renderInspector(placed);
+  announceStatus('Branch snapped back to tree');
 }
 
 function deleteBoardNote(noteId) {
-  if (!state.forest?.notes) return;
+  if (!state.layout.notes) return;
   pushCurrentStateToUndo('Remove note');
-  state.forest.notes = state.forest.notes.filter((n) => n.id !== noteId);
+  state.layout.notes = state.layout.notes.filter((n) => n.id !== noteId);
   rebuildScene();
-  ws.scheduleLayoutAutoSave(collectCurrentLayout());
+  ws.scheduleLayoutAutoSave(state.layout);
   announceStatus('Note removed');
 }
 
@@ -2121,6 +2178,10 @@ function wireInspectorActions() {
 
     const ruleBtn = e.target.closest('[data-rule-idx]');
     if (ruleBtn && state.ui.selectedNodeId) {
+      if (ruleBtn.getAttribute('aria-disabled') === 'true' || isBoardStale()) {
+        announceStatus('Source has un-elaborated edits — press Elaborate (⌘↵) before applying rules');
+        return;
+      }
       const node = state.scene?.nodesById.get(state.ui.selectedNodeId);
       const act = node?.actions?.[Number(ruleBtn.dataset.ruleIdx)];
       if (!node || !act) return;
@@ -2136,7 +2197,7 @@ function wireInspectorActions() {
         nodeId: node.id,
         actionId: act.id,
         tactic: act.tactic,
-      });
+      }).catch(() => {});
       return;
     }
 
@@ -2144,6 +2205,14 @@ function wireInspectorActions() {
     if (!btn) return;
     const act = btn.dataset.inspAction;
     const nid = btn.dataset.nodeId;
+    if (act === 'elaborate-now') {
+      await elaborateEditorSource();
+      return;
+    }
+    if (btn.getAttribute('aria-disabled') === 'true') {
+      announceStatus('Source has un-elaborated edits — press Elaborate (⌘↵) first');
+      return;
+    }
     if (act === 'fold') toggleFoldNode(nid);
     else if (act === 'unpin') {
       pushCurrentStateToUndo('Snap branch back');
@@ -2152,7 +2221,7 @@ function wireInspectorActions() {
       await mutateProof({
         operation: 'prune_node',
         nodeId: nid,
-      });
+      }).catch(() => {});
     } else if (act === 'extract-lemma') {
       const node = state.scene?.nodesById.get(nid);
       if (node) openExtractLemmaModal(node);
@@ -2168,6 +2237,10 @@ function wireInspectorActions() {
   inspectorBody.addEventListener('submit', async (e) => {
     if (e.target.id === 'insp-tactic-form') {
       e.preventDefault();
+      if (isBoardStale()) {
+        announceStatus('Source has un-elaborated edits — press Elaborate (⌘↵) before applying tactics');
+        return;
+      }
       const inp = document.getElementById('insp-tactic-input');
       const tac = inp?.value.trim() || '';
       if (!tac || !state.ui.selectedNodeId) return;
@@ -2176,9 +2249,13 @@ function wireInspectorActions() {
         nodeId: state.ui.selectedNodeId,
         actionId: 'custom_tactic',
         tactic: tac,
-      });
+      }).catch(() => {});
     } else if (e.target.id === 'insp-param-form') {
       e.preventDefault();
+      if (isBoardStale()) {
+        announceStatus('Source has un-elaborated edits — press Elaborate (⌘↵) before applying rules');
+        return;
+      }
       const inp = document.getElementById('insp-param-input');
       const val = inp?.value.trim() || '';
       const act = state.ui.pendingParamAction;
@@ -2189,20 +2266,30 @@ function wireInspectorActions() {
         actionId: act.id,
         tactic: act.tactic,
         userInput: val,
-      });
+      }).catch(() => {});
     }
   });
 }
 
 function renderInspector(node) {
   const meta = statusBadgeMeta(node);
-  inspRuleKind.textContent = `${node.treeName} · L${node.sourceLine}`;
+  const verdictMeta = verdictBadgeMeta(node.treeVerdict || 'verified');
+  const stale = isBoardStale();
+  inspRuleKind.textContent = `${node.treeName} · ${verdictMeta.label} · L${node.sourceLine}`;
 
   const hasErr = Boolean(node.hasError && node.errors?.length);
   const statusIconId = node.status === 'open' ? 'prfrst-ico-open-goal' : 'prfrst-ico-check';
   const statusTone = hasErr
     ? 'tone-error'
     : (node.status === 'open' ? 'tone-open' : 'tone-proven');
+
+  const staleAttr = stale ? ' aria-disabled="true" aria-describedby="insp-stale-banner"' : '';
+  const staleBannerHtml = stale
+    ? `<div id="insp-stale-banner" class="insp-stale-banner">
+         <span>Source edited — elaborate to sync board before applying rules.</span>
+         <button type="button" class="flat-btn primary compact" data-insp-action="elaborate-now">Elaborate ⌘↵</button>
+       </div>`
+    : '';
 
   const hypsHtml = (node.hypotheses && node.hypotheses.length > 0)
     ? node.hypotheses.map((h) =>
@@ -2224,13 +2311,13 @@ function renderInspector(node) {
        </button>`
     : '';
   const pruneBtn = node.canPrune
-    ? `<button type="button" class="flat-btn compact danger" data-insp-action="prune" data-node-id="${escapeHTML(node.id)}" title="Reset this tactic step and its premises back to an open sorry goal">
+    ? `<button type="button" class="flat-btn compact danger-hover" data-insp-action="prune" data-node-id="${escapeHTML(node.id)}" title="Reset this tactic step and its premises back to an open sorry goal"${staleAttr}>
          <svg class="ui-icon" width="12" height="12" aria-hidden="true"><use href="#prfrst-ico-reset"></use></svg>
          <span>Reset to sorry</span>
        </button>`
     : '';
   const extractBtn = (node.canEdit && !hasErr)
-    ? `<button type="button" class="flat-btn compact" data-insp-action="extract-lemma" data-node-id="${escapeHTML(node.id)}" title="Extract this open subgoal as a standalone theorem tree on the whiteboard">
+    ? `<button type="button" class="flat-btn compact" data-insp-action="extract-lemma" data-node-id="${escapeHTML(node.id)}" title="Extract this open subgoal as a standalone theorem tree on the whiteboard"${staleAttr}>
          <svg class="ui-icon" width="12" height="12" aria-hidden="true"><use href="#prfrst-ico-extract"></use></svg>
          <span>Extract Theorem…</span>
        </button>`
@@ -2242,7 +2329,7 @@ function renderInspector(node) {
   let errorBoxHtml = '';
   if (hasErr) {
     const combinedMsg = node.errors.map((d) => `L${d.line}: ${d.message}`).join('\n\n');
-    const undoBtn = state.history.undoStack.length > 0
+    const undoBtn = history.canUndo
       ? `<button type="button" class="flat-btn compact" data-insp-action="undo" data-node-id="${escapeHTML(node.id)}">
            <svg class="ui-icon" width="12" height="12" aria-hidden="true"><use href="#prfrst-ico-undo"></use></svg>
            <span>Undo ⌘Z</span>
@@ -2266,14 +2353,14 @@ function renderInspector(node) {
         type="button"
         class="rule-chip${act.recommended ? ' is-recommended' : ''}"
         data-rule-idx="${idx}"
-        title="${escapeHTML(act.description || act.tactic)}"
+        title="${escapeHTML(act.description || act.tactic)}"${staleAttr}
       >
         <span class="rule-sym">${escapeHTML(act.ruleSymbol || 'Rule')}</span>
         <span>${escapeHTML(act.label)}</span>
       </button>
     `).join('');
 
-    const paramAct = state.ui.pendingParamAction;
+    const paramAct = !stale ? state.ui.pendingParamAction : null;
     const paramFormHtml = paramAct
       ? `<form id="insp-param-form" class="tactic-form" aria-label="Rule parameter">
            <label for="insp-param-input" class="field-label">${escapeHTML(paramAct.inputLabel || 'Parameter')}</label>
@@ -2327,7 +2414,7 @@ function renderInspector(node) {
               spellcheck="false"
               enterkeyhint="done"${ariaInvalidAttr}
             >
-            <button type="submit" class="flat-btn primary compact">Apply</button>
+            <button type="submit" class="flat-btn primary compact"${staleAttr}>Apply</button>
           </div>
         </form>
       </div>
@@ -2354,6 +2441,7 @@ function renderInspector(node) {
     : '';
 
   inspectorBody.innerHTML = `
+    ${staleBannerHtml}
     <div class="insp-group">
       <span class="insp-k ${statusTone}">
         <svg class="ui-icon" width="12" height="12" aria-hidden="true"><use href="#${statusIconId}"></use></svg>
@@ -2423,13 +2511,12 @@ function wireToolbarAndShortcuts() {
   const btnTopdown = document.getElementById('btn-orient-topdown');
   const setOrientation = (orient) => {
     state.orientation = orient;
+    state.layout.orientation = orient;
     btnGentzen.setAttribute('aria-pressed', String(orient === 'gentzen'));
     btnTopdown.setAttribute('aria-pressed', String(orient === 'topdown'));
-    if (state.forest) {
-      for (const t of state.forest.trees) t.rootOffset = null;
-    }
+    state.layout.treeOffsets = {};
     rebuildScene();
-    ws.scheduleLayoutAutoSave(collectCurrentLayout());
+    ws.scheduleLayoutAutoSave(state.layout);
     fitForestToScreen(false);
   };
   btnGentzen.addEventListener('click', () => setOrientation('gentzen'));
@@ -2440,9 +2527,7 @@ function wireToolbarAndShortcuts() {
   btnGamma.addEventListener('click', () => {
     state.ui.compactGamma = !state.ui.compactGamma;
     btnGamma.setAttribute('aria-pressed', String(state.ui.compactGamma));
-    if (state.forest) {
-      for (const t of state.forest.trees) t.rootOffset = null;
-    }
+    state.layout.treeOffsets = {};
     rebuildScene();
     fitForestToScreen(false);
   });
@@ -2475,12 +2560,13 @@ function wireToolbarAndShortcuts() {
     for (const t of state.forest.trees) {
       for (const n of t.nodes) {
         if (n.depth >= 2 && n.premiseIds && n.premiseIds.length > 0) {
-          n.folded = nextFolded;
+          if (nextFolded) state.layout.foldedNodes[n.id] = true;
+          else delete state.layout.foldedNodes[n.id];
         }
       }
     }
     rebuildScene();
-    ws.scheduleLayoutAutoSave(collectCurrentLayout());
+    ws.scheduleLayoutAutoSave(state.layout);
     if (state.ui.selectedNodeId) {
       const sel = state.scene?.nodesById.get(state.ui.selectedNodeId);
       if (sel) renderInspector(sel);
@@ -2492,11 +2578,9 @@ function wireToolbarAndShortcuts() {
   btnResetLayout.addEventListener('click', () => {
     if (!state.forest || btnResetLayout.getAttribute('aria-disabled') === 'true') return;
     pushCurrentStateToUndo('Arrange trees');
-    for (const t of state.forest.trees) {
-      t.rootOffset = null;
-    }
+    state.layout.treeOffsets = {};
     rebuildScene();
-    ws.scheduleLayoutAutoSave(collectCurrentLayout());
+    ws.scheduleLayoutAutoSave(state.layout);
     fitForestToScreen(false);
     announceStatus('Arranged theorem trees without overlap');
   });
@@ -2852,39 +2936,39 @@ async function saveAndElaborateCloud() {
 
 async function elaborateEditorSource(announceSaved = false) {
   if (!state.forest) return;
-  const prevSnap = leanEditor.value !== state.forest.source ? captureSnapshot('Edit source') : null;
-  const layout = collectCurrentLayout();
+  const prevSnap = normalizeSourceForHashCheck(leanEditor.value) !== normalizeSourceForHashCheck(state.forest.source)
+    ? captureSnapshot('Edit source')
+    : null;
+  state.layout.orientation = state.orientation;
   const active = ws.activeFile;
 
-  if (active && ws.current.id) {
-    active.source = leanEditor.value;
-    active.layout = layout;
-    const data = await ws.persistFileRecord(active, { elaborate: true, setActive: true });
-    if (prevSnap) commitUndoSnapshot(prevSnap);
-    if (data?.forest) {
-      applyForest(data.forest, false);
-      announceStatus(
-        announceSaved
-          ? `Saved ${active.path} (${data.forest.stats?.totalNodes || 0} nodes)`
-          : `Elaborated & saved ${data.forest.stats?.totalNodes || 0} nodes in ${data.forest.parseTimeUs} µs`
-      );
+  try {
+    if (active && ws.current.id) {
+      active.source = leanEditor.value;
+      active.layout = normalizeLayout(state.layout, state.orientation);
+      const data = await ws.persistFileRecord(active, { elaborate: true, setActive: true });
+      if (prevSnap) commitUndoSnapshot(prevSnap);
+      if (data?.forest) {
+        applyForest(data.forest, false);
+        announceStatus(
+          announceSaved
+            ? `Saved ${active.path} (${data.forest.stats?.totalNodes || 0} nodes)`
+            : `Elaborated & saved ${data.forest.stats?.totalNodes || 0} nodes in ${data.forest.parseTimeUs} µs`
+        );
+      }
+      return;
     }
-    return;
-  }
 
-  const res = await fetch('/api/elaborate', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
+    const res = await api.elaborate({
       filename: state.forest.filename || 'Scratchpad.lean',
       source: leanEditor.value,
-      layout,
-    }),
-  }).then((r) => r.json());
-
-  if (prevSnap) commitUndoSnapshot(prevSnap);
-  applyForest(res, false);
-  announceStatus(`Elaborated ${res.stats?.totalNodes || 0} nodes in ${res.parseTimeUs} µs`);
+    });
+    if (prevSnap) commitUndoSnapshot(prevSnap);
+    applyForest(res, false);
+    announceStatus(`Elaborated ${res.stats?.totalNodes || 0} nodes in ${res.parseTimeUs} µs`);
+  } catch (err) {
+    announceStatus(`Elaborate/save failed: ${err.message}`);
+  }
 }
 
 // ============================================================================
@@ -2893,24 +2977,19 @@ async function elaborateEditorSource(announceSaved = false) {
 
 function captureSnapshot(label = 'Proof edit') {
   if (!state.forest) return null;
-  const canCloneForest = (state.forest.stats?.totalNodes || 0) <= 600;
-  return {
+  state.layout.orientation = state.orientation;
+  return history.capture({
     label,
-    filename: state.forest.filename || 'Scratchpad.lean',
+    filename: ws.current.activePath || state.forest.filename || 'Scratchpad.lean',
     source: leanEditor.value,
-    layout: structuredClone(collectCurrentLayout()),
+    layout: state.layout,
     selectedNodeId: state.ui.selectedNodeId,
-    forestClone: canCloneForest ? structuredClone(state.forest) : null,
-  };
+  });
 }
 
 function commitUndoSnapshot(snap) {
   if (!snap) return;
-  state.history.undoStack.push(snap);
-  if (state.history.undoStack.length > state.history.maxDepth) {
-    state.history.undoStack.shift();
-  }
-  state.history.redoStack.length = 0;
+  history.commit(snap);
   syncHistoryButtons();
 }
 
@@ -2918,114 +2997,103 @@ function pushCurrentStateToUndo(label) {
   commitUndoSnapshot(captureSnapshot(label));
 }
 
-function clearHistory() {
-  state.history.undoStack.length = 0;
-  state.history.redoStack.length = 0;
-  syncHistoryButtons();
-}
-
 function syncHistoryButtons() {
-  btnUndo.disabled = state.history.undoStack.length === 0;
-  btnRedo.disabled = state.history.redoStack.length === 0;
+  btnUndo.disabled = !history.canUndo;
+  btnRedo.disabled = !history.canRedo;
 }
 
 async function restoreSnapshot(snap) {
   if (!snap) return;
-  if (snap.forestClone) {
-    const restored = structuredClone(snap.forestClone);
-    applySidecarToClientForest(restored, snap.layout);
-    applyForest(restored, false, snap.selectedNodeId);
-  } else {
-    const res = await fetch('/api/elaborate', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        workspaceId: ws.current.id || undefined,
-        workspaceFiles: ws.buildSourceMap(snap.filename, snap.source),
-        filename: snap.filename,
-        source: snap.source,
-        layout: snap.layout,
-      }),
-    }).then((r) => r.json());
-    applyForest(res, false, snap.selectedNodeId);
-  }
+  state.layout = normalizeLayout(snap.layout);
+  state.orientation = state.layout.orientation;
+  document.getElementById('btn-orient-gentzen')?.setAttribute('aria-pressed', String(state.orientation === 'gentzen'));
+  document.getElementById('btn-orient-topdown')?.setAttribute('aria-pressed', String(state.orientation === 'topdown'));
+
+  const res = await api.elaborate({
+    workspaceId: ws.current.id || undefined,
+    filename: snap.filename,
+    source: snap.source,
+  });
+  applyForest(res, false, snap.selectedNodeId);
 
   const active = ws.activeFile;
   if (active) {
-    active.source = leanEditor.value;
-    active.layout = collectCurrentLayout();
+    active.source = res.source || snap.source;
+    active.layout = normalizeLayout(state.layout, state.orientation);
     ws.scheduleLayoutAutoSave(active.layout);
   }
 }
 
-function applySidecarToClientForest(forest, layout) {
-  if (!forest || !layout) return;
-  forest.notes = structuredClone(layout.notes || []);
-  for (const t of forest.trees || []) {
-    t.rootOffset = layout.treeOffsets?.[t.name]
-      ? { ...layout.treeOffsets[t.name] }
-      : null;
-    for (const n of t.nodes || []) {
-      n.pinOffset = layout.nodeOffsets?.[n.id]
-        ? { ...layout.nodeOffsets[n.id] }
-        : null;
-      n.folded = Boolean(layout.foldedNodes?.[n.id]);
-    }
+async function performUndo() {
+  if (!history.canUndo || state.mutating) return;
+  const prev = history.popUndo(captureSnapshot('Current'));
+  syncHistoryButtons();
+  if (!prev) return;
+  try {
+    await restoreSnapshot(prev);
+    announceStatus(`Undid: ${prev.label}`);
+  } catch (err) {
+    announceStatus(`Undo failed: ${err.message}`);
   }
 }
 
-async function performUndo() {
-  if (state.history.undoStack.length === 0 || state.mutating) return;
-  const curSnap = captureSnapshot('Current');
-  const prev = state.history.undoStack.pop();
-  if (curSnap) state.history.redoStack.push(curSnap);
-  syncHistoryButtons();
-  await restoreSnapshot(prev);
-  announceStatus(`Undid: ${prev.label}`);
-}
-
 async function performRedo() {
-  if (state.history.redoStack.length === 0 || state.mutating) return;
-  const curSnap = captureSnapshot('Current');
-  const next = state.history.redoStack.pop();
-  if (curSnap) state.history.undoStack.push(curSnap);
+  if (!history.canRedo || state.mutating) return;
+  const next = history.popRedo(captureSnapshot('Current'));
   syncHistoryButtons();
-  await restoreSnapshot(next);
-  announceStatus(`Redid: ${next.label}`);
+  if (!next) return;
+  try {
+    await restoreSnapshot(next);
+    announceStatus(`Redid: ${next.label}`);
+  } catch (err) {
+    announceStatus(`Redo failed: ${err.message}`);
+  }
 }
 
 async function mutateProof(payload) {
   if (!state.forest || state.mutating) return null;
+  if (isBoardStale()) {
+    announceStatus('Source has un-elaborated edits — press Elaborate (⌘↵) before applying rules');
+    return null;
+  }
   state.mutating = true;
   hideNodeContextMenu();
 
-  // Materialize auto-packed tree coordinates before adding/extracting trees so existing trees stay anchored!
+  const desiredPosition = payload.position || null;
   if (payload.operation === 'add_theorem' || payload.operation === 'extract_lemma') {
     materializeAllAutoTreeOffsets();
   }
   const preSnap = captureSnapshot(payload.operation);
-  const layout = collectCurrentLayout();
 
   try {
     const curFile = ws.current.activePath || state.forest.filename || 'Scratchpad.lean';
-    const resp = await fetch('/api/mutate', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        workspaceId: ws.current.id || undefined,
-        workspaceFiles: ws.buildSourceMap(curFile, leanEditor.value),
-        filename: curFile,
-        source: leanEditor.value,
-        layout,
-        ...payload,
-      }),
+    const { position: _omitPos, ...serverPayload } = payload;
+    const data = await api.mutate({
+      workspaceId: ws.current.id || undefined,
+      filename: curFile,
+      source: leanEditor.value,
+      sourceHash: state.forest.sourceHash || '',
+      ...serverPayload,
     });
-    const data = await resp.json();
-    if (!resp.ok || data.error) {
-      throw new Error(data.error || `HTTP ${resp.status}`);
-    }
 
     commitUndoSnapshot(preSnap);
+
+    if (payload.operation === 'prune_node' && payload.nodeId) {
+      delete state.layout.foldedNodes[payload.nodeId];
+    }
+
+    if (desiredPosition && data.forest?.trees) {
+      const createdTree = data.createdTreeId
+        ? data.forest.trees.find((t) => t.id === data.createdTreeId)
+        : null;
+      const key = createdTree?.name || payload.declName || data.createdTreeId;
+      if (key) {
+        state.layout.treeOffsets[key] = {
+          x: Math.round(desiredPosition.x),
+          y: Math.round(desiredPosition.y),
+        };
+      }
+    }
 
     if (payload.operation === 'extract_lemma' || payload.operation === 'connect_lemma') {
       state.ui.showLinks = true;
@@ -3036,7 +3104,7 @@ async function mutateProof(payload) {
     state.ui.lastFailedTactic = null;
 
     applyForest(data.forest, false, data.selectedNodeId);
-    ws.recordServerMutatedResult(data.forest, collectCurrentLayout());
+    ws.recordServerMutatedResult(data.forest, state.layout);
 
     const focusedNode = state.scene?.nodesById.get(state.ui.selectedNodeId);
     if (focusedNode?.hasError && focusedNode.errors?.length) {
@@ -3192,11 +3260,14 @@ function wireTheoremModalAndContextMenu() {
       const rawTree = state.forest?.trees?.find((t) => t.id === treeId);
       if (rawTree) {
         const foldable = rawTree.nodes.filter((n) => n.depth >= 1 && n.premiseIds?.length > 0);
-        const anyUnfolded = foldable.some((n) => !n.folded);
+        const anyUnfolded = foldable.some((n) => !state.layout.foldedNodes[n.id]);
         pushCurrentStateToUndo(anyUnfolded ? 'Fold theorem subtrees' : 'Expand theorem subtrees');
-        for (const n of foldable) n.folded = anyUnfolded;
+        for (const n of foldable) {
+          if (anyUnfolded) state.layout.foldedNodes[n.id] = true;
+          else delete state.layout.foldedNodes[n.id];
+        }
         rebuildScene();
-        ws.scheduleLayoutAutoSave(collectCurrentLayout());
+        ws.scheduleLayoutAutoSave(state.layout);
         announceStatus(anyUnfolded ? `Folded subtrees in ${rawTree.name}` : `Expanded subtrees in ${rawTree.name}`);
       }
       return;
@@ -3205,9 +3276,10 @@ function wireTheoremModalAndContextMenu() {
       const rawTree = state.forest?.trees?.find((t) => t.id === treeId);
       if (rawTree) {
         pushCurrentStateToUndo('Snap theorem to grid');
-        rawTree.rootOffset = null;
+        delete state.layout.treeOffsets[rawTree.name];
+        delete state.layout.treeOffsets[rawTree.id];
         rebuildScene();
-        ws.scheduleLayoutAutoSave(collectCurrentLayout());
+        ws.scheduleLayoutAutoSave(state.layout);
         announceStatus(`Snapped ${rawTree.name} back to auto-layout`);
       }
       return;
@@ -3341,13 +3413,13 @@ function addBoardNoteAt(worldX, worldY, opts = {}) {
   const stagger = typeof opts === 'object' && Boolean(opts.stagger);
 
   pushCurrentStateToUndo('Add note');
-  if (!state.forest.notes) state.forest.notes = [];
+  if (!Array.isArray(state.layout.notes)) state.layout.notes = [];
 
   let nx = Math.round(worldX);
   let ny = Math.round(worldY);
   if (stagger) {
     for (let step = 0; step < 8; step++) {
-      const collided = state.forest.notes.some(
+      const collided = state.layout.notes.some(
         (existing) => Math.abs(existing.x - nx) < 20 && Math.abs(existing.y - ny) < 20
       );
       if (!collided) break;
@@ -3357,7 +3429,7 @@ function addBoardNoteAt(worldX, worldY, opts = {}) {
   }
 
   const noteId = `note_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
-  state.forest.notes.push({
+  state.layout.notes.push({
     id: noteId,
     title: '',
     body: '',
@@ -3377,7 +3449,7 @@ function addBoardNoteAt(worldX, worldY, opts = {}) {
   }
 
   rebuildScene();
-  ws.scheduleLayoutAutoSave(collectCurrentLayout());
+  ws.scheduleLayoutAutoSave(state.layout);
   // Mount the new note synchronously inside the user gesture so `.focus()` succeeds immediately
   renderer.render(state.scene, state.camera, state.ui);
   if (!focusNoteBody(noteId)) {
@@ -3387,6 +3459,10 @@ function addBoardNoteAt(worldX, worldY, opts = {}) {
 }
 
 function openNewTheoremModal(customPos = null) {
+  if (isBoardStale()) {
+    announceStatus('Source edited — press Elaborate (⌘↵) before adding a theorem');
+    return;
+  }
   state.ui.pendingTheoremPos = customPos;
   theoremForm.reset();
   thmServerError.hidden = true;
@@ -3402,7 +3478,11 @@ function openNewTheoremModal(customPos = null) {
   thmGoalInput.required = true;
   thmGoalInput.readOnly = false;
 
-  const nextIdx = (state.forest?.trees?.length || 0) + 1;
+  const existing = new Set((state.forest?.trees || []).map((t) => t.name));
+  let nextIdx = (state.forest?.trees?.length || 0) + 1;
+  while (existing.has(`lemma_${nextIdx}`)) {
+    nextIdx++;
+  }
   thmNameInput.value = `lemma_${nextIdx}`;
   thmBindersInput.value = '(P Q : Prop) (hp : P)';
   thmGoalInput.value = 'Q → P';
@@ -3448,8 +3528,8 @@ function openExtractLemmaModal(node) {
 }
 
 function buildPopoverHistoryBarHTML() {
-  const canUndo = state.history.undoStack.length > 0;
-  const canRedo = state.history.redoStack.length > 0;
+  const canUndo = history.canUndo;
+  const canRedo = history.canRedo;
   return `
     <div class="popover-history-bar" role="group" aria-label="History actions">
       <button type="button" class="popover-undo-btn" data-ctx-op="undo" ${canUndo ? '' : 'disabled'} aria-label="Undo">
@@ -3474,12 +3554,14 @@ function openCanvasContextMenu(worldX, worldY, clientX, clientY) {
   const wx = Math.round(worldX);
   const wy = Math.round(worldY);
   const linksChecked = Boolean(state.ui.showLinks);
-  const canArrange = Boolean(state.forest?.trees?.some((t) => t.rootOffset != null));
+  const treeOffsets = state.layout?.treeOffsets || {};
+  const canArrange = Boolean(state.forest?.trees?.some((t) => treeOffsets[t.name] || treeOffsets[t.id]));
+  const stale = isBoardStale();
 
   const html = `
     <div class="popover-head is-sans">Whiteboard</div>
     <div focusgroup="menu nomemory" class="popover-menu-list" aria-label="Whiteboard actions">
-      <button type="button" class="popover-item is-recommended" data-ctx-op="new-theorem-here" data-wx="${wx}" data-wy="${wy}">
+      <button type="button" class="popover-item is-recommended" data-ctx-op="new-theorem-here" data-wx="${wx}" data-wy="${wy}" ${stale ? 'disabled' : ''}>
         <span class="popover-item-main">
           <svg class="ui-icon popover-item-icon" width="13" height="13" aria-hidden="true"><use href="#prfrst-ico-plus"></use></svg>
           <span>New Theorem Here…</span>
@@ -3526,8 +3608,10 @@ function openTheoremContextMenu(treeId, clientX, clientY) {
   const rootNode = rawTree ? state.scene?.nodesById.get(rawTree.rootId) : null;
   if (!rawTree) return;
 
+  const stale = isBoardStale();
   const hasSubtrees = rawTree.nodes.some((n) => n.depth >= 1 && n.premiseIds?.length > 0);
-  const anyUnfolded = rawTree.nodes.some((n) => n.depth >= 1 && n.premiseIds?.length > 0 && !n.folded);
+  const anyUnfolded = rawTree.nodes.some((n) => n.depth >= 1 && n.premiseIds?.length > 0 && !state.layout.foldedNodes[n.id]);
+  const hasTreeOffset = Boolean(state.layout.treeOffsets[rawTree.name] || state.layout.treeOffsets[rawTree.id]);
 
   let listHtml = `
     <button type="button" class="popover-item" data-ctx-op="thm-focus-source" data-tree-id="${escapeHTML(rawTree.id)}">
@@ -3550,7 +3634,7 @@ function openTheoremContextMenu(treeId, clientX, clientY) {
     `;
   }
 
-  if (rawTree.rootOffset) {
+  if (hasTreeOffset) {
     listHtml += `
       <button type="button" class="popover-item" data-ctx-op="thm-snap-grid" data-tree-id="${escapeHTML(rawTree.id)}">
         <span class="popover-item-main">
@@ -3564,7 +3648,7 @@ function openTheoremContextMenu(treeId, clientX, clientY) {
   if (rootNode?.canPrune) {
     listHtml += `
       <hr class="popover-sep">
-      <button type="button" class="popover-item is-danger" data-ctx-op="prune" data-node-id="${escapeHTML(rootNode.id)}">
+      <button type="button" class="popover-item is-danger" data-ctx-op="prune" data-node-id="${escapeHTML(rootNode.id)}" ${stale ? 'disabled' : ''}>
         <span class="popover-item-main">
           <svg class="ui-icon popover-item-icon" width="13" height="13" aria-hidden="true"><use href="#prfrst-ico-reset"></use></svg>
           <span>Reset Theorem to sorry</span>
@@ -3585,6 +3669,8 @@ function openTheoremContextMenu(treeId, clientX, clientY) {
 function openNodeContextMenu(nodeId, clientX, clientY, fromStub = false) {
   const node = state.scene?.nodesById.get(nodeId);
   if (!node) return;
+  const stale = isBoardStale();
+  const disAttr = stale ? ' disabled' : '';
 
   let listHtml = '';
 
@@ -3605,14 +3691,14 @@ function openNodeContextMenu(nodeId, clientX, clientY, fromStub = false) {
   if (node.canEdit && node.actions?.length) {
     const topActions = node.actions.slice(0, 8);
     listHtml += topActions.map((act, idx) => `
-      <button type="button" class="popover-item${act.recommended ? ' is-recommended' : ''}" data-ctx-op="rule" data-node-id="${escapeHTML(node.id)}" data-rule-idx="${idx}">
+      <button type="button" class="popover-item${act.recommended ? ' is-recommended' : ''}" data-ctx-op="rule" data-node-id="${escapeHTML(node.id)}" data-rule-idx="${idx}"${disAttr}>
         <span>${escapeHTML(act.label)}</span>
         <span class="popover-item-code" aria-hidden="true">${escapeHTML(act.ruleSymbol || '')}</span>
       </button>
     `).join('');
     listHtml += `<hr class="popover-sep">`;
     listHtml += `
-      <button type="button" class="popover-item" data-ctx-op="extract" data-node-id="${escapeHTML(node.id)}">
+      <button type="button" class="popover-item" data-ctx-op="extract" data-node-id="${escapeHTML(node.id)}"${disAttr}>
         <span>Extract as Standalone Theorem…</span>
       </button>
     `;
@@ -3633,7 +3719,7 @@ function openNodeContextMenu(nodeId, clientX, clientY, fromStub = false) {
     }
     if (node.canPrune) {
       listHtml += `
-        <button type="button" class="popover-item is-danger" data-ctx-op="prune" data-node-id="${escapeHTML(node.id)}">
+        <button type="button" class="popover-item is-danger" data-ctx-op="prune" data-node-id="${escapeHTML(node.id)}"${disAttr}>
           <span>Reset Subtree to sorry</span>
         </button>
       `;
@@ -3831,55 +3917,17 @@ function installValidationAriaSync() {
   }, true);
 }
 
-function collectCurrentLayout() {
-  const treeOffsets = {};
-  const nodeOffsets = {};
-  const foldedNodes = {};
-
-  if (state.forest?.trees) {
-    for (const t of state.forest.trees) {
-      if (t.rootOffset) {
-        treeOffsets[t.name] = { x: Math.round(t.rootOffset.x), y: Math.round(t.rootOffset.y) };
-      }
-      for (const n of t.nodes) {
-        if (n.pinOffset && (Math.abs(n.pinOffset.x) > 1 || Math.abs(n.pinOffset.y) > 1)) {
-          nodeOffsets[n.id] = { x: Math.round(n.pinOffset.x), y: Math.round(n.pinOffset.y) };
-        }
-        if (n.folded) {
-          foldedNodes[n.id] = true;
-        }
-      }
-    }
-  }
-
-  const out = {
-    version: 1,
-    orientation: state.orientation,
-    treeOffsets,
-    nodeOffsets,
-    foldedNodes,
-    notes: state.forest?.notes || [],
-  };
-  if (state.forest?.title) {
-    out.title = state.forest.title;
-  }
-  return out;
-}
-
 async function refreshExportPreview() {
   if (!state.forest) return null;
   const activePath = ws.current.activePath || state.forest.filename || 'ExportedProof.lean';
-  const layout = collectCurrentLayout();
-  const data = await fetch('/api/export', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      filename: activePath,
-      source: leanEditor.value,
-      mode: state.exportMode,
-      layout,
-    }),
-  }).then((r) => r.json());
+  state.layout.orientation = state.orientation;
+  const layout = normalizeLayout(state.layout, state.orientation);
+  const data = await api.exportFile({
+    filename: activePath,
+    source: leanEditor.value,
+    mode: state.exportMode,
+    layout,
+  });
 
   const scopeFileLabel = document.getElementById('scope-file-label');
   const previewLeanLabel = document.getElementById('preview-lean-label');
@@ -3891,7 +3939,8 @@ async function refreshExportPreview() {
     scopeFileLabel.innerHTML = `Current File (<code>${escapeHTML(data.filename)}</code>)`;
   }
   if (previewLeanLabel) {
-    previewLeanLabel.textContent = `${activePath} (.lean)`;
+    const prof = resolveLanguageProfile({ filename: activePath });
+    previewLeanLabel.textContent = `${activePath} (${prof.displayName})`;
   }
   exportLeanCode.textContent = data.leanContent || '';
 
@@ -3908,7 +3957,7 @@ async function refreshExportPreview() {
         (fLayout.notes && fLayout.notes.length > 0)
       );
       if (state.exportMode === 'sidecar' && hasLayout) {
-        manifestLines.push(`${rootSlug}/${f.path.replace(/\.lean$/i, '.prfrst.json')}`);
+        manifestLines.push(`${rootSlug}/${f.path.replace(/\.[^./]+$/, '.prfrst.json')}`);
       }
     }
     if (previewSidecarLabel) {
@@ -3937,13 +3986,6 @@ async function refreshExportPreview() {
   }
 
   return data;
-}
-
-function syncEditorGutter(scrollToLine = false) {
-  sourceStudio.setFocusedContext({
-    sourceLine: state.ui.activeSourceLine || 0,
-    scroll: scrollToLine,
-  });
 }
 
 function announceStatus(msg) {

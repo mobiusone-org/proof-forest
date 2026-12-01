@@ -175,17 +175,31 @@ export function measureRulePx(text) {
 }
 
 export function statusBadgeMeta(node) {
-  if (node.hasError) {
+  if (node.status === 'error' || node.hasError) {
     return { icon: '!', label: 'KERNEL ERROR', tone: 'error' };
   }
   if (node.status === 'open') {
-    return { icon: '◌', label: 'OPEN GOAL (sorry)', tone: 'open' };
+    const isSorry = node.hole?.kind === 'sorry' || node.ruleName === 'sorry';
+    return { icon: '◌', label: isSorry ? 'OPEN GOAL (sorry)' : 'OPEN GOAL', tone: 'open' };
   }
   if (node.ruleKind === 'macro') {
-    return { icon: '•', label: `AUTO · ${node.kernelSteps || 32} kernel ops`, tone: 'macro' };
+    return { icon: '•', label: 'AUTO', tone: 'macro' };
   }
   if (node.metaVars && node.metaVars.length > 0) {
     return { icon: '•', label: `COUPLED ${node.metaVars[0]}`, tone: 'coupled' };
   }
-  return { icon: '•', label: 'VERIFIED', tone: 'proven' };
+  return { icon: '•', label: 'CLOSED', tone: 'proven' };
+}
+
+export function verdictBadgeMeta(verdict) {
+  switch (verdict) {
+    case 'error':
+      return { label: 'ERROR', tone: 'error' };
+    case 'incomplete':
+      return { label: 'INCOMPLETE', tone: 'open' };
+    case 'unchecked':
+      return { label: 'UNCHECKED', tone: 'open' };
+    default:
+      return { label: 'VERIFIED', tone: 'proven' };
+  }
 }

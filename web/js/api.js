@@ -1,0 +1,141 @@
+// Proof Forest — Unified HTTP API Client
+// Centralizes `fetch()`, `resp.ok` inspection, structured error causes, and declarative deadlines.
+
+const DEFAULT_TIMEOUT_MS = 30_000;
+
+export class ApiError extends Error {
+  constructor(message, status = 0, options = undefined) {
+    super(message, options);
+    this.name = 'ApiError';
+    this.status = status;
+  }
+}
+
+export async function requestJSON(url, { method = 'GET', body = undefined, timeoutMs = DEFAULT_TIMEOUT_MS } = {}) {
+  const headers = {};
+  let serializedBody;
+  if (body !== undefined) {
+    headers['Content-Type'] = 'application/json';
+    serializedBody = JSON.stringify(body);
+  }
+
+  try {
+    const resp = await fetch(url, {
+      method,
+      headers,
+      body: serializedBody,
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+
+    let data = null;
+    try {
+      data = await resp.json();
+    } catch (parseErr) {
+      if (!resp.ok) {
+        throw new ApiError(`HTTP ${resp.status} for ${url}`, resp.status, { cause: parseErr });
+      }
+      throw new ApiError(`Invalid JSON response from ${url}`, resp.status, { cause: parseErr });
+    }
+
+    if (!resp.ok || data?.error) {
+      throw new ApiError(data?.error || `HTTP ${resp.status}`, resp.status);
+    }
+    return data;
+  } catch (err) {
+    if (err instanceof ApiError) throw err;
+    if (err instanceof DOMException && err.name === 'TimeoutError') {
+      throw new ApiError(`Request timed out after ${Math.round(timeoutMs / 1000)}s`, 504, { cause: err });
+    }
+    throw new ApiError(err?.message || 'Network request failed', 0, { cause: err });
+  }
+}
+
+export async function uploadBinary(url, { contentType, body, timeoutMs = 45_000 }) {
+  try {
+    const resp = await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': contentType },
+      body,
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    const data = await resp.json().catch(() => null);
+    if (!resp.ok || data?.error) {
+      throw new ApiError(data?.error || `HTTP ${resp.status}`, resp.status);
+    }
+    return data;
+  } catch (err) {
+    if (err instanceof ApiError) throw err;
+    if (err instanceof DOMException && err.name === 'TimeoutError') {
+      throw new ApiError('Upload timed out', 504, { cause: err });
+    }
+    throw new ApiError(err?.message || 'Upload failed', 0, { cause: err });
+  }
+}
+
+export const api = {
+  fetchStatus: () => requestJSON('/api/status', { timeoutMs: 5_000 }),
+  elaborate: ({ workspaceId, filename, source }) =>
+    requestJSON('/api/elaborate', {
+      method: 'POST',
+      body: {
+        workspaceId: workspaceId || undefined,
+        filename,
+        source,
+      },
+    }),
+  mutate: (payload) =>
+    requestJSON('/api/mutate', {
+      method: 'POST',
+      body: payload,
+    }),
+  exportFile: (payload) =>
+    requestJSON('/api/export', {
+      method: 'POST',
+      body: payload,
+    }),
+  listWorkspaces: () => requestJSON('/api/workspaces'),
+  openWorkspace: (wsId, preferredFile = '') => {
+    const qs = preferredFile ? `?file=${encodeURIComponent(preferredFile)}` : '';
+    return requestJSON(`/api/workspaces/${encodeURIComponent(wsId)}${qs}`);
+  },
+  createWorkspace: ({ title = '', templateId = '' } = {}) =>
+    requestJSON('/api/workspaces', {
+      method: 'POST',
+      body: { title, templateId },
+    }),
+  updateWorkspace: (wsId, payload) =>
+    requestJSON(`/api/workspaces/${encodeURIComponent(wsId)}`, {
+      method: 'PATCH',
+      body: payload,
+    }),
+  deleteWorkspace: (wsId) =>
+    requestJSON(`/api/workspaces/${encodeURIComponent(wsId)}`, {
+      method: 'DELETE',
+    }),
+  saveWorkspaceFile: (wsId, payload) =>
+    requestJSON(`/api/workspaces/${encodeURIComponent(wsId)}/file`, {
+      method: 'PUT',
+      body: payload,
+    }),
+  renameWorkspaceEntry: (wsId, { oldPath, newPath }) =>
+    requestJSON(`/api/workspaces/${encodeURIComponent(wsId)}/rename`, {
+      method: 'POST',
+      body: { oldPath, newPath },
+    }),
+  deleteWorkspaceEntry: (wsId, targetPath) =>
+    requestJSON(
+      `/api/workspaces/${encodeURIComponent(wsId)}/file?path=${encodeURIComponent(targetPath)}`,
+      { method: 'DELETE' },
+    ),
+  importWorkspaceJson: (payload) =>
+    requestJSON('/api/workspaces/import', {
+      method: 'POST',
+      body: payload,
+      timeoutMs: 45_000,
+    }),
+  importWorkspaceZip: (qsString, arrayBuffer) =>
+    uploadBinary(`/api/workspaces/import?${qsString}`, {
+      contentType: 'application/zip',
+      body: arrayBuffer,
+    }),
+};

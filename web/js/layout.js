@@ -18,9 +18,13 @@ function formatStubText(goal) {
   return `⊢ ${short}`;
 }
 
-export function computeForestLayout(forest, options = {}) {
-  const orientation = options.orientation || 'gentzen'; // 'gentzen' | 'topdown'
+export function computeForestLayout(forest, layout = null, options = {}) {
+  const orientation = options.orientation || layout?.orientation || 'gentzen'; // 'gentzen' | 'topdown'
   const compactGamma = options.compactGamma !== false;
+  const draggingPinnedId = options.draggingPinnedId || null;
+  const treeOffsets = layout?.treeOffsets || {};
+  const nodeOffsets = layout?.nodeOffsets || {};
+  const foldedNodes = layout?.foldedNodes || {};
   const signY = orientation === 'gentzen' ? -1 : 1;
   const typo = getTypographyMetrics();
   const NODE_H = typo.nodeH;
@@ -93,7 +97,7 @@ export function computeForestLayout(forest, options = {}) {
       const cardW = Math.max(44, textW + 12);
       const cardH = NODE_H;
 
-      const isFolded = Boolean(n.folded && n.premiseIds && n.premiseIds.length > 0);
+      const isFolded = Boolean(foldedNodes[nodeId] && n.premiseIds && n.premiseIds.length > 0);
       const hiddenCount = isFolded ? countHiddenDescendants(nodeId) : 0;
 
       let ruleLabel = n.ruleName || '';
@@ -148,14 +152,19 @@ export function computeForestLayout(forest, options = {}) {
 
       const localY = depth * signY * LEVEL_STEP_Y;
 
-      // Apply user's manual branch pinOffset if present
-      const ownPinX = n.pinOffset ? n.pinOffset.x : 0;
-      const ownPinY = n.pinOffset ? n.pinOffset.y : 0;
-      const isPinned = Boolean(n._draggingPinned || (n.pinOffset && (Math.abs(ownPinX) > 1 || Math.abs(ownPinY) > 1)));
+      // Apply user's manual branch pinOffset from SidecarLayout if present
+      const pinOff = nodeOffsets[nodeId] || null;
+      const ownPinX = pinOff ? pinOff.x : 0;
+      const ownPinY = pinOff ? pinOff.y : 0;
+      const isPinned = Boolean(draggingPinnedId === nodeId || (pinOff && (Math.abs(ownPinX) > 1 || Math.abs(ownPinY) > 1)));
 
       const nodeObj = {
         ...n,
+        folded: isFolded,
+        pinOffset: pinOff,
+        treeId: tree.id,
         treeName: tree.name,
+        treeVerdict: tree.verdict || 'verified',
         declKind: tree.declKind,
         sequentText: seqParts.fullText,
         localCx: conclCx,
@@ -326,7 +335,8 @@ export function computeForestLayout(forest, options = {}) {
   let curRowW = 0;
 
   for (const bt of builtTrees) {
-    if (bt.tree.rootOffset) continue; // User-dragged trees keep their explicit world coordinates
+    const manualOff = treeOffsets[bt.tree.name] || treeOffsets[bt.tree.id] || null;
+    if (manualOff && Number.isFinite(manualOff.x) && Number.isFinite(manualOff.y)) continue; // User-dragged trees keep their explicit world coordinates
     if (curRow.length > 0 && curRowW + TREE_GAP_X + bt.width > targetRowWidth) {
       rows.push(curRow);
       curRow = [bt];
@@ -361,11 +371,12 @@ export function computeForestLayout(forest, options = {}) {
     rowTopY = baselineY + maxLocalBottom + TREE_GAP_Y;
   }
 
-  // Apply explicit rootOffset for any manually moved trees
+  // Apply explicit rootOffset from SidecarLayout for any manually moved trees
   for (const bt of builtTrees) {
-    if (bt.tree.rootOffset) {
-      bt.baseX = bt.tree.rootOffset.x;
-      bt.baseY = bt.tree.rootOffset.y;
+    const manualOff = treeOffsets[bt.tree.name] || treeOffsets[bt.tree.id] || null;
+    if (manualOff && Number.isFinite(manualOff.x) && Number.isFinite(manualOff.y)) {
+      bt.baseX = manualOff.x;
+      bt.baseY = manualOff.y;
     }
   }
 
@@ -517,7 +528,7 @@ export function computeForestLayout(forest, options = {}) {
         treeId: bt.tree.id,
         treeName: bt.tree.name,
         declKind: bt.tree.declKind,
-        status: bt.tree.status,
+        verdict: bt.tree.verdict || 'verified',
         text: bt.captionText,
         canConnect: bt.canConnect,
         portX: capX + bt.captionW - 12,
@@ -581,7 +592,7 @@ export function computeForestLayout(forest, options = {}) {
 
   const baseNoteW = Math.round(256 * typo.scale);
   const baseNoteH = Math.round(78 * typo.scale);
-  const notes = (forest.notes || []).map((nt) => {
+  const notes = (layout?.notes || []).map((nt) => {
     const lineCount = Math.max(2, String(nt.body || '').split('\n').length);
     const estH = Math.round((40 + Math.min(lineCount, 14) * 20) * typo.scale);
     return {

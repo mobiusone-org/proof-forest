@@ -89,7 +89,7 @@ func defaultTemplates() []WorkspaceTemplate {
 			Slug:        "02-nat",
 			Title:       "02 · Peano Arithmetic & Macro Folding",
 			Subtitle:    "Induction + Rewrite + omega",
-			Description: "Structural `induction` with `zero`/`succ` scopes, equational `rw` chains, and collapsed `omega` macro leaves.",
+			Description: "Structural `induction` with `zero`/`succ` branches, equational `rw` chains, and collapsed `omega` macro leaves.",
 			ActiveFile:  "NatArithmetic.lean",
 			Files:       []string{"NatArithmetic.lean"},
 		},
@@ -201,7 +201,7 @@ func (s *WorkspaceStore) materializeTemplateLocked(wsID, customTitle string, tmp
 		if readErr != nil {
 			return WorkspaceMeta{}, fmt.Errorf("missing embedded template %s: %w", relPath, readErr)
 		}
-		if err := s.writeWorkspaceFileLocked(wsDir, relPath, string(rawBytes), nil); err != nil {
+		if err := s.writeWorkspaceFileLocked(wsDir, relPath, string(rawBytes), nil, true); err != nil {
 			return WorkspaceMeta{}, err
 		}
 	}
@@ -245,7 +245,9 @@ func ValidateWorkspaceID(id string) error {
 func slugifyWorkspaceID(title string) string {
 	s := strings.ToLower(strings.TrimSpace(title))
 	s = strings.TrimSuffix(s, ".zip")
-	s = strings.TrimSuffix(s, ".lean")
+	for _, ext := range lean.SupportedExtensions() {
+		s = strings.TrimSuffix(s, strings.ToLower(ext))
+	}
 	s = wsSlugCharsRe.ReplaceAllString(s, "-")
 	s = strings.Trim(s, "-._")
 	if s == "" {
@@ -304,9 +306,9 @@ func resolveSafeFileInWorkspace(wsDir, relPath string) (string, string, error) {
 	return normRel, full, nil
 }
 
-func sidecarRelPathForLean(normLeanPath string) string {
-	ext := path.Ext(normLeanPath)
-	return strings.TrimSuffix(normLeanPath, ext) + ".prfrst.json"
+func sidecarRelPathForSource(normSrcPath string) string {
+	ext := path.Ext(normSrcPath)
+	return strings.TrimSuffix(normSrcPath, ext) + ".prfrst.json"
 }
 
 func hasMeaningfulLayout(layout *lean.SidecarLayout) bool {
@@ -321,41 +323,50 @@ func hasMeaningfulLayout(layout *lean.SidecarLayout) bool {
 		(layout.Orientation != "" && layout.Orientation != "gentzen")
 }
 
-func (s *WorkspaceStore) writeWorkspaceFileLocked(wsDir, rawLeanPath, source string, layout *lean.SidecarLayout) error {
-	normLean, err := lean.NormalizeLeanWorkspacePath(rawLeanPath)
+func (s *WorkspaceStore) writeWorkspaceFileLocked(wsDir, rawSrcPath, source string, layout *lean.SidecarLayout, updateLayout bool) error {
+	normSrc, err := lean.NormalizeSourceWorkspacePath(rawSrcPath)
 	if err != nil {
 		return err
 	}
-	_, fullLean, err := resolveSafeFileInWorkspace(wsDir, normLean)
+	_, fullSrc, err := resolveSafeFileInWorkspace(wsDir, normSrc)
 	if err != nil {
 		return err
 	}
 
-	drv := lean.DriverForFilename(normLean)
-	if layout == nil {
+	drv := lean.DriverForFilename(normSrc)
+	if updateLayout && layout == nil {
 		layout = drv.ExtractEmbeddedLayout(source)
 	}
-	cleanLean := drv.StripEmbeddedLayout(source)
+	cleanSrc := drv.StripEmbeddedLayout(source)
 
-	if err := os.MkdirAll(filepath.Dir(fullLean), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Dir(fullSrc), 0o755); err != nil {
 		return err
 	}
-	if err := atomicWriteFile(fullLean, []byte(cleanLean)); err != nil {
+	if err := atomicWriteFile(fullSrc, []byte(cleanSrc)); err != nil {
 		return err
 	}
 
-	scRel := sidecarRelPathForLean(normLean)
+	if !updateLayout {
+		return nil
+	}
+
+	scRel := sidecarRelPathForSource(normSrc)
 	_, fullSidecar, err := resolveSafeFileInWorkspace(wsDir, scRel)
 	if err != nil {
 		return err
 	}
 	if hasMeaningfulLayout(layout) {
 		scBytes, mErr := json.MarshalIndent(layout, "", "  ")
-		if mErr == nil {
-			_ = atomicWriteFile(fullSidecar, append(scBytes, '\n'))
+		if mErr != nil {
+			return mErr
+		}
+		if err := atomicWriteFile(fullSidecar, append(scBytes, '\n')); err != nil {
+			return err
 		}
 	} else {
-		_ = os.Remove(fullSidecar)
+		if err := os.Remove(fullSidecar); err != nil && !os.IsNotExist(err) {
+			return err
+		}
 	}
 	return nil
 }
@@ -435,10 +446,7 @@ func (s *WorkspaceStore) scanWorkspaceFilesLocked(wsDir string) ([]WorkspaceFile
 			}
 			return nil
 		}
-		if !strings.HasSuffix(strings.ToLower(name), ".lean") {
-			return nil
-		}
-		if strings.EqualFold(name, "lakefile.lean") {
+		if !lean.HasSupportedExtension(name) {
 			return nil
 		}
 
@@ -446,7 +454,7 @@ func (s *WorkspaceStore) scanWorkspaceFilesLocked(wsDir string) ([]WorkspaceFile
 		if rErr != nil {
 			return nil
 		}
-		relPOSIX, nErr := lean.NormalizeLeanWorkspacePath(filepath.ToSlash(relOS))
+		relPOSIX, nErr := lean.NormalizeSourceWorkspacePath(filepath.ToSlash(relOS))
 		if nErr != nil {
 			return nil
 		}
@@ -459,7 +467,7 @@ func (s *WorkspaceStore) scanWorkspaceFilesLocked(wsDir string) ([]WorkspaceFile
 		drv := lean.DriverForFilename(relPOSIX)
 		var layout *lean.SidecarLayout
 
-		scRel := sidecarRelPathForLean(relPOSIX)
+		scRel := sidecarRelPathForSource(relPOSIX)
 		if _, scFull, scErr := resolveSafeFileInWorkspace(wsDir, scRel); scErr == nil {
 			if scBytes, err := os.ReadFile(scFull); err == nil {
 				var parsed lean.SidecarLayout
@@ -564,7 +572,7 @@ func (s *WorkspaceStore) CreateWorkspace(title, templateID string) (*WorkspaceSn
 	}
 
 	starterSource := "-- Lean 4 Proof Forest Workspace\n\ntheorem starter_goal (P Q : Prop) (hp : P) (hpq : P → Q) : Q := by\n  sorry\n"
-	if err := s.writeWorkspaceFileLocked(wsDir, "Main.lean", starterSource, nil); err != nil {
+	if err := s.writeWorkspaceFileLocked(wsDir, "Main.lean", starterSource, nil, true); err != nil {
 		return nil, err
 	}
 
@@ -603,7 +611,7 @@ func (s *WorkspaceStore) loadWorkspaceLocked(wsID string) (*WorkspaceSnapshot, e
 	}
 	if len(files) == 0 {
 		starter := "-- Empty workspace\n"
-		_ = s.writeWorkspaceFileLocked(wsDir, "Main.lean", starter, nil)
+		_ = s.writeWorkspaceFileLocked(wsDir, "Main.lean", starter, nil, true)
 		files = []WorkspaceFileEntry{{Path: "Main.lean", Source: starter}}
 	}
 
@@ -636,7 +644,7 @@ func (s *WorkspaceStore) UpdateWorkspaceMeta(wsID, newTitle, activeFile string) 
 		meta.Title = strings.TrimSpace(newTitle)
 	}
 	if strings.TrimSpace(activeFile) != "" {
-		if norm, nErr := lean.NormalizeLeanWorkspacePath(activeFile); nErr == nil {
+		if norm, nErr := lean.NormalizeSourceWorkspacePath(activeFile); nErr == nil {
 			meta.ActiveFile = norm
 		}
 	}
@@ -662,7 +670,6 @@ func (s *WorkspaceStore) DeleteWorkspace(wsID string) error {
 		return err
 	}
 
-	// Ensure server never ends up with zero workspaces
 	entries, _ := os.ReadDir(s.rootDir)
 	hasRemaining := false
 	for _, ent := range entries {
@@ -677,7 +684,17 @@ func (s *WorkspaceStore) DeleteWorkspace(wsID string) error {
 	return nil
 }
 
+// SaveFile persists both clean source and updated SidecarLayout onto disk.
 func (s *WorkspaceStore) SaveFile(wsID, relPath, source string, layout *lean.SidecarLayout, setActive bool) (*WorkspaceSnapshot, string, error) {
+	return s.saveFileInternal(wsID, relPath, source, layout, setActive, true)
+}
+
+// SaveSourceOnly persists mutated source code without touching or deleting an existing `.prfrst.json` sidecar.
+func (s *WorkspaceStore) SaveSourceOnly(wsID, relPath, source string, setActive bool) (*WorkspaceSnapshot, string, error) {
+	return s.saveFileInternal(wsID, relPath, source, nil, setActive, false)
+}
+
+func (s *WorkspaceStore) saveFileInternal(wsID, relPath, source string, layout *lean.SidecarLayout, setActive, updateLayout bool) (*WorkspaceSnapshot, string, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -689,23 +706,25 @@ func (s *WorkspaceStore) SaveFile(wsID, relPath, source string, layout *lean.Sid
 		return nil, "", fmt.Errorf("workspace %q not found", wsID)
 	}
 
-	normLean, err := lean.NormalizeLeanWorkspacePath(relPath)
+	normSrc, err := lean.NormalizeSourceWorkspacePath(relPath)
 	if err != nil {
 		return nil, "", err
 	}
-	if err := s.writeWorkspaceFileLocked(wsDir, normLean, source, layout); err != nil {
+	if err := s.writeWorkspaceFileLocked(wsDir, normSrc, source, layout, updateLayout); err != nil {
 		return nil, "", err
 	}
 
 	meta := readProjectMetaFile(wsDir, wsID)
 	if setActive || meta.ActiveFile == "" {
-		meta.ActiveFile = normLean
+		meta.ActiveFile = normSrc
 	}
 	meta.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
-	_ = writeProjectMetaFile(wsDir, meta)
+	if err := writeProjectMetaFile(wsDir, meta); err != nil {
+		return nil, "", err
+	}
 
 	snap, err := s.loadWorkspaceLocked(wsID)
-	return snap, normLean, err
+	return snap, normSrc, err
 }
 
 func (s *WorkspaceStore) RenameEntry(wsID, oldPath, newPath string) (*WorkspaceSnapshot, string, error) {
@@ -722,12 +741,11 @@ func (s *WorkspaceStore) RenameEntry(wsID, oldPath, newPath string) (*WorkspaceS
 	}
 	info, err := os.Stat(fullOld)
 	if err != nil {
-		// Try with `.lean` suffix if caller omitted extension
-		normOldLean, nErr := lean.NormalizeLeanWorkspacePath(oldPath)
+		normOldSrc, nErr := lean.NormalizeSourceWorkspacePath(oldPath)
 		if nErr != nil {
 			return nil, "", fmt.Errorf("source path %q not found", oldPath)
 		}
-		normOld, fullOld, err = resolveSafeFileInWorkspace(wsDir, normOldLean)
+		normOld, fullOld, err = resolveSafeFileInWorkspace(wsDir, normOldSrc)
 		if err != nil {
 			return nil, "", err
 		}
@@ -760,31 +778,30 @@ func (s *WorkspaceStore) RenameEntry(wsID, oldPath, newPath string) (*WorkspaceS
 		}
 		resultingPath = normNewDir
 	} else {
-		normNewLean, nErr := lean.NormalizeLeanWorkspacePath(newPath)
+		normNewSrc, nErr := lean.NormalizeSourceWorkspacePath(newPath)
 		if nErr != nil {
 			return nil, "", nErr
 		}
-		_, fullNewLean, fErr := resolveSafeFileInWorkspace(wsDir, normNewLean)
+		_, fullNewSrc, fErr := resolveSafeFileInWorkspace(wsDir, normNewSrc)
 		if fErr != nil {
 			return nil, "", fErr
 		}
-		if normOld == normNewLean {
+		if normOld == normNewSrc {
 			snap, lErr := s.loadWorkspaceLocked(wsID)
-			return snap, normNewLean, lErr
+			return snap, normNewSrc, lErr
 		}
-		if _, existsErr := os.Stat(fullNewLean); existsErr == nil {
-			return nil, "", fmt.Errorf("file %q already exists", normNewLean)
+		if _, existsErr := os.Stat(fullNewSrc); existsErr == nil {
+			return nil, "", fmt.Errorf("file %q already exists", normNewSrc)
 		}
-		if err := os.MkdirAll(filepath.Dir(fullNewLean), 0o755); err != nil {
+		if err := os.MkdirAll(filepath.Dir(fullNewSrc), 0o755); err != nil {
 			return nil, "", err
 		}
-		if err := os.Rename(fullOld, fullNewLean); err != nil {
+		if err := os.Rename(fullOld, fullNewSrc); err != nil {
 			return nil, "", err
 		}
 
-		// Move companion `.prfrst.json` sidecar if present
-		oldScRel := sidecarRelPathForLean(normOld)
-		newScRel := sidecarRelPathForLean(normNewLean)
+		oldScRel := sidecarRelPathForSource(normOld)
+		newScRel := sidecarRelPathForSource(normNewSrc)
 		if _, fullOldSc, sErr1 := resolveSafeFileInWorkspace(wsDir, oldScRel); sErr1 == nil {
 			if _, fullNewSc, sErr2 := resolveSafeFileInWorkspace(wsDir, newScRel); sErr2 == nil {
 				if _, stErr := os.Stat(fullOldSc); stErr == nil {
@@ -795,13 +812,15 @@ func (s *WorkspaceStore) RenameEntry(wsID, oldPath, newPath string) (*WorkspaceS
 
 		cleanupEmptyParents(wsDir, filepath.Dir(fullOld))
 		if meta.ActiveFile == normOld {
-			meta.ActiveFile = normNewLean
+			meta.ActiveFile = normNewSrc
 		}
-		resultingPath = normNewLean
+		resultingPath = normNewSrc
 	}
 
 	meta.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
-	_ = writeProjectMetaFile(wsDir, meta)
+	if err := writeProjectMetaFile(wsDir, meta); err != nil {
+		return nil, "", err
+	}
 	snap, err := s.loadWorkspaceLocked(wsID)
 	return snap, resultingPath, err
 }
@@ -831,8 +850,8 @@ func (s *WorkspaceStore) DeleteEntry(wsID, targetPath string) (*WorkspaceSnapsho
 		if err := os.Remove(fullTarget); err != nil {
 			return nil, err
 		}
-		if strings.HasSuffix(strings.ToLower(normTarget), ".lean") {
-			scRel := sidecarRelPathForLean(normTarget)
+		if lean.HasSupportedExtension(normTarget) {
+			scRel := sidecarRelPathForSource(normTarget)
 			if _, fullSc, sErr := resolveSafeFileInWorkspace(wsDir, scRel); sErr == nil {
 				_ = os.Remove(fullSc)
 			}
@@ -840,16 +859,17 @@ func (s *WorkspaceStore) DeleteEntry(wsID, targetPath string) (*WorkspaceSnapsho
 	}
 	cleanupEmptyParents(wsDir, filepath.Dir(fullTarget))
 
-	// Ensure workspace always keeps at least one `.lean` file
 	files, _ := s.scanWorkspaceFilesLocked(wsDir)
 	if len(files) == 0 {
 		starter := "-- Lean 4 Proof Forest Workspace\n\ntheorem scratch_goal (P : Prop) (hp : P) : P := by\n  exact hp\n"
-		_ = s.writeWorkspaceFileLocked(wsDir, "Main.lean", starter, nil)
+		_ = s.writeWorkspaceFileLocked(wsDir, "Main.lean", starter, nil, true)
 	}
 
 	meta := readProjectMetaFile(wsDir, wsID)
 	meta.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
-	_ = writeProjectMetaFile(wsDir, meta)
+	if err := writeProjectMetaFile(wsDir, meta); err != nil {
+		return nil, err
+	}
 
 	return s.loadWorkspaceLocked(wsID)
 }
@@ -876,7 +896,7 @@ func (s *WorkspaceStore) ReadSourceMap(wsID string) (map[string]string, error) {
 // ImportEntries creates a new workspace (when `targetWsID == ""`) or merges files into an existing workspace.
 func (s *WorkspaceStore) ImportEntries(title, targetWsID string, entries []WorkspaceFileEntry) (*WorkspaceSnapshot, error) {
 	if len(entries) == 0 {
-		return nil, errors.New("no valid .lean files found to import")
+		return nil, errors.New("no valid proof source files found to import")
 	}
 
 	s.mu.Lock()
@@ -891,7 +911,8 @@ func (s *WorkspaceStore) ImportEntries(title, targetWsID string, entries []Works
 		isNew = true
 		cleanTitle := strings.TrimSpace(title)
 		if cleanTitle == "" {
-			cleanTitle = strings.TrimSuffix(path.Base(entries[0].Path), ".lean")
+			base := path.Base(entries[0].Path)
+			cleanTitle = strings.TrimSuffix(base, path.Ext(base))
 		}
 		wsID = s.uniqueWorkspaceIDLocked(cleanTitle)
 		wsDir, err = s.resolveWorkspaceDirLocked(wsID)
@@ -913,19 +934,19 @@ func (s *WorkspaceStore) ImportEntries(title, targetWsID string, entries []Works
 
 	var firstImportedPath string
 	for _, ent := range entries {
-		normLean, nErr := lean.NormalizeLeanWorkspacePath(ent.Path)
+		normSrc, nErr := lean.NormalizeSourceWorkspacePath(ent.Path)
 		if nErr != nil {
 			continue
 		}
-		if err := s.writeWorkspaceFileLocked(wsDir, normLean, ent.Source, ent.Layout); err != nil {
+		if err := s.writeWorkspaceFileLocked(wsDir, normSrc, ent.Source, ent.Layout, true); err != nil {
 			return nil, err
 		}
 		if firstImportedPath == "" {
-			firstImportedPath = normLean
+			firstImportedPath = normSrc
 		}
 	}
 	if firstImportedPath == "" {
-		return nil, errors.New("no valid .lean paths in import payload")
+		return nil, errors.New("no valid source paths in import payload")
 	}
 
 	meta := readProjectMetaFile(wsDir, wsID)
@@ -934,12 +955,14 @@ func (s *WorkspaceStore) ImportEntries(title, targetWsID string, entries []Works
 	}
 	meta.ActiveFile = firstImportedPath
 	meta.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
-	_ = writeProjectMetaFile(wsDir, meta)
+	if err := writeProjectMetaFile(wsDir, meta); err != nil {
+		return nil, err
+	}
 
 	return s.loadWorkspaceLocked(wsID)
 }
 
-// PairRawUploadFiles pairs `<Stem>.lean` files with `<Stem>.prfrst.json` sidecar files
+// PairRawUploadFiles pairs `<Stem>.<ext>` source files with `<Stem>.prfrst.json` sidecar files
 // and strips any shared single root folder prefix (e.g. from `webkitdirectory` or `.zip`).
 func PairRawUploadFiles(rawFiles []RawUploadFile) (suggestedTitle string, paired []WorkspaceFileEntry, err error) {
 	type cleanedRaw struct {
@@ -971,21 +994,19 @@ func PairRawUploadFiles(rawFiles []RawUploadFile) (suggestedTitle string, paired
 		if skip || len(cleanSegs) == 0 {
 			continue
 		}
-		lastLower := strings.ToLower(cleanSegs[len(cleanSegs)-1])
-		if lastLower == "lakefile.lean" {
+		lastName := cleanSegs[len(cleanSegs)-1]
+		lastLower := strings.ToLower(lastName)
+		if lastLower == "lakefile.lean" || lastLower == "_coqproject" || lastLower == "_rocqproject" {
 			continue
 		}
-		if strings.HasSuffix(lastLower, ".lean") || strings.HasSuffix(lastLower, ".prfrst.json") {
+		if lean.HasSupportedExtension(lastName) || strings.HasSuffix(lastLower, ".prfrst.json") {
 			usable = append(usable, cleanedRaw{segs: cleanSegs, content: rf.Content})
 		}
 	}
 	if len(usable) == 0 {
-		return "", nil, errors.New("no .lean files found")
+		return "", nil, errors.New("no supported proof source files found")
 	}
 
-	// Strip common outer wrapper directory if every uploaded file sits under the same top folder
-	// (e.g. `my-project/Modular/Basic.lean` -> title `my-project`, path `Modular/Basic.lean`).
-	// Wait: only strip if ALL files have >= 2 segments and share `segs[0]`, AND check whether `import <segs[0]>...` is used!
 	if len(usable[0].segs) >= 2 {
 		candRoot := usable[0].segs[0]
 		allShareRoot := true
@@ -1012,7 +1033,7 @@ func PairRawUploadFiles(rawFiles []RawUploadFile) (suggestedTitle string, paired
 		}
 	}
 
-	leanByPath := map[string]string{}
+	srcByPath := map[string]string{}
 	sidecarByStem := map[string]*lean.SidecarLayout{}
 
 	for _, u := range usable {
@@ -1028,23 +1049,23 @@ func PairRawUploadFiles(rawFiles []RawUploadFile) (suggestedTitle string, paired
 			if json.Unmarshal([]byte(u.content), &sc) == nil {
 				sidecarByStem[stem] = &sc
 			}
-		} else if strings.HasSuffix(lower, ".lean") {
-			leanByPath[norm] = u.content
+		} else if lean.HasSupportedExtension(norm) {
+			srcByPath[norm] = u.content
 		}
 	}
 
-	if len(leanByPath) == 0 {
-		return "", nil, errors.New("no valid .lean source files found")
+	if len(srcByPath) == 0 {
+		return "", nil, errors.New("no valid proof source files found")
 	}
 
-	paths := make([]string, 0, len(leanByPath))
-	for p := range leanByPath {
+	paths := make([]string, 0, len(srcByPath))
+	for p := range srcByPath {
 		paths = append(paths, p)
 	}
 	sort.Strings(paths)
 
 	for _, p := range paths {
-		rawSrc := leanByPath[p]
+		rawSrc := srcByPath[p]
 		drv := lean.DriverForFilename(p)
 		stem := strings.TrimSuffix(p, path.Ext(p))
 		layout := sidecarByStem[stem]
@@ -1059,7 +1080,8 @@ func PairRawUploadFiles(rawFiles []RawUploadFile) (suggestedTitle string, paired
 	}
 
 	if suggestedTitle == "" && len(paired) == 1 {
-		suggestedTitle = strings.TrimSuffix(path.Base(paired[0].Path), ".lean")
+		base := path.Base(paired[0].Path)
+		suggestedTitle = strings.TrimSuffix(base, path.Ext(base))
 	}
 	return suggestedTitle, paired, nil
 }
@@ -1076,19 +1098,19 @@ func BuildZipArchive(files []WorkspaceFileEntry, rootFolder, mode string) ([]byt
 
 	now := time.Now().UTC()
 	for _, f := range files {
-		normLean, err := lean.NormalizeLeanWorkspacePath(f.Path)
+		normSrc, err := lean.NormalizeSourceWorkspacePath(f.Path)
 		if err != nil {
 			continue
 		}
-		drv := lean.DriverForFilename(normLean)
-		cleanLean := drv.StripEmbeddedLayout(f.Source)
-		outLean := cleanLean
+		drv := lean.DriverForFilename(normSrc)
+		cleanSrc := drv.StripEmbeddedLayout(f.Source)
+		outSrc := cleanSrc
 		if mode == "embedded" && hasMeaningfulLayout(f.Layout) {
-			outLean = drv.EmbedLayoutComment(cleanLean, f.Layout)
+			outSrc = drv.EmbedLayoutComment(cleanSrc, f.Layout)
 		}
 
 		hdr := &zip.FileHeader{
-			Name:     prefix + normLean,
+			Name:     prefix + normSrc,
 			Method:   zip.Deflate,
 			Modified: now,
 		}
@@ -1097,7 +1119,7 @@ func BuildZipArchive(files []WorkspaceFileEntry, rootFolder, mode string) ([]byt
 			_ = zw.Close()
 			return nil, err
 		}
-		if _, err := w.Write([]byte(outLean)); err != nil {
+		if _, err := w.Write([]byte(outSrc)); err != nil {
 			_ = zw.Close()
 			return nil, err
 		}
@@ -1106,7 +1128,7 @@ func BuildZipArchive(files []WorkspaceFileEntry, rootFolder, mode string) ([]byt
 			scBytes, mErr := json.MarshalIndent(f.Layout, "", "  ")
 			if mErr == nil {
 				scHdr := &zip.FileHeader{
-					Name:     prefix + sidecarRelPathForLean(normLean),
+					Name:     prefix + sidecarRelPathForSource(normSrc),
 					Method:   zip.Deflate,
 					Modified: now,
 				}
@@ -1124,7 +1146,7 @@ func BuildZipArchive(files []WorkspaceFileEntry, rootFolder, mode string) ([]byt
 	return buf.Bytes(), nil
 }
 
-// ParseZipArchive safely extracts `.lean` and `.prfrst.json` files from a `.zip` archive,
+// ParseZipArchive safely extracts supported proof source files and `.prfrst.json` sidecars from a `.zip` archive,
 // enforcing entry limits, uncompressed size limits, and strict Zip-Slip traversal checks.
 func ParseZipArchive(zipBytes []byte) (string, []WorkspaceFileEntry, error) {
 	if len(zipBytes) == 0 {
@@ -1154,7 +1176,7 @@ func ParseZipArchive(zipBytes []byte) (string, []WorkspaceFileEntry, error) {
 			return "", nil, errors.New("unsafe relative path '..' rejected in zip archive")
 		}
 		lower := strings.ToLower(entryName)
-		if !strings.HasSuffix(lower, ".lean") && !strings.HasSuffix(lower, ".prfrst.json") {
+		if !lean.HasSupportedExtension(entryName) && !strings.HasSuffix(lower, ".prfrst.json") {
 			continue
 		}
 

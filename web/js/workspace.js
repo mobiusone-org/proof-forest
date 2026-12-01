@@ -1,16 +1,15 @@
-// Proof Forest — Cloud Multi-File Workspace & File Tree Controller
-// Manages server-persisted workspace directories (`./workspaces/<id>/`), per-file camera &
-// Undo/Redo stacks, cross-file import invalidation, debounced cloud auto-save, and ZIP/folder I/O.
+// Proof Forest — Multi-File Workspace & File Tree Controller
+// Disk is the single source of truth for workspace files; layout lives strictly in SidecarLayout.
 
-import { resolveLanguageProfile, getRegisteredProfiles } from './languages/index.js';
+import { api } from './api.js';
+import { normalizeLayout } from './history.js';
+import { resolveLanguageProfile, getRegisteredProfiles, isSupportedSourcePath } from './languages/index.js';
 
 export function hasModuleImports(source, filename = '') {
   if (!source) return false;
   const profile = resolveLanguageProfile({ filename });
   return profile.hasImports(source);
 }
-
-export const hasLeanImports = hasModuleImports;
 
 export function canonicalLayoutSig(layout) {
   if (!layout) return '';
@@ -19,7 +18,7 @@ export function canonicalLayoutSig(layout) {
     t: layout.title || '',
     trees: sortMapEntries(layout.treeOffsets),
     nodes: sortMapEntries(layout.nodeOffsets),
-    folds: Object.keys(layout.foldedNodes || {}).filter((k) => layout.foldedNodes[k]).sort(),
+    folds: Object.keys(layout.foldedNodes || {}).filter((k) => layout.foldedNodes[k]).toSorted(),
     notes: (layout.notes || []).map((n) => ({
       id: n.id,
       b: n.body || '',
@@ -34,7 +33,7 @@ export function canonicalLayoutSig(layout) {
 function sortMapEntries(obj) {
   if (!obj) return [];
   return Object.keys(obj)
-    .sort()
+    .toSorted()
     .map((k) => [k, Math.round(obj[k]?.x || 0), Math.round(obj[k]?.y || 0)]);
 }
 
@@ -54,23 +53,20 @@ export function normalizeClientSourcePath(raw, defaultExt = '.lean') {
   let joined = parts.join('/');
   const knownExts = getRegisteredProfiles().flatMap((p) => p.extensions);
   const lower = joined.toLowerCase();
-  const hasKnownExt = knownExts.some((ext) => lower.endsWith(ext));
-  if (!hasKnownExt) {
+  if (!knownExts.some((ext) => lower.endsWith(ext))) {
     joined += defaultExt;
   }
   const prof = resolveLanguageProfile({ filename: joined });
   const baseLower = parts[parts.length - 1].toLowerCase();
-  if (prof.reservedBasenames?.includes(baseLower) || (joined.toLowerCase().endsWith('lakefile.lean') && parts.length === 1)) {
+  if (prof.reservedBasenames?.includes(baseLower)) {
     throw new Error(`${parts[parts.length - 1]} is reserved; choose a module file name.`);
   }
   return joined;
 }
 
-export const normalizeClientLeanPath = normalizeClientSourcePath;
-
 export function buildFolderTree(fileRecords) {
   const root = { name: '', path: '', folders: new Map(), files: [] };
-  const sorted = [...fileRecords].sort((a, b) => a.path.localeCompare(b.path));
+  const sorted = Array.from(fileRecords).toSorted((a, b) => a.path.localeCompare(b.path));
   for (const rec of sorted) {
     const segs = rec.path.split('/');
     let cur = root;
@@ -112,7 +108,7 @@ export class WorkspaceController {
   }
 
   get fileList() {
-    return [...this.current.files.values()].sort((a, b) => a.path.localeCompare(b.path));
+    return [...this.current.files.values()].toSorted((a, b) => a.path.localeCompare(b.path));
   }
 
   hasAnyUnsaved() {
@@ -123,19 +119,8 @@ export class WorkspaceController {
     return false;
   }
 
-  buildSourceMap(overridePath = '', overrideSource = null) {
-    const map = {};
-    for (const [p, rec] of this.current.files.entries()) {
-      map[p] = rec.source;
-    }
-    if (overridePath && overrideSource !== null) {
-      map[overridePath] = overrideSource;
-    }
-    return map;
-  }
-
   async bootstrap(preferredWsId = '') {
-    const listData = await fetch('/api/workspaces').then((r) => r.json());
+    const listData = await api.listWorkspaces();
     this.workspaces = listData.workspaces || [];
     this.templates = listData.templates || [];
 
@@ -150,7 +135,7 @@ export class WorkspaceController {
   }
 
   async refreshWorkspaceList() {
-    const listData = await fetch('/api/workspaces').then((r) => r.json());
+    const listData = await api.listWorkspaces();
     this.workspaces = listData.workspaces || [];
     if (listData.templates) this.templates = listData.templates;
     this.cb.onWorkspaceListChanged?.();
@@ -160,7 +145,7 @@ export class WorkspaceController {
     const nextFiles = new Map();
     for (const entry of snap.files || []) {
       const prev = this.current.id === snap.id ? this.current.files.get(entry.path) : null;
-      const layout = entry.layout || null;
+      const layout = normalizeLayout(entry.layout);
       const layoutSig = canonicalLayoutSig(layout);
       nextFiles.set(entry.path, {
         path: entry.path,
@@ -202,13 +187,7 @@ export class WorkspaceController {
 
   async openWorkspace(wsId, preferredFile = '') {
     await this.flushPendingSave();
-    const qs = preferredFile ? `?file=${encodeURIComponent(preferredFile)}` : '';
-    const resp = await fetch(`/api/workspaces/${encodeURIComponent(wsId)}${qs}`);
-    const snap = await resp.json();
-    if (!resp.ok || snap.error) {
-      throw new Error(snap.error || `Failed to open workspace ${wsId}`);
-    }
-
+    const snap = await api.openWorkspace(wsId, preferredFile);
     this.current.files.clear();
     this._hydrateSnapshot(snap);
     await this.refreshWorkspaceList();
@@ -224,15 +203,7 @@ export class WorkspaceController {
 
   async createWorkspace({ title = '', templateId = '' } = {}) {
     await this.flushPendingSave();
-    const resp = await fetch('/api/workspaces', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ title, templateId }),
-    });
-    const snap = await resp.json();
-    if (!resp.ok || snap.error) {
-      throw new Error(snap.error || 'Failed to create workspace');
-    }
+    const snap = await api.createWorkspace({ title, templateId });
     this.current.files.clear();
     this._hydrateSnapshot(snap);
     await this.refreshWorkspaceList();
@@ -250,15 +221,7 @@ export class WorkspaceController {
     const trimmed = String(newTitle || '').trim();
     const id = targetWsId || this.current.id;
     if (!trimmed || !id) return;
-    const resp = await fetch(`/api/workspaces/${encodeURIComponent(id)}`, {
-      method: 'PATCH',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ title: trimmed }),
-    });
-    const snap = await resp.json();
-    if (!resp.ok || snap.error) {
-      throw new Error(snap.error || 'Failed to rename workspace');
-    }
+    const snap = await api.updateWorkspace(id, { title: trimmed });
     if (id === this.current.id) {
       this.current.title = snap.title || trimmed;
     }
@@ -274,13 +237,7 @@ export class WorkspaceController {
     if (this.current.id && this.current.id !== wsId) {
       await this.flushPendingSave();
     }
-    const resp = await fetch(`/api/workspaces/${encodeURIComponent(wsId)}`, {
-      method: 'DELETE',
-    });
-    const data = await resp.json();
-    if (!resp.ok || data.error) {
-      throw new Error(data.error || 'Failed to delete workspace');
-    }
+    const data = await api.deleteWorkspace(wsId);
     this.workspaces = data.workspaces || [];
     if (this.current.id === wsId && this.workspaces.length > 0) {
       await this.openWorkspace(this.workspaces[0].id);
@@ -299,7 +256,7 @@ export class WorkspaceController {
       cur.source = live.source;
       this.current.sourceRev++;
     }
-    cur.layout = live.layout;
+    cur.layout = normalizeLayout(live.layout);
     cur.camera = live.camera;
     cur.selectedNodeId = live.selectedNodeId;
     cur.undoStack = live.undoStack;
@@ -317,7 +274,7 @@ export class WorkspaceController {
     const cur = this.activeFile;
     if (!cur) return;
     cur.source = nextSource;
-    if (currentLayout) cur.layout = currentLayout;
+    if (currentLayout) cur.layout = normalizeLayout(currentLayout);
     const wasDirty = cur.dirty;
     this._recomputeDirty(cur);
     if (cur.dirty !== wasDirty) {
@@ -330,14 +287,16 @@ export class WorkspaceController {
   scheduleLayoutAutoSave(layout) {
     const cur = this.activeFile;
     if (!cur) return;
-    cur.layout = layout;
+    cur.layout = normalizeLayout(layout);
     this._recomputeDirty(cur);
     this.cb.onSyncStatusChanged?.();
 
     if (this._saveTimer) clearTimeout(this._saveTimer);
     this._saveTimer = setTimeout(() => {
       this._saveTimer = null;
-      this.persistFileRecord(cur, { elaborate: false }).catch(() => {});
+      this.persistFileRecord(cur, { elaborate: false }).catch((err) => {
+        this.cb.onSaveError?.(err);
+      });
     }, 800);
   }
 
@@ -349,7 +308,7 @@ export class WorkspaceController {
     this.captureOutgoingState();
     const cur = this.activeFile;
     if (cur && cur.dirty) {
-      await this.persistFileRecord(cur, { elaborate: false }).catch(() => {});
+      await this.persistFileRecord(cur, { elaborate: false });
     }
   }
 
@@ -361,25 +320,17 @@ export class WorkspaceController {
 
     try {
       const sendingSource = rec.source;
-      const sendingLayout = structuredClone(rec.layout);
+      const sendingLayout = normalizeLayout(rec.layout);
       const sendingSig = canonicalLayoutSig(sendingLayout);
       const sourceChanged = sendingSource !== rec.savedSource;
 
-      const resp = await fetch(`/api/workspaces/${encodeURIComponent(this.current.id)}/file`, {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          path: rec.path,
-          source: sendingSource,
-          layout: sendingLayout,
-          elaborate,
-          setActive,
-        }),
+      const data = await api.saveWorkspaceFile(this.current.id, {
+        path: rec.path,
+        source: sendingSource,
+        layout: sendingLayout,
+        elaborate,
+        setActive,
       });
-      const data = await resp.json();
-      if (!resp.ok || data.error) {
-        throw new Error(data.error || 'Failed to save file');
-      }
 
       rec.savedSource = sendingSource;
       rec.savedLayoutSig = sendingSig;
@@ -390,7 +341,7 @@ export class WorkspaceController {
 
       if (data.forest) {
         rec.forest = data.forest;
-        rec.elaboratedSource = sendingSource;
+        rec.elaboratedSource = data.forest.source || sendingSource;
         rec.elaboratedAtRev = this.current.sourceRev;
       }
       return data;
@@ -406,13 +357,16 @@ export class WorkspaceController {
     if (!cur || !forest) return;
     cur.source = forest.source || cur.source;
     cur.savedSource = cur.source;
-    cur.layout = layout;
-    cur.savedLayoutSig = canonicalLayoutSig(layout);
-    cur.dirty = false;
+    cur.layout = normalizeLayout(layout);
     this.current.sourceRev++;
     cur.forest = forest;
     cur.elaboratedSource = cur.source;
     cur.elaboratedAtRev = this.current.sourceRev;
+    this._recomputeDirty(cur);
+    if (cur.dirty) {
+      // If client-side layout also changed (e.g. positioning a newly created/extracted theorem), persist sidecar.
+      this.scheduleLayoutAutoSave(cur.layout);
+    }
     this.cb.onTreeChanged?.();
   }
 
@@ -420,26 +374,15 @@ export class WorkspaceController {
     if (!this.current.files.has(targetPath)) return;
     if (targetPath === this.current.activePath && this.activeFile?.forest) return;
 
-    if (this._saveTimer) {
-      clearTimeout(this._saveTimer);
-      this._saveTimer = null;
-    }
-    const prev = this.activeFile;
-    this.captureOutgoingState();
-    if (prev && prev.dirty) {
-      this.persistFileRecord(prev, { elaborate: false }).catch(() => {});
-    }
+    // Wait for any dirty outgoing file to persist on disk BEFORE elaborating the next file
+    // so server-side import resolution always reads up-to-date sibling files from disk.
+    await this.flushPendingSave();
 
     this.current.activePath = targetPath;
     const next = this.activeFile;
     this.cb.onTreeChanged?.();
 
-    // Update server's remembered active file in background
-    fetch(`/api/workspaces/${encodeURIComponent(this.current.id)}`, {
-      method: 'PATCH',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ activeFile: targetPath }),
-    }).catch(() => {});
+    api.updateWorkspace(this.current.id, { activeFile: targetPath }).catch(() => {});
 
     const canReuseCached =
       next.forest &&
@@ -455,62 +398,53 @@ export class WorkspaceController {
   }
 
   async _elaborateAndActivate(rec, { fitAfter = false } = {}) {
-    const resp = await fetch('/api/elaborate', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        workspaceId: this.current.id,
-        workspaceFiles: this.buildSourceMap(rec.path, rec.source),
-        filename: rec.path,
-        source: rec.source,
-        layout: rec.layout,
-      }),
+    const forest = await api.elaborate({
+      workspaceId: this.current.id,
+      filename: rec.path,
+      source: rec.source,
     });
-    const forest = await resp.json();
     rec.forest = forest;
-    rec.elaboratedSource = rec.source;
+    rec.elaboratedSource = forest.source || rec.source;
     rec.elaboratedAtRev = this.current.sourceRev;
     this.cb.onActivateFile(rec, { fitAfter });
   }
 
   async createFile(rawRelPath) {
-    const normPath = normalizeClientLeanPath(rawRelPath);
+    const normPath = normalizeClientSourcePath(rawRelPath);
     if (this.current.files.has(normPath)) {
       throw new Error(`File "${normPath}" already exists in this workspace.`);
     }
     await this.flushPendingSave();
 
-    const modStem = normPath.replace(/\.lean$/i, '').split('/').pop() || 'goal';
-    const safeThm = modStem.replace(/[^A-Za-z0-9_]/g, '_').replace(/^([0-9])/, 'thm_$1').toLowerCase() || 'new_goal';
-    const starter = `-- ${normPath}\n\ntheorem ${safeThm}_step (P Q : Prop) (hp : P) (hpq : P → Q) : Q := by\n  sorry\n`;
+    const prof = resolveLanguageProfile({ filename: normPath });
+    const baseName = normPath.split('/').pop() || 'Goal.lean';
+    const ext = prof.extensions?.[0] || '.lean';
+    const stem = baseName.slice(0, Math.max(1, baseName.length - ext.length));
+    const safeIdent = stem.replace(/[^A-Za-z0-9_]/g, '_').replace(/^([0-9])/, 'thm_$1').toLowerCase() || 'new_goal';
+    const starter = typeof prof.starterTemplate === 'function'
+      ? prof.starterTemplate(safeIdent)
+      : `-- ${normPath}\n`;
 
-    const resp = await fetch(`/api/workspaces/${encodeURIComponent(this.current.id)}/file`, {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        path: normPath,
-        source: starter,
-        elaborate: true,
-        setActive: true,
-      }),
+    const data = await api.saveWorkspaceFile(this.current.id, {
+      path: normPath,
+      source: starter,
+      elaborate: true,
+      setActive: true,
     });
-    const data = await resp.json();
-    if (!resp.ok || data.error) {
-      throw new Error(data.error || 'Failed to create file');
-    }
 
     this.current.sourceRev++;
     const savedPath = data.savedPath || normPath;
+    const emptyLayout = normalizeLayout(null);
     const rec = {
       path: savedPath,
-      source: starter,
-      savedSource: starter,
-      layout: null,
-      savedLayoutSig: canonicalLayoutSig(null),
+      source: data.forest?.source || starter,
+      savedSource: data.forest?.source || starter,
+      layout: emptyLayout,
+      savedLayoutSig: canonicalLayoutSig(emptyLayout),
       dirty: false,
       saving: false,
       forest: data.forest || null,
-      elaboratedSource: data.forest ? starter : null,
+      elaboratedSource: data.forest ? (data.forest.source || starter) : null,
       elaboratedAtRev: data.forest ? this.current.sourceRev : 0,
       camera: null,
       selectedNodeId: null,
@@ -531,26 +465,18 @@ export class WorkspaceController {
   }
 
   async renameEntry(oldPath, rawNewPath) {
-    const normNew = normalizeClientLeanPath(rawNewPath);
+    const oldProf = resolveLanguageProfile({ filename: oldPath });
+    const defaultExt = oldProf.extensions?.[0] || '.lean';
+    const normNew = normalizeClientSourcePath(rawNewPath, defaultExt);
     if (normNew === oldPath) return oldPath;
     await this.flushPendingSave();
 
     const oldRec = this.current.files.get(oldPath);
-    const resp = await fetch(`/api/workspaces/${encodeURIComponent(this.current.id)}/rename`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ oldPath, newPath: normNew }),
-    });
-    const data = await resp.json();
-    if (!resp.ok || data.error) {
-      throw new Error(data.error || 'Rename failed');
-    }
-
+    const data = await api.renameWorkspaceEntry(this.current.id, { oldPath, newPath: normNew });
     const snap = data.workspace;
     const newPath = data.newPath || normNew;
     this._hydrateSnapshot(snap);
 
-    // Preserve camera & Undo/Redo stacks across file rename
     if (oldRec && this.current.files.has(newPath)) {
       const migrated = this.current.files.get(newPath);
       migrated.camera = oldRec.camera;
@@ -571,14 +497,7 @@ export class WorkspaceController {
 
   async deleteEntry(targetPath) {
     await this.flushPendingSave();
-    const resp = await fetch(
-      `/api/workspaces/${encodeURIComponent(this.current.id)}/file?path=${encodeURIComponent(targetPath)}`,
-      { method: 'DELETE' }
-    );
-    const snap = await resp.json();
-    if (!resp.ok || snap.error) {
-      throw new Error(snap.error || 'Delete failed');
-    }
+    const snap = await api.deleteWorkspaceEntry(this.current.id, targetPath);
     this._hydrateSnapshot(snap);
     await this.refreshWorkspaceList();
 
@@ -596,7 +515,6 @@ export class WorkspaceController {
     if (arr.length === 0) return null;
     await this.flushPendingSave();
 
-    // Case 1: Single `.zip` archive upload
     if (arr.length === 1 && arr[0].name.toLowerCase().endsWith('.zip')) {
       const zipFile = arr[0];
       const qs = new URLSearchParams();
@@ -604,52 +522,34 @@ export class WorkspaceController {
       if (customTitle) qs.set('title', customTitle);
       else if (!intoCurrent) qs.set('title', zipFile.name.replace(/\.zip$/i, ''));
 
-      const resp = await fetch(`/api/workspaces/import?${qs.toString()}`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/zip' },
-        body: await zipFile.arrayBuffer(),
-      });
-      const snap = await resp.json();
-      if (!resp.ok || snap.error) {
-        throw new Error(snap.error || 'ZIP import failed');
-      }
+      const snap = await api.importWorkspaceZip(qs.toString(), await zipFile.arrayBuffer());
       return this._activateImportedSnapshot(snap);
     }
 
-    // Case 2: Multiple `.lean` / `.prfrst.json` or `webkitdirectory` files
     const rawUploads = [];
     for (const f of arr) {
       const rel = f.webkitRelativePath || f._droppedRelativePath || f.name;
       const lower = rel.toLowerCase();
-      if (!lower.endsWith('.lean') && !lower.endsWith('.prfrst.json')) continue;
-      if (lower.endsWith('lakefile.lean')) continue;
+      if (!isSupportedSourcePath(lower) && !lower.endsWith('.prfrst.json')) continue;
+      if (lower.endsWith('lakefile.lean') || lower.endsWith('_coqproject') || lower.endsWith('_rocqproject')) continue;
       const text = await f.text();
       rawUploads.push({ path: rel, content: text });
     }
     if (rawUploads.length === 0) {
-      throw new Error('No .lean or .prfrst.json files found in selection.');
+      throw new Error('No supported proof source (.lean, .v) or .prfrst.json files found in selection.');
     }
 
-    const resp = await fetch('/api/workspaces/import', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        title: customTitle,
-        targetWorkspaceId: intoCurrent ? this.current.id : '',
-        files: rawUploads,
-      }),
+    const snap = await api.importWorkspaceJson({
+      title: customTitle,
+      targetWorkspaceId: intoCurrent ? this.current.id : '',
+      files: rawUploads,
     });
-    const snap = await resp.json();
-    if (!resp.ok || snap.error) {
-      throw new Error(snap.error || 'Import failed');
-    }
     return this._activateImportedSnapshot(snap);
   }
 
   async importDataTransfer(dataTransfer, { intoCurrent = false } = {}) {
     if (!dataTransfer) return null;
 
-    // Attempt recursive folder traversal via webkitGetAsEntry when directories are dropped
     if (dataTransfer.items && dataTransfer.items.length > 0) {
       const entries = [];
       for (const item of dataTransfer.items) {
@@ -702,7 +602,7 @@ async function readEntryRecursive(entry, parentPath, outFiles) {
       await readEntryRecursive(ch, curPath, outFiles);
     }
   } else if (entry.isFile) {
-    if (!lower.endsWith('.lean') && !lower.endsWith('.prfrst.json')) return;
+    if (!isSupportedSourcePath(lower) && !lower.endsWith('.prfrst.json')) return;
     const file = await new Promise((resolve, reject) => entry.file(resolve, reject));
     Object.defineProperty(file, '_droppedRelativePath', { value: curPath, configurable: true });
     outFiles.push(file);

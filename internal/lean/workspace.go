@@ -58,10 +58,23 @@ func NormalizeWorkspacePath(raw string) (string, error) {
 		return "", errors.New("invalid normalized file path")
 	}
 	baseLower := strings.ToLower(path.Base(joined))
-	if baseLower == "lakefile.lean" {
-		return "", errors.New("lakefile.lean is excluded from proof forest workspace")
+	if baseLower == "lakefile.lean" || baseLower == "_coqproject" || baseLower == "_rocqproject" {
+		return "", fmt.Errorf("%s is excluded from proof forest workspace", path.Base(joined))
 	}
 	return joined, nil
+}
+
+// NormalizeSourceWorkspacePath validates a workspace-relative source file path across all
+// registered ProverDrivers (e.g. `.lean`, `.v`), defaulting to `.lean` only when no extension is given.
+func NormalizeSourceWorkspacePath(raw string) (string, error) {
+	norm, err := NormalizeWorkspacePath(raw)
+	if err != nil {
+		return "", err
+	}
+	if !HasSupportedExtension(norm) {
+		norm += ".lean"
+	}
+	return norm, nil
 }
 
 // NormalizeLeanWorkspacePath validates a workspace-relative `.lean` source file path.
@@ -228,6 +241,9 @@ func ResolveWorkspaceImports(filename, cleanSource string, workspaceFiles map[st
 	sort.Strings(pathsSorted)
 
 	for _, rawPath := range pathsSorted {
+		if !strings.HasSuffix(strings.ToLower(strings.TrimSpace(rawPath)), ".lean") {
+			continue
+		}
 		normPath, pErr := NormalizeLeanWorkspacePath(rawPath)
 		if pErr != nil {
 			continue
@@ -395,7 +411,7 @@ func extractImportedTheoremsFromSource(moduleName, filePath, cleanSource string)
 			TreeID:     treeID,
 			Goal:       goal,
 			Hypotheses: initHyps,
-			Status:     "proven",
+			Status:     "closed",
 		}
 		out = append(out, DerivationTree{
 			ID:           treeID,
@@ -404,7 +420,7 @@ func extractImportedTheoremsFromSource(moduleName, filePath, cleanSource string)
 			OriginFile:   filePath,
 			DeclKind:     d.kind,
 			Statement:    goal,
-			Status:       "proven",
+			Verdict:      "verified",
 			StartLine:    d.startLine,
 			EndLine:      d.endLine,
 			RootID:       rootID,

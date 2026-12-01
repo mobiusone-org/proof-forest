@@ -44,7 +44,11 @@ func main() {
 
 	st := lean.DetectLeanToolchain(runtime.GOOS + "/" + runtime.GOARCH)
 	lean.WarmupWorker()
-	srv := server.NewWithWorkspaces(embeddedAssets, workDir, wsRoot)
+	srv, err := server.NewWithWorkspaces(embeddedAssets, workDir, wsRoot)
+	if err != nil {
+		log.Fatalf("failed to initialize workspaces directory %q: %v", wsRoot, err)
+	}
+	srv.SetAllowedHost(*addr)
 	mux := http.NewServeMux()
 	srv.RegisterRoutes(mux, webSub)
 

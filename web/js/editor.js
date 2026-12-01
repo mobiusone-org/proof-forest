@@ -261,6 +261,7 @@ export class SourceStudio {
     this.activeSourceLine = 0;
 
     this._mirrorTextNode = null;
+    this._gutterTrack = null;
     this._prevLineCount = 1;
     this._tabMovesFocusOnce = false;
     this._rafSyncPending = false;
@@ -273,6 +274,12 @@ export class SourceStudio {
   }
 
   _initDOM() {
+    if (this.gutterEl && typeof document !== 'undefined') {
+      this._gutterTrack = document.createElement('div');
+      this._gutterTrack.className = 'line-gutter-track';
+      this.gutterEl.replaceChildren(this._gutterTrack);
+    }
+
     if (SUPPORTS_CUSTOM_HIGHLIGHTS && this.highlightPre) {
       this.highlightPre.textContent = '';
       this._mirrorTextNode = document.createTextNode('');
@@ -415,7 +422,13 @@ export class SourceStudio {
       }
     });
 
-    // Gutter click: jump to imported file (`↗`) or select line/theorem
+    // Gutter click & wheel forwarding (keeps transform-synced gutter scrollable under pointer)
+    this.gutterEl?.addEventListener('wheel', (e) => {
+      if (!this.textarea) return;
+      this.textarea.scrollTop += e.deltaY;
+      this.syncScroll();
+    }, { passive: true });
+
     this.gutterEl?.addEventListener('click', (e) => {
       const impBtn = e.target.closest('[data-open-import]');
       if (impBtn) {
@@ -538,7 +551,11 @@ export class SourceStudio {
           declKind: t.declKind || 'theorem',
           startLine,
           endLine,
-          tone: (nodeHasErr || diagInSpan) ? 'error' : t.status === 'open' ? 'open' : 'proven',
+          tone: (t.verdict === 'error' || nodeHasErr || diagInSpan)
+            ? 'error'
+            : (t.verdict === 'incomplete' || t.verdict === 'unchecked')
+              ? 'open'
+              : 'proven',
         };
       });
     } else {
@@ -549,7 +566,7 @@ export class SourceStudio {
         declKind: d.declKind,
         startLine: d.startLine,
         endLine: d.endLine,
-        tone: d.status === 'open' ? 'open' : 'proven',
+        tone: d.verdict === 'verified' ? 'proven' : 'open',
       }));
     }
 
@@ -571,15 +588,29 @@ export class SourceStudio {
     const newCount = newLineStarts.length;
     const delta = newCount - this._prevLineCount;
 
-    if (delta !== 0 && this.spans.length > 0) {
+    if (this.spans.length > 0) {
+      const scanned = this.profile.scanDeclarations(src);
+      const scannedByName = new Map();
+      for (const d of scanned) {
+        if (d.name && !scannedByName.has(d.name)) {
+          scannedByName.set(d.name, d);
+        }
+      }
+
       const caret = this.textarea?.selectionStart ?? 0;
       const editLine = offsetToLineCol(newLineStarts, caret).line - Math.max(0, delta);
       for (const sp of this.spans) {
-        if (editLine < sp.startLine) {
-          sp.startLine = Math.max(1, sp.startLine + delta);
-          sp.endLine = Math.max(sp.startLine, sp.endLine + delta);
-        } else if (editLine >= sp.startLine && editLine <= sp.endLine + 1) {
-          sp.endLine = Math.max(sp.startLine, sp.endLine + delta);
+        const liveDecl = scannedByName.get(sp.name);
+        if (liveDecl) {
+          sp.startLine = liveDecl.startLine;
+          sp.endLine = liveDecl.endLine;
+        } else if (delta !== 0) {
+          if (editLine < sp.startLine) {
+            sp.startLine = Math.max(1, sp.startLine + delta);
+            sp.endLine = Math.max(sp.startLine, sp.endLine + delta);
+          } else if (editLine >= sp.startLine && editLine <= sp.endLine + 1) {
+            sp.endLine = Math.max(sp.startLine, sp.endLine + delta);
+          }
         }
       }
     }
@@ -612,8 +643,8 @@ export class SourceStudio {
     if (!this.textarea) return;
     const st = this.textarea.scrollTop;
     const sl = this.textarea.scrollLeft;
-    if (this.gutterEl) {
-      this.gutterEl.scrollTop = st;
+    if (this._gutterTrack) {
+      this._gutterTrack.style.transform = `translateY(${-st}px)`;
     }
     if (this.highlightPre) {
       this.highlightPre.style.transform = `translate(${-sl}px, ${-st}px)`;
@@ -918,7 +949,7 @@ export class SourceStudio {
         const hl = new Highlight(...rangeList);
         if (key === 'prfrst-diag-error') hl.priority = 3;
         else if (key === 'prfrst-diag-warning') hl.priority = 2;
-        else if (key === 'prfrst-syn-import-link') hl.priority = 1;
+        else if (key === 'prfrst-syn-hole' || key === 'prfrst-syn-import-link') hl.priority = 1;
         else hl.priority = 0;
         CSS.highlights.set(key, hl);
       }
@@ -1056,8 +1087,11 @@ export class SourceStudio {
       frag.appendChild(row);
     }
 
-    this.gutterEl.replaceChildren(frag);
-    this.gutterEl.scrollTop = this.textarea?.scrollTop || 0;
+    const target = this._gutterTrack || this.gutterEl;
+    target.replaceChildren(frag);
+    if (this._gutterTrack) {
+      this._gutterTrack.style.transform = `translateY(${-(this.textarea?.scrollTop || 0)}px)`;
+    }
   }
 
   _renderOutlineUI() {

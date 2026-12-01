@@ -37,11 +37,11 @@ func main() {
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
 		cur := lean.DetectLocalLeanToolchain(runtime.GOOS + "/" + runtime.GOARCH)
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
-		if !cur.LeanDetected || !cur.WorkerActive {
+		if !cur.LeanDetected {
 			w.WriteHeader(http.StatusServiceUnavailable)
 		}
 		_ = json.NewEncoder(w).Encode(map[string]any{
-			"ok":           cur.LeanDetected && cur.WorkerActive,
+			"ok":           cur.LeanDetected,
 			"workerActive": cur.WorkerActive,
 			"leanVersion":  cur.LeanVersion,
 			"goArch":       cur.GoArch,
@@ -49,13 +49,13 @@ func main() {
 	})
 
 	mux.HandleFunc("POST /elaborate", func(w http.ResponseWriter, r *http.Request) {
+		r.Body = http.MaxBytesReader(w, r.Body, 16<<20)
 		var req struct {
-			Module         string              `json:"module,omitempty"`
-			Filename       string              `json:"filename"`
-			Source         string              `json:"source"`
-			StdlibImports  []lean.StdlibImport `json:"stdlibImports,omitempty"`
-			Deps           []lean.WorkspaceDep `json:"deps,omitempty"`
-			WorkspaceFiles map[string]string   `json:"workspaceFiles,omitempty"`
+			Module        string              `json:"module,omitempty"`
+			Filename      string              `json:"filename"`
+			Source        string              `json:"source"`
+			StdlibImports []lean.StdlibImport `json:"stdlibImports,omitempty"`
+			Deps          []lean.WorkspaceDep `json:"deps,omitempty"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			http.Error(w, `{"error":"invalid JSON request"}`, http.StatusBadRequest)
@@ -66,18 +66,13 @@ func main() {
 		}
 
 		clean := lean.StripEmbeddedLayout(req.Source)
-		var res lean.WorkspaceResolution
-		if len(req.Deps) > 0 || len(req.StdlibImports) > 0 || req.Module != "" {
-			res = lean.WorkspaceResolution{
-				MainModule:    req.Module,
-				StdlibImports: req.StdlibImports,
-				Deps:          req.Deps,
-			}
-			if res.MainModule == "" {
-				res.MainModule = lean.PathToModuleName(req.Filename)
-			}
-		} else {
-			res = lean.ResolveWorkspaceImports(req.Filename, clean, req.WorkspaceFiles)
+		res := lean.WorkspaceResolution{
+			MainModule:    req.Module,
+			StdlibImports: req.StdlibImports,
+			Deps:          req.Deps,
+		}
+		if res.MainModule == "" {
+			res.MainModule = lean.PathToModuleName(req.Filename)
 		}
 
 		forest, err := lean.ElaborateWithLocalWorkerDeps(req.Filename, clean, res)

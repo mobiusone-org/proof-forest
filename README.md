@@ -1,65 +1,69 @@
 # Proof Forest
 
-ブラウザ上の無限ホワイトボードで **`bussproofs.sty` 形式の導出木（Derivation Tree）** を自由に配置・対話構築し、証明スクリプト（Lean 4 `.lean`）との完全なラウンドトリップ互換を維持するクラウド証明支援インターフェースです。
+**English** · [日本語](README.ja.md)
 
-## 特長
+An interactive proof-engineering environment that renders **`bussproofs.sty`-style formal derivation trees** on an infinite browser whiteboard while maintaining lossless round-trip synchronization with proof scripts (Lean 4 `.lean`).
 
-- **`bussproofs.sty` スタイルの数式導出木 × 非重複自動整列**
-  - カード枠や不要な垂直エッジを排し、シークエント（$\Gamma, h : P \vdash Q$）と水平推論線・右横の規則名ラベル（`→I`, `∧I`, `App`, `Ind` 等）のみで構成される論文品質の導出木を描画します。
-  - オフスクリーン計測に基づき、部分木・右横の規則ラベル・複数の定理ツリー全体のバウンディングボックスを厳密に計算し、重ならないよう自動整列します。
-  - 上部ヘッダーのテキストサイズ設定（`85%`〜`150%`）に応じて、UI パネル・コードエディタ・導出木のシークエント寸法および推論線幅が連動して再計測されます。
-- **Cloud Multi-File Workspace × ローカル `import` 解決**
-  - 単一ファイル構成から複数ファイル構成まで、すべてサーバ上の永続プロジェクトディレクトリ（`./workspaces/<project-id>/`）として一元管理します（純粋な `.lean` ファイルと `<Stem>.proof-forest.json` レイアウトサイドカーを分離保存）。
-  - `.lean` / `.zip` ファイルやローカルフォルダ丸ごとのドラッグ＆ドロップ Import、および Workspace `.zip` / 単体ファイルの Export（サイドカー方式・コメント埋込方式）に対応しています。
-  - 同一 Workspace 内の `import TypeSafety.Syntax` 等をトポロジカル順で自動解決し、インポート先の公開定理を `Lem (...)` 規則候補として提案・接続できます（循環 `import` の自動検出診断つき）。
-- **マルチカーネル対応 `Source Studio` × 双方向同期**
-  - 将来の他カーネル（Rocq `.v` 等）追加を見据え、バックエンドの [`driver.go`](internal/lean/driver.go)（`ProverDriver`）とフロントエンドの [`web/js/languages/`](web/js/languages/)（`LanguageProfile`）で証明器固有の構文・語彙・コメント体系を分離しています。
-  - ゼロ依存のシンタックスハイライト（CSS Custom Highlight API ＋ フォールバック）、フォーカス中定理の範囲ブラケット＆背景帯表示、インライン診断波線、Theorem Outline ジャンプ、ローカル `import` 先ファイルへのワンクリック遷移、および `\to` → `→` 等のバックスラッシュ数式補完を備えています。
-- **ホワイトボード上での対話型証明構築**
-  - 未証明ゴール（`sorry`）に対して、仮定列 $\Gamma$・ゴール $\phi$・同一ファイルおよびインポート済み定理群から推論規則候補を自動生成し、ワンクリックで適用できます。
-  - 自由な Tactic 入力、空白キャンバスやシークエントの右クリックメニュー、サブゴールの独立補題切り出し（`Extract Theorem…`）、定理 `○` ポートから `sorry` へのドラッグ接続（定義順の自動整列つき）、前提部分木の切り離し配置（参照スタブ `◦ ⊢ φ` 表示）、ファイル別の Undo / Redo（`⌘Z` / `⌘⇧Z`）に対応しています。
-- **ダークグラファイト / ペーパーライト普遍フラットカラースキーム**
-  - ルートセマンティックトークンのみで構成されたマットなダークテーマと論文紙面風のライトテーマ（`Paper Light`）をワンクリックで切り替えられます。
-- **分離カーネルコンテナ構成 × 単一バイナリの可搬性 × 高速描画**
-  - `CGO_ENABLED=0` の Go 標準ライブラリとバニラ ES モジュールのみで構築されており、外部ランタイム依存はありません。
-  - 外部ネットワーク遮断・Read-Only ルートFSで隔離されたウォーム `lean-worker` コンテナ（インメモリ環境キャッシュ搭載）を通じて `InfoTree` / `MetavarContext` からシークエント遷移と診断を高速抽出します。
-  - 2D R-Tree 空間インデックス（$O(\log N)$ カリング）、3段階 LOD、オンデマンドレンダリングにより、`ScaleVerification.lean`（約 1,650 ノード）でも 60〜120 FPS で動作します（左下 `METRICS` から実効 FPS や描画時間を確認可能）。
+## Features
 
-## 起動方法
+- **`bussproofs.sty` Sequent Derivation Trees & Overlap-Free Auto-Layout**
+  - Eliminates boxed card chrome and vertical connector clutter, rendering publication-grade derivation trees composed purely of sequents ($\Gamma, h : P \vdash Q$), 1px horizontal inference bars, and right-aligned rule labels (`→I`, `∧I`, `App`, `Ind`, etc.).
+  - Measures exact offscreen typography bounds across subtrees, right-hand rule labels, and theorem captions so multiple derivation trees pack automatically without overlap.
+  - Scales UI panels, code editor metrics, sequent bounds, and inference bar widths synchronously from `85%` to `150%` via the topbar text-size control.
+- **Persistent Multi-File Workspaces & Local `import` Resolution**
+  - Manages both single-file and multi-file projects as persistent server directories under `./workspaces/<project-id>/`, cleanly separating pure `.lean` source files from `<Stem>.proof-forest.json` layout sidecars.
+  - Supports drag-and-drop import of `.lean` / `.zip` files or entire local folders, as well as workspace `.zip` and single-file export (either pure `.lean` + `.proof-forest.json` sidecar or embedded `/-! @proof-forest -/` metadata).
+  - Resolves intra-workspace `import` graphs (e.g., `import TypeSafety.Syntax`) in topological order, surfaces exported theorems as `Lem (...)` rule candidates, and automatically diagnoses circular `import` chains.
+- **Multi-Kernel-Ready `Source Studio` & Bidirectional Sync**
+  - Isolates prover-specific syntax, vocabulary, and comment conventions behind [`driver.go`](internal/lean/driver.go) (`ProverDriver`) on the backend and [`web/js/languages/`](web/js/languages/) (`LanguageProfile`) on the frontend to accommodate additional kernels (such as Rocq `.v`).
+  - Includes zero-dependency syntax highlighting (CSS Custom Highlight API with DOM fallback), focused theorem range brackets & spotlight bands, inline diagnostic squiggles, a theorem outline jumper, one-click local `import` navigation, and backslash math input (`\to` → `→`).
+- **Interactive Proof Construction on the Whiteboard**
+  - Synthesizes context-aware inference rule candidates for open obligations (`sorry`) from hypotheses $\Gamma$, target goal $\phi$, and in-scope theorems (same-file and imported) for one-click application.
+  - Supports free-form tactic entry, contextual right-click menus on empty canvas and sequents, subgoal extraction (`Extract Theorem…`), drag-to-connect `○` ports onto open `sorry` goals (with automatic declaration reordering), detachable premise subtrees (`◦ ⊢ φ` reference stubs), and per-file Undo / Redo (`⌘Z` / `⌘⇧Z`).
+- **Curated Formal Verification Suites**
+  - Ships with 5 built-in Lean 4 workspaces: Intuitionistic Logic & Gödel–Gentzen `¬¬` translation (`IntuitionisticLogic.lean`), Hoare Logic & loop invariants (`HoareLogic.lean`), a certified expression-to-stack compiler (`StackCompiler.lean`), a 3-module CBV type-safety proof (`TypeSafety/{Syntax,Progress,Preservation}.lean`), and a ~1,650-node Pigeonhole / sorting-network / BDD benchmark (`ScaleVerification.lean`).
+- **Dark Graphite & Paper Light Flat Color System**
+  - Switches atomically in a single frame between a matte Dark Graphite theme and a publication-inspired Paper Light theme built strictly from root semantic tokens.
+- **Isolated Kernel Container, Single-Binary Portability & 60–120 FPS Rendering**
+  - Built strictly with the Go standard library (`CGO_ENABLED=0`) and vanilla ES modules — zero external runtime dependencies.
+  - Extracts sequent transitions and kernel diagnostics from Lean 4 `InfoTree` / `MetavarContext` via a network-isolated, read-only `lean-worker` container backed by an in-memory environment LRU cache.
+  - Sustains 60–120 FPS on `ScaleVerification.lean` (~1,650 nodes) via 2D R-Tree spatial indexing ($O(\log N)$ culling), 3-tier LOD, and demand-driven rendering (inspectable live via bottom-left `METRICS`).
 
-### A. 分離コンテナ構成で起動する場合（推奨：Docker / Colima）
-軽量な Web/API コンテナ（`proof-forest`）と、サンドボックス隔離された Lean 4 カーネルコンテナ（`lean-worker`）の 2 コンテナ構成で起動します。Workspace データは `./workspaces/` に永続化されます。
+## Getting Started
+
+### A. Isolated Two-Container Stack (Recommended: Docker / Colima)
+Starts the lightweight web/API server (`proof-forest`) alongside the sandboxed Lean 4 kernel container (`lean-worker`). Workspace files persist under `./workspaces/`.
 
 ```bash
 docker compose up -d --build
 ```
-* ブラウザで `http://127.0.0.1:8420` を開くと利用できます。
-* 同一 LAN 内やローカルリバースプロキシ経由で公開する場合は、`PROOF_FOREST_BIND_ADDR=0.0.0.0 PROOF_FOREST_ALLOWED_HOSTS="192.168.1.10,.local"`（単一バイナリ起動時は `-allowed-hosts`）で許可する `Host` を指定できます。
-* 停止する場合は `docker compose down` を実行してください。
+* Open `http://127.0.0.1:8420` in your browser.
+* To expose the server on a local LAN or behind a local reverse proxy, specify the allowed `Host` values explicitly via `PROOF_FOREST_BIND_ADDR=0.0.0.0 PROOF_FOREST_ALLOWED_HOSTS="192.168.1.10,.local"` (or `-allowed-hosts` when running the standalone binary).
+* Run `docker compose down` to stop the stack.
 
-### B. ホスト単一バイナリで直接起動する場合
+### B. Standalone Host Binary
 ```bash
 go build -o proof-forest .
 ./proof-forest -addr 127.0.0.1:8420
 ```
-ブラウザで `http://127.0.0.1:8420` を開いてください（ホスト上の `lean` ツールチェインを検出してローカルワーカーを起動します。導出木の生成・対話編集には Lean 4 環境が必要です）。
+Open `http://127.0.0.1:8420` in your browser (detects the local `lean` toolchain on `PATH` or `~/.elan/bin`; Lean 4 is required for kernel elaboration and interactive proof editing).
 
-## 主な操作
+## Controls & Shortcuts
 
-| 操作 | 動作 |
+| Input | Action |
 | :--- | :--- |
-| **背景ドラッグ / 2本指スクロール** | キャンバスのパン移動 |
-| **ピンチ / ホイール** | カーソル位置基準のスムーズズーム |
-| **下部キャプション / 結論シークエントのドラッグ** | 導出木全体の自由移動 |
-| **キャプション右端の `○` ポートドラッグ（または `Shift` + ドラッグ）** | 定理を別の木の `sorry` ゴールへ適用接続（`.lean` 内の宣言順も自動整列） |
-| **前提シークエントのドラッグ** | 部分木の切り離し配置（参照スタブ `◦ ⊢ φ` と破線リーダーで接続、ダブルクリックで復帰） |
-| **空白キャンバスの右クリック** | クリック位置への新規定理作成（`New Theorem Here…`）・メモ追加・整列・Undo/Redo |
-| **シークエント・キャプションの右クリック / Inspector 規則チップ** | 推論規則の適用・独立定理としての切り出し・部分木の折りたたみ・`Reset to sorry` |
-| **上部 `Board` / `Code` スイッチ（`⌘\` / `|` キー）** | ホワイトボード主軸（`Board`）とコード主軸（`Code`：中央に全高エディタ・右下にマップ）の切り替え |
-| **キャンバス右上 `Fullscreen`（`\` キー）** | 左右ペインを一括開閉してホワイトボードを最大化（端中央の `›` / `‹` タブまたは `E` / `B` で個別開閉） |
-| **`Source` 内 `\to` + `Space`/`Tab`** | Lean 4 標準バックスラッシュ記法による論理・数学記号入力（`+ Theorem` モーダルでも有効） |
-| **`Source` 内 `⌘/` ・ `Alt + ↑/↓` ・ `⌘↵` ・ `⌘S`** | コメントトグル ・ 未完ゴール／エラー順送り ・ 再検証（Elaborate） ・ クラウド保存＆検証 |
-| **ガター `↗` ・ `F12` ・ `⌘ + クリック` ・ Inspector `↗` チップ** | インポート先ファイルまたは参照している定理の定義行・導出木へ直接ジャンプ（ファイル横断対応） |
-| **上部 `?` ボタン（`?` キー）** | キーボードショートカット ＆ `\` 数式入力記法一覧リファレンスを開く |
-| **`⌘Z` / `⌘⇧Z`（ヘッダー / 右クリックメニュー）** | 証明ステップ・レイアウト変更の Undo / Redo（エディタフォーカス時はテキスト編集のネイティブ Undo / Redo） |
-| **右下 `OVERVIEW` / 左下 `METRICS`** | ミニマップの開閉 / エンジンパフォーマンス指標のオンデマンド表示 |
+| **Background drag / Two-finger scroll** | Pan canvas |
+| **Pinch / Scroll wheel** | Smooth cursor-anchored zoom |
+| **Drag bottom caption / root conclusion** | Move entire theorem derivation tree |
+| **Drag caption `○` port (or `Shift` + drag)** | Connect proven theorem onto an open `sorry` goal (auto-reorders `.lean` declarations if needed) |
+| **Drag premise sequent** | Detach subtree onto free canvas space (leaves `◦ ⊢ φ` stub + dashed leader; double-click to snap back) |
+| **Right-click empty canvas** | Create new theorem at cursor (`New Theorem Here…`), add note, auto-arrange, or Undo/Redo |
+| **Right-click sequent or caption / Inspector chips** | Apply inference rule, extract standalone theorem, fold/unfold premises, or `Reset to sorry` |
+| **Topbar `Board` / `Code` switch (`⌘\` / `|`)** | Swap between Whiteboard-first (`Board`) and Code-first (`Code`: full-height center editor + side map) |
+| **Canvas top-right `Fullscreen` (`\`)** | Collapse/restore both side panes for fullscreen whiteboard (`›` / `‹` edge handles or `E` / `B` toggle individually) |
+| **`\to` + `Space` / `Tab` in `Source`** | Expand Lean 4 backslash math/logic abbreviations (also active in the `+ Theorem` dialog) |
+| **`⌘/` · `Alt + ↑/↓` · `⌘↵` · `⌘S` in `Source`** | Toggle comment · Step through open goals/errors · Elaborate · Save to workspace & elaborate |
+| **Gutter `↗` · `F12` · `⌘ + Click` · Inspector `↗` chip** | Jump directly to imported module file or referenced theorem declaration & derivation tree (cross-file) |
+| **Topbar `?` button (`?` key)** | Open keyboard shortcuts & backslash math input reference |
+| **`⌘Z` / `⌘⇧Z` (Topbar / Right-click menu)** | Undo / Redo proof steps and layout edits (native text Undo / Redo when editor is focused) |
+| **Bottom-right `OVERVIEW` / Bottom-left `METRICS`** | Toggle overview minimap / Toggle on-demand engine performance telemetry |

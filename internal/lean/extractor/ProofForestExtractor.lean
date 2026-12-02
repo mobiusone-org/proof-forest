@@ -1,4 +1,4 @@
--- PRFRST Embedded Lean 4 InfoTree Extractor Worker
+-- Proof Forest Embedded Lean 4 InfoTree Extractor Worker
 -- Bundled inside the Go binary (`//go:embed`) and executed via `lean --run`.
 -- Caches warm Environments in RAM so subsequent `.lean` elaborations complete in milliseconds,
 -- extracting kernel-verified InfoTree sequents (Γ ⊢ φ), byte-accurate syntax spans,
@@ -8,7 +8,7 @@ import Lean
 
 open Lean Elab Command Meta
 
-namespace Prfrst
+namespace ProofForest
 
 structure SyntaxRangeOut where
   startByte : Nat
@@ -130,6 +130,7 @@ structure StepRecord where
   goalMVar     : MVarId
   spawnedMVars : List MVarId
   branchLabel  : String
+  tacticLabel  : String
   rawTactic    : String
   ruleName     : String
   ruleKind     : String
@@ -172,6 +173,34 @@ def strToLeanName (s : String) : Name :=
 def firstLineClean (s : String) : String :=
   let line := (s.trimAscii.toString.splitOn "\n").headD ""
   line.trimAscii.toString
+
+def isIdentContChar (c : Char) : Bool :=
+  c.isAlphanum || c == '_' || c == '\'' || ('₀' <= c && c <= '₉') ||
+  ('ₐ' <= c && c <= 'ₜ') || (c.toNat >= 0x0391 && c.toNat <= 0x03C9)
+
+def hasPrefixChars : List Char → List Char → Bool
+  | _, [] => true
+  | [], _ :: _ => false
+  | h :: hs, n :: ns => h == n && hasPrefixChars hs ns
+
+def containsIdentToken (haystack needle : String) : Bool :=
+  let nChars := needle.toList
+  let nLen := nChars.length
+  if nLen == 0 then false
+  else
+    let rec go (prevIdent : Bool) (cs : List Char) : Bool :=
+      match cs with
+      | [] => false
+      | c :: rest =>
+        let matchHere :=
+          !prevIdent &&
+          hasPrefixChars cs nChars &&
+          match cs.drop nLen with
+          | [] => true
+          | nextC :: _ => !isIdentContChar nextC
+        if matchHere then true
+        else go (isIdentContChar c) rest
+    go false haystack.toList
 
 def truncateChars (s : String) (maxLen : Nat) : String :=
   let cs := s.toList
@@ -428,6 +457,21 @@ partial def collectSteps
       | g0 :: restBefore =>
         let (ruleName, ruleKind, isSorry) := classifyTactic kind cleanTac
         let directAfter := ti.goalsAfter.filter (fun g => !restBefore.contains g && g != g0)
+        let mkStep (spawned : List MVarId) : StepRecord := {
+          goalMVar     := g0
+          spawnedMVars := spawned
+          branchLabel  := pendingBranch
+          tacticLabel  := cleanTac
+          rawTactic    := if rawReprint.isEmpty then cleanTac else rawReprint
+          ruleName     := ruleName
+          ruleKind     := ruleKind
+          isSorry      := isSorry
+          sourceLine   := line
+          range        := rngOpt
+          ctxBefore    := ctx
+          mctxBefore   := ti.mctxBefore
+          mctxAfter    := ti.mctxAfter
+        }
 
         if isCompoundKind kind head then
           let mut childSteps : List StepRecord := []
@@ -441,36 +485,10 @@ partial def collectSteps
               g != g0 && !restBefore.contains g && !producedInside.contains g)
 
           let allSpawned := dedupMVars (entryGoals ++ directAfter)
-          return ({
-            goalMVar     := g0
-            spawnedMVars := allSpawned
-            branchLabel  := pendingBranch
-            rawTactic    := cleanTac
-            ruleName     := ruleName
-            ruleKind     := ruleKind
-            isSorry      := isSorry
-            sourceLine   := line
-            range        := rngOpt
-            ctxBefore    := ctx
-            mctxBefore   := ti.mctxBefore
-            mctxAfter    := ti.mctxAfter
-          } : StepRecord) :: childSteps
+          return mkStep allSpawned :: childSteps
         else
           -- Atomic / Macro leaf tactic: do NOT descend into internal macro expansions (`rw`, `simp`, `omega`)
-          return [{
-            goalMVar     := g0
-            spawnedMVars := dedupMVars directAfter
-            branchLabel  := pendingBranch
-            rawTactic    := cleanTac
-            ruleName     := ruleName
-            ruleKind     := ruleKind
-            isSorry      := isSorry
-            sourceLine   := line
-            range        := rngOpt
-            ctxBefore    := ctx
-            mctxBefore   := ti.mctxBefore
-            mctxAfter    := ti.mctxAfter
-          }]
+          return [mkStep (dedupMVars directAfter)]
     | _, _ =>
       let mut acc : List StepRecord := []
       for ch in children.toList do
@@ -508,18 +526,30 @@ def formatGoalState
   | some decl =>
     let ctxWithM := { ctx with mctx := mctx }
     ctxWithM.runMetaM decl.lctx do
-      let mut hyps : List HypOut := []
+      let mut visibleDecls : List LocalDecl := []
       for ldecl in decl.lctx do
         if !ldecl.isImplementationDetail && !ldecl.isAuxDecl then
-          let tp ← instantiateMVars ldecl.type
-          let isTypeParam := tp.isSort
-          if !isTypeParam then
-            let tpFmt ← ppExpr tp
-            hyps := hyps ++ [{
-              name  := ldecl.userName.toString
-              type  := tpFmt.pretty
-              isNew := !baseFVars.contains ldecl.fvarId
-            }]
+          visibleDecls := visibleDecls ++ [ldecl]
+      let mut hyps : List HypOut := []
+      let mut idx := 0
+      for ldecl in visibleDecls do
+        let tp ← instantiateMVars ldecl.type
+        let isTypeParam := tp.isSort
+        if !isTypeParam then
+          let tpFmt ← ppExpr tp
+          let shadowed := (visibleDecls.drop (idx + 1)).any (fun later => later.userName == ldecl.userName)
+          let baseNm := ldecl.userName.eraseMacroScopes.toString
+          let dispNm :=
+            if ldecl.userName.isAnonymous || ldecl.userName.hasMacroScopes || shadowed then
+              if baseNm.isEmpty || baseNm == "[anonymous]" then "x✝" else s!"{baseNm}✝"
+            else
+              ldecl.userName.toString
+          hyps := hyps ++ [{
+            name  := dispNm
+            type  := tpFmt.pretty
+            isNew := !baseFVars.contains ldecl.fvarId
+          }]
+        idx := idx + 1
       let targetInst ← instantiateMVars decl.type
       let goalFmt ← ppExpr targetInst
       let rawMVars := collectExprMVars targetInst
@@ -590,6 +620,13 @@ def insertEnvCache (cacheRef : IO.Ref EnvCache) (key : String) (env : Environmen
     let rest := cur.entries.filter (fun e => e.key != key)
     cacheRef.set { cur with entries := ({ key := key, env := env } :: rest).take 24 }
 
+unsafe def initWarmEnv : IO Environment := do
+  enableInitializersExecution
+  let warmCtx := Parser.mkInputContext "" "<warmup>"
+  let (whdr, _, wmsgs) ← Parser.parseHeader warmCtx
+  let (we, _) ← processHeader whdr {} wmsgs warmCtx
+  return we
+
 def mkEarlyErrorResponse (t0 : Nat) (req : ReqMsg) (diags : List DiagnosticOut) : IO Json := do
   let elapsedUs := ((← IO.monoNanosNow) - t0) / 1000
   let resp : RespOut := {
@@ -634,10 +671,7 @@ unsafe def elaborateToJson
   let mut curEnv : Environment ← match (← cacheRef.get).initEnv with
     | some e => pure e
     | none =>
-      enableInitializersExecution
-      let warmCtx := Parser.mkInputContext "" "<warmup>"
-      let (whdr, _, wmsgs) ← Parser.parseHeader warmCtx
-      let (we, _) ← processHeader whdr {} wmsgs warmCtx
+      let we ← initWarmEnv
       insertEnvCache cacheRef "" we
       pure we
 
@@ -737,14 +771,42 @@ unsafe def elaborateToJson
       return ← mkEarlyErrorResponse t0 req preDiags
 
   let mainEnv := curEnv.setMainModule (strToLeanName req.module)
-  let cmdState : Command.State := { Command.mkState mainEnv initCmdMsgs {} with infoState := { enabled := true } }
-  let s ← IO.processCommands inputCtx parserState cmdState
+  let initMsgCount := initCmdMsgs.toList.length
+  let initCmdState : Command.State := { Command.mkState mainEnv initCmdMsgs {} with infoState := { enabled := true } }
+  let s ← IO.processCommands inputCtx parserState initCmdState
 
-  -- Collect Lean compiler diagnostics
-  let bodyMsgs := s.commandState.messages.toList
+  -- Collect Lean compiler diagnostics emitted in body commands
+  let bodyMsgs := s.commandState.messages.toList.drop initMsgCount
   let mut diags : List DiagnosticOut := preDiags
   for msg in bodyMsgs do
     diags := diags ++ [← messageToDiagnostic inputCtx.fileMap msg]
+
+  -- Pair each top-level command InfoTree with diagnostics in `[cmdStartByte, nextCmdStartByte)`
+  -- so trailing/EOF syntax errors after `endLine` attach to their declaration without leaking.
+  let infoTrees := s.commandState.infoState.trees.toList
+  let cmdStarts : List (Option Nat) := infoTrees.map fun t =>
+    let stxOpt : Option Syntax := match t with
+      | .context _ (.node (.ofCommandInfo ci) _) => some ci.stx
+      | .node (.ofCommandInfo ci) _ => some ci.stx
+      | _ => none
+    stxOpt.bind fun stx => (syntaxRangeOf inputCtx.fileMap stx false).map (·.startByte)
+  let mut cmdBundles : List (List InfoTree × List Message) := []
+  let mut cmdIdx := 0
+  for t in infoTrees do
+    let curStartOpt : Option Nat := match cmdStarts[cmdIdx]? with
+      | some x => x
+      | none => none
+    let nextStartOpt : Option Nat := (cmdStarts.drop (cmdIdx + 1)).findSome? id
+    let msgsForCmd := match curStartOpt with
+      | some sb =>
+        bodyMsgs.filter fun m =>
+          let mb := (inputCtx.fileMap.ofPosition m.pos).byteIdx
+          mb >= sb && match nextStartOpt with
+            | some nb => mb < nb
+            | none => true
+      | none => []
+    cmdBundles := cmdBundles ++ [([t], msgsForCmd)]
+    cmdIdx := cmdIdx + 1
 
   let mut treesOut : List TreeOut := []
   let mut metaLinksOut : List MetaLinkOut := []
@@ -758,218 +820,220 @@ unsafe def elaborateToJson
   let mut coupledPairs := 0
   let mut treeIdx := 0
 
-  for infoTree in s.commandState.infoState.trees.toList do
-    let topCmdOpt : Option Syntax := match infoTree with
-      | .context _ (.node (.ofCommandInfo ci) _) => some ci.stx
-      | .node (.ofCommandInfo ci) _ => some ci.stx
-      | _ => none
+  for (bundleTrees, msgsInDecl) in cmdBundles do
+    for infoTree in bundleTrees do
+      let topCmdOpt : Option Syntax := match infoTree with
+        | .context _ (.node (.ofCommandInfo ci) _) => some ci.stx
+        | .node (.ofCommandInfo ci) _ => some ci.stx
+        | _ => none
 
-    if let some cmdStx := topCmdOpt then
-      if let some (declKind, rawName) := extractDeclHeader cmdStx then
-        if let some (rootMVar, rootCtx, rootMCtx, finalMCtx) := findRootByGoal none infoTree then
-          treeIdx := treeIdx + 1
-          let declName := if rawName == "example" then s!"example_{treeIdx}" else rawName
-          let cleanDeclId := (declName.replace "." "_").replace "'" "_"
-          let baseTreeId := s!"tree_{cleanDeclId}"
-          let treeId := if knownTheorems.any (fun (_, tid) => tid == baseTreeId)
-            then s!"{baseTreeId}_{treeIdx}"
-            else baseTreeId
-          knownTheorems := knownTheorems ++ [(declName, treeId)]
+      if let some cmdStx := topCmdOpt then
+        if let some (declKind, rawName) := extractDeclHeader cmdStx then
+          if let some (rootMVar, rootCtx, rootMCtx, finalMCtx) := findRootByGoal none infoTree then
+            treeIdx := treeIdx + 1
+            let declName := if rawName == "example" then s!"example_{treeIdx}" else rawName
+            let cleanDeclId := (declName.replace "." "_").replace "'" "_"
+            let baseTreeId := s!"tree_{cleanDeclId}"
+            let treeId := if knownTheorems.any (fun (_, tid) => tid == baseTreeId)
+              then s!"{baseTreeId}_{treeIdx}"
+              else baseTreeId
+            knownTheorems := knownTheorems ++ [(declName, treeId)]
 
-          let declRange := syntaxRangeOf inputCtx.fileMap cmdStx false
-          let startLine := match declRange with
-            | some r => r.startLine
-            | none => 1
-          let endLine := match declRange with
-            | some r => r.endLine
-            | none => startLine
+            let declRange := syntaxRangeOf inputCtx.fileMap cmdStx false
+            let startLine := match declRange with
+              | some r => r.startLine
+              | none => 1
+            let endLine := match declRange with
+              | some r => r.endLine
+              | none => startLine
 
-          let baseFVars : List FVarId := match rootMCtx.findDecl? rootMVar with
-            | some d => d.lctx.foldl (fun acc ld => if ld.isImplementationDetail then acc else acc ++ [ld.fvarId]) []
-            | none => []
+            let baseFVars : List FVarId := match rootMCtx.findDecl? rootMVar with
+              | some d => d.lctx.foldl (fun acc ld => if ld.isImplementationDetail then acc else acc ++ [ld.fvarId]) []
+              | none => []
 
-          let blockHolesRef ← IO.mkRef ([] : List (MVarId × GoalHoleOut))
-          collectBlockHoles inputCtx.fileMap finalMCtx infoTree blockHolesRef
-          let blockHoles ← blockHolesRef.get
+            let blockHolesRef ← IO.mkRef ([] : List (MVarId × GoalHoleOut))
+            collectBlockHoles inputCtx.fileMap finalMCtx infoTree blockHolesRef
+            let blockHoles ← blockHolesRef.get
 
-          let steps ← collectSteps inputCtx.fileMap none infoTree ""
-          let mut stepMap : List (MVarId × StepRecord) := []
-          for st in steps do
-            if !(stepMap.any (fun (k, _) => k == st.goalMVar)) then
-              stepMap := stepMap ++ [(st.goalMVar, st)]
+            let steps ← collectSteps inputCtx.fileMap none infoTree ""
+            let mut stepMap : List (MVarId × StepRecord) := []
+            for st in steps do
+              if !(stepMap.any (fun (k, _) => k == st.goalMVar)) then
+                stepMap := stepMap ++ [(st.goalMVar, st)]
 
-          let nodesRef ← IO.mkRef ([] : List NodeOut)
-          let metaOwnersRef ← IO.mkRef ([] : List (String × List String))
-          let treeHasOpenRef ← IO.mkRef false
+            let nodesRef ← IO.mkRef ([] : List NodeOut)
+            let metaOwnersRef ← IO.mkRef ([] : List (String × List String))
+            let treeHasOpenRef ← IO.mkRef false
 
-          let appendNode
-              (nodeId path parentId : String)
-              (premiseIds : List String)
-              (branchLabel goalStr tactic rawTactic ruleName ruleKind statusStr : String)
-              (rng : Option SyntaxRangeOut)
-              (hole : Option GoalHoleOut)
-              (hyps : List HypOut)
-              (mvars : List String)
-              (depth sourceLine : Nat)
-              : IO Unit := do
-            nodesRef.modify (· ++ [{
-              id          := nodeId
-              path        := path
-              treeId      := treeId
-              parentId    := parentId
-              premiseIds  := premiseIds
-              branchLabel := branchLabel
-              goal        := goalStr
-              tactic      := tactic
-              rawTactic   := rawTactic
-              ruleName    := ruleName
-              ruleKind    := ruleKind
-              status      := statusStr
-              range       := rng
-              hole        := hole
-              hypotheses  := hyps
-              addedHyps   := hyps.filter (·.isNew)
-              metaVars    := mvars
-              depth       := depth
-              sourceLine  := sourceLine
-            }])
+            let appendNode
+                (nodeId path parentId : String)
+                (premiseIds : List String)
+                (branchLabel goalStr tactic rawTactic ruleName ruleKind statusStr : String)
+                (rng : Option SyntaxRangeOut)
+                (hole : Option GoalHoleOut)
+                (hyps : List HypOut)
+                (mvars : List String)
+                (depth sourceLine : Nat)
+                : IO Unit := do
+              nodesRef.modify (· ++ [{
+                id          := nodeId
+                path        := path
+                treeId      := treeId
+                parentId    := parentId
+                premiseIds  := premiseIds
+                branchLabel := branchLabel
+                goal        := goalStr
+                tactic      := tactic
+                rawTactic   := rawTactic
+                ruleName    := ruleName
+                ruleKind    := ruleKind
+                status      := statusStr
+                range       := rng
+                hole        := hole
+                hypotheses  := hyps
+                addedHyps   := hyps.filter (·.isNew)
+                metaVars    := mvars
+                depth       := depth
+                sourceLine  := sourceLine
+              }])
 
-          let rec buildNode
-              (fuel : Nat)
-              (mvar : MVarId)
-              (parentId : String)
-              (path : String)
-              (fallbackLine : Nat)
-              (fallbackCtx : ContextInfo)
-              (fallbackMCtx : MetavarContext)
-              (depth : Nat)
-              : IO String := do
-            let nodeId := s!"{treeId}_{path}"
-            if fuel == 0 then return nodeId
+            let rec buildNode
+                (fuel : Nat)
+                (mvar : MVarId)
+                (parentId : String)
+                (path : String)
+                (fallbackLine : Nat)
+                (fallbackCtx : ContextInfo)
+                (fallbackMCtx : MetavarContext)
+                (depth : Nat)
+                : IO String := do
+              let nodeId := s!"{treeId}_{path}"
+              if fuel == 0 then
+                let (hyps, goalStr, mvars) ← formatGoalState fallbackCtx fallbackMCtx mvar baseFVars
+                appendNode nodeId path parentId [] "" goalStr
+                  "…" "-- depth limit reached" "…" "macro" "closed" none none hyps mvars depth fallbackLine
+                return nodeId
 
-            match stepMap.find? (fun (k, _) => k == mvar) with
-            | some (_, st) =>
-              let (hyps, goalStr, mvars) ← formatGoalState st.ctxBefore st.mctxBefore mvar baseFVars
+              match stepMap.find? (fun (k, _) => k == mvar) with
+              | some (_, st) =>
+                let (hyps, goalStr, mvars) ← formatGoalState st.ctxBefore st.mctxBefore mvar baseFVars
 
-              for mv in mvars do
-                metaOwnersRef.modify fun cur =>
-                  match cur.find? (fun (k, _) => k == mv) with
-                  | some (_, ids) =>
-                    cur.map (fun (k, v) => if k == mv && !v.contains nodeId then (k, v ++ [nodeId]) else (k, v))
-                  | none => cur ++ [(mv, [nodeId])]
+                for mv in mvars do
+                  metaOwnersRef.modify fun cur =>
+                    match cur.find? (fun (k, _) => k == mv) with
+                    | some (_, ids) =>
+                      cur.map (fun (k, v) => if k == mv && !v.contains nodeId then (k, v ++ [nodeId]) else (k, v))
+                    | none => cur ++ [(mv, [nodeId])]
 
-              for (thmNm, fromTreeId) in knownTheorems do
-                if fromTreeId != treeId && (st.rawTactic.splitOn thmNm).length > 1 then
-                  lemmaLinksRef.modify (· ++ [{
-                    id         := s!"lem_{fromTreeId}_{nodeId}"
-                    fromTreeId := fromTreeId
-                    toTreeId   := treeId
-                    toNodeId   := nodeId
-                    lemmaName  := thmNm
-                  }])
+                for (thmNm, fromTreeId) in knownTheorems do
+                  if fromTreeId != treeId && containsIdentToken st.rawTactic thmNm then
+                    lemmaLinksRef.modify (· ++ [{
+                      id         := s!"lem_{fromTreeId}_{nodeId}"
+                      fromTreeId := fromTreeId
+                      toTreeId   := treeId
+                      toNodeId   := nodeId
+                      lemmaName  := thmNm
+                    }])
 
-              let mut childNodeIds : List String := []
-              let mut childIdx := 0
-              for childMVar in st.spawnedMVars do
-                let cid ← buildNode (fuel - 1) childMVar nodeId s!"{path}_{childIdx}" st.sourceLine st.ctxBefore st.mctxAfter (depth + 1)
-                childNodeIds := childNodeIds ++ [cid]
-                childIdx := childIdx + 1
+                let mut childNodeIds : List String := []
+                let mut childIdx := 0
+                for childMVar in st.spawnedMVars do
+                  let cid ← buildNode (fuel - 1) childMVar nodeId s!"{path}_{childIdx}" st.sourceLine st.ctxBefore st.mctxAfter (depth + 1)
+                  childNodeIds := childNodeIds ++ [cid]
+                  childIdx := childIdx + 1
 
-              let isOpenSelf := st.isSorry
-              if isOpenSelf then treeHasOpenRef.set true
+                let isOpenSelf := st.isSorry
+                if isOpenSelf then treeHasOpenRef.set true
 
-              let holeOpt : Option GoalHoleOut :=
-                if isOpenSelf then
-                  st.range.map fun r => {
-                    kind      := "sorry"
-                    startByte := r.startByte
-                    endByte   := r.endByte
-                    indent    := r.startCol - 1
-                  }
-                else none
+                let holeOpt : Option GoalHoleOut :=
+                  if isOpenSelf then
+                    st.range.map fun r => {
+                      kind      := "sorry"
+                      startByte := r.startByte
+                      endByte   := r.endByte
+                      indent    := r.startCol - 1
+                    }
+                  else none
 
-              let statusStr := if isOpenSelf then "open" else "closed"
-              appendNode nodeId path parentId childNodeIds st.branchLabel goalStr st.rawTactic st.rawTactic
-                st.ruleName st.ruleKind statusStr st.range holeOpt hyps mvars depth st.sourceLine
-              pure nodeId
+                let statusStr := if isOpenSelf then "open" else "closed"
+                appendNode nodeId path parentId childNodeIds st.branchLabel goalStr st.tacticLabel st.rawTactic
+                  st.ruleName st.ruleKind statusStr st.range holeOpt hyps mvars depth st.sourceLine
+                pure nodeId
 
-            | none =>
-              let (hyps, goalStr, mvars) ← formatGoalState fallbackCtx fallbackMCtx mvar baseFVars
-              let unsolvedHole := (blockHoles.find? (fun (k, _) => k == mvar)).map (·.2)
-              match finalMCtx.eAssignment.find? mvar with
-              | some assignedExpr =>
-                if !assignedExpr.hasSorry then
-                  let ctxFinal := { fallbackCtx with mctx := finalMCtx }
-                  let valPretty ← match finalMCtx.findDecl? mvar with
-                    | some d =>
-                      ctxFinal.runMetaM d.lctx do
-                        let inst ← instantiateMVars assignedExpr
-                        pure (← ppExpr inst).pretty
-                    | none => pure "term"
-                  let shortVal := truncateChars valPretty 16
-                  appendNode nodeId path parentId [] "" goalStr
-                    s!"unified := {valPretty}" s!"-- unified metavariable := {valPretty}"
-                    s!"unify ({shortVal})" "axiom" "closed" none none hyps mvars depth fallbackLine
-                  pure nodeId
-                else
+              | none =>
+                let (hyps, goalStr, mvars) ← formatGoalState fallbackCtx fallbackMCtx mvar baseFVars
+                let unsolvedHole := (blockHoles.find? (fun (k, _) => k == mvar)).map (·.2)
+                let emitUnsolved : IO String := do
                   treeHasOpenRef.set true
                   appendNode nodeId path parentId [] "" goalStr
                     "unsolved" "-- unsolved goal" "open" "open" "open" none unsolvedHole hyps mvars depth fallbackLine
                   pure nodeId
-              | none =>
-                treeHasOpenRef.set true
-                appendNode nodeId path parentId [] "" goalStr
-                  "unsolved" "-- unsolved goal" "open" "open" "open" none unsolvedHole hyps mvars depth fallbackLine
-                pure nodeId
+                match finalMCtx.eAssignment.find? mvar with
+                | some assignedExpr =>
+                  if !assignedExpr.hasSorry then
+                    let ctxFinal := { fallbackCtx with mctx := finalMCtx }
+                    let valPretty ← match finalMCtx.findDecl? mvar with
+                      | some d =>
+                        ctxFinal.runMetaM d.lctx do
+                          let inst ← instantiateMVars assignedExpr
+                          pure (← ppExpr inst).pretty
+                      | none => pure "term"
+                    let shortVal := truncateChars valPretty 16
+                    appendNode nodeId path parentId [] "" goalStr
+                      s!"unified := {valPretty}" s!"-- unified metavariable := {valPretty}"
+                      s!"unify ({shortVal})" "axiom" "closed" none none hyps mvars depth fallbackLine
+                    pure nodeId
+                  else
+                    emitUnsolved
+                | none =>
+                  emitUnsolved
 
-          let rootNodeId ← buildNode 512 rootMVar "" "r" startLine rootCtx rootMCtx 0
-          let builtNodes ← nodesRef.get
-          let treeHasOpen ← treeHasOpenRef.get
-          let (_, rootGoalStr, _) ← formatGoalState rootCtx rootMCtx rootMVar baseFVars
+            let rootNodeId ← buildNode 512 rootMVar "" "r" startLine rootCtx rootMCtx 0
+            let builtNodes ← nodesRef.get
+            let treeHasOpen ← treeHasOpenRef.get
+            let (_, rootGoalStr, _) ← formatGoalState rootCtx rootMCtx rootMVar baseFVars
 
-          for nd in builtNodes do
-            totalNodes := totalNodes + 1
-            if nd.status == "open" then openGoals := openGoals + 1 else provenNodes := provenNodes + 1
-            if nd.ruleKind == "macro" then macroNodes := macroNodes + 1
+            for nd in builtNodes do
+              totalNodes := totalNodes + 1
+              if nd.status == "open" then openGoals := openGoals + 1 else provenNodes := provenNodes + 1
+              if nd.ruleKind == "macro" then macroNodes := macroNodes + 1
 
-          let metaOwners ← metaOwnersRef.get
-          for (mv, owners) in metaOwners do
-            if owners.length >= 2 then
-              for i in [0 : owners.length - 1] do
-                coupledPairs := coupledPairs + 1
-                metaLinksOut := metaLinksOut ++ [{
-                  id       := s!"meta_{treeIdx}_{coupledPairs}"
-                  metaVar  := mv
-                  fromNode := owners[i]!
-                  toNode   := owners[i+1]!
-                  reason   := s!"Shared metavariable {mv} in MetavarContext"
-                }]
+            let metaOwners ← metaOwnersRef.get
+            for (mv, owners) in metaOwners do
+              if owners.length >= 2 then
+                for i in [0 : owners.length - 1] do
+                  coupledPairs := coupledPairs + 1
+                  metaLinksOut := metaLinksOut ++ [{
+                    id       := s!"meta_{treeIdx}_{coupledPairs}"
+                    metaVar  := mv
+                    fromNode := owners[i]!
+                    toNode   := owners[i+1]!
+                    reason   := s!"Shared metavariable {mv} in MetavarContext"
+                  }]
 
-          -- Kernel-truthful declaration verdict (`verified` | `incomplete` | `error`):
-          -- `error` iff a written command/term/tactic was rejected; `incomplete` iff all written steps
-          -- succeeded and only open proof obligations (`hasSorry` / `Tactic.unsolvedGoals`) remain.
-          let msgsInDecl := bodyMsgs.filter fun m =>
-            m.pos.line >= startLine && m.pos.line <= endLine
-          let declHasErr := msgsInDecl.any fun m =>
-            m.severity == .error && !isOpenObligationMsg inputCtx.fileMap m
-          let declHasOpenObligation := treeHasOpen || msgsInDecl.any (isOpenObligationMsg inputCtx.fileMap)
-          let verdict :=
-            if declHasErr then "error"
-            else if declHasOpenObligation then "incomplete"
-            else "verified"
+            -- Kernel-truthful declaration verdict (`verified` | `incomplete` | `error`):
+            -- `error` iff a written command/term/tactic in this command bundle was rejected;
+            -- `incomplete` iff all written steps succeeded and only open proof obligations remain.
+            let declHasErr := msgsInDecl.any fun m =>
+              m.severity == .error && !isOpenObligationMsg inputCtx.fileMap m
+            let declHasOpenObligation := treeHasOpen || msgsInDecl.any (isOpenObligationMsg inputCtx.fileMap)
+            let verdict :=
+              if declHasErr then "error"
+              else if declHasOpenObligation then "incomplete"
+              else "verified"
 
-          treesOut := treesOut ++ [{
-            id        := treeId
-            name      := declName
-            declKind  := declKind
-            statement := rootGoalStr
-            verdict   := verdict
-            range     := declRange
-            startLine := startLine
-            endLine   := endLine
-            rootId    := rootNodeId
-            nodes     := builtNodes
-          }]
+            treesOut := treesOut ++ [{
+              id        := treeId
+              name      := declName
+              declKind  := declKind
+              statement := rootGoalStr
+              verdict   := verdict
+              range     := declRange
+              startLine := startLine
+              endLine   := endLine
+              rootId    := rootNodeId
+              nodes     := builtNodes
+            }]
 
   let lemmaLinksOut ← lemmaLinksRef.get
   let elapsedUs := ((← IO.monoNanosNow) - t0) / 1000
@@ -1004,9 +1068,7 @@ unsafe def workerLoop : IO Unit := do
   let stdout ← IO.getStdout
 
   -- Warm up base `Init` environment immediately on worker boot so the first user click is instant!
-  let warmCtx := Parser.mkInputContext "" "<warmup>"
-  let (hdr, _, msgs) ← Parser.parseHeader warmCtx
-  let (env, _) ← processHeader hdr {} msgs warmCtx
+  let env ← initWarmEnv
   cacheRef.set { initEnv := some env, entries := [] }
 
   stdout.putStrLn "{\"ready\":true}"
@@ -1031,6 +1093,6 @@ unsafe def workerLoop : IO Unit := do
       stdout.putStrLn respJson.compress
       stdout.flush
 
-end Prfrst
+end ProofForest
 
-def main : IO Unit := unsafe Prfrst.workerLoop
+def main : IO Unit := unsafe ProofForest.workerLoop

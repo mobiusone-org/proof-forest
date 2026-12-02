@@ -3,12 +3,9 @@ package lean
 import (
 	"errors"
 	"fmt"
-	"regexp"
 	"sort"
 	"strings"
 )
-
-var leanIdentRe = regexp.MustCompile(`^[A-Za-z_α-ωΑ-Ω][A-Za-z0-9_'₀-₉α-ωΑ-Ω]*$`)
 
 // ErrStaleSourceHash indicates the client attempted to mutate an outdated ProofForest
 // whose source no longer matches the un-elaborated editor text.
@@ -19,7 +16,7 @@ var ErrStaleSourceHash = errors.New("proof board is out of sync with un-elaborat
 func MutateLeanProof(req MutateRequest, workspaceFiles map[string]string) (*MutateResponse, error) {
 	filename := strings.TrimSpace(req.Filename)
 	if filename == "" {
-		filename = "Scratchpad.lean"
+		filename = DefaultLeanFilename
 	}
 
 	cleanSource := StripEmbeddedLayout(req.Source)
@@ -169,7 +166,7 @@ func connectLemmaMutation(filename, cleanSource string, req MutateRequest, works
 	req.Operation = "apply_tactic"
 	req.ActionID = "lemma_" + lemmaName
 	req.Tactic = "apply " + lemmaName
-	res, err := applyTacticMutation(filename, cleanSource, req, workspaceFiles)
+	res, err := applyTacticMutationWithForest(filename, cleanSource, req, workspaceFiles, curForest)
 	if err != nil {
 		return nil, err
 	}
@@ -179,11 +176,18 @@ func connectLemmaMutation(filename, cleanSource string, req MutateRequest, works
 
 func applyTacticMutation(filename, cleanSource string, req MutateRequest, workspaceFiles map[string]string) (*MutateResponse, error) {
 	curForest := ElaborateLeanSourceWithWorkspace(filename, cleanSource, workspaceFiles)
+	return applyTacticMutationWithForest(filename, cleanSource, req, workspaceFiles, curForest)
+}
+
+func applyTacticMutationWithForest(filename, cleanSource string, req MutateRequest, workspaceFiles map[string]string, curForest *ProofForest) (*MutateResponse, error) {
+	if curForest == nil {
+		curForest = ElaborateLeanSourceWithWorkspace(filename, cleanSource, workspaceFiles)
+	}
 	if curForest.EngineMode == "no-kernel" {
 		return nil, errors.New("Lean 4 kernel is required for interactive proof editing")
 	}
 
-	tree, node := findNodeInForest(curForest, req.NodeID)
+	tree, node := curForest.FindNode(req.NodeID)
 	if tree == nil || node == nil {
 		return nil, fmt.Errorf("target node %q not found in proof forest", req.NodeID)
 	}
@@ -203,7 +207,7 @@ func applyTacticMutation(filename, cleanSource string, req MutateRequest, worksp
 		}
 		cleanSource = resetSrc
 		curForest = ElaborateLeanSourceWithWorkspace(filename, cleanSource, workspaceFiles)
-		tree, node = findNodeInForest(curForest, req.NodeID)
+		tree, node = curForest.FindNode(req.NodeID)
 		if tree == nil || node == nil {
 			return nil, fmt.Errorf("target node %q not found after resetting errored tactic", req.NodeID)
 		}
@@ -222,7 +226,7 @@ func applyTacticMutation(filename, cleanSource string, req MutateRequest, worksp
 	if reordered {
 		cleanSource = reorderedSource
 		curForest = ElaborateLeanSourceWithWorkspace(filename, cleanSource, workspaceFiles)
-		tree, node = findNodeInForest(curForest, req.NodeID)
+		tree, node = curForest.FindNode(req.NodeID)
 		if tree == nil || node == nil {
 			return nil, fmt.Errorf("target node %q lost after declaration reorder", req.NodeID)
 		}
@@ -328,7 +332,7 @@ func pruneNodeMutation(filename, cleanSource string, req MutateRequest, workspac
 		return nil, errors.New("Lean 4 kernel is required for interactive proof editing")
 	}
 
-	tree, node := findNodeInForest(curForest, req.NodeID)
+	tree, node := curForest.FindNode(req.NodeID)
 	if tree == nil || node == nil {
 		return nil, fmt.Errorf("target node %q not found", req.NodeID)
 	}
@@ -345,7 +349,7 @@ func pruneNodeMutation(filename, cleanSource string, req MutateRequest, workspac
 
 	nextForest := ElaborateLeanSourceWithWorkspace(filename, patched, workspaceFiles)
 	selectedID := node.ID
-	if _, found := findNodeInForest(nextForest, selectedID); found == nil {
+	if _, found := nextForest.FindNode(selectedID); found == nil {
 		selectedID = pickNextFocusNode(nextForest, tree.Name, "")
 	}
 
@@ -367,8 +371,13 @@ func addTheoremMutation(filename, cleanSource string, req MutateRequest, workspa
 		if name == "" {
 			return nil, errors.New("theorem name is required")
 		}
-		if !leanIdentRe.MatchString(name) {
+		if !isValidLeanIdent(name) {
 			return nil, fmt.Errorf("invalid Lean 4 identifier %q", name)
+		}
+		for _, existing := range scanDeclarationsWithOptions(cleanSource, true) {
+			if existing.name == name {
+				return nil, fmt.Errorf("a theorem named %q already exists in this file", name)
+			}
 		}
 	}
 
@@ -420,7 +429,7 @@ func extractLemmaMutation(filename, cleanSource string, req MutateRequest, works
 		return nil, errors.New("Lean 4 kernel is required for interactive proof editing")
 	}
 
-	tree, node := findNodeInForest(curForest, req.NodeID)
+	tree, node := curForest.FindNode(req.NodeID)
 	if tree == nil || node == nil {
 		return nil, fmt.Errorf("target node %q not found", req.NodeID)
 	}
@@ -432,7 +441,7 @@ func extractLemmaMutation(filename, cleanSource string, req MutateRequest, works
 	if lemmaName == "" {
 		lemmaName = suggestExtractedLemmaName(curForest, tree.Name)
 	}
-	if !leanIdentRe.MatchString(lemmaName) {
+	if !isValidLeanIdent(lemmaName) {
 		return nil, fmt.Errorf("invalid lemma identifier %q", lemmaName)
 	}
 	for _, existing := range curForest.Trees {
@@ -532,7 +541,7 @@ func resolveTacticTemplate(node *DerivationNode, req MutateRequest) (tacticText 
 		if colon := strings.Index(input, ":"); colon > 0 {
 			candName := strings.TrimSpace(input[:colon])
 			candProp := strings.TrimSpace(input[colon+1:])
-			if candName != "" && candProp != "" {
+			if isValidLeanIdent(candName) && candProp != "" {
 				hName = candName
 				hProp = candProp
 			}
@@ -556,25 +565,13 @@ func resolveTacticTemplate(node *DerivationNode, req MutateRequest) (tacticText 
 	return rawTac, fmt.Sprintf("Applied `%s`", firstLine), nil
 }
 
-func findNodeInForest(forest *ProofForest, nodeID string) (*DerivationTree, *DerivationNode) {
-	if forest == nil || nodeID == "" {
-		return nil, nil
-	}
-	for i := range forest.Trees {
-		t := &forest.Trees[i]
-		for _, n := range t.Nodes {
-			if n.ID == nodeID {
-				return t, n
-			}
-		}
-	}
-	return nil, nil
-}
-
 func pickNextFocusNode(forest *ProofForest, treeName, editedNodeID string) string {
 	if forest == nil {
 		return ""
 	}
+	isErr := func(n *DerivationNode) bool { return n.HasError }
+	isOpen := func(n *DerivationNode) bool { return n.RuleKind == "open" || n.Status == "open" }
+
 	for i := range forest.Trees {
 		t := &forest.Trees[i]
 		if t.Name != treeName {
@@ -585,10 +582,10 @@ func pickNextFocusNode(forest *ProofForest, treeName, editedNodeID string) strin
 			byID[n.ID] = n
 		}
 		if edited, ok := byID[editedNodeID]; ok {
-			if errNode := findFirstErrorInSubtree(edited, byID); errNode != "" {
+			if errNode := findFirstInSubtree(edited, byID, isErr); errNode != "" {
 				return errNode
 			}
-			if openDesc := findFirstOpenInSubtree(edited, byID); openDesc != "" {
+			if openDesc := findFirstInSubtree(edited, byID, isOpen); openDesc != "" {
 				return openDesc
 			}
 		}
@@ -598,7 +595,7 @@ func pickNextFocusNode(forest *ProofForest, treeName, editedNodeID string) strin
 			}
 		}
 		if root, ok := byID[t.RootID]; ok {
-			if nextOpen := findFirstOpenInSubtree(root, byID); nextOpen != "" {
+			if nextOpen := findFirstInSubtree(root, byID, isOpen); nextOpen != "" {
 				return nextOpen
 			}
 		}
@@ -610,33 +607,16 @@ func pickNextFocusNode(forest *ProofForest, treeName, editedNodeID string) strin
 	return editedNodeID
 }
 
-func findFirstErrorInSubtree(cur *DerivationNode, byID map[string]*DerivationNode) string {
+func findFirstInSubtree(cur *DerivationNode, byID map[string]*DerivationNode, pred func(*DerivationNode) bool) string {
 	if cur == nil {
 		return ""
 	}
-	if cur.HasError {
+	if pred(cur) {
 		return cur.ID
 	}
 	for _, pid := range cur.PremiseIDs {
 		if ch, ok := byID[pid]; ok {
-			if found := findFirstErrorInSubtree(ch, byID); found != "" {
-				return found
-			}
-		}
-	}
-	return ""
-}
-
-func findFirstOpenInSubtree(cur *DerivationNode, byID map[string]*DerivationNode) string {
-	if cur == nil {
-		return ""
-	}
-	if cur.RuleKind == "open" || cur.Status == "open" {
-		return cur.ID
-	}
-	for _, pid := range cur.PremiseIDs {
-		if ch, ok := byID[pid]; ok {
-			if found := findFirstOpenInSubtree(ch, byID); found != "" {
+			if found := findFirstInSubtree(ch, byID, pred); found != "" {
 				return found
 			}
 		}
@@ -645,7 +625,7 @@ func findFirstOpenInSubtree(cur *DerivationNode, byID map[string]*DerivationNode
 }
 
 func ensureReferencedTheoremsPrecede(cleanSource, targetThmName, tacticSnippet string) (string, bool, error) {
-	decls := scanDeclarations(cleanSource)
+	decls := scanDeclarationsWithOptions(cleanSource, true)
 	if len(decls) <= 1 {
 		return cleanSource, false, nil
 	}
@@ -804,7 +784,7 @@ func extractNeededSortBinders(cleanSource, theoremName, typeCorpus string, expli
 	for _, a := range explicitArgNames {
 		explicitSet[a] = true
 	}
-	decls := scanDeclarations(cleanSource)
+	decls := scanDeclarationsWithOptions(cleanSource, true)
 	for _, d := range decls {
 		if d.name != theoremName {
 			continue

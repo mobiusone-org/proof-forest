@@ -11,19 +11,22 @@ export class ApiError extends Error {
   }
 }
 
-export async function requestJSON(url, { method = 'GET', body = undefined, timeoutMs = DEFAULT_TIMEOUT_MS } = {}) {
-  const headers = {};
-  let serializedBody;
-  if (body !== undefined) {
-    headers['Content-Type'] = 'application/json';
-    serializedBody = JSON.stringify(body);
-  }
-
+async function sendRequest(
+  url,
+  {
+    method = 'GET',
+    headers = {},
+    body = undefined,
+    timeoutMs = DEFAULT_TIMEOUT_MS,
+    timeoutMessage = '',
+    failureMessage = 'Network request failed',
+  } = {},
+) {
   try {
     const resp = await fetch(url, {
       method,
       headers,
-      body: serializedBody,
+      body,
       signal: AbortSignal.timeout(timeoutMs),
     });
 
@@ -44,32 +47,37 @@ export async function requestJSON(url, { method = 'GET', body = undefined, timeo
   } catch (err) {
     if (err instanceof ApiError) throw err;
     if (err instanceof DOMException && err.name === 'TimeoutError') {
-      throw new ApiError(`Request timed out after ${Math.round(timeoutMs / 1000)}s`, 504, { cause: err });
+      const msg = timeoutMessage || `Request timed out after ${Math.round(timeoutMs / 1000)}s`;
+      throw new ApiError(msg, 504, { cause: err });
     }
-    throw new ApiError(err?.message || 'Network request failed', 0, { cause: err });
+    throw new ApiError(err?.message || failureMessage, 0, { cause: err });
   }
 }
 
-export async function uploadBinary(url, { contentType, body, timeoutMs = 45_000 }) {
-  try {
-    const resp = await fetch(url, {
-      method: 'POST',
-      headers: { 'Content-Type': contentType },
-      body,
-      signal: AbortSignal.timeout(timeoutMs),
-    });
-    const data = await resp.json().catch(() => null);
-    if (!resp.ok || data?.error) {
-      throw new ApiError(data?.error || `HTTP ${resp.status}`, resp.status);
-    }
-    return data;
-  } catch (err) {
-    if (err instanceof ApiError) throw err;
-    if (err instanceof DOMException && err.name === 'TimeoutError') {
-      throw new ApiError('Upload timed out', 504, { cause: err });
-    }
-    throw new ApiError(err?.message || 'Upload failed', 0, { cause: err });
+export async function requestJSON(url, { method = 'GET', body = undefined, timeoutMs = DEFAULT_TIMEOUT_MS } = {}) {
+  const headers = {};
+  let serializedBody;
+  if (body !== undefined) {
+    headers['Content-Type'] = 'application/json';
+    serializedBody = JSON.stringify(body);
   }
+  return sendRequest(url, {
+    method,
+    headers,
+    body: serializedBody,
+    timeoutMs,
+  });
+}
+
+export async function uploadBinary(url, { contentType, body, timeoutMs = 45_000 }) {
+  return sendRequest(url, {
+    method: 'POST',
+    headers: { 'Content-Type': contentType },
+    body,
+    timeoutMs,
+    timeoutMessage: 'Upload timed out',
+    failureMessage: 'Upload failed',
+  });
 }
 
 export const api = {

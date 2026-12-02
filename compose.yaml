@@ -1,14 +1,19 @@
+name: proof-forest
+
 services:
   # 1. Frontend & Proof Forest API Server (lightweight static Go container)
-  prfrst:
+  proof-forest:
     build:
       context: .
       dockerfile: Dockerfile
     ports:
-      - "127.0.0.1:8420:8420"
+      - "${PROOF_FOREST_BIND_ADDR:-127.0.0.1}:8420:8420"
     environment:
       - LEAN_WORKER_URL=http://lean-worker:8421
-      - PRFRST_WORKSPACES_DIR=/app/workspaces
+      - PROOF_FOREST_WORKSPACES_DIR=/app/workspaces
+      - PROOF_FOREST_ALLOWED_HOSTS=${PROOF_FOREST_ALLOWED_HOSTS:-}
+    security_opt:
+      - no-new-privileges:true
     volumes:
       - ./workspaces:/app/workspaces
     depends_on:

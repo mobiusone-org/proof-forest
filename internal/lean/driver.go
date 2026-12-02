@@ -23,24 +23,66 @@ type ProverDriver interface {
 
 type LeanDriver struct{}
 
-type stubProverDriver struct {
-	id           string
-	displayName  string
-	exts         []string
+type layoutCommentCodec struct {
 	openComment  string
 	closeComment string
 	blockRe      *regexp.Regexp
 }
 
+func (c layoutCommentCodec) extract(source string) *SidecarLayout {
+	m := c.blockRe.FindStringSubmatch(source)
+	if len(m) < 2 {
+		return nil
+	}
+	var layout SidecarLayout
+	if json.Unmarshal([]byte(m[1]), &layout) != nil {
+		return nil
+	}
+	return &layout
+}
+
+func (c layoutCommentCodec) strip(source string) string {
+	norm := strings.ReplaceAll(source, "\r\n", "\n")
+	cleaned := c.blockRe.ReplaceAllString(norm, "")
+	return strings.TrimRight(cleaned, " \t\r\n") + "\n"
+}
+
+func (c layoutCommentCodec) embed(source string, layout *SidecarLayout) string {
+	clean := c.strip(source)
+	if !layout.HasContent() {
+		return clean
+	}
+	b, err := json.MarshalIndent(layout, "", "  ")
+	if err != nil {
+		return clean
+	}
+	return clean + "\n" + c.openComment + "\n" + string(b) + "\n" + c.closeComment + "\n"
+}
+
+type stubProverDriver struct {
+	id          string
+	displayName string
+	exts        []string
+	codec       layoutCommentCodec
+}
+
 var (
+	leanLayoutCodec = layoutCommentCodec{
+		openComment:  "/-! @proof-forest",
+		closeComment: "-/",
+		blockRe:      regexp.MustCompile(`(?s)/-!\s*@proof-forest\s*(\{.*?\})\s*-/`),
+	}
+
 	defaultLeanDriver ProverDriver = &LeanDriver{}
 	rocqStubDriver    ProverDriver = &stubProverDriver{
-		id:           "rocq",
-		displayName:  "Rocq",
-		exts:         []string{".v"},
-		openComment:  "(* @prfrst",
-		closeComment: "*)",
-		blockRe:      regexp.MustCompile(`(?s)\(\*\s*@prfrst\s*(\{.*?\})\s*\*\)`),
+		id:          "rocq",
+		displayName: "Rocq",
+		exts:        []string{".v"},
+		codec: layoutCommentCodec{
+			openComment:  "(* @proof-forest",
+			closeComment: "*)",
+			blockRe:      regexp.MustCompile(`(?s)\(\*\s*@proof-forest\s*(\{.*?\})\s*\*\)`),
+		},
 	}
 
 	registeredDrivers = []ProverDriver{
@@ -139,31 +181,13 @@ func (s *stubProverDriver) Mutate(_ MutateRequest, _ map[string]string) (*Mutate
 }
 
 func (s *stubProverDriver) ExtractEmbeddedLayout(source string) *SidecarLayout {
-	m := s.blockRe.FindStringSubmatch(source)
-	if len(m) < 2 {
-		return nil
-	}
-	var layout SidecarLayout
-	if json.Unmarshal([]byte(m[1]), &layout) != nil {
-		return nil
-	}
-	return &layout
+	return s.codec.extract(source)
 }
 
 func (s *stubProverDriver) StripEmbeddedLayout(source string) string {
-	norm := strings.ReplaceAll(source, "\r\n", "\n")
-	cleaned := s.blockRe.ReplaceAllString(norm, "")
-	return strings.TrimRight(cleaned, " \t\r\n") + "\n"
+	return s.codec.strip(source)
 }
 
 func (s *stubProverDriver) EmbedLayoutComment(source string, layout *SidecarLayout) string {
-	clean := s.StripEmbeddedLayout(source)
-	if layout == nil {
-		return clean
-	}
-	b, err := json.MarshalIndent(layout, "", "  ")
-	if err != nil {
-		return clean
-	}
-	return clean + "\n" + s.openComment + "\n" + string(b) + "\n" + s.closeComment + "\n"
+	return s.codec.embed(source, layout)
 }

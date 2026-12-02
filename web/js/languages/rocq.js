@@ -63,21 +63,24 @@ export function parseRocqImports(source, workspacePathSet = null) {
       blockOpen: '(*',
       blockClose: '*)',
     });
-    const m = /^(?:From\s+([A-Za-z0-9_.]+)\s+)?Require(?:\s+(?:Import|Export))?\s+(.+?)\.(?:\s|$)/.exec(code.trim());
+    const m = /^(\s*(?:From\s+([A-Za-z0-9_.]+)\s+)?Require(?:\s+(?:Import|Export))?\s+)(.+?)\.(?:\s|$)/.exec(code);
     if (m) {
-      const prefix = m[1] ? m[1].replace(/\./g, '/') : '';
-      for (const mod of m[2].trim().split(/\s+/).filter(Boolean)) {
+      const prefix = m[2] ? m[2].replace(/\./g, '/') : '';
+      let searchFrom = m[1].length;
+      for (const mod of m[3].trim().split(/\s+/).filter(Boolean)) {
         const modRel = `${mod.replace(/\./g, '/')}.v`;
         const prefixedCandidate = prefix ? `${prefix}/${modRel}` : modRel;
         const resolvedPath = workspacePathSet?.has(prefixedCandidate)
           ? prefixedCandidate
           : (workspacePathSet?.has(modRel) ? modRel : null);
-        const colIdx = Math.max(0, raw.indexOf(mod));
+        const foundIdx = code.indexOf(mod, searchFrom);
+        const colIdx = foundIdx >= 0 ? foundIdx : Math.max(0, raw.indexOf(mod));
+        if (foundIdx >= 0) searchFrom = foundIdx + mod.length;
         results.push({
           line: idx + 1,
           startOffset: lineOffset + colIdx,
           endOffset: lineOffset + colIdx + mod.length,
-          moduleName: m[1] ? `${m[1]}.${mod}` : mod,
+          moduleName: m[2] ? `${m[2]}.${mod}` : mod,
           candidatePath: prefixedCandidate,
           resolvedPath,
         });
@@ -135,7 +138,6 @@ export const rocqProfile = Object.freeze({
   blockComment: { open: '(*', close: '*)', nested: true },
   enableAbbreviations: false,
   abbreviations: {},
-  holePattern: /\b(admit|Admitted|give_up)\b/g,
   starterTemplate(stem) {
     return `(* ${stem}.v *)\n\nTheorem ${stem}_step : forall P Q : Prop, P -> (P -> Q) -> Q.\nProof.\n  admit.\nAdmitted.\n`;
   },

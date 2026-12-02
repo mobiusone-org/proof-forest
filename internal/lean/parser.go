@@ -6,15 +6,14 @@ import (
 	"encoding/json"
 	"fmt"
 	"regexp"
-	"runtime"
 	"strings"
 	"sync"
+	"unicode/utf8"
 )
 
 var (
-	declHeaderRe  = regexp.MustCompile(`^(theorem|lemma|example)\s+([A-Za-z0-9_'.]+)?\s*(.*)$`)
-	layoutBlockRe = regexp.MustCompile(`(?s)/-!\s*@prfrst\s*(\{.*?\})\s*-/`)
-	byAssignRe    = regexp.MustCompile(`:=\s*by\b`)
+	declHeaderRe = regexp.MustCompile(`^(theorem|lemma|example)\s+([A-Za-z0-9_'.α-ωΑ-Ω₀-₉]+)?\s*(.*)$`)
+	byAssignRe   = regexp.MustCompile(`:=\s*by\b`)
 )
 
 type declBlock struct {
@@ -23,6 +22,7 @@ type declBlock struct {
 	header    string
 	startLine int
 	endLine   int
+	isPrivate bool
 }
 
 // ComputeSourceHash returns the hex SHA-256 digest of normalized clean source.
@@ -31,37 +31,19 @@ func ComputeSourceHash(cleanSource string) string {
 	return hex.EncodeToString(sum[:16])
 }
 
-// ExtractEmbeddedLayout extracts optional `/-! @prfrst { ... } -/` metadata from a .lean file.
+// ExtractEmbeddedLayout extracts optional `/-! @proof-forest { ... } -/` metadata from a .lean file.
 func ExtractEmbeddedLayout(source string) *SidecarLayout {
-	m := layoutBlockRe.FindStringSubmatch(source)
-	if len(m) < 2 {
-		return nil
-	}
-	var layout SidecarLayout
-	if err := json.Unmarshal([]byte(m[1]), &layout); err != nil {
-		return nil
-	}
-	return &layout
+	return leanLayoutCodec.extract(source)
 }
 
-// StripEmbeddedLayout returns pure LF-normalized .lean code without any @prfrst layout block.
+// StripEmbeddedLayout returns pure LF-normalized .lean code without any @proof-forest layout block.
 func StripEmbeddedLayout(source string) string {
-	norm := strings.ReplaceAll(source, "\r\n", "\n")
-	cleaned := layoutBlockRe.ReplaceAllString(norm, "")
-	return strings.TrimRight(cleaned, " \t\r\n") + "\n"
+	return leanLayoutCodec.strip(source)
 }
 
 // EmbedLayoutComment embeds layout JSON inside a valid Lean 4 doc-comment block.
 func EmbedLayoutComment(source string, layout *SidecarLayout) string {
-	clean := StripEmbeddedLayout(source)
-	if layout == nil {
-		return clean
-	}
-	b, err := json.MarshalIndent(layout, "", "  ")
-	if err != nil {
-		return clean
-	}
-	return clean + "\n/-! @prfrst\n" + string(b) + "\n-/\n"
+	return leanLayoutCodec.embed(source, layout)
 }
 
 type forestCacheEntry struct {
@@ -203,7 +185,7 @@ func ElaborateLeanSourceWithWorkspace(filename, source string, workspaceFiles ma
 		engineMode := "lean4-kernel"
 		leanVer := ""
 		if workerURL == "" {
-			if rt := DetectLocalLeanToolchain(runtime.GOOS + "/" + runtime.GOARCH); rt.LeanDetected {
+			if rt := DetectLocalLeanToolchain(""); rt.LeanDetected {
 				leanVer = rt.LeanVersion
 			} else {
 				engineMode = "no-kernel"
@@ -223,7 +205,7 @@ func ElaborateLeanSourceWithWorkspace(filename, source string, workspaceFiles ma
 		return finalize(forest, true)
 	}
 
-	rt := DetectLocalLeanToolchain(runtime.GOOS + "/" + runtime.GOARCH)
+	rt := DetectLocalLeanToolchain("")
 	if rt.LeanDetected && rt.LeanPath != "" {
 		forest, err := globalWorker.elaborateWithDeps(rt.LeanPath, filename, clean, res)
 		if err != nil {
@@ -235,97 +217,181 @@ func ElaborateLeanSourceWithWorkspace(filename, source string, workspaceFiles ma
 	return mkErrorForest("no-kernel", "", "Lean 4 toolchain not found; install Lean 4 or configure -lean-worker to elaborate proofs.")
 }
 
+// stripLineComments strips nested `/- ... -/` block comments and `--` line comments from rawLine,
+// updating *blockDepth across lines while preserving leading indentation outside comments.
+func stripLineComments(rawLine string, blockDepth *int) string {
+	var b strings.Builder
+	for i := 0; i < len(rawLine); {
+		if *blockDepth > 0 {
+			if i+1 < len(rawLine) && rawLine[i] == '/' && rawLine[i+1] == '-' {
+				*blockDepth++
+				i += 2
+				continue
+			}
+			if i+1 < len(rawLine) && rawLine[i] == '-' && rawLine[i+1] == '/' {
+				*blockDepth--
+				i += 2
+				continue
+			}
+			i++
+			continue
+		}
+		if i+1 < len(rawLine) && rawLine[i] == '/' && rawLine[i+1] == '-' {
+			*blockDepth++
+			i += 2
+			continue
+		}
+		if i+1 < len(rawLine) && rawLine[i] == '-' && rawLine[i+1] == '-' {
+			break
+		}
+		b.WriteByte(rawLine[i])
+		i++
+	}
+	return b.String()
+}
+
+func peelDeclModifiers(trimmed string) (rest string, isPrivate bool, hadAttrOnly bool) {
+	s := strings.TrimSpace(trimmed)
+	for strings.HasPrefix(s, "@[") {
+		closeIdx := strings.IndexByte(s, ']')
+		if closeIdx < 0 {
+			return "", isPrivate, true
+		}
+		s = strings.TrimSpace(s[closeIdx+1:])
+		if s == "" {
+			return "", isPrivate, true
+		}
+	}
+	for {
+		advanced := false
+		for _, mod := range []string{"private ", "protected ", "noncomputable ", "partial ", "unsafe ", "scoped ", "local "} {
+			if strings.HasPrefix(s, mod) {
+				if mod == "private " {
+					isPrivate = true
+				}
+				s = strings.TrimSpace(s[len(mod):])
+				advanced = true
+			}
+		}
+		if !advanced {
+			break
+		}
+	}
+	return s, isPrivate, false
+}
+
+func isNonTheoremTopCommand(s string) bool {
+	if strings.HasPrefix(s, "#") {
+		return true
+	}
+	for _, kw := range []string{
+		"import ", "open ", "variable ", "namespace ", "section ", "end",
+		"universe ", "set_option ", "mutual", "def ", "abbrev ", "structure ",
+		"inductive ", "class ", "instance ", "axiom ", "opaque ", "syntax ", "macro ", "elab ",
+	} {
+		if s == kw || strings.HasPrefix(s, kw) {
+			if kw == "end" && len(s) > 3 && s[3] != ' ' && s[3] != '\t' {
+				continue
+			}
+			if kw == "mutual" && len(s) > 6 && s[6] != ' ' && s[6] != '\t' {
+				continue
+			}
+			return true
+		}
+	}
+	return false
+}
+
 func scanDeclarations(source string) []declBlock {
-	clean := StripEmbeddedLayout(source)
-	rawLines := strings.Split(clean, "\n")
+	return scanDeclarationsWithOptions(StripEmbeddedLayout(source), false)
+}
+
+func scanDeclarationsWithOptions(cleanSource string, includeIndented bool) []declBlock {
+	rawLines := strings.Split(cleanSource, "\n")
 	var decls []declBlock
 
-	inBlockComment := 0
+	blockDepth := 0
 	var cur *declBlock
 	inByBody := false
+	pendingStartLine := 0
+
+	flushCur := func() {
+		if cur != nil {
+			decls = append(decls, *cur)
+			cur = nil
+			inByBody = false
+		}
+	}
 
 	for idx, raw := range rawLines {
 		lineNo := idx + 1
-		trimmed := strings.TrimSpace(raw)
-
-		if strings.Contains(trimmed, "/-") {
-			inBlockComment += strings.Count(trimmed, "/-")
-		}
-		if inBlockComment > 0 {
-			if strings.Contains(trimmed, "-/") {
-				inBlockComment -= strings.Count(trimmed, "-/")
-				if inBlockComment < 0 {
-					inBlockComment = 0
-				}
-			}
-			continue
-		}
-
-		if cIdx := strings.Index(raw, "--"); cIdx >= 0 {
-			raw = raw[:cIdx]
-			trimmed = strings.TrimSpace(raw)
-		}
+		uncommented := stripLineComments(raw, &blockDepth)
+		trimmed := strings.TrimSpace(uncommented)
 		if trimmed == "" {
 			continue
 		}
 
-		if countIndent(raw) == 0 && (strings.HasPrefix(trimmed, "import ") ||
-			strings.HasPrefix(trimmed, "open ") ||
-			strings.HasPrefix(trimmed, "variable ") ||
-			strings.HasPrefix(trimmed, "namespace ") ||
-			strings.HasPrefix(trimmed, "section ") ||
-			strings.HasPrefix(trimmed, "end ") ||
-			strings.HasPrefix(trimmed, "universe ") ||
-			strings.HasPrefix(trimmed, "set_option ") ||
-			strings.HasPrefix(trimmed, "def ") ||
-			strings.HasPrefix(trimmed, "abbrev ") ||
-			strings.HasPrefix(trimmed, "structure ") ||
-			strings.HasPrefix(trimmed, "inductive ") ||
-			strings.HasPrefix(trimmed, "class ") ||
-			strings.HasPrefix(trimmed, "instance ") ||
-			strings.HasPrefix(trimmed, "axiom ") ||
-			strings.HasPrefix(trimmed, "opaque ") ||
-			strings.HasPrefix(trimmed, "#")) {
-			if cur != nil {
-				decls = append(decls, *cur)
-				cur = nil
-				inByBody = false
+		atDeclIndent := includeIndented || countIndent(uncommented) == 0
+		unmod, isPriv, attrOnly := peelDeclModifiers(trimmed)
+		if attrOnly && atDeclIndent {
+			flushCur()
+			if pendingStartLine == 0 {
+				pendingStartLine = lineNo
 			}
 			continue
 		}
 
-		if m := declHeaderRe.FindStringSubmatch(trimmed); m != nil && countIndent(raw) == 0 {
-			if cur != nil {
-				decls = append(decls, *cur)
-			}
-			name := m[2]
-			if name == "" {
-				name = fmt.Sprintf("example_%d", len(decls)+1)
-			}
-			rest := m[3]
-			inByBody = false
-			if byIdx := findByAssign(rest); byIdx >= 0 {
-				rest = strings.TrimSpace(rest[:byIdx])
-				inByBody = true
-			} else if strings.HasSuffix(rest, ":=") {
-				rest = strings.TrimSpace(strings.TrimSuffix(rest, ":="))
-				inByBody = true
-			}
-			cur = &declBlock{
-				kind:      m[1],
-				name:      name,
-				header:    rest,
-				startLine: lineNo,
-				endLine:   lineNo,
-			}
+		if atDeclIndent && isNonTheoremTopCommand(unmod) {
+			flushCur()
+			pendingStartLine = 0
 			continue
 		}
+
+		if atDeclIndent {
+			if m := declHeaderRe.FindStringSubmatch(unmod); m != nil {
+				flushCur()
+				name := m[2]
+				if name == "" {
+					name = fmt.Sprintf("example_%d", len(decls)+1)
+				}
+				rest := m[3]
+				inByBody = false
+				if byIdx := findByAssign(rest); byIdx >= 0 {
+					rest = strings.TrimSpace(rest[:byIdx])
+					inByBody = true
+				} else if assignIdx := strings.Index(rest, ":="); assignIdx >= 0 {
+					rest = strings.TrimSpace(rest[:assignIdx])
+					inByBody = true
+				}
+				startLn := lineNo
+				if pendingStartLine > 0 {
+					startLn = pendingStartLine
+					pendingStartLine = 0
+				}
+				cur = &declBlock{
+					kind:      m[1],
+					name:      name,
+					header:    rest,
+					startLine: startLn,
+					endLine:   lineNo,
+					isPrivate: isPriv,
+				}
+				continue
+			}
+		}
+		pendingStartLine = 0
 
 		if cur != nil {
 			cur.endLine = lineNo
 			if !inByBody {
 				if byIdx := findByAssign(trimmed); byIdx >= 0 {
 					before := strings.TrimSpace(trimmed[:byIdx])
+					if before != "" {
+						cur.header += " " + before
+					}
+					inByBody = true
+				} else if assignIdx := strings.Index(trimmed, ":="); assignIdx >= 0 {
+					before := strings.TrimSpace(trimmed[:assignIdx])
 					if before != "" {
 						cur.header += " " + before
 					}
@@ -339,9 +405,7 @@ func scanDeclarations(source string) []declBlock {
 		}
 	}
 
-	if cur != nil {
-		decls = append(decls, *cur)
-	}
+	flushCur()
 	return decls
 }
 
@@ -396,7 +460,11 @@ func parseSignature(header string) (params []Hypothesis, hyps []Hypothesis, goal
 				}
 				i++
 			}
-			group := strings.TrimSpace(s[start : i-1])
+			endIdx := i - 1
+			if depth > 0 {
+				endIdx = i
+			}
+			group := strings.TrimSpace(s[start:endIdx])
 			if colon := strings.Index(group, ":"); colon > 0 {
 				names := strings.Fields(strings.TrimSpace(group[:colon]))
 				typ := normalizeLogicalOps(strings.TrimSpace(group[colon+1:]))
@@ -483,6 +551,14 @@ func splitBinaryOp(s, op string) (string, string) {
 			}
 		}
 		if depth == 0 && strings.HasPrefix(g[i:], op) {
+			if op == "=" {
+				if i > 0 && (g[i-1] == ':' || g[i-1] == '=' || g[i-1] == '!' || g[i-1] == '<' || g[i-1] == '>') {
+					continue
+				}
+				if i+1 < len(g) && (g[i+1] == '=' || g[i+1] == '>') {
+					continue
+				}
+			}
 			left := strings.TrimSpace(g[:i])
 			right := strings.TrimSpace(g[i+len(op):])
 			if left != "" && right != "" {
@@ -535,6 +611,56 @@ func stripOuterParens(s string) string {
 	return s
 }
 
+var leanReservedKeywords = map[string]bool{
+	"by": true, "have": true, "suffices": true, "show": true, "from": true,
+	"let": true, "in": true, "fun": true, "match": true, "with": true,
+	"if": true, "then": true, "else": true, "do": true, "return": true,
+	"for": true, "unless": true, "try": true, "catch": true, "finally": true,
+	"theorem": true, "lemma": true, "def": true, "abbrev": true, "example": true,
+	"structure": true, "inductive": true, "class": true, "instance": true,
+	"axiom": true, "opaque": true, "where": true, "end": true, "namespace": true,
+	"section": true, "open": true, "import": true, "variable": true, "universe": true,
+	"mutual": true, "private": true, "protected": true, "noncomputable": true,
+	"partial": true, "unsafe": true, "scoped": true, "local": true,
+	"sorry": true, "admit": true, "Prop": true, "Type": true, "Sort": true,
+}
+
+func isLeanIdentStart(r rune) bool {
+	return (r >= 'A' && r <= 'Z') || (r >= 'a' && r <= 'z') || r == '_' || (r >= 0x0370 && r <= 0x03FF)
+}
+
+func isLeanIdentPart(r rune) bool {
+	return isLeanIdentStart(r) ||
+		(r >= '0' && r <= '9') ||
+		r == '\'' || r == '?' || r == '!' ||
+		(r >= '₀' && r <= '₉') ||
+		(r >= 'ₐ' && r <= 'ₜ') ||
+		(r >= '⁰' && r <= '⁹')
+}
+
+func isValidLeanIdent(s string) bool {
+	if s == "" || leanReservedKeywords[s] {
+		return false
+	}
+	for i, r := range s {
+		if i == 0 {
+			if !isLeanIdentStart(r) {
+				return false
+			}
+		} else if !isLeanIdentPart(r) {
+			return false
+		}
+	}
+	return true
+}
+
+func shortDeclName(name string) string {
+	if dot := strings.LastIndexByte(name, '.'); dot >= 0 {
+		return name[dot+1:]
+	}
+	return name
+}
+
 func containsIdentifier(haystack, ident string) bool {
 	if ident == "" {
 		return false
@@ -546,18 +672,22 @@ func containsIdentifier(haystack, ident string) bool {
 			return false
 		}
 		abs := idx + pos
-		beforeOK := abs == 0 || !isIdentByte(haystack[abs-1])
+		beforeOK := true
+		if abs > 0 {
+			prevRune, _ := utf8.DecodeLastRuneInString(haystack[:abs])
+			beforeOK = !isLeanIdentPart(prevRune)
+		}
 		afterPos := abs + len(ident)
-		afterOK := afterPos >= len(haystack) || !isIdentByte(haystack[afterPos])
+		afterOK := true
+		if afterPos < len(haystack) {
+			nextRune, _ := utf8.DecodeRuneInString(haystack[afterPos:])
+			afterOK = !isLeanIdentPart(nextRune)
+		}
 		if beforeOK && afterOK {
 			return true
 		}
 		idx = abs + len(ident)
 	}
-}
-
-func isIdentByte(b byte) bool {
-	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '\''
 }
 
 func sanitizeID(s string) string {

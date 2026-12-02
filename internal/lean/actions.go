@@ -165,10 +165,7 @@ func collectNodeLemmaRefs(node *DerivationNode, ownerTree *DerivationTree, local
 			if loc.ID == ownerTree.ID || loc.Name == "" || strings.HasPrefix(loc.Name, "example") {
 				continue
 			}
-			shortLoc := loc.Name
-			if dot := strings.LastIndex(loc.Name, "."); dot >= 0 {
-				shortLoc = loc.Name[dot+1:]
-			}
+			shortLoc := shortDeclName(loc.Name)
 			if w == loc.Name || w == shortLoc {
 				key := "local:" + loc.ID
 				if !seen[key] {
@@ -185,10 +182,7 @@ func collectNodeLemmaRefs(node *DerivationNode, ownerTree *DerivationTree, local
 			if ext.Name == "" || ext.OriginFile == "" {
 				continue
 			}
-			shortExt := ext.Name
-			if dot := strings.LastIndex(ext.Name, "."); dot >= 0 {
-				shortExt = ext.Name[dot+1:]
-			}
+			shortExt := shortDeclName(ext.Name)
 			if w == ext.Name || w == shortExt {
 				key := "ext:" + ext.OriginFile + ":" + ext.Name
 				if !seen[key] {
@@ -209,20 +203,14 @@ func extractTacticIdentTokens(s string) []string {
 	var out []string
 	runes := []rune(s)
 	n := len(runes)
-	isStart := func(r rune) bool {
-		return (r >= 'A' && r <= 'Z') || (r >= 'a' && r <= 'z') || r == '_' || (r >= 0x0370 && r <= 0x03FF)
-	}
-	isPart := func(r rune) bool {
-		return isStart(r) || (r >= '0' && r <= '9') || r == '\'' || r == '?' || r == '!'
-	}
 	for i := 0; i < n; {
-		if isStart(runes[i]) {
+		if isLeanIdentStart(runes[i]) {
 			start := i
 			i++
 			for i < n {
-				if isPart(runes[i]) {
+				if isLeanIdentPart(runes[i]) {
 					i++
-				} else if runes[i] == '.' && i+1 < n && isStart(runes[i+1]) {
+				} else if runes[i] == '.' && i+1 < n && isLeanIdentStart(runes[i+1]) {
 					i++
 				} else {
 					break
@@ -305,8 +293,21 @@ func attachDiagnosticsToNodes(forest *ProofForest) {
 			inTree := false
 			if tr.Range != nil && (d.StartByte > 0 || d.EndByte > 0) {
 				inTree = diagOverlapsRange(d, tr.Range)
+				if !inTree && d.StartByte >= tr.Range.StartByte {
+					upperByte := len(forest.Source) + 1
+					if tIdx+1 < len(forest.Trees) && forest.Trees[tIdx+1].Range != nil {
+						upperByte = forest.Trees[tIdx+1].Range.StartByte
+					}
+					if d.StartByte < upperByte || (d.StartByte == upperByte && tr.Verdict == "error") {
+						inTree = true
+					}
+				}
 			} else {
-				inTree = d.Line >= tr.StartLine && d.Line <= tr.EndLine+1
+				upperLine := tr.EndLine + 1
+				if tIdx+1 < len(forest.Trees) && forest.Trees[tIdx+1].StartLine > 0 {
+					upperLine = forest.Trees[tIdx+1].StartLine - 1
+				}
+				inTree = d.Line >= tr.StartLine && d.Line <= upperLine
 			}
 			if !inTree {
 				continue
@@ -710,10 +711,10 @@ func normalizeFormula(s string) string {
 }
 
 func isUsableIdent(name string) bool {
-	if name == "" || strings.Contains(name, "✝") || strings.ContainsAny(name, " ()[]{}:") {
+	if strings.Contains(name, "✝") {
 		return false
 	}
-	return true
+	return isValidLeanIdent(name)
 }
 
 func freshIdent(base string, used map[string]bool) string {

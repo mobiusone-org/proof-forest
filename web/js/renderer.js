@@ -2,13 +2,13 @@
 // Combines crisp typographic proof trees (frameless sequents + 1px fraction bars)
 // with R-Tree viewport culling and 3-tier LOD for locked 60-120 FPS at scale.
 
-import { formatSequentHTML, escapeHTML, getTypographyMetrics, MATH_FAMILY_STR, RULE_FAMILY_STR } from './math.js';
+import { formatSequentHTML, escapeHTML, getTypographyMetrics, clamp, MATH_FAMILY_STR, RULE_FAMILY_STR } from './math.js';
 
 const MATH_FAMILY = MATH_FAMILY_STR;
 const RULE_FAMILY = RULE_FAMILY_STR;
 
 const MAX_MOUNTED_DOM_NODES = 72;
-const DOM_LOD_ZOOM_THRESHOLD = 0.66;
+const DOM_LOD_ZOOM_THRESHOLD = 0.50;
 const SILHOUETTE_LOD_THRESHOLD = 0.28;
 
 const PALETTES = {
@@ -79,6 +79,8 @@ export class ForestRenderer {
     this.dpr = Math.min(window.devicePixelRatio || 1, 3);
     this.width = 1;
     this.height = 1;
+    this.stageVisible = false;
+    this.minimapVisible = false;
 
     this.mountedNodes = new Map(); // nodeId -> HTMLElement
     this.mountedNotes = new Map(); // noteId -> HTMLElement
@@ -93,28 +95,68 @@ export class ForestRenderer {
   }
 
   resize() {
-    this.resizeEpoch++;
-    this.dpr = Math.min(window.devicePixelRatio || 1, 3);
-    const rect = this.canvas.parentElement.getBoundingClientRect();
-    this.width = Math.max(1, Math.floor(rect.width));
-    this.height = Math.max(1, Math.floor(rect.height));
+    const rect = this.canvas.parentElement?.getBoundingClientRect();
+    if (!rect || rect.width <= 0 || rect.height <= 0) {
+      this.stageVisible = false;
+      return false;
+    }
 
-    this.canvas.width = Math.floor(this.width * this.dpr);
-    this.canvas.height = Math.floor(this.height * this.dpr);
-    this.canvas.style.width = `${this.width}px`;
-    this.canvas.style.height = `${this.height}px`;
+    const dpr = Math.min(window.devicePixelRatio || 1, 3);
+    const nextW = Math.max(1, Math.floor(rect.width));
+    const nextH = Math.max(1, Math.floor(rect.height));
+    const targetBufW = Math.max(1, Math.floor(nextW * dpr));
+    const targetBufH = Math.max(1, Math.floor(nextH * dpr));
+
+    let changed = false;
+    if (!this.stageVisible) {
+      this.stageVisible = true;
+      changed = true;
+    }
+    if (this.dpr !== dpr || this.width !== nextW || this.height !== nextH) {
+      this.dpr = dpr;
+      this.width = nextW;
+      this.height = nextH;
+      changed = true;
+    }
+    if (this.canvas.width !== targetBufW || this.canvas.height !== targetBufH) {
+      this.canvas.width = targetBufW;
+      this.canvas.height = targetBufH;
+      changed = true;
+    }
 
     const mRect = this.minimapCanvas.getBoundingClientRect();
-    if (mRect.width > 0 && mRect.height > 0) {
-      this.minimapCanvas.width = Math.floor(mRect.width * this.dpr);
-      this.minimapCanvas.height = Math.floor(mRect.height * this.dpr);
+    const miniVis = mRect.width > 0 && mRect.height > 0;
+    if (this.minimapVisible !== miniVis) {
+      this.minimapVisible = miniVis;
+      changed = true;
     }
+    if (miniVis) {
+      const mBufW = Math.floor(mRect.width * dpr);
+      const mBufH = Math.floor(mRect.height * dpr);
+      if (this.minimapCanvas.width !== mBufW || this.minimapCanvas.height !== mBufH) {
+        this.minimapCanvas.width = mBufW;
+        this.minimapCanvas.height = mBufH;
+        changed = true;
+      }
+    }
+
+    if (changed) {
+      this.resizeEpoch++;
+    }
+    return changed;
   }
 
   screenToWorld(sx, sy, camera) {
     return {
       x: (sx - this.width * 0.5) / camera.zoom + camera.x,
       y: (sy - this.height * 0.5) / camera.zoom + camera.y,
+    };
+  }
+
+  worldToScreen(wx, wy, camera) {
+    return {
+      x: (wx - camera.x) * camera.zoom + this.width * 0.5,
+      y: (wy - camera.y) * camera.zoom + this.height * 0.5,
     };
   }
 
@@ -256,8 +298,8 @@ export class ForestRenderer {
     // 9. Sync Virtualized Frameless Sequent DOM (keep notes interactive down to z >= 0.25)
     this._syncVirtualizedDOM(nodesInView, domCandidateSet, z >= 0.25 ? notesInView : [], camera, uiState);
 
-    // 10. Render Flat Minimal Minimap (skip work when collapsed!)
-    if (uiState.minimapOpen !== false) {
+    // 10. Render Flat Minimal Minimap (skip work when collapsed or hidden in compact stage!)
+    if (uiState.minimapOpen !== false && this.minimapVisible) {
       this._renderMinimap(scene, viewBox, uiState, pal);
     }
 
@@ -290,7 +332,6 @@ export class ForestRenderer {
   _drawInferenceBar(ctx, bar, z, uiState, pal) {
     ctx.save();
     const isSelected = uiState.selectedNodeId === bar.nodeId;
-    const isHoveredBar = uiState.hoveredBarNodeId === bar.nodeId;
     const isOpen = bar.status === 'open';
 
     ctx.beginPath();
@@ -478,6 +519,7 @@ export class ForestRenderer {
 
   _drawPremiseStub(ctx, stub, z, uiState, pal) {
     ctx.save();
+    const isErr = stub.status === 'error';
     const isOpen = stub.status === 'open';
     const isHighlighted =
       uiState.selectedNodeId === stub.targetNodeId ||
@@ -485,7 +527,7 @@ export class ForestRenderer {
       uiState.hoveredStubTargetId === stub.targetNodeId;
 
     if (z < SILHOUETTE_LOD_THRESHOLD) {
-      ctx.fillStyle = isOpen ? pal.amber : pal.mint;
+      ctx.fillStyle = isErr ? pal.error : (isOpen ? pal.amber : pal.mint);
       const barH = Math.max(2, 3 / Math.max(0.12, z));
       ctx.fillRect(stub.x + 4, stub.cy - barH * 0.5, Math.max(8, stub.w - 8), barH);
       ctx.restore();
@@ -499,19 +541,21 @@ export class ForestRenderer {
       ctx.fill();
     }
     ctx.setLineDash([2.5, 2.5]);
-    ctx.strokeStyle = isOpen
-      ? pal.amber
-      : isHighlighted
-        ? pal.mint
-        : pal.pinLine;
-    ctx.lineWidth = 1 / Math.min(1.2, Math.max(0.5, z));
+    ctx.strokeStyle = isErr
+      ? pal.error
+      : isOpen
+        ? pal.amber
+        : isHighlighted
+          ? pal.mint
+          : pal.pinLine;
+    ctx.lineWidth = 1 / clamp(z, 0.5, 1.2);
     ctx.stroke();
     ctx.setLineDash([]);
 
     // Link port dot inside left edge of reference stub
     ctx.beginPath();
     ctx.arc(stub.x + 8, stub.cy, 2.3, 0, Math.PI * 2);
-    ctx.fillStyle = isOpen ? pal.amber : pal.mint;
+    ctx.fillStyle = isErr ? pal.error : (isOpen ? pal.amber : pal.mint);
     ctx.fill();
 
     ctx.restore();
@@ -521,10 +565,7 @@ export class ForestRenderer {
   // so zooming out and back in never triggers low-res glyph atlas caching in WebKit/Blink.
   _drawScreenSpaceTypography(ctx, barsInView, stubsInView, capsInView, canvasTextQueue, metaArcs, camera, uiState, pal) {
     const z = camera.zoom;
-    const halfW = this.width * 0.5;
-    const halfH = this.height * 0.5;
-    const toSx = (wx) => (wx - camera.x) * z + halfW;
-    const toSy = (wy) => (wy - camera.y) * z + halfH;
+    const toScreen = (wx, wy) => this.worldToScreen(wx, wy, camera);
 
     const typo = getTypographyMetrics();
 
@@ -550,14 +591,16 @@ export class ForestRenderer {
               ? pal.ruleFolded
               : pal.rule;
         const label = (isOpen && isHoveredBar) ? `${bar.ruleName} ▾` : bar.ruleName;
-        ctx.fillText(label, toSx(bar.x2 + 8), toSy(bar.y + 0.5));
+        const p = toScreen(bar.x2 + 8, bar.y + 0.5);
+        ctx.fillText(label, p.x, p.y);
       }
 
       // 2. Theorem Captions
       for (let i = 0; i < capsInView.length; i++) {
         const cap = capsInView[i];
         ctx.fillStyle = pal.captionText;
-        ctx.fillText(cap.text, toSx(cap.x + 20), toSy(cap.cy + 0.5));
+        const p = toScreen(cap.x + 20, cap.cy + 0.5);
+        ctx.fillText(cap.text, p.x, p.y);
       }
 
       // 2b. Detached Premise Reference Stubs (`⊢ φ` above inference bar)
@@ -571,12 +614,15 @@ export class ForestRenderer {
             uiState.selectedNodeId === st.targetNodeId ||
             uiState.hoveredNodeId === st.targetNodeId ||
             uiState.hoveredStubTargetId === st.targetNodeId;
-          ctx.fillStyle = st.status === 'open'
-            ? pal.amber
-            : isHighlighted
-              ? pal.mint
-              : pal.inkCtx;
-          ctx.fillText(st.text, toSx(st.cx + 4), toSy(st.cy + 0.5));
+          ctx.fillStyle = st.status === 'error'
+            ? pal.error
+            : st.status === 'open'
+              ? pal.amber
+              : isHighlighted
+                ? pal.mint
+                : pal.inkCtx;
+          const p = toScreen(st.cx + 4, st.cy + 0.5);
+          ctx.fillText(st.text, p.x, p.y);
         }
         ctx.font = `500 ${rulePx}px ${RULE_FAMILY}`;
       }
@@ -589,7 +635,8 @@ export class ForestRenderer {
           const ml = metaArcs[i];
           const midX = (ml.x1 + ml.x2) * 0.5;
           const midY = Math.min(ml.y1, ml.y2) - 24;
-          ctx.fillText(ml.metaVar, toSx(midX), toSy(midY));
+          const p = toScreen(midX, midY);
+          ctx.fillText(ml.metaVar, p.x, p.y);
         }
       }
     }
@@ -601,8 +648,11 @@ export class ForestRenderer {
       ctx.textAlign = 'center';
       for (let i = 0; i < canvasTextQueue.length; i++) {
         const n = canvasTextQueue[i];
-        ctx.fillStyle = n.status === 'open' ? pal.amber : pal.ink;
-        ctx.fillText(n.sequentText, toSx(n.cx), toSy(n.cy + 0.5));
+        ctx.fillStyle = (n.hasError || n.status === 'error')
+          ? pal.error
+          : (n.status === 'open' ? pal.amber : pal.ink);
+        const p = toScreen(n.cx, n.cy + 0.5);
+        ctx.fillText(n.sequentText, p.x, p.y);
       }
     }
 
@@ -611,6 +661,7 @@ export class ForestRenderer {
 
   _drawPinConnector(ctx, conn, uiState, pal) {
     ctx.save();
+    const isErr = conn.status === 'error';
     const isHighlighted =
       uiState.selectedNodeId === conn.toId ||
       uiState.selectedNodeId === conn.fromId ||
@@ -627,18 +678,21 @@ export class ForestRenderer {
       ctx.bezierCurveTo(conn.x1, midY, conn.x2, midY, conn.x2, conn.y2);
     }
     ctx.setLineDash([3.5, 3]);
-    ctx.strokeStyle = conn.status === 'open'
-      ? pal.amber
-      : isHighlighted
-        ? pal.mint
-        : pal.pinLine;
+    const connColor = isErr
+      ? pal.error
+      : conn.status === 'open'
+        ? pal.amber
+        : isHighlighted
+          ? pal.mint
+          : pal.pinLine;
+    ctx.strokeStyle = connColor;
     ctx.lineWidth = isHighlighted ? 1.45 : 1.15;
     ctx.stroke();
     ctx.setLineDash([]);
 
     ctx.beginPath();
     ctx.arc(conn.x2, conn.y2, 2.2, 0, Math.PI * 2);
-    ctx.fillStyle = conn.status === 'open' ? pal.amber : (isHighlighted ? pal.mint : pal.pinLine);
+    ctx.fillStyle = connColor;
     ctx.fill();
     ctx.restore();
   }
@@ -732,8 +786,7 @@ export class ForestRenderer {
         el.style.lineHeight = linePx;
       }
 
-      const sx = (n.x - camera.x) * z + halfW;
-      const sy = (n.y - camera.y) * z + halfH;
+      const { x: sx, y: sy } = this.worldToScreen(n.x, n.y, camera);
       const posKey = `${sx.toFixed(2)},${sy.toFixed(2)}`;
       if (el.dataset.posKey !== posKey) {
         el.dataset.posKey = posKey;
@@ -803,8 +856,7 @@ export class ForestRenderer {
           }
         }
       }
-      const sx = (nt.x - camera.x) * z + halfW;
-      const sy = (nt.y - camera.y) * z + halfH;
+      const { x: sx, y: sy } = this.worldToScreen(nt.x, nt.y, camera);
       const posKey = `${sx.toFixed(2)},${sy.toFixed(2)}`;
       if (el.dataset.posKey !== posKey) {
         el.dataset.posKey = posKey;
@@ -838,11 +890,13 @@ export class ForestRenderer {
     // Draw inference bars in minimap for true `bussproofs` silhouette
     for (let i = 0; i < scene.bars.length; i++) {
       const bar = scene.bars[i];
-      mctx.fillStyle = bar.status === 'open'
-        ? pal.amber
-        : bar.nodeId === uiState.selectedNodeId
-          ? pal.mint
-          : pal.miniNode;
+      mctx.fillStyle = bar.hasError
+        ? pal.error
+        : bar.status === 'open'
+          ? pal.amber
+          : bar.nodeId === uiState.selectedNodeId
+            ? pal.mint
+            : pal.miniNode;
       const x = toMiniX(bar.x1);
       const y = toMiniY(bar.y);
       const w = Math.max(2, (bar.x2 - bar.x1) * scale);

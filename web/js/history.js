@@ -28,6 +28,43 @@ export function normalizeLayout(raw, fallbackOrientation = 'gentzen') {
   };
 }
 
+export function hasMeaningfulLayout(layout) {
+  if (!layout || typeof layout !== 'object') return false;
+  return (
+    Object.keys(layout.treeOffsets || {}).length > 0 ||
+    Object.keys(layout.nodeOffsets || {}).length > 0 ||
+    Object.keys(layout.foldedNodes || {}).length > 0 ||
+    (Array.isArray(layout.notes) && layout.notes.length > 0) ||
+    Boolean(String(layout.title || '').trim()) ||
+    Boolean(layout.orientation && layout.orientation !== 'gentzen')
+  );
+}
+
+export function getTreeOffset(layout, tree) {
+  const map = layout?.treeOffsets;
+  if (!map || !tree) return null;
+  return map[tree.id] || map[tree.name] || null;
+}
+
+export function setTreeOffset(layout, tree, pos, allTrees = []) {
+  if (!layout?.treeOffsets || !tree) return;
+  const dupCount = Array.isArray(allTrees)
+    ? allTrees.filter((t) => t.name === tree.name).length
+    : 0;
+  if (dupCount > 1 && tree.id) {
+    delete layout.treeOffsets[tree.name];
+    layout.treeOffsets[tree.id] = pos;
+  } else {
+    if (tree.id && tree.id !== tree.name) delete layout.treeOffsets[tree.id];
+    layout.treeOffsets[tree.name] = pos;
+  }
+}
+
+export function hasAnyTreeOffsets(layout, trees = []) {
+  if (!layout?.treeOffsets || !Array.isArray(trees)) return false;
+  return trees.some((t) => Boolean(getTreeOffset(layout, t)));
+}
+
 export class HistoryController {
   constructor(maxDepth = 50) {
     this.undoStack = [];

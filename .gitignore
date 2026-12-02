@@ -1,5 +1,5 @@
 # Compiled binaries
-/prfrst
+/proof-forest
 /lean-worker
 /genbench
 *.exe
@@ -10,6 +10,7 @@
 /workspaces/
 
 # OS & editor metadata
+.idea/
 .DS_Store
 *.swp
 *.log

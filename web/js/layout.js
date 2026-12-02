@@ -4,6 +4,7 @@
 // 3. Automatic 2D shelf packing with guaranteed clearance so separate trees NEVER overlap by default.
 
 import { SpatialRTree } from './rtree.js';
+import { getTreeOffset } from './history.js';
 import { buildSequentParts, measureSequentPx, measureRulePx, getTypographyMetrics } from './math.js';
 
 const RULE_GAP_X = 8;       // Gap between right end of inference bar and rule label
@@ -335,7 +336,7 @@ export function computeForestLayout(forest, layout = null, options = {}) {
   let curRowW = 0;
 
   for (const bt of builtTrees) {
-    const manualOff = treeOffsets[bt.tree.name] || treeOffsets[bt.tree.id] || null;
+    const manualOff = getTreeOffset(layout, bt.tree);
     if (manualOff && Number.isFinite(manualOff.x) && Number.isFinite(manualOff.y)) continue; // User-dragged trees keep their explicit world coordinates
     if (curRow.length > 0 && curRowW + TREE_GAP_X + bt.width > targetRowWidth) {
       rows.push(curRow);
@@ -373,7 +374,7 @@ export function computeForestLayout(forest, layout = null, options = {}) {
 
   // Apply explicit rootOffset from SidecarLayout for any manually moved trees
   for (const bt of builtTrees) {
-    const manualOff = treeOffsets[bt.tree.name] || treeOffsets[bt.tree.id] || null;
+    const manualOff = getTreeOffset(layout, bt.tree);
     if (manualOff && Number.isFinite(manualOff.x) && Number.isFinite(manualOff.y)) {
       bt.baseX = manualOff.x;
       bt.baseY = manualOff.y;

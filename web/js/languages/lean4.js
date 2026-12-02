@@ -94,13 +94,16 @@ export function parseLean4Imports(source, workspacePathSet = null) {
       continue;
     }
 
-    const m = /^(?:prelude\s+)?(?:(?:public|meta)\s+)*import\s+(.+)$/.exec(trimmed);
+    const m = /^(\s*(?:prelude\s+)?(?:(?:public|meta)\s+)*import\s+)(.+)$/.exec(code);
     if (!m) break;
 
-    for (const mod of m[1].trim().split(/\s+/).filter(Boolean)) {
+    let searchFrom = m[1].length;
+    for (const mod of m[2].trim().split(/\s+/).filter(Boolean)) {
       const candidatePath = `${mod.replace(/\./g, '/')}.lean`;
       const resolvedPath = workspacePathSet?.has(candidatePath) ? candidatePath : null;
-      const colIdx = Math.max(0, raw.indexOf(mod));
+      const foundIdx = code.indexOf(mod, searchFrom);
+      const colIdx = foundIdx >= 0 ? foundIdx : Math.max(0, raw.indexOf(mod));
+      if (foundIdx >= 0) searchFrom = foundIdx + mod.length;
       results.push({
         line: idx + 1,
         startOffset: lineOffset + colIdx,
@@ -124,7 +127,7 @@ export function scanLean4FallbackDeclarations(source) {
   const lastCodeLineBefore = (stopIdx) => {
     for (let i = stopIdx - 1; i >= 0; i--) {
       const t = lines[i].trim();
-      if (t && !t.startsWith('--') && !t.startsWith('/-! @prfrst')) return i + 1;
+      if (t && !t.startsWith('--') && !t.startsWith('/-! @proof-forest')) return i + 1;
     }
     return Math.max(1, stopIdx);
   };
@@ -169,7 +172,6 @@ export const lean4Profile = Object.freeze({
   blockComment: { open: '/-', close: '-/', nested: true },
   enableAbbreviations: true,
   abbreviations: LEAN4_ABBREVIATIONS,
-  holePattern: /\b(sorry|admit)\b/g,
   starterTemplate(stem) {
     return `-- ${stem}.lean\n\ntheorem ${stem}_step (P Q : Prop) (hp : P) (hpq : P → Q) : Q := by\n  sorry\n`;
   },

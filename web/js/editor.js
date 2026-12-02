@@ -3,7 +3,14 @@
 // focused theorem range brackets & background spotlight, inline diagnostic squiggles,
 // theorem outline & open-goal/issue navigation, local `import` jump, and math `\` input.
 
-import { resolveLanguageProfile, toggleSourceComments, LEAN4_ABBREVIATIONS } from './languages/index.js';
+import {
+  resolveLanguageProfile,
+  toggleSourceComments,
+  expandSelectionToLines,
+  matchesTheoremName,
+  LEAN4_ABBREVIATIONS,
+} from './languages/index.js';
+import { clamp } from './math.js';
 
 const SYNTAX_KINDS = [
   'comment',
@@ -19,10 +26,10 @@ const SYNTAX_KINDS = [
 ];
 
 const HIGHLIGHT_NAMES = [
-  ...SYNTAX_KINDS.map((k) => `prfrst-syn-${k}`),
-  'prfrst-syn-import-link',
-  'prfrst-diag-warning',
-  'prfrst-diag-error',
+  ...SYNTAX_KINDS.map((k) => `pf-syn-${k}`),
+  'pf-syn-import-link',
+  'pf-diag-warning',
+  'pf-diag-error',
 ];
 
 const SUPPORTS_CUSTOM_HIGHLIGHTS =
@@ -41,7 +48,7 @@ function buildLineStartOffsets(text) {
 }
 
 function lineColToOffset(lineStarts, textLen, line1, col1) {
-  const lineIdx = Math.max(0, Math.min(lineStarts.length - 1, (line1 || 1) - 1));
+  const lineIdx = clamp((line1 || 1) - 1, 0, lineStarts.length - 1);
   const lineStart = lineStarts[lineIdx];
   const lineEnd = lineIdx + 1 < lineStarts.length ? lineStarts[lineIdx + 1] - 1 : textLen;
   const colOffset = Math.max(0, (col1 || 1) - 1);
@@ -265,6 +272,9 @@ export class SourceStudio {
     this._prevLineCount = 1;
     this._tabMovesFocusOnce = false;
     this._rafSyncPending = false;
+    this._layoutRafId = 0;
+    this._pendingCaretReason = null;
+    this._pointerDownInTextarea = false;
     this._issueCursor = -1;
     this._cachedLineHeight = 0;
     this._cachedPadTop = 12;
@@ -293,7 +303,9 @@ export class SourceStudio {
   }
 
   _measureMetrics() {
-    if (!this.textarea) return { lineHeight: 20, padTop: 12 };
+    if (!this.textarea || typeof getComputedStyle !== 'function') {
+      return { lineHeight: 20, padTop: 12 };
+    }
     const cs = getComputedStyle(this.textarea);
     const lh = parseFloat(cs.lineHeight) || 20;
     const pt = parseFloat(cs.paddingTop) || 12;
@@ -391,22 +403,45 @@ export class SourceStudio {
       }
     });
 
-    const scheduleCaretSync = (e) => {
+    const CARET_REASON_PRIORITY = { input: 1, keyboard: 2, click: 3 };
+    const scheduleCaretSync = (e, reason = 'keyboard') => {
       if (e?.type === 'click' && (e.metaKey || e.ctrlKey)) {
         if (this._triggerDefinitionJumpAtCaret()) {
           e.preventDefault();
           return;
         }
       }
+      if (
+        !this._pendingCaretReason ||
+        (CARET_REASON_PRIORITY[reason] || 0) > (CARET_REASON_PRIORITY[this._pendingCaretReason] || 0)
+      ) {
+        this._pendingCaretReason = reason;
+      }
       if (this._rafSyncPending) return;
       this._rafSyncPending = true;
       requestAnimationFrame(() => {
+        const syncedReason = this._pendingCaretReason || 'keyboard';
         this._rafSyncPending = false;
-        this._syncFromCaret();
+        this._pendingCaretReason = null;
+        this._syncFromCaret({ reason: syncedReason });
       });
     };
 
-    this.textarea.addEventListener('click', scheduleCaretSync);
+    const clearPointerFlag = () => {
+      this._pointerDownInTextarea = false;
+    };
+    this.textarea.addEventListener('pointerdown', () => {
+      this._pointerDownInTextarea = true;
+    });
+    window.addEventListener('pointerup', clearPointerFlag);
+    window.addEventListener('pointercancel', clearPointerFlag);
+
+    this.textarea.addEventListener('focus', (e) => {
+      if (!this._pointerDownInTextarea) {
+        scheduleCaretSync(e, 'keyboard');
+      }
+    });
+    this.textarea.addEventListener('click', (e) => scheduleCaretSync(e, 'click'));
     this.textarea.addEventListener('keyup', (e) => {
       if (
         e.key === 'ArrowUp' ||
@@ -418,7 +453,7 @@ export class SourceStudio {
         e.key === 'PageUp' ||
         e.key === 'PageDown'
       ) {
-        scheduleCaretSync(e);
+        scheduleCaretSync(e, 'keyboard');
       }
     });
 
@@ -441,7 +476,7 @@ export class SourceStudio {
       if (row) {
         const line = Number(row.dataset.line) || 1;
         this.focusLineColumn(line, 1, { scroll: false });
-        this._syncFromCaret({ panCanvas: false });
+        this._syncFromCaret({ reason: 'click' });
       }
     });
 
@@ -481,12 +516,7 @@ export class SourceStudio {
       return;
     }
 
-    const lineStart = val.lastIndexOf('\n', Math.max(0, selStart - 1)) + 1;
-    let lineEnd = val.indexOf('\n', selEnd);
-    if (lineEnd === -1) lineEnd = val.length;
-    if (selEnd > selStart && val[selEnd - 1] === '\n') {
-      lineEnd = selEnd - 1;
-    }
+    const { lineStart, lineEnd } = expandSelectionToLines(val, selStart, selEnd);
 
     const lines = val.slice(lineStart, lineEnd).split('\n');
     let firstDelta = 0;
@@ -522,7 +552,13 @@ export class SourceStudio {
 
     const src = forest?.source ?? '';
     if (this.textarea && this.textarea.value !== src) {
-      this.textarea.value = src;
+      const curVal = this.textarea.value;
+      const isFocused = document.activeElement === this.textarea;
+      const onlyTrailingDiff =
+        curVal.replace(/\r\n/g, '\n').trimEnd() === src.replace(/\r\n/g, '\n').trimEnd();
+      if (!(isFocused && onlyTrailingDiff)) {
+        this.textarea.value = src;
+      }
     }
     this.diagnostics = Array.isArray(forest?.diagnostics) ? forest.diagnostics : [];
     this.externalTheorems = Array.isArray(forest?.externalTheorems) ? forest.externalTheorems : [];
@@ -617,7 +653,7 @@ export class SourceStudio {
 
     this._prevLineCount = newCount;
     this.refreshAll();
-    this._syncFromCaret({ panCanvas: false });
+    this._syncFromCaret({ reason: 'input', panCanvas: false });
   }
 
   refreshAll() {
@@ -637,6 +673,34 @@ export class SourceStudio {
     this._measureMetrics();
     this._renderBands();
     this.syncScroll();
+  }
+
+  refreshAfterLayoutChange() {
+    const prevLh = this._cachedLineHeight;
+    const prevPt = this._cachedPadTop;
+    this._measureMetrics();
+
+    if (SUPPORTS_CUSTOM_HIGHLIGHTS && this.highlightPre && typeof document !== 'undefined') {
+      this._mirrorTextNode = document.createTextNode('');
+      this.highlightPre.replaceChildren(this._mirrorTextNode);
+    }
+    this._renderSyntaxAndDiagnostics();
+    this._renderBands();
+    this.syncScroll();
+
+    if (typeof requestAnimationFrame === 'function') {
+      if (this._layoutRafId && typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(this._layoutRafId);
+      }
+      this._layoutRafId = requestAnimationFrame(() => {
+        this._layoutRafId = 0;
+        const { lineHeight, padTop } = this._measureMetrics();
+        if (lineHeight !== prevLh || padTop !== prevPt) {
+          this._renderBands();
+        }
+        this.syncScroll();
+      });
+    }
   }
 
   syncScroll() {
@@ -721,13 +785,14 @@ export class SourceStudio {
     });
   }
 
-  _syncFromCaret({ panCanvas = false } = {}) {
+  _syncFromCaret({ reason = 'input', panCanvas = false } = {}) {
     if (!this.textarea) return;
     const caret = this.textarea.selectionStart ?? 0;
     const { line } = offsetToLineCol(this.lineStarts, caret);
     const sp = this._findSpanForLine(line);
     const nextTreeId = sp ? sp.id : null;
 
+    const treeChanged = Boolean(nextTreeId && nextTreeId !== this.focusedTreeId);
     const changed = nextTreeId !== this.focusedTreeId || line !== this.activeSourceLine;
     this.focusedTreeId = nextTreeId;
     this.activeSourceLine = line;
@@ -741,6 +806,8 @@ export class SourceStudio {
     this.onCursorNavigate({
       line,
       treeId: nextTreeId,
+      treeChanged,
+      reason,
       panCanvas,
     });
   }
@@ -771,7 +838,10 @@ export class SourceStudio {
     const caret = this.textarea.selectionStart ?? 0;
     const pos = offsetToLineCol(this.lineStarts, caret);
 
-    const imp = this.resolvedImports.find((it) => it.line === pos.line && it.resolvedPath);
+    const imp =
+      this.resolvedImports.find(
+        (it) => it.resolvedPath && caret >= it.startOffset && caret <= it.endOffset,
+      ) || this.resolvedImports.find((it) => it.line === pos.line && it.resolvedPath);
     if (imp) {
       this.onOpenImportPath(imp.resolvedPath);
       return true;
@@ -803,7 +873,7 @@ export class SourceStudio {
 
     // 1. Cross-file imported workspace theorem
     for (const ext of this.externalTheorems) {
-      if (ext.name === rawSym || (ext.shortName && ext.shortName === rawSym)) {
+      if (matchesTheoremName(ext.name, rawSym) || (ext.shortName && ext.shortName === rawSym)) {
         return {
           name: ext.name,
           filePath: ext.filePath,
@@ -814,10 +884,8 @@ export class SourceStudio {
     }
 
     // 2. Same-file theorem declaration
-    const shortRaw = rawSym.includes('.') ? rawSym.slice(rawSym.lastIndexOf('.') + 1) : rawSym;
     for (const sp of this.spans) {
-      const shortSpan = sp.name.includes('.') ? sp.name.slice(sp.name.lastIndexOf('.') + 1) : sp.name;
-      if (sp.name === rawSym || shortSpan === shortRaw) {
+      if (matchesTheoremName(sp.name, rawSym)) {
         return {
           name: sp.name,
           filePath: '',
@@ -932,24 +1000,24 @@ export class SourceStudio {
       };
 
       for (const tok of tokens) {
-        pushRange(`prfrst-syn-${tok.kind}`, tok.start, tok.end);
+        pushRange(`pf-syn-${tok.kind}`, tok.start, tok.end);
       }
       for (const imp of importLinks) {
-        pushRange('prfrst-syn-import-link', imp.startOffset, imp.endOffset);
+        pushRange('pf-syn-import-link', imp.startOffset, imp.endOffset);
       }
       for (const extRange of this._collectExternalSymbolRanges(src, tokens)) {
-        pushRange('prfrst-syn-import-link', extRange.start, extRange.end);
+        pushRange('pf-syn-import-link', extRange.start, extRange.end);
       }
       for (const dr of diagRanges) {
-        pushRange(dr.severity === 'error' ? 'prfrst-diag-error' : 'prfrst-diag-warning', dr.start, dr.end);
+        pushRange(dr.severity === 'error' ? 'pf-diag-error' : 'pf-diag-warning', dr.start, dr.end);
       }
 
       for (const [key, rangeList] of buckets.entries()) {
         if (!rangeList.length) continue;
         const hl = new Highlight(...rangeList);
-        if (key === 'prfrst-diag-error') hl.priority = 3;
-        else if (key === 'prfrst-diag-warning') hl.priority = 2;
-        else if (key === 'prfrst-syn-hole' || key === 'prfrst-syn-import-link') hl.priority = 1;
+        if (key === 'pf-diag-error') hl.priority = 3;
+        else if (key === 'pf-diag-warning') hl.priority = 2;
+        else if (key === 'pf-syn-hole' || key === 'pf-syn-import-link') hl.priority = 1;
         else hl.priority = 0;
         CSS.highlights.set(key, hl);
       }
@@ -960,26 +1028,58 @@ export class SourceStudio {
     this.highlightPre.textContent = '';
     if (!mirrorText.length) return;
 
+    const extRanges = this._collectExternalSymbolRanges(src, tokens);
+    const boundaries = new Set([0, mirrorText.length]);
+    const addSpan = (s, e) => {
+      boundaries.add(clamp(s, 0, mirrorText.length));
+      boundaries.add(clamp(e, 0, mirrorText.length));
+    };
+    for (const tok of tokens) addSpan(tok.start, tok.end);
+    for (const imp of importLinks) addSpan(imp.startOffset, imp.endOffset);
+    for (const ext of extRanges) addSpan(ext.start, ext.end);
+    for (const dr of diagRanges) addSpan(dr.start, dr.end);
+
+    const sortedBounds = [...boundaries].sort((a, b) => a - b);
     const frag = document.createDocumentFragment();
-    let cursor = 0;
-    for (const tok of tokens) {
-      if (tok.start > cursor) {
-        frag.append(mirrorText.slice(cursor, tok.start));
-      }
-      const el = tok.kind === 'hole' ? document.createElement('mark') : document.createElement('span');
-      el.className = `syn-${tok.kind}`;
+    let tokIdx = 0;
+
+    for (let b = 0; b < sortedBounds.length - 1; b++) {
+      const segStart = sortedBounds[b];
+      const segEnd = sortedBounds[b + 1];
+      if (segEnd <= segStart) continue;
+
+      while (tokIdx < tokens.length && tokens[tokIdx].end <= segStart) tokIdx++;
+      const tok = tokIdx < tokens.length && tokens[tokIdx].start < segEnd && tokens[tokIdx].end > segStart
+        ? tokens[tokIdx]
+        : null;
+      const isLink =
+        importLinks.some((imp) => imp.startOffset < segEnd && imp.endOffset > segStart) ||
+        extRanges.some((ext) => ext.start < segEnd && ext.end > segStart);
+      let diagSev = '';
       for (const dr of diagRanges) {
-        if (dr.start < tok.end && dr.end > tok.start) {
-          el.classList.add(dr.severity === 'error' ? 'diag-squiggle-err' : 'diag-squiggle-warn');
-          break;
+        if (dr.start < segEnd && dr.end > segStart) {
+          if (dr.severity === 'error') {
+            diagSev = 'error';
+            break;
+          }
+          diagSev = 'warning';
         }
       }
-      el.textContent = mirrorText.slice(tok.start, tok.end);
-      frag.append(el);
-      cursor = tok.end;
-    }
-    if (cursor < mirrorText.length) {
-      frag.append(mirrorText.slice(cursor));
+
+      const textSlice = mirrorText.slice(segStart, segEnd);
+      if (!tok && !isLink && !diagSev) {
+        frag.append(textSlice);
+        continue;
+      }
+      const el = tok?.kind === 'hole' ? document.createElement('mark') : document.createElement('span');
+      const classes = [];
+      if (tok) classes.push(`syn-${tok.kind}`);
+      if (isLink) classes.push('syn-import-link');
+      if (diagSev === 'error') classes.push('diag-squiggle-err');
+      else if (diagSev === 'warning') classes.push('diag-squiggle-warn');
+      el.className = classes.join(' ');
+      el.textContent = textSlice;
+      frag.appendChild(el);
     }
     this.highlightPre.appendChild(frag);
   }
@@ -1167,18 +1267,14 @@ export class SourceStudio {
       items.push({ kind: d.severity, line, column: col, message: d.message });
     }
 
-    if (this.profile.holePattern) {
-      const re = new RegExp(this.profile.holePattern.source, 'g');
-      const tokens = this.profile.tokenize(src);
-      for (const tok of tokens) {
-        if (tok.kind !== 'hole') continue;
-        const pos = offsetToLineCol(this.lineStarts, tok.start);
-        const key = `hole:${pos.line}:${pos.column}`;
-        if (seenLineKind.has(key)) continue;
-        seenLineKind.add(key);
-        items.push({ kind: 'hole', line: pos.line, column: pos.column, message: src.slice(tok.start, tok.end) });
-      }
-      void re;
+    const tokens = this.profile.tokenize(src);
+    for (const tok of tokens) {
+      if (tok.kind !== 'hole') continue;
+      const pos = offsetToLineCol(this.lineStarts, tok.start);
+      const key = `hole:${pos.line}:${pos.column}`;
+      if (seenLineKind.has(key)) continue;
+      seenLineKind.add(key);
+      items.push({ kind: 'hole', line: pos.line, column: pos.column, message: src.slice(tok.start, tok.end) });
     }
 
     items.sort((a, b) => (a.line - b.line) || (a.column - b.column));

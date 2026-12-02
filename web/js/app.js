@@ -3,24 +3,33 @@
 // R-Tree spatial culling, and round-trip .lean elaboration.
 
 import { api } from './api.js';
-import { HistoryController, createEmptyLayout, normalizeLayout } from './history.js';
+import {
+  HistoryController,
+  createEmptyLayout,
+  normalizeLayout,
+  hasMeaningfulLayout,
+  getTreeOffset,
+  setTreeOffset,
+  hasAnyTreeOffsets,
+} from './history.js';
 import { computeForestLayout } from './layout.js';
 import { ForestRenderer } from './renderer.js';
-import { formatFormulaHTML, escapeHTML, statusBadgeMeta, verdictBadgeMeta, setTypographyScale } from './math.js';
+import { formatFormulaHTML, escapeHTML, statusBadgeMeta, verdictBadgeMeta, setTypographyScale, clamp } from './math.js';
 import { WorkspaceController, buildFolderTree } from './workspace.js';
 import { SourceStudio, attachMathAbbreviationInput } from './editor.js';
-import { resolveLanguageProfile } from './languages/index.js';
+import { resolveLanguageProfile, matchesTheoremName, sidecarPathForSource } from './languages/index.js';
 
 const STORAGE_KEYS = {
-  fileDrawerWidth: 'prfrst.fileDrawerWidth',
-  filesOpen: 'prfrst.filesOpen',
-  inspectorOpen: 'prfrst.inspectorOpen',
-  drawerWidth: 'prfrst.drawerWidth',
-  inspectorRatio: 'prfrst.inspectorRatio',
-  minimapOpen: 'prfrst.minimapOpen',
-  fontScale: 'prfrst.fontScale',
-  theme: 'prfrst.theme',
-  lastWorkspaceId: 'prfrst.lastWorkspaceId',
+  layoutMode: 'proof-forest.layoutMode',
+  fileDrawerWidth: 'proof-forest.fileDrawerWidth',
+  filesOpen: 'proof-forest.filesOpen',
+  inspectorOpen: 'proof-forest.inspectorOpen',
+  drawerWidth: 'proof-forest.drawerWidth',
+  inspectorRatio: 'proof-forest.inspectorRatio',
+  minimapOpen: 'proof-forest.minimapOpen',
+  fontScale: 'proof-forest.fontScale',
+  theme: 'proof-forest.theme',
+  lastWorkspaceId: 'proof-forest.lastWorkspaceId',
 };
 
 const history = new HistoryController(50);
@@ -46,6 +55,7 @@ const state = {
   },
 
   ui: {
+    layoutMode: 'board', // 'board' | 'code'
     theme: 'dark',
     fontScalePct: 100,
     compactGamma: true,
@@ -77,10 +87,12 @@ const state = {
 const workspaceLayout = document.getElementById('workspace-layout');
 const fileDrawer = document.getElementById('file-drawer');
 const fileResizer = document.getElementById('file-resizer');
-const sideDrawer = document.getElementById('side-drawer');
 const drawerResizer = document.getElementById('drawer-resizer');
 const paneResizer = document.getElementById('pane-resizer');
 const inspectorPane = document.getElementById('inspector-pane');
+const layoutSwitch = document.getElementById('layout-switch');
+const btnLayoutBoard = document.getElementById('btn-layout-board');
+const btnLayoutCode = document.getElementById('btn-layout-code');
 
 const btnFullscreen = document.getElementById('btn-fullscreen');
 const fullscreenIconUse = document.getElementById('fullscreen-icon-use');
@@ -91,6 +103,7 @@ const btnReopenFiles = document.getElementById('btn-reopen-files');
 const btnReopenInspector = document.getElementById('btn-reopen-inspector');
 const statActiveFile = document.getElementById('stat-active-file');
 const statActiveFileDot = document.getElementById('stat-active-file-dot');
+const sourceActiveFile = document.getElementById('source-active-file');
 
 const canvasStage = document.getElementById('canvas-stage');
 const forestCanvas = document.getElementById('forest-canvas');
@@ -199,8 +212,39 @@ const btnSubmitThm = document.getElementById('btn-submit-thm');
 
 const renderer = new ForestRenderer(forestCanvas, domOverlay, minimapCanvas);
 
+function syncOrientationButtons(orient) {
+  document.getElementById('btn-orient-gentzen')?.setAttribute('aria-pressed', String(orient === 'gentzen'));
+  document.getElementById('btn-orient-topdown')?.setAttribute('aria-pressed', String(orient === 'topdown'));
+}
+
+function selectNodeForSourceLine(line, { announceKind = '' } = {}) {
+  if (!state.scene) return;
+  let matched = false;
+  for (const n of state.scene.visibleNodes) {
+    if (n.sourceLine === line) {
+      selectNode(n.id, false, false);
+      focusTheoremTreeOnBoard(n.treeId, n, { preferStep: true });
+      matched = true;
+      break;
+    }
+  }
+  if (!matched) {
+    const sp = sourceStudio.spans.find((s) => line >= s.startLine && line <= s.endLine);
+    if (sp?.rootId && state.scene.nodesById.has(sp.rootId)) {
+      selectNode(sp.rootId, false, false);
+      focusTheoremTreeOnBoard(sp.id);
+    }
+  }
+  if (announceKind) {
+    announceStatus(`Jumped to ${announceKind} at L${line}`);
+  }
+}
+
+let savedBoardCamera = null;
+
 const ws = new WorkspaceController({
   onActivateFile(rec, { fitAfter = false } = {}) {
+    savedBoardCamera = null;
     history.loadStacks(rec.undoStack, rec.redoStack);
     syncHistoryButtons();
 
@@ -208,8 +252,7 @@ const ws = new WorkspaceController({
     const fileOrient = state.layout.orientation === 'topdown' ? 'topdown' : 'gentzen';
     state.orientation = fileOrient;
     state.layout.orientation = fileOrient;
-    document.getElementById('btn-orient-gentzen')?.setAttribute('aria-pressed', String(fileOrient === 'gentzen'));
-    document.getElementById('btn-orient-topdown')?.setAttribute('aria-pressed', String(fileOrient === 'topdown'));
+    syncOrientationButtons(fileOrient);
 
     if (rec.camera && !fitAfter) {
       state.camera.x = state.camera.targetX = rec.camera.x;
@@ -286,7 +329,7 @@ const sourceStudio = new SourceStudio({
     syncBoardStaleState();
   },
 
-  onCursorNavigate({ line, treeId, panCanvas = false }) {
+  onCursorNavigate({ line, treeId, treeChanged = false, reason = 'input', panCanvas = false }) {
     state.ui.activeSourceLine = line;
     if (!state.scene) return;
 
@@ -316,15 +359,31 @@ const sourceStudio = new SourceStudio({
       }
     }
 
-    if (bestNode) {
-      selectNode(bestNode.id, panCanvas, false);
+    if (!bestNode) return;
+    selectNode(bestNode.id, false, false);
+
+    const targetTreeId = treeId || bestNode.treeId || null;
+    const layoutTree = targetTreeId ? state.scene.treesById.get(targetTreeId) : null;
+    const onDeclHeader = Boolean(layoutTree && line <= (layoutTree.startLine || 0));
+
+    if (
+      panCanvas ||
+      (reason === 'click' && layoutTree && (treeChanged || onDeclHeader || !isTreeFocusedInStage(layoutTree))) ||
+      (reason === 'keyboard' && layoutTree && treeChanged)
+    ) {
+      focusTheoremTreeOnBoard(targetTreeId, bestNode, { preferStep: !onDeclHeader });
+    } else if (reason === 'click' || reason === 'keyboard') {
+      ensureNodeVisibleInStage(bestNode, { minZoom: reason === 'click' ? 0.72 : 0 });
     }
   },
 
   onSelectTree(treeId, { panCanvas = false } = {}) {
     const rawTree = state.forest?.trees?.find((t) => t.id === treeId);
     if (rawTree?.rootId && state.scene?.nodesById.has(rawTree.rootId)) {
-      selectNode(rawTree.rootId, panCanvas, false);
+      selectNode(rawTree.rootId, false, false);
+      if (panCanvas) {
+        focusTheoremTreeOnBoard(treeId);
+      }
     }
   },
 
@@ -342,29 +401,43 @@ const sourceStudio = new SourceStudio({
   },
 
   onJumpDiagnostic(target) {
-    if (!state.scene) return;
-    for (const n of state.scene.visibleNodes) {
-      if (n.sourceLine === target.line) {
-        selectNode(n.id, true, false);
-        announceStatus(`Jumped to ${target.kind} at L${target.line}`);
-        return;
-      }
-    }
-    const sp = sourceStudio.spans.find((s) => target.line >= s.startLine && target.line <= s.endLine);
-    if (sp?.rootId && state.scene.nodesById.has(sp.rootId)) {
-      selectNode(sp.rootId, true, false);
-    }
-    announceStatus(`Jumped to ${target.kind} at L${target.line}`);
+    selectNodeForSourceLine(target.line, { announceKind: target.kind });
   },
 });
 
 async function init() {
   restoreWorkspacePreferences();
   installModernWebFallbacks();
-  renderer.resize();
+  syncCanvasViewport();
+  if (typeof ResizeObserver === 'function' && canvasStage) {
+    const stageObserver = new ResizeObserver(() => {
+      syncCanvasViewport();
+    });
+    stageObserver.observe(canvasStage);
+  }
+  const reducedMotionMql = window.matchMedia('(prefers-reduced-motion: reduce)');
+  reducedMotionMql.addEventListener?.('change', (e) => {
+    state.reducedMotion = e.matches;
+    if (e.matches && state.camera.animating) {
+      state.camera.x = state.camera.targetX;
+      state.camera.y = state.camera.targetY;
+      state.camera.zoom = state.camera.targetZoom;
+      state.camera.animating = false;
+    }
+  });
+
   window.addEventListener('resize', () => {
     clampDrawerWidthToViewport();
-    renderer.resize();
+    syncCanvasViewport();
+  });
+
+  window.addEventListener('storage', (e) => {
+    if (e.key === STORAGE_KEYS.theme && (e.newValue === 'light' || e.newValue === 'dark')) {
+      applyTheme(e.newValue, false);
+    } else if (e.key === STORAGE_KEYS.layoutMode && (e.newValue === 'board' || e.newValue === 'code')) {
+      preFullscreenPanes.active = false;
+      setLayoutMode(e.newValue, { persist: false });
+    }
   });
 
   window.addEventListener('beforeunload', (e) => {
@@ -429,6 +502,10 @@ function restoreWorkspacePreferences() {
     if (savedTheme === 'light' || savedTheme === 'dark') {
       applyTheme(savedTheme, false);
     }
+    const savedLayoutMode = localStorage.getItem(STORAGE_KEYS.layoutMode);
+    if (savedLayoutMode === 'code' || savedLayoutMode === 'board') {
+      setLayoutMode(savedLayoutMode, { persist: false });
+    }
     const savedFontPct = Number(localStorage.getItem(STORAGE_KEYS.fontScale));
     if (Number.isFinite(savedFontPct) && savedFontPct >= 85 && savedFontPct <= 150) {
       applyFontScale(savedFontPct, false);
@@ -465,8 +542,8 @@ function applyFontScale(pct, persist = true) {
     sourceStudio?.refreshMetrics();
   }
   if (typeof renderer !== 'undefined' && renderer) {
-    renderer.resize();
-    requestAnimationFrame(() => renderer.resize());
+    syncCanvasViewport();
+    requestAnimationFrame(() => syncCanvasViewport());
   }
 }
 
@@ -487,10 +564,12 @@ function applyTheme(next, persist = true) {
   const metaScheme = document.querySelector('meta[name="color-scheme"]');
   if (metaScheme) metaScheme.content = scheme;
 
-  const themeIconUse = document.getElementById('theme-icon-use');
-  const themeBtnLabel = document.getElementById('theme-btn-label');
-  themeIconUse?.setAttribute('href', scheme === 'light' ? '#prfrst-ico-moon' : '#prfrst-ico-sun');
-  if (themeBtnLabel) themeBtnLabel.textContent = scheme === 'light' ? 'Dark Mode' : 'Paper Light';
+  const btnTheme = document.getElementById('btn-theme');
+  if (btnTheme) {
+    btnTheme.title = scheme === 'light'
+      ? 'Theme: Paper Light · Click for Dark Graphite'
+      : 'Theme: Dark Graphite · Click for Paper Light';
+  }
 
   if (persist) {
     try { localStorage.setItem(STORAGE_KEYS.theme, scheme); } catch {}
@@ -498,7 +577,7 @@ function applyTheme(next, persist = true) {
 
   // Paint Canvas2D synchronously in the exact same frame as the CSS scheme flip
   if (typeof renderer !== 'undefined' && renderer && state.scene) {
-    renderer.render(state.scene, state.camera, state.ui);
+    renderSceneNow();
   }
   requestAnimationFrame(() => {
     root.classList.remove('theme-switching');
@@ -532,8 +611,27 @@ function setDrawerWidth(px, persist = true) {
   }
 }
 
+let pendingFitOnReveal = false;
+let pendingFocusTreeIdOnReveal = null;
+
+function syncCanvasViewport() {
+  if (typeof renderer === 'undefined' || !renderer) return;
+  if (renderer.resize()) {
+    if (pendingFocusTreeIdOnReveal && state.scene) {
+      const targetId = pendingFocusTreeIdOnReveal;
+      pendingFocusTreeIdOnReveal = null;
+      pendingFitOnReveal = false;
+      focusTheoremTreeOnBoard(targetId, null, { instant: true });
+    } else if (pendingFitOnReveal && state.scene) {
+      pendingFitOnReveal = false;
+      fitForestToScreen(true);
+    }
+    renderSceneNow();
+  }
+}
+
 function clampDrawerWidthToViewport() {
-  const cur = sideDrawer.getBoundingClientRect().width;
+  const cur = inspectorPane.getBoundingClientRect().width;
   if (cur > 0) setDrawerWidth(cur, false);
 }
 
@@ -552,7 +650,7 @@ function wireSplitResizers() {
     if (!draggingFiles) return;
     const layoutRect = workspaceLayout.getBoundingClientRect();
     setFileDrawerWidth(e.clientX - layoutRect.left, false);
-    renderer.resize();
+    syncCanvasViewport();
   });
 
   const finishFilesDrag = (e) => {
@@ -562,14 +660,14 @@ function wireSplitResizers() {
     workspaceLayout.classList.remove('is-resizing');
     try { fileResizer.releasePointerCapture(e.pointerId); } catch {}
     setFileDrawerWidth(fileDrawer.getBoundingClientRect().width, true);
-    renderer.resize();
+    syncCanvasViewport();
   };
   fileResizer.addEventListener('pointerup', finishFilesDrag);
   fileResizer.addEventListener('pointercancel', finishFilesDrag);
 
   fileResizer.addEventListener('dblclick', () => {
     setFileDrawerWidth(220, true);
-    renderer.resize();
+    syncCanvasViewport();
     announceStatus('Files explorer width reset to default');
   });
 
@@ -579,7 +677,7 @@ function wireSplitResizers() {
     if (e.key === 'ArrowRight' || e.key === 'ArrowLeft') {
       e.preventDefault();
       setFileDrawerWidth(cur + (e.key === 'ArrowRight' ? step : -step), true);
-      renderer.resize();
+      syncCanvasViewport();
     }
   });
 
@@ -598,7 +696,7 @@ function wireSplitResizers() {
     if (!draggingWidth) return;
     const layoutRect = workspaceLayout.getBoundingClientRect();
     setDrawerWidth(layoutRect.right - e.clientX, false);
-    renderer.resize();
+    syncCanvasViewport();
   });
 
   const finishWidthDrag = (e) => {
@@ -607,33 +705,33 @@ function wireSplitResizers() {
     drawerResizer.classList.remove('is-active');
     workspaceLayout.classList.remove('is-resizing');
     try { drawerResizer.releasePointerCapture(e.pointerId); } catch {}
-    setDrawerWidth(sideDrawer.getBoundingClientRect().width, true);
-    renderer.resize();
+    setDrawerWidth(inspectorPane.getBoundingClientRect().width, true);
+    syncCanvasViewport();
   };
   drawerResizer.addEventListener('pointerup', finishWidthDrag);
   drawerResizer.addEventListener('pointercancel', finishWidthDrag);
 
   drawerResizer.addEventListener('dblclick', () => {
-    setDrawerWidth(390, true);
-    renderer.resize();
+    setDrawerWidth(400, true);
+    syncCanvasViewport();
     announceStatus('Inspector width reset to default');
   });
 
   drawerResizer.addEventListener('keydown', (e) => {
     const step = e.shiftKey ? 64 : 24;
-    const cur = sideDrawer.getBoundingClientRect().width || 390;
+    const cur = inspectorPane.getBoundingClientRect().width || 400;
     if (e.key === 'ArrowRight') {
       e.preventDefault();
       setDrawerWidth(cur - step, true);
-      renderer.resize();
+      syncCanvasViewport();
     } else if (e.key === 'ArrowLeft') {
       e.preventDefault();
       setDrawerWidth(cur + step, true);
-      renderer.resize();
+      syncCanvasViewport();
     }
   });
 
-  // 2. Horizontal Split Resizer between Sequent Inspector & .lean Editor
+  // 2. Horizontal Split Resizer between Sequent Inspector & Secondary Drawer Pane
   let draggingHeight = false;
 
   paneResizer.addEventListener('pointerdown', (e) => {
@@ -646,10 +744,11 @@ function wireSplitResizers() {
 
   paneResizer.addEventListener('pointermove', (e) => {
     if (!draggingHeight) return;
-    const drawerRect = sideDrawer.getBoundingClientRect();
-    if (drawerRect.height <= 0) return;
-    const pct = clamp(((e.clientY - drawerRect.top) / drawerRect.height) * 100, 18, 78);
+    const layoutRect = workspaceLayout.getBoundingClientRect();
+    if (layoutRect.height <= 0) return;
+    const pct = clamp(((e.clientY - layoutRect.top) / layoutRect.height) * 100, 18, 78);
     document.documentElement.style.setProperty('--inspector-ratio', `${pct.toFixed(1)}%`);
+    if (state.ui.layoutMode === 'code') syncCanvasViewport();
   });
 
   const finishHeightDrag = (e) => {
@@ -658,26 +757,35 @@ function wireSplitResizers() {
     paneResizer.classList.remove('is-active');
     workspaceLayout.classList.remove('is-resizing');
     try { paneResizer.releasePointerCapture(e.pointerId); } catch {}
-    const drawerRect = sideDrawer.getBoundingClientRect();
+    const layoutRect = workspaceLayout.getBoundingClientRect();
     const inspRect = inspectorPane.getBoundingClientRect();
-    if (drawerRect.height > 0) {
-      const pct = clamp((inspRect.height / drawerRect.height) * 100, 18, 78);
+    if (layoutRect.height > 0) {
+      const pct = clamp((inspRect.height / layoutRect.height) * 100, 18, 78);
       try { localStorage.setItem(STORAGE_KEYS.inspectorRatio, pct.toFixed(1)); } catch {}
     }
+    if (state.ui.layoutMode === 'code') syncCanvasViewport();
   };
   paneResizer.addEventListener('pointerup', finishHeightDrag);
   paneResizer.addEventListener('pointercancel', finishHeightDrag);
 
+  paneResizer.addEventListener('dblclick', () => {
+    document.documentElement.style.setProperty('--inspector-ratio', '45%');
+    try { localStorage.setItem(STORAGE_KEYS.inspectorRatio, '45.0'); } catch {}
+    if (state.ui.layoutMode === 'code') syncCanvasViewport();
+    announceStatus('Inspector height reset to default');
+  });
+
   paneResizer.addEventListener('keydown', (e) => {
-    const drawerRect = sideDrawer.getBoundingClientRect();
+    const layoutRect = workspaceLayout.getBoundingClientRect();
     const inspRect = inspectorPane.getBoundingClientRect();
-    if (drawerRect.height <= 0) return;
-    const curPct = (inspRect.height / drawerRect.height) * 100;
+    if (layoutRect.height <= 0) return;
+    const curPct = (inspRect.height / layoutRect.height) * 100;
     if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
       e.preventDefault();
       const next = clamp(curPct + (e.key === 'ArrowDown' ? 5 : -5), 18, 78);
       document.documentElement.style.setProperty('--inspector-ratio', `${next.toFixed(1)}%`);
       try { localStorage.setItem(STORAGE_KEYS.inspectorRatio, next.toFixed(1)); } catch {}
+      if (state.ui.layoutMode === 'code') syncCanvasViewport();
     }
   });
 }
@@ -687,7 +795,7 @@ function wireMinimapDisclosure() {
     state.ui.minimapOpen = minimapDetails.open;
     try { localStorage.setItem(STORAGE_KEYS.minimapOpen, String(minimapDetails.open)); } catch {}
     if (minimapDetails.open) {
-      renderer.resize();
+      syncCanvasViewport();
     }
     announceStatus(minimapDetails.open ? 'Overview expanded' : 'Overview collapsed');
   });
@@ -716,6 +824,33 @@ function installModernWebFallbacks() {
   });
   helpDialog?.addEventListener('close', () => {
     helpDialog.returnValue = '';
+  });
+
+  // Dismiss manual fallback popovers on outside pointerdown or Escape
+  document.addEventListener('pointerdown', (e) => {
+    if (nodeContextMenu.classList.contains('is-manual-open') && !nodeContextMenu.contains(e.target)) {
+      hidePopoverSafe(nodeContextMenu);
+    }
+    for (const [popEl, triggerEl] of manualFallbackPopovers) {
+      if (
+        popEl.classList.contains('is-manual-open') &&
+        !popEl.contains(e.target) &&
+        (!triggerEl || !triggerEl.contains(e.target))
+      ) {
+        hidePopoverSafe(popEl);
+      }
+    }
+  });
+  document.addEventListener('keydown', (e) => {
+    if (e.key !== 'Escape') return;
+    if (nodeContextMenu.classList.contains('is-manual-open')) {
+      hidePopoverSafe(nodeContextMenu);
+    }
+    for (const popEl of manualFallbackPopovers.keys()) {
+      if (popEl.classList.contains('is-manual-open')) {
+        hidePopoverSafe(popEl);
+      }
+    }
   });
 
   installValidationAriaSync();
@@ -770,12 +905,33 @@ function askConfirmation({ title, desc, note = '', confirmLabel = 'Delete' }) {
   });
 }
 
+const manualFallbackPopovers = new Map();
+
+function wirePopoverFallback(triggerEl, popEl) {
+  if (!triggerEl || !popEl || typeof popEl.showPopover === 'function') return;
+  manualFallbackPopovers.set(popEl, triggerEl);
+  triggerEl.addEventListener('click', () => {
+    const willOpen = !popEl.classList.contains('is-manual-open');
+    for (const other of manualFallbackPopovers.keys()) {
+      if (other !== popEl) hidePopoverSafe(other);
+    }
+    popEl.classList.toggle('is-manual-open', willOpen);
+  });
+}
+
 function hidePopoverSafe(popEl) {
   if (!popEl) return;
   if (typeof popEl.hidePopover === 'function') {
     try { popEl.hidePopover(); } catch {}
   }
   popEl.classList.remove('is-manual-open');
+}
+
+function activeWorkspaceProfile() {
+  return resolveLanguageProfile({
+    language: state.forest?.language,
+    filename: ws.current.activePath || state.forest?.filename || '',
+  });
 }
 
 // ============================================================================
@@ -790,13 +946,14 @@ function openExplorerInlineForm(op, { initialValue = '', oldPath = '' } = {}) {
   explorerInlineError.hidden = true;
   explorerInlineError.textContent = '';
 
+  const ext = activeWorkspaceProfile().extensions?.[0] || '.lean';
   if (op === 'new-file') {
-    explorerInlineLabel.textContent = 'New .lean file path';
-    explorerInlineInput.placeholder = 'e.g. Modular/Helper.lean';
+    explorerInlineLabel.textContent = `New ${ext} file path`;
+    explorerInlineInput.placeholder = `e.g. TypeSafety/Helper${ext}`;
     explorerInlineSubmit.textContent = 'Create';
   } else if (op === 'rename-file') {
     explorerInlineLabel.textContent = `Rename ${oldPath}`;
-    explorerInlineInput.placeholder = 'New relative .lean path';
+    explorerInlineInput.placeholder = `New relative ${ext} path`;
     explorerInlineSubmit.textContent = 'Rename';
   }
 
@@ -831,7 +988,194 @@ function closeWorkspaceRenameForm() {
   if (wsRenameForm) wsRenameForm.hidden = true;
 }
 
-let preFullscreenPanes = { filesOpen: true, inspectorOpen: true };
+let preFullscreenPanes = {
+  filesOpen: true,
+  inspectorOpen: true,
+  layoutMode: 'board',
+  active: false,
+};
+
+function getStageSafeMargins() {
+  const w = renderer?.width || 0;
+  const h = renderer?.height || 0;
+  return {
+    padX: Math.min(72, Math.round(w * 0.12)),
+    padTop: Math.min(62, Math.round(h * 0.14)),
+    padBottom: Math.min(78, Math.round(h * 0.18)),
+  };
+}
+
+function computeTreeFocusCamera(layoutTree) {
+  const { padX, padTop, padBottom } = getStageSafeMargins();
+  const availW = Math.max(120, renderer.width - padX * 2);
+  const availH = Math.max(90, renderer.height - padTop - padBottom);
+  const treeW = Math.max(180, layoutTree.maxX - layoutTree.minX);
+  const treeH = Math.max(110, layoutTree.maxY - layoutTree.minY);
+  const treeCx = (layoutTree.minX + layoutTree.maxX) * 0.5;
+  const treeCy = (layoutTree.minY + layoutTree.maxY) * 0.5;
+  const fitZoom = clamp(Math.min(availW / treeW, availH / treeH, 1.06), 0.22, 1.06);
+  const offsetY = ((padBottom - padTop) * 0.5) / fitZoom;
+  return {
+    targetX: treeCx,
+    targetY: treeCy + offsetY,
+    fitZoom,
+    padX,
+    padTop,
+    padBottom,
+  };
+}
+
+function isTreeFocusedInStage(layoutTree) {
+  if (!layoutTree || !renderer || renderer.width <= 4 || renderer.height <= 4) return false;
+  const { fitZoom, padX, padTop, padBottom } = computeTreeFocusCamera(layoutTree);
+  if (fitZoom < 0.58) return false;
+  const camX = state.camera.animating ? state.camera.targetX : state.camera.x;
+  const camY = state.camera.animating ? state.camera.targetY : state.camera.y;
+  const z = (state.camera.animating ? state.camera.targetZoom : state.camera.zoom) || 1;
+  if (z < fitZoom * 0.72 || z > fitZoom * 1.45) return false;
+
+  const halfW = Math.max(20, renderer.width * 0.5 - padX * 0.65) / z;
+  const topLim = Math.max(20, renderer.height * 0.5 - padTop * 0.75) / z;
+  const botLim = Math.max(20, renderer.height * 0.5 - padBottom * 0.75) / z;
+  return (
+    layoutTree.minX >= camX - halfW &&
+    layoutTree.maxX <= camX + halfW &&
+    layoutTree.minY >= camY - topLim &&
+    layoutTree.maxY <= camY + botLim
+  );
+}
+
+function focusTheoremTreeOnBoard(treeId, focusNode = null, { preferStep = false, instant = false } = {}) {
+  if (!state.scene) return;
+  const layoutTree = treeId ? state.scene.treesById.get(treeId) : null;
+  if (!layoutTree) {
+    if (focusNode) flyToWorld(focusNode.cx, focusNode.cy, 0.92);
+    return;
+  }
+
+  if (!canvasStage || canvasStage.clientWidth <= 0 || canvasStage.clientHeight <= 0) {
+    state.camera.x = state.camera.targetX = (layoutTree.minX + layoutTree.maxX) * 0.5;
+    state.camera.y = state.camera.targetY = (layoutTree.minY + layoutTree.maxY) * 0.5;
+    state.camera.animating = false;
+    pendingFocusTreeIdOnReveal = treeId;
+    pendingFitOnReveal = false;
+    return;
+  }
+  pendingFocusTreeIdOnReveal = null;
+
+  const { targetX, targetY, fitZoom, padTop, padBottom } = computeTreeFocusCamera(layoutTree);
+  if (preferStep && focusNode && !focusNode.isRoot && fitZoom < 0.58) {
+    const stepZoom = clamp(Math.max(state.camera.zoom || 1, 0.85), 0.72, 1.15);
+    const stepOffsetY = ((padBottom - padTop) * 0.5) / stepZoom;
+    setCameraTarget(focusNode.cx, focusNode.cy + stepOffsetY, stepZoom, { instant });
+    return;
+  }
+  setCameraTarget(targetX, targetY, fitZoom, { instant });
+}
+
+function ensureNodeVisibleInStage(placedNode, { minZoom = 0 } = {}) {
+  if (!placedNode || !renderer || renderer.width <= 4 || renderer.height <= 4) return;
+  const curX = state.camera.animating ? state.camera.targetX : state.camera.x;
+  const curY = state.camera.animating ? state.camera.targetY : state.camera.y;
+  const curZoom = (state.camera.animating ? state.camera.targetZoom : state.camera.zoom) || 1;
+  const targetZoom = Math.max(curZoom, minZoom);
+  const { padX, padTop, padBottom } = getStageSafeMargins();
+  const halfW = Math.max(24, renderer.width * 0.5 - padX) / targetZoom;
+  const topLim = Math.max(24, renderer.height * 0.5 - padTop) / targetZoom;
+  const botLim = Math.max(24, renderer.height * 0.5 - padBottom) / targetZoom;
+  const dx = placedNode.cx - curX;
+  const dy = placedNode.cy - curY;
+  const outX = Math.abs(dx) > halfW;
+  const outY = dy < -topLim || dy > botLim;
+  if (outX || outY || targetZoom > curZoom + 0.01) {
+    const offsetY = ((padBottom - padTop) * 0.5) / targetZoom;
+    setCameraTarget(placedNode.cx, placedNode.cy + offsetY, targetZoom);
+  }
+}
+
+function setLayoutMode(mode, { persist = true } = {}) {
+  const prevMode = state.ui.layoutMode;
+  const nextMode = mode === 'code' ? 'code' : 'board';
+  const isCode = nextMode === 'code';
+
+  if (prevMode === 'board' && isCode && state.scene) {
+    savedBoardCamera = {
+      x: state.camera.x,
+      y: state.camera.y,
+      zoom: state.camera.zoom,
+      selectedNodeId: state.ui.selectedNodeId,
+    };
+  }
+
+  state.ui.layoutMode = nextMode;
+  workspaceLayout.classList.toggle('is-code-first', isCode);
+
+  if (persist) {
+    try { localStorage.setItem(STORAGE_KEYS.layoutMode, nextMode); } catch {}
+  }
+
+  syncPaneLayoutControls();
+  if (typeof sourceStudio !== 'undefined' && sourceStudio) {
+    sourceStudio.refreshAfterLayoutChange();
+  }
+  if (typeof renderer !== 'undefined' && renderer) {
+    syncCanvasViewport();
+    if (state.scene) {
+      if (isCode && state.ui.selectedNodeId && state.scene.nodesById.has(state.ui.selectedNodeId)) {
+        const selNode = state.scene.nodesById.get(state.ui.selectedNodeId);
+        const selTree = selNode?.treeId ? state.scene.treesById.get(selNode.treeId) : null;
+        if (selTree && !isTreeFocusedInStage(selTree)) {
+          focusTheoremTreeOnBoard(selNode.treeId, selNode, { preferStep: true, instant: true });
+        } else {
+          ensureNodeVisibleInStage(selNode);
+        }
+      } else if (!isCode && prevMode === 'code') {
+        if (savedBoardCamera && savedBoardCamera.selectedNodeId === state.ui.selectedNodeId) {
+          setCameraTarget(savedBoardCamera.x, savedBoardCamera.y, savedBoardCamera.zoom, { instant: true });
+        } else if (state.ui.selectedNodeId && state.scene.nodesById.has(state.ui.selectedNodeId)) {
+          const selNode = state.scene.nodesById.get(state.ui.selectedNodeId);
+          focusTheoremTreeOnBoard(selNode.treeId, selNode, { preferStep: false, instant: true });
+        }
+        savedBoardCamera = null;
+      }
+      lastRenderSig = '';
+      renderSceneNow();
+      requestAnimationFrame(() => {
+        syncCanvasViewport();
+        if (state.scene) renderSceneNow();
+      });
+    }
+  }
+}
+
+function selectLayoutMode(mode) {
+  const targetMode = mode === 'code' ? 'code' : 'board';
+  if (preFullscreenPanes.active) {
+    const restoreFiles = preFullscreenPanes.filesOpen;
+    const restoreInsp = targetMode === 'code' ? true : preFullscreenPanes.inspectorOpen;
+    preFullscreenPanes.active = false;
+    setLayoutMode(targetMode, { persist: true });
+    setPaneVisibility({
+      filesOpen: restoreFiles,
+      inspectorOpen: restoreInsp,
+      persist: true,
+    });
+    announceStatus(targetMode === 'code' ? 'Switched to Code First layout' : 'Switched to Whiteboard First layout');
+    return;
+  }
+
+  if (state.ui.layoutMode === targetMode) return;
+  setLayoutMode(targetMode, { persist: true });
+  announceStatus(targetMode === 'code' ? 'Switched to Code First layout' : 'Switched to Whiteboard First layout');
+}
+
+function toggleLayoutMode() {
+  if (preFullscreenPanes.active) {
+    selectLayoutMode('code');
+    return;
+  }
+  selectLayoutMode(state.ui.layoutMode === 'code' ? 'board' : 'code');
+}
 
 function setPaneVisibility({ filesOpen, inspectorOpen, persist = true } = {}) {
   if (typeof filesOpen === 'boolean') {
@@ -845,30 +1189,40 @@ function setPaneVisibility({ filesOpen, inspectorOpen, persist = true } = {}) {
     if (persist) {
       try { localStorage.setItem(STORAGE_KEYS.inspectorOpen, String(inspectorOpen)); } catch {}
     }
+    if (inspectorOpen && typeof sourceStudio !== 'undefined' && sourceStudio) {
+      sourceStudio.refreshAfterLayoutChange();
+    }
   }
   syncPaneLayoutControls();
-  renderer.resize();
+  syncCanvasViewport();
 }
 
 function toggleFullscreenMode() {
   const filesOpen = !workspaceLayout.classList.contains('files-collapsed');
   const inspectorOpen = !workspaceLayout.classList.contains('drawer-collapsed');
-  const isFullscreen = !filesOpen && !inspectorOpen;
+  const isFullscreen = state.ui.layoutMode === 'board' && !filesOpen && !inspectorOpen;
 
   if (!isFullscreen) {
     preFullscreenPanes = {
       filesOpen: filesOpen || !inspectorOpen,
       inspectorOpen: inspectorOpen || !filesOpen,
+      layoutMode: state.ui.layoutMode,
+      active: true,
     };
-    if (!filesOpen && !inspectorOpen) {
-      preFullscreenPanes = { filesOpen: true, inspectorOpen: true };
+    if (state.ui.layoutMode !== 'board') {
+      setLayoutMode('board', { persist: false });
     }
-    setPaneVisibility({ filesOpen: false, inspectorOpen: false });
+    setPaneVisibility({ filesOpen: false, inspectorOpen: false, persist: false });
     announceStatus('Entered Fullscreen whiteboard');
   } else {
+    const restoreMode = preFullscreenPanes.active ? preFullscreenPanes.layoutMode : 'board';
     const restoreFiles = preFullscreenPanes.filesOpen || (!preFullscreenPanes.filesOpen && !preFullscreenPanes.inspectorOpen);
     const restoreInsp = preFullscreenPanes.inspectorOpen || (!preFullscreenPanes.filesOpen && !preFullscreenPanes.inspectorOpen);
-    setPaneVisibility({ filesOpen: restoreFiles, inspectorOpen: restoreInsp });
+    preFullscreenPanes.active = false;
+    if (restoreMode !== state.ui.layoutMode) {
+      setLayoutMode(restoreMode, { persist: false });
+    }
+    setPaneVisibility({ filesOpen: restoreFiles, inspectorOpen: restoreInsp, persist: false });
     announceStatus('Exited Fullscreen whiteboard');
   }
 }
@@ -876,14 +1230,30 @@ function toggleFullscreenMode() {
 function syncPaneLayoutControls() {
   const filesCollapsed = workspaceLayout.classList.contains('files-collapsed');
   const inspCollapsed = workspaceLayout.classList.contains('drawer-collapsed');
-  const isFullscreen = filesCollapsed && inspCollapsed;
+  const isCode = state.ui.layoutMode === 'code';
+  const isFullscreen = !isCode && filesCollapsed && inspCollapsed;
+
+  btnLayoutBoard?.setAttribute('aria-pressed', String(!isCode));
+  btnLayoutCode?.setAttribute('aria-pressed', String(isCode));
 
   if (btnFullscreen) {
     btnFullscreen.setAttribute('aria-pressed', String(isFullscreen));
-    fullscreenIconUse?.setAttribute('href', isFullscreen ? '#prfrst-ico-minimize' : '#prfrst-ico-maximize');
+    btnFullscreen.setAttribute('aria-label', isFullscreen ? 'Exit Fullscreen whiteboard' : 'Fullscreen whiteboard');
+    fullscreenIconUse?.setAttribute('href', isFullscreen ? '#ico-minimize' : '#ico-maximize');
     if (fullscreenBtnLabel) {
       fullscreenBtnLabel.textContent = isFullscreen ? 'Exit Fullscreen' : 'Fullscreen';
     }
+  }
+
+  if (btnCollapseInspector) {
+    btnCollapseInspector.title = isCode
+      ? 'Collapse Inspector & Map pane (B)'
+      : 'Collapse Inspector & Source pane (B)';
+  }
+  if (btnReopenInspector) {
+    btnReopenInspector.title = isCode
+      ? 'Expand Inspector & Map pane (B)'
+      : 'Expand Inspector & Source pane (B)';
   }
 
   // Show vertical-center edge `›` / `‹` handles whenever the corresponding pane is collapsed (including Fullscreen)
@@ -894,15 +1264,20 @@ function syncPaneLayoutControls() {
     btnReopenInspector.hidden = !inspCollapsed;
   }
 
-  // Show active file path inside canvas top-left status ONLY when Files explorer is collapsed (zero duplication)
+  // Show active file path in the primary center pane ONLY when Files explorer is collapsed (zero duplication)
   const activePath = ws.activeFile?.path || state.forest?.filename || '';
-  const showMetaFile = filesCollapsed && Boolean(activePath);
+  const showBoardMetaFile = filesCollapsed && !isCode && Boolean(activePath);
+  const showSourceMetaFile = filesCollapsed && isCode && Boolean(activePath);
   if (statActiveFile) {
     statActiveFile.textContent = activePath;
-    statActiveFile.hidden = !showMetaFile;
+    statActiveFile.hidden = !showBoardMetaFile;
   }
   if (statActiveFileDot) {
-    statActiveFileDot.hidden = !showMetaFile;
+    statActiveFileDot.hidden = !showBoardMetaFile;
+  }
+  if (sourceActiveFile) {
+    sourceActiveFile.textContent = activePath;
+    sourceActiveFile.hidden = !showSourceMetaFile;
   }
 }
 
@@ -957,11 +1332,11 @@ function renderWorkspacePopoverLists() {
       const isCurrent = item.id === ws.current.id;
       const canDelete = ws.workspaces.length > 1;
       const renBtn = `<button type="button" class="ws-pop-icon-btn" data-ws-rename="${escapeHTML(item.id)}" data-ws-title="${escapeHTML(item.title)}" aria-label="Rename workspace ${escapeHTML(item.title)}" title="Rename workspace">
-           <svg class="ui-icon" width="11" height="11" aria-hidden="true"><use href="#prfrst-ico-edit"></use></svg>
+           <svg class="ui-icon" width="11" height="11" aria-hidden="true"><use href="#ico-edit"></use></svg>
          </button>`;
       const delBtn = canDelete
         ? `<button type="button" class="ws-pop-icon-btn is-danger" data-ws-del="${escapeHTML(item.id)}" data-ws-title="${escapeHTML(item.title)}" aria-label="Delete workspace ${escapeHTML(item.title)}" title="Delete workspace">
-             <svg class="ui-icon" width="12" height="12" aria-hidden="true"><use href="#prfrst-ico-trash"></use></svg>
+             <svg class="ui-icon" width="12" height="12" aria-hidden="true"><use href="#ico-trash"></use></svg>
            </button>`
         : '';
       return `
@@ -998,8 +1373,8 @@ function renderFileExplorerTree() {
       html += `
         <details class="tree-folder" data-folder-path="${escapeHTML(sub.path)}" ${isOpen ? 'open' : ''}>
           <summary class="tree-folder-summary">
-            <svg class="ui-icon tree-folder-chevron" width="10" height="10" aria-hidden="true"><use href="#prfrst-ico-chevron"></use></svg>
-            <svg class="ui-icon" width="13" height="13" aria-hidden="true"><use href="#prfrst-ico-folder"></use></svg>
+            <svg class="ui-icon tree-folder-chevron" width="10" height="10" aria-hidden="true"><use href="#ico-chevron"></use></svg>
+            <svg class="ui-icon" width="13" height="13" aria-hidden="true"><use href="#ico-folder"></use></svg>
             <span class="file-tree-name">${escapeHTML(sub.name)}</span>
           </summary>
           <div class="tree-folder-children">
@@ -1014,7 +1389,7 @@ function renderFileExplorerTree() {
       for (const rec of folderNode.files) {
         const baseName = rec.path.split('/').pop() || rec.path;
         const isCurrent = rec.path === ws.current.activePath;
-        const modName = rec.path.replace(/\.lean$/i, '').replace(/\//g, '.');
+        const modName = rec.path.replace(/\.[^./]+$/, '').replace(/\//g, '.');
         const dirtyDot = rec.dirty ? `<span class="file-dirty-dot" aria-label="Unsaved changes"></span>` : '';
         html += `
           <li class="file-tree-row">
@@ -1025,16 +1400,16 @@ function renderFileExplorerTree() {
               aria-current="${isCurrent ? 'true' : 'false'}"
               title="${escapeHTML(rec.path)} (module ${escapeHTML(modName)})"
             >
-              <svg class="ui-icon" width="12" height="12" aria-hidden="true"><use href="#prfrst-ico-file"></use></svg>
+              <svg class="ui-icon" width="12" height="12" aria-hidden="true"><use href="#ico-file"></use></svg>
               <span class="file-tree-name">${escapeHTML(baseName)}</span>
               ${dirtyDot}
             </button>
             <span class="file-row-actions">
               <button type="button" class="file-row-btn" data-file-rename="${escapeHTML(rec.path)}" aria-label="Rename ${escapeHTML(rec.path)}" title="Rename">
-                <svg class="ui-icon" width="11" height="11" aria-hidden="true"><use href="#prfrst-ico-edit"></use></svg>
+                <svg class="ui-icon" width="11" height="11" aria-hidden="true"><use href="#ico-edit"></use></svg>
               </button>
               <button type="button" class="file-row-btn is-danger" data-file-delete="${escapeHTML(rec.path)}" aria-label="Delete ${escapeHTML(rec.path)}" title="Delete">
-                <svg class="ui-icon" width="11" height="11" aria-hidden="true"><use href="#prfrst-ico-trash"></use></svg>
+                <svg class="ui-icon" width="11" height="11" aria-hidden="true"><use href="#ico-trash"></use></svg>
               </button>
             </span>
           </li>
@@ -1049,32 +1424,53 @@ function renderFileExplorerTree() {
 }
 
 function wireFileExplorerAndCloudMenu() {
-  if (btnWorkspaceMenu && workspacePopover && typeof workspacePopover.showPopover !== 'function') {
-    btnWorkspaceMenu.addEventListener('click', () => {
-      workspacePopover.classList.toggle('is-manual-open');
-    });
-  }
+  wirePopoverFallback(btnWorkspaceMenu, workspacePopover);
+
+  btnLayoutBoard?.addEventListener('click', () => {
+    selectLayoutMode('board');
+  });
+
+  btnLayoutCode?.addEventListener('click', () => {
+    selectLayoutMode('code');
+  });
+
+  layoutSwitch?.addEventListener('keydown', (e) => {
+    if (e.key === 'ArrowRight' || e.key === 'ArrowLeft') {
+      e.preventDefault();
+      if (e.key === 'ArrowRight') {
+        selectLayoutMode('code');
+        btnLayoutCode?.focus();
+      } else {
+        selectLayoutMode('board');
+        btnLayoutBoard?.focus();
+      }
+    }
+  });
 
   btnFullscreen?.addEventListener('click', () => {
     toggleFullscreenMode();
   });
 
   btnCollapseFiles?.addEventListener('click', () => {
+    preFullscreenPanes.active = false;
     setPaneVisibility({ filesOpen: false });
     announceStatus('Collapsed Files pane');
   });
 
   btnReopenFiles?.addEventListener('click', () => {
+    preFullscreenPanes.active = false;
     setPaneVisibility({ filesOpen: true });
     announceStatus('Expanded Files pane');
   });
 
   btnCollapseInspector?.addEventListener('click', () => {
+    preFullscreenPanes.active = false;
     setPaneVisibility({ inspectorOpen: false });
     announceStatus('Collapsed Inspector pane');
   });
 
   btnReopenInspector?.addEventListener('click', () => {
+    preFullscreenPanes.active = false;
     setPaneVisibility({ inspectorOpen: true });
     announceStatus('Expanded Inspector pane');
   });
@@ -1087,8 +1483,12 @@ function wireFileExplorerAndCloudMenu() {
     if (!nextTitle || !pendingWsRenameId) return;
     const targetId = pendingWsRenameId;
     closeWorkspaceRenameForm();
-    await ws.renameWorkspace(nextTitle, targetId).catch((err) => announceStatus(err.message));
-    announceStatus(`Renamed workspace to ${nextTitle}`);
+    try {
+      await ws.renameWorkspace(nextTitle, targetId);
+      announceStatus(`Renamed workspace to ${nextTitle}`);
+    } catch (err) {
+      announceStatus(err.message);
+    }
   });
 
   document.getElementById('ws-rename-cancel')?.addEventListener('click', () => {
@@ -1121,8 +1521,12 @@ function wireFileExplorerAndCloudMenu() {
       closeWorkspaceRenameForm();
       hidePopoverSafe(workspacePopover);
       if (id && id !== ws.current.id) {
-        await ws.openWorkspace(id).catch((err) => announceStatus(err.message));
-        announceStatus(`Opened workspace ${ws.current.title}`);
+        try {
+          await ws.openWorkspace(id);
+          announceStatus(`Opened workspace ${ws.current.title}`);
+        } catch (err) {
+          announceStatus(err.message);
+        }
       }
       return;
     }
@@ -1134,13 +1538,17 @@ function wireFileExplorerAndCloudMenu() {
       hidePopoverSafe(workspacePopover);
       const ok = await askConfirmation({
         title: 'Delete Server Workspace?',
-        desc: `Permanently delete "${title}" and all its .lean files from server workspaces?`,
+        desc: `Permanently delete "${title}" and all its source files from server workspaces?`,
         note: 'Built-in templates remain available under New from Template.',
         confirmLabel: 'Delete Workspace',
       });
       if (ok) {
-        await ws.deleteWorkspace(id).catch((err) => announceStatus(err.message));
-        announceStatus(`Deleted workspace ${title}`);
+        try {
+          await ws.deleteWorkspace(id);
+          announceStatus(`Deleted workspace ${title}`);
+        } catch (err) {
+          announceStatus(err.message);
+        }
       }
       return;
     }
@@ -1184,7 +1592,8 @@ function wireFileExplorerAndCloudMenu() {
     const activeDir = ws.current.activePath.includes('/')
       ? ws.current.activePath.slice(0, ws.current.activePath.lastIndexOf('/') + 1)
       : '';
-    openExplorerInlineForm('new-file', { initialValue: `${activeDir}Lemma.lean` });
+    const ext = activeWorkspaceProfile().extensions?.[0] || '.lean';
+    openExplorerInlineForm('new-file', { initialValue: `${activeDir}Lemma${ext}` });
   });
 
   document.getElementById('btn-explorer-import')?.addEventListener('click', () => {
@@ -1259,8 +1668,12 @@ function wireFileExplorerAndCloudMenu() {
         confirmLabel: 'Delete File',
       });
       if (ok) {
-        await ws.deleteEntry(targetPath).catch((err) => announceStatus(err.message));
-        announceStatus(`Deleted ${targetPath}`);
+        try {
+          await ws.deleteEntry(targetPath);
+          announceStatus(`Deleted ${targetPath}`);
+        } catch (err) {
+          announceStatus(err.message);
+        }
       }
       return;
     }
@@ -1311,7 +1724,6 @@ function syncBoardStaleState() {
   const stale = isBoardStale();
   if (state.ui.boardStale === stale) return;
   state.ui.boardStale = stale;
-  canvasStage?.classList.toggle('is-board-stale', stale);
   if (state.ui.selectedNodeId) {
     const curNode = state.scene?.nodesById.get(state.ui.selectedNodeId);
     if (curNode) renderInspector(curNode);
@@ -1337,7 +1749,6 @@ function applyForest(forest, fitAfter = false, preferredNodeId = null) {
   state.forest = forest;
   state.ui.pendingParamAction = null;
   state.ui.boardStale = false;
-  canvasStage?.classList.remove('is-board-stale');
   rebuildScene();
 
   syncDocumentTitle(forest);
@@ -1355,14 +1766,8 @@ function applyForest(forest, fitAfter = false, preferredNodeId = null) {
 
   const treeCount = forest.trees?.length ?? 0;
   const openCount = forest.stats?.openGoals ?? 0;
-  const hasIncompleteOrErr = (forest.trees || []).some((t) => t.verdict !== 'verified');
   if (statForestSummary) {
-    const summaryRight = openCount > 0
-      ? `${openCount} open`
-      : hasIncompleteOrErr
-        ? 'incomplete'
-        : 'verified';
-    statForestSummary.textContent = `${treeCount} ${treeCount === 1 ? 'theorem' : 'theorems'} · ${summaryRight}`;
+    statForestSummary.textContent = `${treeCount} ${treeCount === 1 ? 'theorem' : 'theorems'}`;
   }
   statNodes.textContent = String(forest.stats?.totalNodes ?? 0);
   const us = forest.parseTimeUs ?? 1;
@@ -1379,7 +1784,7 @@ function applyForest(forest, fitAfter = false, preferredNodeId = null) {
   } else if (forest.trees && forest.trees.length > 0) {
     selectNode(forest.trees[0].rootId, false);
   } else {
-    inspectorBody.innerHTML = '<p class="empty-hint">No declarations found. Click "+ Theorem" to create one on the whiteboard.</p>';
+    inspectorBody.innerHTML = '<p class="empty-hint">No declarations found. Write a theorem in Source or press "+ Theorem" (T) on the board.</p>';
   }
 }
 
@@ -1394,12 +1799,11 @@ function syncToolbarState() {
 
   let totalDeep = 0;
   let foldedDeep = 0;
-  const treeOffsets = state.layout?.treeOffsets || {};
+  const trees = state.forest?.trees || [];
   const foldedMap = state.layout?.foldedNodes || {};
-  let hasManualTreeOffsets = false;
+  const hasManualTreeOffsets = hasAnyTreeOffsets(state.layout, trees);
 
-  for (const t of state.forest?.trees || []) {
-    if (treeOffsets[t.name] || treeOffsets[t.id]) hasManualTreeOffsets = true;
+  for (const t of trees) {
     for (const n of t.nodes || []) {
       if (n.depth >= 2 && n.premiseIds && n.premiseIds.length > 0) {
         totalDeep++;
@@ -1448,9 +1852,36 @@ function rebuildScene() {
   syncToolbarState();
 }
 
+function setCameraTarget(wx, wy, zoom, { instant = false } = {}) {
+  if (instant || state.reducedMotion) {
+    state.camera.x = state.camera.targetX = wx;
+    state.camera.y = state.camera.targetY = wy;
+    state.camera.zoom = state.camera.targetZoom = zoom;
+    state.camera.animating = false;
+  } else {
+    state.camera.targetX = wx;
+    state.camera.targetY = wy;
+    state.camera.targetZoom = zoom;
+    state.camera.animating = true;
+  }
+}
+
 function fitForestToScreen(instant = false) {
   if (!state.scene) return;
   const b = state.scene.bounds;
+  const targetX = (b.minX + b.maxX) * 0.5;
+  const targetY = (b.minY + b.maxY) * 0.5;
+  pendingFocusTreeIdOnReveal = null;
+
+  if (!canvasStage || canvasStage.clientWidth <= 0 || canvasStage.clientHeight <= 0) {
+    state.camera.x = state.camera.targetX = targetX;
+    state.camera.y = state.camera.targetY = targetY;
+    state.camera.animating = false;
+    pendingFitOnReveal = true;
+    return;
+  }
+  pendingFitOnReveal = false;
+
   const w = Math.max(260, b.maxX - b.minX);
   const h = Math.max(180, b.maxY - b.minY);
   const padX = 90;
@@ -1458,38 +1889,49 @@ function fitForestToScreen(instant = false) {
   const scaleX = Math.max(200, renderer.width - padX * 2) / w;
   const scaleY = Math.max(160, renderer.height - padY * 2) / h;
   const targetZoom = clamp(Math.min(scaleX, scaleY, 1.18), 0.12, 1.45);
-  const targetX = (b.minX + b.maxX) * 0.5;
-  const targetY = (b.minY + b.maxY) * 0.5;
-
-  if (instant || state.reducedMotion) {
-    state.camera.x = state.camera.targetX = targetX;
-    state.camera.y = state.camera.targetY = targetY;
-    state.camera.zoom = state.camera.targetZoom = targetZoom;
-    state.camera.animating = false;
-  } else {
-    state.camera.targetX = targetX;
-    state.camera.targetY = targetY;
-    state.camera.targetZoom = targetZoom;
-    state.camera.animating = true;
-  }
+  setCameraTarget(targetX, targetY, targetZoom, { instant });
 }
 
 function flyToWorld(wx, wy, minZoom = 0.92) {
-  const z = Math.max(state.camera.zoom, minZoom);
-  if (state.reducedMotion) {
-    state.camera.x = state.camera.targetX = wx;
-    state.camera.y = state.camera.targetY = wy;
-    state.camera.zoom = state.camera.targetZoom = z;
-    state.camera.animating = false;
-  } else {
-    state.camera.targetX = wx;
-    state.camera.targetY = wy;
-    state.camera.targetZoom = z;
-    state.camera.animating = true;
-  }
+  setCameraTarget(wx, wy, Math.max(state.camera.zoom, minZoom));
+}
+
+const STAGE_CHROME_SELECTOR = '.floating-toolbar, .minimap-card, .perf-card, .stage-top-right, .stage-top-left, .pane-edge-reopen';
+
+function isStageChromeTarget(target) {
+  return Boolean(target?.closest?.(STAGE_CHROME_SELECTOR));
 }
 
 function wireCanvasInteractions() {
+  const beginConnectLemmaDrag = (e, rawTree, startX, startY, sx, sy, world, selectNodeId = null) => {
+    if (isBoardStale()) {
+      announceStatus('Source has un-elaborated edits — press Elaborate (⌘↵) before connecting theorems');
+      return true;
+    }
+    if (selectNodeId) selectNode(selectNodeId, false);
+    state.drag = {
+      kind: 'connect-lemma',
+      fromTreeId: rawTree.id,
+      fromTreeName: rawTree.name,
+      startX,
+      startY,
+      startSx: sx,
+      startSy: sy,
+      targetNodeId: null,
+      moved: true,
+    };
+    state.ui.activeConnectDrag = {
+      fromTreeId: rawTree.id,
+      x1: startX,
+      y1: startY,
+      x2: world.x,
+      y2: world.y,
+      hasTarget: false,
+    };
+    canvasStage.setPointerCapture(e.pointerId);
+    return true;
+  };
+
   canvasStage.addEventListener('wheel', (e) => {
     const activeNoteTa = e.target.closest?.('textarea.v-note-body');
     if (
@@ -1526,7 +1968,7 @@ function wireCanvasInteractions() {
   }, { passive: false });
 
   canvasStage.addEventListener('dblclick', (e) => {
-    if (e.target.closest('.floating-toolbar') || e.target.closest('.minimap-card') || e.target.closest('.perf-card') || e.target.closest('.stage-top-right') || e.target.closest('.stage-top-left') || e.target.closest('.pane-edge-reopen')) return;
+    if (isStageChromeTarget(e.target)) return;
     if (!state.scene) return;
     const rect = canvasStage.getBoundingClientRect();
     const world = renderer.screenToWorld(e.clientX - rect.left, e.clientY - rect.top, state.camera);
@@ -1663,7 +2105,7 @@ function wireCanvasInteractions() {
   });
 
   canvasStage.addEventListener('pointerdown', (e) => {
-    if (e.target.closest('.floating-toolbar') || e.target.closest('.minimap-card') || e.target.closest('.perf-card') || e.target.closest('.stage-top-right') || e.target.closest('.stage-top-left') || e.target.closest('.pane-edge-reopen')) return;
+    if (isStageChromeTarget(e.target)) return;
     if (e.target.closest('[data-action]') || e.target.closest('textarea, input, [contenteditable="true"]')) return;
 
     const rect = canvasStage.getBoundingClientRect();
@@ -1727,31 +2169,16 @@ function wireCanvasInteractions() {
         const onPort = cap.canConnect && Math.hypot(world.x - cap.portX, world.y - cap.portY) <= 13;
 
         if (rawTree && layoutTree && (onPort || (e.shiftKey && cap.canConnect))) {
-          if (isBoardStale()) {
-            announceStatus('Source has un-elaborated edits — press Elaborate (⌘↵) before connecting theorems');
-            return;
-          }
-          if (layoutTree.rootPlaced) selectNode(layoutTree.rootPlaced.id, false);
-          state.drag = {
-            kind: 'connect-lemma',
-            fromTreeId: rawTree.id,
-            fromTreeName: rawTree.name,
-            startX: cap.portX,
-            startY: cap.portY,
-            startSx: sx,
-            startSy: sy,
-            targetNodeId: null,
-            moved: true,
-          };
-          state.ui.activeConnectDrag = {
-            fromTreeId: rawTree.id,
-            x1: cap.portX,
-            y1: cap.portY,
-            x2: world.x,
-            y2: world.y,
-            hasTarget: false,
-          };
-          canvasStage.setPointerCapture(e.pointerId);
+          beginConnectLemmaDrag(
+            e,
+            rawTree,
+            cap.portX,
+            cap.portY,
+            sx,
+            sy,
+            world,
+            layoutTree.rootPlaced?.id || null,
+          );
           return;
         }
 
@@ -1779,30 +2206,7 @@ function wireCanvasInteractions() {
         const rawTree = state.forest.trees.find((t) => t.id === placedNode.treeId);
 
         if (placedNode.isRoot && rawTree && e.shiftKey && rawTree.declKind !== 'example') {
-          if (isBoardStale()) {
-            announceStatus('Source has un-elaborated edits — press Elaborate (⌘↵) before connecting theorems');
-            return;
-          }
-          state.drag = {
-            kind: 'connect-lemma',
-            fromTreeId: rawTree.id,
-            fromTreeName: rawTree.name,
-            startX: placedNode.cx,
-            startY: placedNode.cy,
-            startSx: sx,
-            startSy: sy,
-            targetNodeId: null,
-            moved: true,
-          };
-          state.ui.activeConnectDrag = {
-            fromTreeId: rawTree.id,
-            x1: placedNode.cx,
-            y1: placedNode.cy,
-            x2: world.x,
-            y2: world.y,
-            hasTarget: false,
-          };
-          canvasStage.setPointerCapture(e.pointerId);
+          beginConnectLemmaDrag(e, rawTree, placedNode.cx, placedNode.cy, sx, sy, world);
           return;
         }
 
@@ -1919,9 +2323,8 @@ function wireCanvasInteractions() {
         state.drag.moved = true;
         if (state.drag.kind === 'tree') {
           materializeAllAutoTreeOffsets();
-          const tName = state.drag.treeRef.name;
-          const curOff = state.layout.treeOffsets[tName] || { x: 0, y: 0 };
-          state.layout.treeOffsets[tName] = { ...curOff };
+          const curOff = getTreeOffset(state.layout, state.drag.treeRef) || { x: 0, y: 0 };
+          setTreeOffset(state.layout, state.drag.treeRef, { ...curOff }, state.forest?.trees);
           state.drag.origX = curOff.x;
           state.drag.origY = curOff.y;
         } else if (state.drag.kind === 'branch') {
@@ -1943,11 +2346,15 @@ function wireCanvasInteractions() {
       state.camera.x = state.drag.origX - dxWorld;
       state.camera.y = state.drag.origY - dyWorld;
     } else if (state.drag.kind === 'tree') {
-      const tName = state.drag.treeRef.name;
-      state.layout.treeOffsets[tName] = {
-        x: Math.round(state.drag.origX + dxWorld),
-        y: Math.round(state.drag.origY + dyWorld),
-      };
+      setTreeOffset(
+        state.layout,
+        state.drag.treeRef,
+        {
+          x: Math.round(state.drag.origX + dxWorld),
+          y: Math.round(state.drag.origY + dyWorld),
+        },
+        state.forest?.trees,
+      );
       rebuildScene();
     } else if (state.drag.kind === 'branch') {
       const nid = state.drag.nodeRef.id;
@@ -2038,7 +2445,7 @@ function wireCanvasInteractions() {
   // 2. Theorem Caption Pill -> Theorem Menu
   // 3. Empty Canvas -> Whiteboard Creation & View Menu (places new theorem/note right at cursor!)
   canvasStage.addEventListener('contextmenu', (e) => {
-    if (e.target.closest('.floating-toolbar') || e.target.closest('.minimap-card') || e.target.closest('.perf-card') || e.target.closest('.stage-top-right') || e.target.closest('.stage-top-left') || e.target.closest('.pane-edge-reopen')) return;
+    if (isStageChromeTarget(e.target)) return;
     if (e.target.closest('textarea, input, [contenteditable="true"]')) return; // Preserve native Copy/Paste inside note fields!
     if (!state.scene) return;
 
@@ -2080,7 +2487,9 @@ function wireCanvasInteractions() {
     state.camera.x = (mx - t.mw * 0.5) / t.scale + t.cx;
     state.camera.y = (my - t.mh * 0.5) / t.scale + t.cy;
   };
+  const stopMiniDrag = () => { miniDragging = false; };
   minimapCanvas.addEventListener('pointerdown', (e) => {
+    if (e.button !== 0) return;
     miniDragging = true;
     minimapCanvas.setPointerCapture(e.pointerId);
     jumpFromMinimap(e);
@@ -2088,19 +2497,26 @@ function wireCanvasInteractions() {
   minimapCanvas.addEventListener('pointermove', (e) => {
     if (miniDragging) jumpFromMinimap(e);
   });
-  minimapCanvas.addEventListener('pointerup', () => { miniDragging = false; });
+  minimapCanvas.addEventListener('pointerup', stopMiniDrag);
+  minimapCanvas.addEventListener('pointercancel', stopMiniDrag);
+  minimapCanvas.addEventListener('lostpointercapture', stopMiniDrag);
 }
 
 function materializeAllAutoTreeOffsets() {
   if (!state.forest || !state.scene) return;
   for (const t of state.forest.trees) {
-    if (!state.layout.treeOffsets[t.name] && !state.layout.treeOffsets[t.id]) {
+    if (!getTreeOffset(state.layout, t)) {
       const placed = state.scene.treesById.get(t.id);
-      if (placed && t.name) {
-        state.layout.treeOffsets[t.name] = {
-          x: Math.round(placed.baseX),
-          y: Math.round(placed.baseY),
-        };
+      if (placed && (t.name || t.id)) {
+        setTreeOffset(
+          state.layout,
+          t,
+          {
+            x: Math.round(placed.baseX),
+            y: Math.round(placed.baseY),
+          },
+          state.forest.trees,
+        );
       }
     }
   }
@@ -2112,6 +2528,7 @@ function toggleFoldNode(nodeId) {
     const n = t.nodes.find((x) => x.id === nodeId);
     if (n && n.premiseIds && n.premiseIds.length > 0) {
       const nextFolded = !state.layout.foldedNodes[nodeId];
+      pushCurrentStateToUndo(nextFolded ? 'Fold subtree' : 'Unfold subtree');
       if (nextFolded) state.layout.foldedNodes[nodeId] = true;
       else delete state.layout.foldedNodes[nodeId];
       rebuildScene();
@@ -2163,6 +2580,30 @@ function selectNode(nodeId, fly = false, syncSource = true) {
   }
 }
 
+async function triggerNodeRuleAction(nodeId, ruleIdx, { selectAndOpenInspector = false } = {}) {
+  const node = state.scene?.nodesById.get(nodeId);
+  const act = node?.actions?.[Number(ruleIdx)];
+  if (!node || !act) return;
+  if (act.needsInput) {
+    if (selectAndOpenInspector) {
+      selectNode(nodeId, false);
+    }
+    state.ui.pendingParamAction = act;
+    renderInspector(node);
+    if (selectAndOpenInspector) {
+      setPaneVisibility({ inspectorOpen: true });
+    }
+    document.getElementById('insp-param-input')?.focus();
+    return;
+  }
+  await mutateProof({
+    operation: 'apply_tactic',
+    nodeId: node.id,
+    actionId: act.id,
+    tactic: act.tactic,
+  }).catch(() => {});
+}
+
 function wireInspectorActions() {
   inspectorBody.addEventListener('click', async (e) => {
     const jumpChip = e.target.closest('[data-jump-thm-name]');
@@ -2182,22 +2623,7 @@ function wireInspectorActions() {
         announceStatus('Source has un-elaborated edits — press Elaborate (⌘↵) before applying rules');
         return;
       }
-      const node = state.scene?.nodesById.get(state.ui.selectedNodeId);
-      const act = node?.actions?.[Number(ruleBtn.dataset.ruleIdx)];
-      if (!node || !act) return;
-      if (act.needsInput) {
-        state.ui.pendingParamAction = act;
-        renderInspector(node);
-        const inp = document.getElementById('insp-param-input');
-        inp?.focus();
-        return;
-      }
-      await mutateProof({
-        operation: 'apply_tactic',
-        nodeId: node.id,
-        actionId: act.id,
-        tactic: act.tactic,
-      }).catch(() => {});
+      await triggerNodeRuleAction(state.ui.selectedNodeId, ruleBtn.dataset.ruleIdx);
       return;
     }
 
@@ -2278,7 +2704,7 @@ function renderInspector(node) {
   inspRuleKind.textContent = `${node.treeName} · ${verdictMeta.label} · L${node.sourceLine}`;
 
   const hasErr = Boolean(node.hasError && node.errors?.length);
-  const statusIconId = node.status === 'open' ? 'prfrst-ico-open-goal' : 'prfrst-ico-check';
+  const statusIconId = node.status === 'open' ? 'ico-open-goal' : 'ico-check';
   const statusTone = hasErr
     ? 'tone-error'
     : (node.status === 'open' ? 'tone-open' : 'tone-proven');
@@ -2300,25 +2726,25 @@ function renderInspector(node) {
   const canFold = node.premiseIds && node.premiseIds.length > 0;
   const foldBtn = canFold
     ? `<button type="button" class="flat-btn compact" data-insp-action="fold" data-node-id="${escapeHTML(node.id)}">
-         <svg class="ui-icon" width="12" height="12" aria-hidden="true"><use href="#prfrst-ico-fold"></use></svg>
+         <svg class="ui-icon" width="12" height="12" aria-hidden="true"><use href="#ico-fold"></use></svg>
          <span>${node.folded ? `Unfold (+${node.hiddenCount})` : 'Fold Premises'}</span>
        </button>`
     : '';
   const unpinBtn = node.isPinned
     ? `<button type="button" class="flat-btn compact" data-insp-action="unpin" data-node-id="${escapeHTML(node.id)}">
-         <svg class="ui-icon" width="12" height="12" aria-hidden="true"><use href="#prfrst-ico-arrange"></use></svg>
+         <svg class="ui-icon" width="12" height="12" aria-hidden="true"><use href="#ico-arrange"></use></svg>
          <span>Snap Back</span>
        </button>`
     : '';
   const pruneBtn = node.canPrune
     ? `<button type="button" class="flat-btn compact danger-hover" data-insp-action="prune" data-node-id="${escapeHTML(node.id)}" title="Reset this tactic step and its premises back to an open sorry goal"${staleAttr}>
-         <svg class="ui-icon" width="12" height="12" aria-hidden="true"><use href="#prfrst-ico-reset"></use></svg>
+         <svg class="ui-icon" width="12" height="12" aria-hidden="true"><use href="#ico-reset"></use></svg>
          <span>Reset to sorry</span>
        </button>`
     : '';
   const extractBtn = (node.canEdit && !hasErr)
     ? `<button type="button" class="flat-btn compact" data-insp-action="extract-lemma" data-node-id="${escapeHTML(node.id)}" title="Extract this open subgoal as a standalone theorem tree on the whiteboard"${staleAttr}>
-         <svg class="ui-icon" width="12" height="12" aria-hidden="true"><use href="#prfrst-ico-extract"></use></svg>
+         <svg class="ui-icon" width="12" height="12" aria-hidden="true"><use href="#ico-extract"></use></svg>
          <span>Extract Theorem…</span>
        </button>`
     : '';
@@ -2331,7 +2757,7 @@ function renderInspector(node) {
     const combinedMsg = node.errors.map((d) => `L${d.line}: ${d.message}`).join('\n\n');
     const undoBtn = history.canUndo
       ? `<button type="button" class="flat-btn compact" data-insp-action="undo" data-node-id="${escapeHTML(node.id)}">
-           <svg class="ui-icon" width="12" height="12" aria-hidden="true"><use href="#prfrst-ico-undo"></use></svg>
+           <svg class="ui-icon" width="12" height="12" aria-hidden="true"><use href="#ico-undo"></use></svg>
            <span>Undo ⌘Z</span>
          </button>`
       : '';
@@ -2393,7 +2819,7 @@ function renderInspector(node) {
     editSectionHtml = `
       <div class="insp-group">
         <span class="insp-k ${hasErr ? 'tone-error' : 'tone-open'}">
-          <svg class="ui-icon" width="12" height="12" aria-hidden="true"><use href="#prfrst-ico-wand"></use></svg>
+          <svg class="ui-icon" width="12" height="12" aria-hidden="true"><use href="#ico-wand"></use></svg>
           <span>${hasErr ? 'Fix or Replace Tactic' : 'Apply Inference Rule'}</span>
         </span>
         <div class="rule-palette">${chipsHtml}</div>
@@ -2484,11 +2910,7 @@ function wireToolbarAndShortcuts() {
       applyFontScale(Number(btn.dataset.fontPct), true);
     });
   });
-  if (btnFontSize && fontSizePopover && typeof fontSizePopover.showPopover !== 'function') {
-    btnFontSize.addEventListener('click', () => {
-      fontSizePopover.classList.toggle('is-manual-open');
-    });
-  }
+  wirePopoverFallback(btnFontSize, fontSizePopover);
 
   // Theme toggle (Dark Graphite vs Paper Light) with atomic single-frame switch
   const btnTheme = document.getElementById('btn-theme');
@@ -2510,10 +2932,11 @@ function wireToolbarAndShortcuts() {
   const btnGentzen = document.getElementById('btn-orient-gentzen');
   const btnTopdown = document.getElementById('btn-orient-topdown');
   const setOrientation = (orient) => {
+    if (state.orientation === orient) return;
+    pushCurrentStateToUndo('Change tree orientation');
     state.orientation = orient;
     state.layout.orientation = orient;
-    btnGentzen.setAttribute('aria-pressed', String(orient === 'gentzen'));
-    btnTopdown.setAttribute('aria-pressed', String(orient === 'topdown'));
+    syncOrientationButtons(orient);
     state.layout.treeOffsets = {};
     rebuildScene();
     ws.scheduleLayoutAutoSave(state.layout);
@@ -2525,10 +2948,12 @@ function wireToolbarAndShortcuts() {
   // Compact Gamma toggle
   const btnGamma = document.getElementById('btn-compact-gamma');
   btnGamma.addEventListener('click', () => {
+    pushCurrentStateToUndo('Toggle compact Γ');
     state.ui.compactGamma = !state.ui.compactGamma;
     btnGamma.setAttribute('aria-pressed', String(state.ui.compactGamma));
     state.layout.treeOffsets = {};
     rebuildScene();
+    ws.scheduleLayoutAutoSave(state.layout);
     fitForestToScreen(false);
   });
 
@@ -2594,8 +3019,20 @@ function wireToolbarAndShortcuts() {
     openHelpDialog();
   });
 
+  const isAnyDialogOpen = () =>
+    Boolean(exportDialog.open || theoremDialog.open || confirmDialog.open || helpDialog?.open);
+
   window.addEventListener('keydown', (e) => {
-    if (e.code === 'Space' && !isEditingText(e.target)) {
+    if (
+      e.code === 'Space' &&
+      !e.metaKey &&
+      !e.ctrlKey &&
+      !e.altKey &&
+      !isEditingText(e.target) &&
+      !isAnyDialogOpen() &&
+      !e.target?.closest?.('button, a, summary, select, details, [popover], dialog')
+    ) {
+      e.preventDefault();
       state.spaceHeld = true;
     }
     if ((e.metaKey || e.ctrlKey) && (e.key === 's' || e.key === 'S')) {
@@ -2619,7 +3056,14 @@ function wireToolbarAndShortcuts() {
       elaborateEditorSource();
       return;
     }
-    if (isEditingText(e.target) || exportDialog.open || theoremDialog.open || confirmDialog.open || helpDialog?.open) return;
+    if ((e.metaKey || e.ctrlKey) && !e.altKey && (e.key === '\\' || e.key === '|' || e.code === 'Backslash')) {
+      if (!isAnyDialogOpen()) {
+        e.preventDefault();
+        toggleLayoutMode();
+        return;
+      }
+    }
+    if (isEditingText(e.target) || isAnyDialogOpen()) return;
     if (e.metaKey || e.ctrlKey || e.altKey) return;
 
     if (e.key === '?') {
@@ -2627,10 +3071,13 @@ function wireToolbarAndShortcuts() {
       openHelpDialog();
     } else if (e.key === 'f' || e.key === 'F') fitForestToScreen(false);
     else if (e.key === '\\') toggleFullscreenMode();
+    else if (e.key === '|') toggleLayoutMode();
     else if (e.key === 'e' || e.key === 'E') {
+      preFullscreenPanes.active = false;
       const open = workspaceLayout.classList.contains('files-collapsed');
       setPaneVisibility({ filesOpen: open });
     } else if (e.key === 'b' || e.key === 'B') {
+      preFullscreenPanes.active = false;
       const open = workspaceLayout.classList.contains('drawer-collapsed');
       setPaneVisibility({ inspectorOpen: open });
     }
@@ -2641,6 +3088,12 @@ function wireToolbarAndShortcuts() {
   });
   window.addEventListener('keyup', (e) => {
     if (e.code === 'Space') state.spaceHeld = false;
+  });
+  window.addEventListener('blur', () => {
+    state.spaceHeld = false;
+  });
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) state.spaceHeld = false;
   });
 }
 
@@ -2701,17 +3154,13 @@ async function jumpToTheoremDefinition({ name = '', filePath = '', treeId = '', 
     }
 
     const trees = state.forest?.trees || [];
-    const shortTarget = name.includes('.') ? name.slice(name.lastIndexOf('.') + 1) : name;
     let targetTree = null;
 
     if (treeId && !filePath) {
       targetTree = trees.find((t) => t.id === treeId) || null;
     }
     if (!targetTree && name) {
-      targetTree = trees.find((t) => {
-        const shortCand = t.name?.includes('.') ? t.name.slice(t.name.lastIndexOf('.') + 1) : t.name;
-        return t.name === name || shortCand === shortTarget;
-      }) || null;
+      targetTree = trees.find((t) => matchesTheoremName(t.name, name)) || null;
     }
     if (!targetTree && startLine > 0) {
       targetTree = trees.find((t) => startLine >= t.startLine && startLine <= t.endLine) || null;
@@ -2719,7 +3168,8 @@ async function jumpToTheoremDefinition({ name = '', filePath = '', treeId = '', 
 
     const line = targetTree?.startLine || startLine || 1;
     if (targetTree?.rootId && state.scene?.nodesById.has(targetTree.rootId)) {
-      selectNode(targetTree.rootId, true, false);
+      selectNode(targetTree.rootId, false, false);
+      focusTheoremTreeOnBoard(targetTree.id);
     }
     sourceStudio.focusLineColumn(line, 1, { scroll: true, focusTextarea: false });
     announceStatus(
@@ -2733,11 +3183,7 @@ async function jumpToTheoremDefinition({ name = '', filePath = '', treeId = '', 
 }
 
 function wireEditorAndExport() {
-  if (btnSourceOutline && sourceOutlinePopover && typeof sourceOutlinePopover.showPopover !== 'function') {
-    btnSourceOutline.addEventListener('click', () => {
-      sourceOutlinePopover.classList.toggle('is-manual-open');
-    });
-  }
+  wirePopoverFallback(btnSourceOutline, sourceOutlinePopover);
 
   attachMathAbbreviationInput(thmBindersInput, { getProfile: () => sourceStudio.profile });
   attachMathAbbreviationInput(thmGoalInput, { getProfile: () => sourceStudio.profile });
@@ -2801,14 +3247,7 @@ function wireEditorAndExport() {
     const col = Number(item.dataset.diagCol) || 1;
     state.ui.activeSourceLine = line;
     sourceStudio.focusLineColumn(line, col, { scroll: true, focusTextarea: true });
-    if (state.scene) {
-      for (const n of state.scene.visibleNodes) {
-        if (n.sourceLine === line) {
-          selectNode(n.id, true, false);
-          break;
-        }
-      }
-    }
+    selectNodeForSourceLine(line);
   });
 
   const btnOpenExport = document.getElementById('btn-open-export');
@@ -2858,8 +3297,10 @@ function wireEditorAndExport() {
   document.getElementById('btn-copy-lean').addEventListener('click', async () => {
     try {
       await navigator.clipboard.writeText(exportLeanCode.textContent || '');
-      exportFeedback.textContent = 'Copied .lean to clipboard';
-      announceStatus('Copied Lean 4 source to clipboard');
+      const prof = activeWorkspaceProfile();
+      const ext = prof.extensions?.[0] || '.lean';
+      exportFeedback.textContent = `Copied ${ext} to clipboard`;
+      announceStatus(`Copied ${prof.displayName} source to clipboard`);
     } catch {
       exportFeedback.textContent = 'Clipboard access denied';
       announceStatus('Copy failed');
@@ -2869,7 +3310,7 @@ function wireEditorAndExport() {
   btnDownloadSidecar.addEventListener('click', async () => {
     const data = await refreshExportPreview();
     if (!data?.sidecarJson) return;
-    downloadTextBlob(data.sidecarName || 'Layout.prfrst.json', data.sidecarJson, 'application/json');
+    downloadTextBlob(data.sidecarName || 'Layout.proof-forest.json', data.sidecarJson, 'application/json');
     exportFeedback.textContent = `Downloaded ${data.sidecarName}`;
     announceStatus(`Downloaded ${data.sidecarName}`);
   });
@@ -2930,23 +3371,29 @@ function renderDiagnostics(diags) {
   }).join('');
 }
 
+let elabReqSeq = 0;
+
 async function saveAndElaborateCloud() {
   await elaborateEditorSource(true);
 }
 
 async function elaborateEditorSource(announceSaved = false) {
   if (!state.forest) return;
+  const reqId = ++elabReqSeq;
   const prevSnap = normalizeSourceForHashCheck(leanEditor.value) !== normalizeSourceForHashCheck(state.forest.source)
     ? captureSnapshot('Edit source')
     : null;
   state.layout.orientation = state.orientation;
   const active = ws.activeFile;
+  const targetWsId = ws.current.id;
+  const targetPath = active?.path || '';
 
   try {
-    if (active && ws.current.id) {
+    if (active && targetWsId) {
       active.source = leanEditor.value;
       active.layout = normalizeLayout(state.layout, state.orientation);
       const data = await ws.persistFileRecord(active, { elaborate: true, setActive: true });
+      if (reqId !== elabReqSeq || ws.current.id !== targetWsId || ws.current.activePath !== targetPath) return;
       if (prevSnap) commitUndoSnapshot(prevSnap);
       if (data?.forest) {
         applyForest(data.forest, false);
@@ -2963,10 +3410,12 @@ async function elaborateEditorSource(announceSaved = false) {
       filename: state.forest.filename || 'Scratchpad.lean',
       source: leanEditor.value,
     });
+    if (reqId !== elabReqSeq) return;
     if (prevSnap) commitUndoSnapshot(prevSnap);
     applyForest(res, false);
     announceStatus(`Elaborated ${res.stats?.totalNodes || 0} nodes in ${res.parseTimeUs} µs`);
   } catch (err) {
+    if (reqId !== elabReqSeq) return;
     announceStatus(`Elaborate/save failed: ${err.message}`);
   }
 }
@@ -3006,19 +3455,22 @@ async function restoreSnapshot(snap) {
   if (!snap) return;
   state.layout = normalizeLayout(snap.layout);
   state.orientation = state.layout.orientation;
-  document.getElementById('btn-orient-gentzen')?.setAttribute('aria-pressed', String(state.orientation === 'gentzen'));
-  document.getElementById('btn-orient-topdown')?.setAttribute('aria-pressed', String(state.orientation === 'topdown'));
+  syncOrientationButtons(state.orientation);
 
+  const targetFilename = ws.current.activePath || snap.filename;
   const res = await api.elaborate({
     workspaceId: ws.current.id || undefined,
-    filename: snap.filename,
+    filename: targetFilename,
     source: snap.source,
   });
   applyForest(res, false, snap.selectedNodeId);
 
   const active = ws.activeFile;
   if (active) {
-    active.source = res.source || snap.source;
+    active.source = res.source ?? snap.source;
+    active.forest = res;
+    active.elaboratedSource = active.source;
+    active.elaboratedAtRev = ws.current.sourceRev;
     active.layout = normalizeLayout(state.layout, state.orientation);
     ws.scheduleLayoutAutoSave(active.layout);
   }
@@ -3057,7 +3509,7 @@ async function mutateProof(payload) {
     return null;
   }
   state.mutating = true;
-  hideNodeContextMenu();
+  hidePopoverSafe(nodeContextMenu);
 
   const desiredPosition = payload.position || null;
   if (payload.operation === 'add_theorem' || payload.operation === 'extract_lemma') {
@@ -3086,12 +3538,21 @@ async function mutateProof(payload) {
       const createdTree = data.createdTreeId
         ? data.forest.trees.find((t) => t.id === data.createdTreeId)
         : null;
-      const key = createdTree?.name || payload.declName || data.createdTreeId;
-      if (key) {
-        state.layout.treeOffsets[key] = {
-          x: Math.round(desiredPosition.x),
-          y: Math.round(desiredPosition.y),
-        };
+      const targetTree = createdTree || (
+        (payload.declName || data.createdTreeId)
+          ? { id: data.createdTreeId || '', name: payload.declName || data.createdTreeId }
+          : null
+      );
+      if (targetTree) {
+        setTreeOffset(
+          state.layout,
+          targetTree,
+          {
+            x: Math.round(desiredPosition.x),
+            y: Math.round(desiredPosition.y),
+          },
+          data.forest.trees,
+        );
       }
     }
 
@@ -3134,11 +3595,12 @@ async function mutateProof(payload) {
 }
 
 function wireTheoremModalAndContextMenu() {
-  // Toggle theorem identifier visibility when switching `theorem` vs `example`
+  // Toggle theorem identifier visibility & constraint state when switching `theorem` vs `example`
   theoremForm.addEventListener('change', (e) => {
     if (e.target.name === 'declKind') {
       const isExample = e.target.value === 'example';
       thmNameGroup.hidden = isExample;
+      thmNameInput.disabled = isExample;
       thmNameInput.required = !isExample;
     }
   });
@@ -3182,7 +3644,7 @@ function wireTheoremModalAndContextMenu() {
         await mutateProof({
           operation: 'add_theorem',
           declKind: selectedKind,
-          declName: thmNameInput.value.trim(),
+          declName: selectedKind === 'example' ? '' : thmNameInput.value.trim(),
           binders: thmBindersInput.value.trim(),
           goal: thmGoalInput.value.trim(),
           position: pos,
@@ -3206,7 +3668,7 @@ function wireTheoremModalAndContextMenu() {
     const treeId = btn.dataset.treeId;
     const wx = Number(btn.dataset.wx);
     const wy = Number(btn.dataset.wy);
-    hideNodeContextMenu();
+    hidePopoverSafe(nodeContextMenu);
 
     // 1. Independent History Actions (bottom side-by-side bar)
     if (op === 'undo') {
@@ -3300,22 +3762,7 @@ function wireTheoremModalAndContextMenu() {
     if (!node) return;
 
     if (op === 'rule') {
-      const act = node.actions?.[Number(btn.dataset.ruleIdx)];
-      if (!act) return;
-      if (act.needsInput) {
-        selectNode(nid, false);
-        state.ui.pendingParamAction = act;
-        renderInspector(node);
-        setPaneVisibility({ inspectorOpen: true });
-        document.getElementById('insp-param-input')?.focus();
-        return;
-      }
-      await mutateProof({
-        operation: 'apply_tactic',
-        nodeId: nid,
-        actionId: act.id,
-        tactic: act.tactic,
-      }).catch(() => {});
+      await triggerNodeRuleAction(nid, btn.dataset.ruleIdx, { selectAndOpenInspector: true });
     } else if (op === 'extract') {
       openExtractLemmaModal(node);
     } else if (op === 'prune') {
@@ -3366,18 +3813,18 @@ function wireTheoremModalAndContextMenu() {
     e.preventDefault();
     items[next]?.focus({ preventScroll: true });
   }, true);
+}
 
-  // Dismiss manual fallback popover on outside click or Escape
-  document.addEventListener('pointerdown', (e) => {
-    if (nodeContextMenu.classList.contains('is-manual-open') && !nodeContextMenu.contains(e.target)) {
-      hideNodeContextMenu();
-    }
-  });
-  document.addEventListener('keydown', (e) => {
-    if (e.key === 'Escape' && nodeContextMenu.classList.contains('is-manual-open')) {
-      hideNodeContextMenu();
-    }
-  });
+function nextAvailableDeclName(baseName, { alwaysNumber = false, startIndex = 1 } = {}) {
+  const existing = new Set((state.forest?.trees || []).map((t) => t.name));
+  if (!alwaysNumber && !existing.has(baseName)) {
+    return baseName;
+  }
+  let idx = alwaysNumber ? startIndex : Math.max(2, startIndex);
+  while (existing.has(`${baseName}_${idx}`)) {
+    idx++;
+  }
+  return `${baseName}_${idx}`;
 }
 
 function computeFreeCanvasSpot() {
@@ -3472,18 +3919,17 @@ function openNewTheoremModal(customPos = null) {
   theoremDialogDesc.textContent = 'Create a new open derivation tree directly on the whiteboard and verify its signature with the active kernel.';
   thmKindFieldset.hidden = false;
   thmNameGroup.hidden = false;
+  thmNameInput.disabled = false;
   thmNameInput.required = true;
   thmBindersGroup.hidden = false;
   thmGoalGroup.hidden = false;
   thmGoalInput.required = true;
   thmGoalInput.readOnly = false;
 
-  const existing = new Set((state.forest?.trees || []).map((t) => t.name));
-  let nextIdx = (state.forest?.trees?.length || 0) + 1;
-  while (existing.has(`lemma_${nextIdx}`)) {
-    nextIdx++;
-  }
-  thmNameInput.value = `lemma_${nextIdx}`;
+  thmNameInput.value = nextAvailableDeclName('lemma', {
+    alwaysNumber: true,
+    startIndex: (state.forest?.trees?.length || 0) + 1,
+  });
   thmBindersInput.value = '(P Q : Prop) (hp : P)';
   thmGoalInput.value = 'Q → P';
   thmFooterNote.innerHTML = customPos
@@ -3505,20 +3951,15 @@ function openExtractLemmaModal(node) {
   theoremDialogDesc.textContent = 'Hoists this open sequent (Γ ⊢ φ) into its own theorem tree above the current declaration and links both trees.';
   thmKindFieldset.hidden = true;
   thmNameGroup.hidden = false;
+  thmNameInput.disabled = false;
   thmNameInput.required = true;
   thmBindersGroup.hidden = true;
   thmGoalGroup.hidden = false;
   thmGoalInput.required = true;
   thmGoalInput.readOnly = true;
 
-  const existing = new Set((state.forest?.trees || []).map((t) => t.name));
-  let base = `${node.treeName || 'subgoal'}_lem`;
-  let cand = base;
-  let k = 2;
-  while (existing.has(cand)) {
-    cand = `${base}_${k++}`;
-  }
-  thmNameInput.value = cand;
+  const shortTreeName = (node.treeName || 'subgoal').split('.').pop() || 'subgoal';
+  thmNameInput.value = nextAvailableDeclName(`${shortTreeName}_lem`, { alwaysNumber: false });
   thmGoalInput.value = node.goal;
   thmFooterNote.innerHTML = 'Replaces current <code>sorry</code> with <code>exact &lt;lemma&gt; …</code>';
   btnSubmitThm.textContent = 'Extract & Link';
@@ -3534,14 +3975,14 @@ function buildPopoverHistoryBarHTML() {
     <div class="popover-history-bar" role="group" aria-label="History actions">
       <button type="button" class="popover-undo-btn" data-ctx-op="undo" ${canUndo ? '' : 'disabled'} aria-label="Undo">
         <span class="popover-undo-label">
-          <svg class="ui-icon" width="12" height="12" aria-hidden="true"><use href="#prfrst-ico-undo"></use></svg>
+          <svg class="ui-icon" width="12" height="12" aria-hidden="true"><use href="#ico-undo"></use></svg>
           <span>Undo</span>
         </span>
         <span class="popover-kbd" aria-hidden="true">⌘Z</span>
       </button>
       <button type="button" class="popover-undo-btn" data-ctx-op="redo" ${canRedo ? '' : 'disabled'} aria-label="Redo">
         <span class="popover-undo-label">
-          <svg class="ui-icon" width="12" height="12" aria-hidden="true"><use href="#prfrst-ico-redo"></use></svg>
+          <svg class="ui-icon" width="12" height="12" aria-hidden="true"><use href="#ico-redo"></use></svg>
           <span>Redo</span>
         </span>
         <span class="popover-kbd" aria-hidden="true">⌘⇧Z</span>
@@ -3554,8 +3995,7 @@ function openCanvasContextMenu(worldX, worldY, clientX, clientY) {
   const wx = Math.round(worldX);
   const wy = Math.round(worldY);
   const linksChecked = Boolean(state.ui.showLinks);
-  const treeOffsets = state.layout?.treeOffsets || {};
-  const canArrange = Boolean(state.forest?.trees?.some((t) => treeOffsets[t.name] || treeOffsets[t.id]));
+  const canArrange = hasAnyTreeOffsets(state.layout, state.forest?.trees || []);
   const stale = isBoardStale();
 
   const html = `
@@ -3563,14 +4003,14 @@ function openCanvasContextMenu(worldX, worldY, clientX, clientY) {
     <div focusgroup="menu nomemory" class="popover-menu-list" aria-label="Whiteboard actions">
       <button type="button" class="popover-item is-recommended" data-ctx-op="new-theorem-here" data-wx="${wx}" data-wy="${wy}" ${stale ? 'disabled' : ''}>
         <span class="popover-item-main">
-          <svg class="ui-icon popover-item-icon" width="13" height="13" aria-hidden="true"><use href="#prfrst-ico-plus"></use></svg>
+          <svg class="ui-icon popover-item-icon" width="13" height="13" aria-hidden="true"><use href="#ico-plus"></use></svg>
           <span>New Theorem Here…</span>
         </span>
         <span class="popover-item-code" aria-hidden="true">T</span>
       </button>
       <button type="button" class="popover-item" data-ctx-op="new-note-here" data-wx="${wx}" data-wy="${wy}">
         <span class="popover-item-main">
-          <svg class="ui-icon popover-item-icon" width="13" height="13" aria-hidden="true"><use href="#prfrst-ico-note"></use></svg>
+          <svg class="ui-icon popover-item-icon" width="13" height="13" aria-hidden="true"><use href="#ico-note"></use></svg>
           <span>Add Note Here</span>
         </span>
         <span class="popover-item-code" aria-hidden="true">N</span>
@@ -3578,20 +4018,20 @@ function openCanvasContextMenu(worldX, worldY, clientX, clientY) {
       <hr class="popover-sep">
       <button type="button" class="popover-item" data-ctx-op="arrange-board" ${canArrange ? '' : 'disabled'}>
         <span class="popover-item-main">
-          <svg class="ui-icon popover-item-icon" width="13" height="13" aria-hidden="true"><use href="#prfrst-ico-arrange"></use></svg>
+          <svg class="ui-icon popover-item-icon" width="13" height="13" aria-hidden="true"><use href="#ico-arrange"></use></svg>
           <span>Auto-Arrange Trees</span>
         </span>
       </button>
       <button type="button" class="popover-item" data-ctx-op="fit-board">
         <span class="popover-item-main">
-          <svg class="ui-icon popover-item-icon" width="13" height="13" aria-hidden="true"><use href="#prfrst-ico-fit"></use></svg>
+          <svg class="ui-icon popover-item-icon" width="13" height="13" aria-hidden="true"><use href="#ico-fit"></use></svg>
           <span>Fit All in View</span>
         </span>
         <span class="popover-item-code" aria-hidden="true">F</span>
       </button>
       <button type="button" role="menuitemcheckbox" aria-checked="${linksChecked}" class="popover-item" data-ctx-op="toggle-links">
         <span class="popover-item-main">
-          <svg class="ui-icon popover-item-icon" width="13" height="13" aria-hidden="true"><use href="#prfrst-ico-links"></use></svg>
+          <svg class="ui-icon popover-item-icon" width="13" height="13" aria-hidden="true"><use href="#ico-links"></use></svg>
           <span>Show Cross-Tree Links</span>
         </span>
         <span class="popover-item-code" aria-hidden="true">${linksChecked ? '✓' : ''}</span>
@@ -3611,12 +4051,12 @@ function openTheoremContextMenu(treeId, clientX, clientY) {
   const stale = isBoardStale();
   const hasSubtrees = rawTree.nodes.some((n) => n.depth >= 1 && n.premiseIds?.length > 0);
   const anyUnfolded = rawTree.nodes.some((n) => n.depth >= 1 && n.premiseIds?.length > 0 && !state.layout.foldedNodes[n.id]);
-  const hasTreeOffset = Boolean(state.layout.treeOffsets[rawTree.name] || state.layout.treeOffsets[rawTree.id]);
+  const hasTreeOffset = Boolean(getTreeOffset(state.layout, rawTree));
 
   let listHtml = `
     <button type="button" class="popover-item" data-ctx-op="thm-focus-source" data-tree-id="${escapeHTML(rawTree.id)}">
       <span class="popover-item-main">
-        <svg class="ui-icon popover-item-icon" width="13" height="13" aria-hidden="true"><use href="#prfrst-ico-code"></use></svg>
+        <svg class="ui-icon popover-item-icon" width="13" height="13" aria-hidden="true"><use href="#ico-code"></use></svg>
         <span>Focus in Source</span>
       </span>
       <span class="popover-item-code" aria-hidden="true">L${rawTree.startLine}</span>
@@ -3627,7 +4067,7 @@ function openTheoremContextMenu(treeId, clientX, clientY) {
     listHtml += `
       <button type="button" class="popover-item" data-ctx-op="thm-toggle-fold" data-tree-id="${escapeHTML(rawTree.id)}">
         <span class="popover-item-main">
-          <svg class="ui-icon popover-item-icon" width="13" height="13" aria-hidden="true"><use href="#prfrst-ico-fold"></use></svg>
+          <svg class="ui-icon popover-item-icon" width="13" height="13" aria-hidden="true"><use href="#ico-fold"></use></svg>
           <span>${anyUnfolded ? 'Fold Subtrees' : 'Expand Subtrees'}</span>
         </span>
       </button>
@@ -3638,7 +4078,7 @@ function openTheoremContextMenu(treeId, clientX, clientY) {
     listHtml += `
       <button type="button" class="popover-item" data-ctx-op="thm-snap-grid" data-tree-id="${escapeHTML(rawTree.id)}">
         <span class="popover-item-main">
-          <svg class="ui-icon popover-item-icon" width="13" height="13" aria-hidden="true"><use href="#prfrst-ico-arrange"></use></svg>
+          <svg class="ui-icon popover-item-icon" width="13" height="13" aria-hidden="true"><use href="#ico-arrange"></use></svg>
           <span>Snap Tree to Auto-Grid</span>
         </span>
       </button>
@@ -3650,7 +4090,7 @@ function openTheoremContextMenu(treeId, clientX, clientY) {
       <hr class="popover-sep">
       <button type="button" class="popover-item is-danger" data-ctx-op="prune" data-node-id="${escapeHTML(rootNode.id)}" ${stale ? 'disabled' : ''}>
         <span class="popover-item-main">
-          <svg class="ui-icon popover-item-icon" width="13" height="13" aria-hidden="true"><use href="#prfrst-ico-reset"></use></svg>
+          <svg class="ui-icon popover-item-icon" width="13" height="13" aria-hidden="true"><use href="#ico-reset"></use></svg>
           <span>Reset Theorem to sorry</span>
         </span>
       </button>
@@ -3805,13 +4245,6 @@ function isContextMenuOpen() {
   return nodeContextMenu.classList.contains('is-manual-open');
 }
 
-function hideNodeContextMenu() {
-  if (typeof nodeContextMenu.hidePopover === 'function') {
-    try { nodeContextMenu.hidePopover(); } catch {}
-  }
-  nodeContextMenu.classList.remove('is-manual-open');
-}
-
 function installValidationAriaSync() {
   const linkError = (el, shown) => {
     const errorId = el.dataset?.error;
@@ -3934,13 +4367,18 @@ async function refreshExportPreview() {
   const previewSidecarLabel = document.getElementById('preview-sidecar-label');
   const btnDownloadSidecar = document.getElementById('btn-download-sidecar');
   const btnPrimaryLabel = document.getElementById('btn-download-primary-label');
+  const btnCopySpan = document.querySelector('#btn-copy-lean > span');
+  const prof = resolveLanguageProfile({ filename: activePath });
+  const ext = prof.extensions?.[0] || '.lean';
 
   if (scopeFileLabel) {
     scopeFileLabel.innerHTML = `Current File (<code>${escapeHTML(data.filename)}</code>)`;
   }
   if (previewLeanLabel) {
-    const prof = resolveLanguageProfile({ filename: activePath });
     previewLeanLabel.textContent = `${activePath} (${prof.displayName})`;
+  }
+  if (btnCopySpan) {
+    btnCopySpan.textContent = `Copy ${ext}`;
   }
   exportLeanCode.textContent = data.leanContent || '';
 
@@ -3950,14 +4388,8 @@ async function refreshExportPreview() {
     for (const f of ws.fileList) {
       manifestLines.push(`${rootSlug}/${f.path}`);
       const fLayout = f.path === activePath ? layout : f.layout;
-      const hasLayout = fLayout && (
-        Object.keys(fLayout.treeOffsets || {}).length > 0 ||
-        Object.keys(fLayout.nodeOffsets || {}).length > 0 ||
-        Object.keys(fLayout.foldedNodes || {}).length > 0 ||
-        (fLayout.notes && fLayout.notes.length > 0)
-      );
-      if (state.exportMode === 'sidecar' && hasLayout) {
-        manifestLines.push(`${rootSlug}/${f.path.replace(/\.[^./]+$/, '.prfrst.json')}`);
+      if (state.exportMode === 'sidecar' && hasMeaningfulLayout(fLayout)) {
+        manifestLines.push(`${rootSlug}/${sidecarPathForSource(f.path)}`);
       }
     }
     if (previewSidecarLabel) {
@@ -3992,21 +4424,35 @@ function announceStatus(msg) {
   if (liveStatus) liveStatus.textContent = msg;
 }
 
+let lastRenderSig = '';
+let lastZoomText = '';
+
+function computeRenderSignature() {
+  const c = state.camera;
+  const u = state.ui;
+  const wire = u.activeConnectDrag;
+  const wireKey = wire ? `${wire.x1},${wire.y1},${wire.x2},${wire.y2},${wire.hasTarget}` : '';
+  return `${sceneEpoch}|${renderer.resizeEpoch}|${c.x.toFixed(3)}|${c.y.toFixed(3)}|${c.zoom.toFixed(4)}|${u.theme}|${u.fontScalePct}|${u.compactGamma}|${u.showLinks}|${u.minimapOpen}|${u.selectedNodeId}|${u.hoveredNodeId}|${u.hoveredBarNodeId}|${u.hoveredStubTargetId}|${u.hoveredCapPortTreeId}|${u.connectTargetNodeId}|${wireKey}|${u.hoveredSymbol}|${u.activeSourceLine}`;
+}
+
+function renderSceneNow() {
+  const t0 = performance.now();
+  renderer.render(state.scene, state.camera, state.ui);
+  const elapsed = performance.now() - t0;
+  lastRenderSig = computeRenderSignature();
+  const zoomText = `${Math.round(state.camera.zoom * 100)}%`;
+  if (zoomText !== lastZoomText) {
+    lastZoomText = zoomText;
+    statZoom.textContent = zoomText;
+  }
+  return elapsed;
+}
+
 function startRenderLoop() {
   let lastHudStamp = performance.now();
   let lastRenderTimestamp = 0;
   let smoothedRenderMs = 0;
   const recentFrameDts = [];
-  let lastRenderSig = '';
-  let lastZoomText = '';
-
-  function computeRenderSignature() {
-    const c = state.camera;
-    const u = state.ui;
-    const wire = u.activeConnectDrag;
-    const wireKey = wire ? `${wire.x1},${wire.y1},${wire.x2},${wire.y2},${wire.hasTarget}` : '';
-    return `${sceneEpoch}|${renderer.resizeEpoch}|${c.x.toFixed(3)}|${c.y.toFixed(3)}|${c.zoom.toFixed(4)}|${u.theme}|${u.fontScalePct}|${u.compactGamma}|${u.showLinks}|${u.minimapOpen}|${u.selectedNodeId}|${u.hoveredNodeId}|${u.hoveredBarNodeId}|${u.hoveredStubTargetId}|${u.hoveredCapPortTreeId}|${u.connectTargetNodeId}|${wireKey}|${u.hoveredSymbol}|${u.activeSourceLine}`;
-  }
 
   function flushPerfHud(now) {
     if (!perfDetails?.open) return;
@@ -4056,12 +4502,8 @@ function startRenderLoop() {
 
     // Demand-driven rendering: skip full 6-megapixel Canvas + DOM reconciliation when stationary
     // so UI overlays (context menus, dialogs, inspector) run with zero main-thread/GPU contention!
-    const sig = computeRenderSignature();
-    if (sig !== lastRenderSig) {
-      lastRenderSig = sig;
-      const t0 = performance.now();
-      renderer.render(state.scene, state.camera, state.ui);
-      const elapsed = performance.now() - t0;
+    if (computeRenderSignature() !== lastRenderSig) {
+      const elapsed = renderSceneNow();
       smoothedRenderMs = smoothedRenderMs === 0 ? elapsed : (smoothedRenderMs * 0.7 + elapsed * 0.3);
 
       const dt = now - lastRenderTimestamp;
@@ -4071,12 +4513,6 @@ function startRenderLoop() {
         if (recentFrameDts.length > 12) recentFrameDts.shift();
       } else {
         recentFrameDts.length = 0;
-      }
-
-      const zoomText = `${Math.round(state.camera.zoom * 100)}%`;
-      if (zoomText !== lastZoomText) {
-        lastZoomText = zoomText;
-        statZoom.textContent = zoomText;
       }
     }
 
@@ -4089,10 +4525,6 @@ function startRenderLoop() {
   }
 
   requestAnimationFrame(tick);
-}
-
-function clamp(v, lo, hi) {
-  return v < lo ? lo : v > hi ? hi : v;
 }
 
 init();

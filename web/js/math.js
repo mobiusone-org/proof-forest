@@ -2,17 +2,23 @@
 // Uses exact offscreen Canvas text measurement so horizontal inference bars
 // and sibling subtrees never collide by even a single pixel.
 
-export const MATH_FAMILY_STR = '"STIX Two Math", "Latin Modern Math", "Cambria Math", "Times New Roman", Georgia, serif';
+export const MATH_FAMILY_STR = '"STIX Two Text", "STIX Two Math", "Latin Modern Math", "Cambria Math", "Times New Roman", Georgia, serif';
 export const RULE_FAMILY_STR = '"Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif';
 
+export function clamp(v, lo, hi) {
+  return Math.max(lo, Math.min(hi, v));
+}
+
 let typographyScale = 1;
+const italicOverhangCache = new Map();
 
 export function setTypographyScale(scale) {
-  const clamped = Math.max(0.75, Math.min(2.2, Number(scale) || 1));
+  const clamped = clamp(Number(scale) || 1, 0.75, 2.2);
   if (Math.abs(clamped - typographyScale) > 0.001) {
     typographyScale = clamped;
     mathWidthCache.clear();
     ruleWidthCache.clear();
+    italicOverhangCache.clear();
   }
 }
 
@@ -40,10 +46,10 @@ const KEYWORDS_SET = new Set([
 const QUANTIFIERS_SET = new Set(['∀', '∃', '∑']);
 const OPERATORS_SET = new Set([
   '→', '⇒', '↔', '∧', '∨', '¬', '⊢', '≤', '≥', '≠', '=', '∈', '⊆', '∩', '∪',
-  '+', '-', '*', '%', '^', '⁻¹\'', '⁻¹', '|', ';'
+  '+', '-', '*', '%', '^', '|', ';'
 ]);
 
-const TOKEN_RE = /(\?[A-Za-z0-9_₀-₉']+|[A-Za-zα-ωΑ-Ωℕℤℝ][A-Za-z0-9_₀-₉']*|[∀∃∑→⇒↔∧∨¬⊢≤≥≠=∈⊆∩∪+\-*%^|;]+|[()⟨⟩\[\],:]|\d+|\s+|.)/g;
+const TOKEN_RE = /(\?[A-Za-z0-9_₀-₉']+|[A-Za-zα-ωΑ-Ωℕℤℚℝ][A-Za-z0-9_₀-₉α-ωΑ-Ω']*|[∀∃∑¬]|[→⇒↔∧∨⊢≤≥≠=∈⊆∩∪+\-*%^|;]|[()⟨⟩\[\],:]|\d+|\s+|.)/g;
 
 let measureCtx = null;
 function getMeasureCtx() {
@@ -92,6 +98,33 @@ export function buildSequentParts(node, compactGamma = true) {
   return { lhs, rhs, fullText };
 }
 
+function getItalicOverhangStyle(tok) {
+  const cached = italicOverhangCache.get(tok);
+  if (cached !== undefined) return cached;
+
+  let leftEm = /^[fjpqy]/.test(tok) ? 0.06 : 0;
+  let rightEm = /[A-Za-zα-ωΑ-Ω']$/.test(tok)
+    ? (/f$/.test(tok) ? 0.18 : 0.13)
+    : 0.02;
+
+  const ctx = getMeasureCtx();
+  if (ctx) {
+    ctx.font = `italic 100px ${MATH_FAMILY_STR}`;
+    const m = ctx.measureText(tok);
+    if (typeof m.actualBoundingBoxLeft === 'number') {
+      leftEm = Math.max(leftEm, m.actualBoundingBoxLeft / 100);
+    }
+    if (typeof m.actualBoundingBoxRight === 'number') {
+      rightEm = Math.max(rightEm, (m.actualBoundingBoxRight - m.width) / 100);
+    }
+  }
+
+  const styleStr = ` style="--ink-over-l:${leftEm.toFixed(3)}em;--ink-over-r:${rightEm.toFixed(3)}em"`;
+  if (italicOverhangCache.size > 2000) italicOverhangCache.clear();
+  italicOverhangCache.set(tok, styleStr);
+  return styleStr;
+}
+
 export function formatFormulaHTML(expr, highlightedSymbol = '') {
   if (!expr) return '';
   const tokens = String(expr).match(TOKEN_RE) || [String(expr)];
@@ -111,7 +144,7 @@ export function formatFormulaHTML(expr, highlightedSymbol = '') {
       html += `<span class="m-quant">${safe}</span>`;
     } else if (OPERATORS_SET.has(tok)) {
       html += `<span class="m-op">${safe}</span>`;
-    } else if (tok === 'ℕ' || tok === 'ℤ' || tok === 'ℝ' || tok === 'Γ' || KEYWORDS_SET.has(tok)) {
+    } else if (tok === 'ℕ' || tok === 'ℤ' || tok === 'ℚ' || tok === 'ℝ' || tok === 'Γ' || KEYWORDS_SET.has(tok)) {
       const active = highlightedSymbol === tok ? ' is-linked' : '';
       html += `<span class="m-kw subexpr${active}" data-subexpr="${safe}">${safe}</span>`;
     } else if (/^[()⟨⟩\[\],:]$/.test(tok)) {
@@ -119,8 +152,10 @@ export function formatFormulaHTML(expr, highlightedSymbol = '') {
     } else if (/^\d+$/.test(tok)) {
       html += `<span class="m-num">${safe}</span>`;
     } else if (/^[A-Za-zα-ωΑ-Ω]/.test(tok)) {
-      const active = highlightedSymbol === tok ? ' is-linked' : '';
-      html += `<span class="m-var subexpr${active}" data-subexpr="${safe}">${safe}</span>`;
+      const isLinked = highlightedSymbol === tok;
+      const active = isLinked ? ' is-linked' : '';
+      const overStyle = isLinked ? getItalicOverhangStyle(tok) : '';
+      html += `<span class="m-var subexpr${active}" data-subexpr="${safe}"${overStyle}>${safe}</span>`;
     } else {
       html += safe;
     }

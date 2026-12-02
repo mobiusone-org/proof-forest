@@ -273,9 +273,47 @@ export function getRegisteredProfiles() {
   return PROFILES;
 }
 
+export const SIDECAR_EXT = '.proof-forest.json';
+
+export function sidecarPathForSource(pathStr) {
+  return String(pathStr || '').replace(/\.[^./]+$/, SIDECAR_EXT);
+}
+
 export function isSupportedSourcePath(pathStr) {
   const lower = String(pathStr || '').trim().toLowerCase();
   return PROFILES.some((p) => p.extensions.some((ext) => lower.endsWith(ext)));
+}
+
+export function isReservedProjectFile(pathStr) {
+  const base = String(pathStr || '').trim().split(/[\\/]/).pop()?.toLowerCase() || '';
+  return PROFILES.some((p) => (p.reservedBasenames || []).includes(base));
+}
+
+export function shortIdentName(name) {
+  const s = String(name || '');
+  const idx = s.lastIndexOf('.');
+  return idx >= 0 ? s.slice(idx + 1) : s;
+}
+
+export function matchesTheoremName(candidateName, queryWord) {
+  if (!candidateName || !queryWord) return false;
+  const candShort = shortIdentName(candidateName);
+  const queryShort = shortIdentName(queryWord);
+  return (
+    candidateName === queryWord ||
+    candShort === queryWord ||
+    (queryWord.includes('.') && candShort === queryShort)
+  );
+}
+
+export function expandSelectionToLines(source, selStart, selEnd) {
+  const lineStart = source.lastIndexOf('\n', Math.max(0, selStart - 1)) + 1;
+  let lineEnd = source.indexOf('\n', selEnd);
+  if (lineEnd === -1) lineEnd = source.length;
+  if (selEnd > selStart && source[selEnd - 1] === '\n') {
+    lineEnd = selEnd - 1;
+  }
+  return { lineStart, lineEnd };
 }
 
 /**
@@ -298,12 +336,7 @@ export function toggleSourceComments(source, selStart, selEnd, profile) {
   if (profile.lineComment) {
     const prefix = `${profile.lineComment} `;
     const rawPrefix = profile.lineComment;
-    const lineStart = source.lastIndexOf('\n', Math.max(0, selStart - 1)) + 1;
-    let lineEnd = source.indexOf('\n', selEnd);
-    if (lineEnd === -1) lineEnd = source.length;
-    if (selEnd > selStart && source[selEnd - 1] === '\n') {
-      lineEnd = selEnd - 1;
-    }
+    const { lineStart, lineEnd } = expandSelectionToLines(source, selStart, selEnd);
 
     const block = source.slice(lineStart, lineEnd);
     const lines = block.split('\n');

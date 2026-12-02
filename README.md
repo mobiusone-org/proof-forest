@@ -9,9 +9,9 @@
   - オフスクリーン計測に基づき、部分木・右横の規則ラベル・複数の定理ツリー全体のバウンディングボックスを厳密に計算し、重ならないよう自動整列します。
   - 上部ヘッダーのテキストサイズ設定（`85%`〜`150%`）に応じて、UI パネル・コードエディタ・導出木のシークエント寸法および推論線幅が連動して再計測されます。
 - **Cloud Multi-File Workspace × ローカル `import` 解決**
-  - 単一ファイル構成から複数ファイル構成まで、すべてサーバ上の永続プロジェクトディレクトリ（`./workspaces/<project-id>/`）として一元管理します（純粋な `.lean` ファイルと `<Stem>.prfrst.json` レイアウトサイドカーを分離保存）。
+  - 単一ファイル構成から複数ファイル構成まで、すべてサーバ上の永続プロジェクトディレクトリ（`./workspaces/<project-id>/`）として一元管理します（純粋な `.lean` ファイルと `<Stem>.proof-forest.json` レイアウトサイドカーを分離保存）。
   - `.lean` / `.zip` ファイルやローカルフォルダ丸ごとのドラッグ＆ドロップ Import、および Workspace `.zip` / 単体ファイルの Export（サイドカー方式・コメント埋込方式）に対応しています。
-  - 同一 Workspace 内の `import Modular.Basic` 等をトポロジカル順で自動解決し、インポート先の公開定理を `Lem (...)` 規則候補として提案・接続できます（循環 `import` の自動検出診断つき）。
+  - 同一 Workspace 内の `import TypeSafety.Syntax` 等をトポロジカル順で自動解決し、インポート先の公開定理を `Lem (...)` 規則候補として提案・接続できます（循環 `import` の自動検出診断つき）。
 - **マルチカーネル対応 `Source Studio` × 双方向同期**
   - 将来の他カーネル（Rocq `.v` 等）追加を見据え、バックエンドの [`driver.go`](internal/lean/driver.go)（`ProverDriver`）とフロントエンドの [`web/js/languages/`](web/js/languages/)（`LanguageProfile`）で証明器固有の構文・語彙・コメント体系を分離しています。
   - ゼロ依存のシンタックスハイライト（CSS Custom Highlight API ＋ フォールバック）、フォーカス中定理の範囲ブラケット＆背景帯表示、インライン診断波線、Theorem Outline ジャンプ、ローカル `import` 先ファイルへのワンクリック遷移、および `\to` → `→` 等のバックスラッシュ数式補完を備えています。
@@ -23,23 +23,24 @@
 - **分離カーネルコンテナ構成 × 単一バイナリの可搬性 × 高速描画**
   - `CGO_ENABLED=0` の Go 標準ライブラリとバニラ ES モジュールのみで構築されており、外部ランタイム依存はありません。
   - 外部ネットワーク遮断・Read-Only ルートFSで隔離されたウォーム `lean-worker` コンテナ（インメモリ環境キャッシュ搭載）を通じて `InfoTree` / `MetavarContext` からシークエント遷移と診断を高速抽出します。
-  - 2D R-Tree 空間インデックス（$O(\log N)$ カリング）、3段階 LOD、オンデマンドレンダリングにより、`StressBenchmark.lean`（約 1,400 ノード）でも 60〜120 FPS で動作します（左下 `METRICS` から実効 FPS や描画時間を確認可能）。
+  - 2D R-Tree 空間インデックス（$O(\log N)$ カリング）、3段階 LOD、オンデマンドレンダリングにより、`ScaleVerification.lean`（約 1,650 ノード）でも 60〜120 FPS で動作します（左下 `METRICS` から実効 FPS や描画時間を確認可能）。
 
 ## 起動方法
 
 ### A. 分離コンテナ構成で起動する場合（推奨：Docker / Colima）
-軽量な Web/API コンテナ（`prfrst`）と、サンドボックス隔離された Lean 4 カーネルコンテナ（`lean-worker`）の 2 コンテナ構成で起動します。Workspace データは `./workspaces/` に永続化されます。
+軽量な Web/API コンテナ（`proof-forest`）と、サンドボックス隔離された Lean 4 カーネルコンテナ（`lean-worker`）の 2 コンテナ構成で起動します。Workspace データは `./workspaces/` に永続化されます。
 
 ```bash
-docker-compose up -d --build
+docker compose up -d --build
 ```
 * ブラウザで `http://127.0.0.1:8420` を開くと利用できます。
-* 停止する場合は `docker-compose down` を実行してください。
+* 同一 LAN 内やローカルリバースプロキシ経由で公開する場合は、`PROOF_FOREST_BIND_ADDR=0.0.0.0 PROOF_FOREST_ALLOWED_HOSTS="192.168.1.10,.local"`（単一バイナリ起動時は `-allowed-hosts`）で許可する `Host` を指定できます。
+* 停止する場合は `docker compose down` を実行してください。
 
 ### B. ホスト単一バイナリで直接起動する場合
 ```bash
-go build -o prfrst .
-./prfrst -addr 127.0.0.1:8420
+go build -o proof-forest .
+./proof-forest -addr 127.0.0.1:8420
 ```
 ブラウザで `http://127.0.0.1:8420` を開いてください（ホスト上の `lean` ツールチェインを検出してローカルワーカーを起動します。導出木の生成・対話編集には Lean 4 環境が必要です）。
 
@@ -54,6 +55,7 @@ go build -o prfrst .
 | **前提シークエントのドラッグ** | 部分木の切り離し配置（参照スタブ `◦ ⊢ φ` と破線リーダーで接続、ダブルクリックで復帰） |
 | **空白キャンバスの右クリック** | クリック位置への新規定理作成（`New Theorem Here…`）・メモ追加・整列・Undo/Redo |
 | **シークエント・キャプションの右クリック / Inspector 規則チップ** | 推論規則の適用・独立定理としての切り出し・部分木の折りたたみ・`Reset to sorry` |
+| **上部 `Board` / `Code` スイッチ（`⌘\` / `|` キー）** | ホワイトボード主軸（`Board`）とコード主軸（`Code`：中央に全高エディタ・右下にマップ）の切り替え |
 | **キャンバス右上 `Fullscreen`（`\` キー）** | 左右ペインを一括開閉してホワイトボードを最大化（端中央の `›` / `‹` タブまたは `E` / `B` で個別開閉） |
 | **`Source` 内 `\to` + `Space`/`Tab`** | Lean 4 標準バックスラッシュ記法による論理・数学記号入力（`+ Theorem` モーダルでも有効） |
 | **`Source` 内 `⌘/` ・ `Alt + ↑/↓` ・ `⌘↵` ・ `⌘S`** | コメントトグル ・ 未完ゴール／エラー順送り ・ 再検証（Elaborate） ・ クラウド保存＆検証 |

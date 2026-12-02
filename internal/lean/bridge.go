@@ -21,7 +21,7 @@ import (
 	"time"
 )
 
-//go:embed extractor/PrfrstExtractor.lean
+//go:embed extractor/ProofForestExtractor.lean
 var embeddedExtractorLean []byte
 
 const workerRequestTimeout = 25 * time.Second
@@ -49,14 +49,14 @@ var (
 	globalWorker = &leanWorker{}
 
 	httpClient = &http.Client{
-		Timeout: workerRequestTimeout + 5*time.Second,
+		Timeout: 65 * time.Second,
 	}
 	healthClient = &http.Client{
 		Timeout: 2 * time.Second,
 	}
 )
 
-// SetRemoteWorkerURL configures prfrst to delegate Lean 4 elaboration to a separate
+// SetRemoteWorkerURL configures Proof Forest to delegate Lean 4 elaboration to a separate
 // `lean-worker` container over HTTP (e.g., "http://lean-worker:8421").
 func SetRemoteWorkerURL(rawURL string) {
 	configMu.Lock()
@@ -159,7 +159,7 @@ func WarmupWorker() {
 	if getRemoteWorkerURL() != "" {
 		return
 	}
-	st := DetectLocalLeanToolchain(runtime.GOOS + "/" + runtime.GOARCH)
+	st := DetectLocalLeanToolchain("")
 	if !st.LeanDetected {
 		return
 	}
@@ -170,7 +170,7 @@ func WarmupWorker() {
 
 // WarmupLocalWorkerSync synchronously boots the local Lean 4 InfoTree worker (used by cmd/lean-worker).
 func WarmupLocalWorkerSync() error {
-	st := DetectLocalLeanToolchain(runtime.GOOS + "/" + runtime.GOARCH)
+	st := DetectLocalLeanToolchain("")
 	if !st.LeanDetected || st.LeanPath == "" {
 		return errors.New("local lean binary not found")
 	}
@@ -179,7 +179,7 @@ func WarmupLocalWorkerSync() error {
 
 // ElaborateWithLocalWorkerDeps runs elaboration with pre-resolved workspace dependencies.
 func ElaborateWithLocalWorkerDeps(filename, cleanSource string, res WorkspaceResolution) (*ProofForest, error) {
-	st := DetectLocalLeanToolchain(runtime.GOOS + "/" + runtime.GOARCH)
+	st := DetectLocalLeanToolchain("")
 	if !st.LeanDetected || st.LeanPath == "" {
 		return nil, errors.New("local lean binary not available")
 	}
@@ -188,12 +188,12 @@ func ElaborateWithLocalWorkerDeps(filename, cleanSource string, res WorkspaceRes
 
 // ElaborateViaRemoteWorkerWithDeps delegates elaboration and workspace dependency context to `lean-worker`.
 func ElaborateViaRemoteWorkerWithDeps(workerURL, filename, cleanSource string, res WorkspaceResolution) (*ProofForest, error) {
-	bodyBytes, err := json.Marshal(map[string]any{
-		"module":        res.MainModule,
-		"filename":      filename,
-		"source":        cleanSource,
-		"stdlibImports": res.StdlibImports,
-		"deps":          res.Deps,
+	bodyBytes, err := json.Marshal(WorkerElaborateRequest{
+		Module:        res.MainModule,
+		Filename:      filename,
+		Source:        cleanSource,
+		StdlibImports: res.StdlibImports,
+		Deps:          res.Deps,
 	})
 	if err != nil {
 		return nil, err
@@ -204,15 +204,16 @@ func ElaborateViaRemoteWorkerWithDeps(workerURL, filename, cleanSource string, r
 	}
 	defer resp.Body.Close()
 
-	var env struct {
-		Error  string       `json:"error,omitempty"`
-		Forest *ProofForest `json:"forest,omitempty"`
-	}
-	if err := json.NewDecoder(resp.Body).Decode(&env); err != nil {
-		return nil, err
-	}
+	var env WorkerElaborateResponse
+	decodeErr := json.NewDecoder(resp.Body).Decode(&env)
 	if env.Error != "" {
 		return nil, errors.New(env.Error)
+	}
+	if resp.StatusCode >= http.StatusBadRequest {
+		return nil, fmt.Errorf("remote lean-worker returned HTTP %d", resp.StatusCode)
+	}
+	if decodeErr != nil {
+		return nil, decodeErr
 	}
 	if env.Forest == nil {
 		return nil, errors.New("empty forest from remote lean-worker")
@@ -279,7 +280,7 @@ func (w *leanWorker) ensureStartedLocked(leanBin string) error {
 
 	sum := sha256.Sum256(embeddedExtractorLean)
 	shortHash := hex.EncodeToString(sum[:6])
-	scriptPath := filepath.Join(os.TempDir(), fmt.Sprintf("prfrst-extractor-%s.lean", shortHash))
+	scriptPath := filepath.Join(os.TempDir(), fmt.Sprintf("proof-forest-extractor-%s.lean", shortHash))
 	if _, err := os.Stat(scriptPath); err != nil {
 		if writeErr := os.WriteFile(scriptPath, embeddedExtractorLean, 0o644); writeErr != nil {
 			return writeErr
@@ -344,8 +345,18 @@ func (w *leanWorker) elaborateWithDeps(leanBin, filename, cleanSource string, re
 	w.mu.Lock()
 	defer w.mu.Unlock()
 
+	wasWarm := w.alive.Load()
+	forest, err, ioBroken := w.elaborateOnceLocked(leanBin, filename, cleanSource, res)
+	if err != nil && wasWarm && ioBroken {
+		// If an idle `lean` subprocess exited unexpectedly, restart once transparently.
+		forest, err, _ = w.elaborateOnceLocked(leanBin, filename, cleanSource, res)
+	}
+	return forest, err
+}
+
+func (w *leanWorker) elaborateOnceLocked(leanBin, filename, cleanSource string, res WorkspaceResolution) (*ProofForest, error, bool) {
 	if err := w.ensureStartedLocked(leanBin); err != nil {
-		return nil, err
+		return nil, err, false
 	}
 
 	w.reqSeq++
@@ -371,14 +382,14 @@ func (w *leanWorker) elaborateWithDeps(leanBin, filename, cleanSource string, re
 		"deps":          deps,
 	})
 	if err != nil {
-		return nil, err
+		return nil, err, false
 	}
 	payload = append(payload, '\n')
 
 	stderrSnap := w.stderrTail
 	if _, err := w.stdin.Write(payload); err != nil {
 		w.shutdownLocked()
-		return nil, w.wrapWithStderr(err, stderrSnap)
+		return nil, w.wrapWithStderr(err, stderrSnap), true
 	}
 
 	type readResult struct {
@@ -397,7 +408,7 @@ func (w *leanWorker) elaborateWithDeps(leanBin, filename, cleanSource string, re
 	case out := <-readCh:
 		if out.err != nil {
 			w.shutdownLocked()
-			return nil, w.wrapWithStderr(out.err, stderrSnap)
+			return nil, w.wrapWithStderr(out.err, stderrSnap), true
 		}
 		line = out.line
 	case <-time.After(workerRequestTimeout):
@@ -405,7 +416,7 @@ func (w *leanWorker) elaborateWithDeps(leanBin, filename, cleanSource string, re
 		// and the next elaboration call cleanly spawns a fresh warm worker.
 		w.shutdownLocked()
 		<-readCh
-		return nil, fmt.Errorf("%w (exceeded %s); worker restarted", ErrWorkerTimeout, workerRequestTimeout)
+		return nil, fmt.Errorf("%w (exceeded %s); worker restarted", ErrWorkerTimeout, workerRequestTimeout), false
 	}
 
 	var env struct {
@@ -415,19 +426,19 @@ func (w *leanWorker) elaborateWithDeps(leanBin, filename, cleanSource string, re
 	}
 	if err := json.Unmarshal(line, &env); err != nil {
 		w.shutdownLocked()
-		return nil, w.wrapWithStderr(fmt.Errorf("invalid worker JSON: %w", err), stderrSnap)
+		return nil, w.wrapWithStderr(fmt.Errorf("invalid worker JSON: %w", err), stderrSnap), false
 	}
 	if env.ID != reqID {
 		w.shutdownLocked()
-		return nil, fmt.Errorf("worker response ID mismatch (got %d, want %d)", env.ID, reqID)
+		return nil, fmt.Errorf("worker response ID mismatch (got %d, want %d)", env.ID, reqID), false
 	}
 	if env.Error != "" {
-		return nil, errors.New(env.Error)
+		return nil, errors.New(env.Error), false
 	}
 	if env.Forest == nil {
-		return nil, errors.New("empty forest returned from lean worker")
+		return nil, errors.New("empty forest returned from lean worker"), false
 	}
-	return env.Forest, nil
+	return env.Forest, nil, false
 }
 
 func (w *leanWorker) wrapWithStderr(err error, tail *ringTailBuffer) error {

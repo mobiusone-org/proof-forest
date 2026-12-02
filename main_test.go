@@ -13,8 +13,8 @@ import (
 	"strings"
 	"testing"
 
-	"prfrst/internal/lean"
-	"prfrst/internal/server"
+	"proof-forest/internal/lean"
+	"proof-forest/internal/server"
 )
 
 func newTestServer(t *testing.T, wsDir string) *http.ServeMux {
@@ -23,7 +23,7 @@ func newTestServer(t *testing.T, wsDir string) *http.ServeMux {
 	if err != nil {
 		t.Fatalf("failed to sub web fs: %v", err)
 	}
-	srv, err := server.NewWithWorkspaces(embeddedAssets, "", wsDir)
+	srv, err := server.NewWithWorkspaces(embeddedAssets, wsDir)
 	if err != nil {
 		t.Fatalf("NewWithWorkspaces failed: %v", err)
 	}
@@ -66,7 +66,7 @@ func TestStaticAssetsTemplatesAndKernelHonesty(t *testing.T) {
 	}
 
 	// 2. Verify all 5 seeded workspaces elaborate cleanly through the real Lean 4 kernel
-	for _, wsID := range []string{"01-logic", "02-nat", "03-topology", "04-modular", "05-stress"} {
+	for _, wsID := range []string{"01-logic", "02-hoare", "03-compiler", "04-type-safety", "05-scale"} {
 		rec := httptest.NewRecorder()
 		mux.ServeHTTP(rec, newLoopbackReq(http.MethodGet, "/api/workspaces/"+wsID, nil, ""))
 		if rec.Code != http.StatusOK {
@@ -79,8 +79,33 @@ func TestStaticAssetsTemplatesAndKernelHonesty(t *testing.T) {
 		if snap.Forest == nil || len(snap.Forest.Trees) < 3 {
 			t.Fatalf("workspace %s expected >=3 trees, got %+v", wsID, snap.Forest)
 		}
-		if wsID == "05-stress" && snap.Forest.Stats.TotalNodes < 1200 {
-			t.Fatalf("expected StressBenchmark.lean to elaborate >=1200 nodes, got %d", snap.Forest.Stats.TotalNodes)
+		for _, d := range snap.Forest.Diagnostics {
+			if d.Severity == "error" {
+				t.Fatalf("workspace %s had unexpected kernel error diagnostic: %+v", wsID, d)
+			}
+		}
+		if wsID == "05-scale" {
+			if snap.Forest.Stats.TotalNodes < 1400 {
+				t.Fatalf("expected ScaleVerification.lean to elaborate >=1400 nodes, got %d", snap.Forest.Stats.TotalNodes)
+			}
+			hasLargeTree := false
+			for _, tr := range snap.Forest.Trees {
+				if len(tr.Nodes) >= 100 {
+					hasLargeTree = true
+					break
+				}
+			}
+			if !hasLargeTree {
+				t.Fatalf("expected 05-scale to contain at least one single tree with >=100 derivation nodes")
+			}
+		}
+		if wsID == "02-hoare" || wsID == "03-compiler" {
+			if snap.Forest.Stats.OpenGoals != 0 {
+				t.Fatalf("expected %s to have 0 open goals, got %d", wsID, snap.Forest.Stats.OpenGoals)
+			}
+			if len(snap.Forest.LemmaLinks) == 0 {
+				t.Fatalf("expected cross-lemma links in %s", wsID)
+			}
 		}
 		if wsID == "01-logic" {
 			if len(snap.Forest.MetaLinks) == 0 {
@@ -103,8 +128,8 @@ func TestStaticAssetsTemplatesAndKernelHonesty(t *testing.T) {
 		TreeOffsets: map[string]lean.Vec2{"demo": {X: 320, Y: -140}},
 	}
 	embedded := lean.EmbedLayoutComment(origLean, layout)
-	if !strings.Contains(embedded, "/-! @prfrst") {
-		t.Fatalf("expected embedded @prfrst doc comment")
+	if !strings.Contains(embedded, "/-! @proof-forest") {
+		t.Fatalf("expected embedded @proof-forest doc comment")
 	}
 	if stripped := lean.StripEmbeddedLayout(embedded); stripped != origLean {
 		t.Fatalf("round-trip strip mismatch:\ngot:  %q\nwant: %q", stripped, origLean)
@@ -119,7 +144,7 @@ func TestStaticAssetsTemplatesAndKernelHonesty(t *testing.T) {
 	if len(stdForest.Trees) != 1 || stdForest.Trees[0].Verdict != "verified" {
 		t.Fatalf("expected `import Std` theorem to elaborate verified, got trees=%+v diags=%+v", stdForest.Trees, stdForest.Diagnostics)
 	}
-	badImp := lean.ElaborateLeanSource("BadImport.lean", "import NoSuchModulePrfrstXYZ\n\ntheorem t : True := by\n  trivial\n")
+	badImp := lean.ElaborateLeanSource("BadImport.lean", "import NoSuchModuleXYZ\n\ntheorem t : True := by\n  trivial\n")
 	if len(badImp.Diagnostics) != 1 || badImp.Diagnostics[0].Line != 1 || badImp.Diagnostics[0].Severity != "error" {
 		t.Fatalf("expected single line-1 header error for unknown import, got %+v", badImp.Diagnostics)
 	}
@@ -167,8 +192,78 @@ func TestSecurityGuardAndErrorSurfacing(t *testing.T) {
 	if err := os.WriteFile(blockingFile, []byte("x"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := server.NewWithWorkspaces(embeddedAssets, "", filepath.Join(blockingFile, "sub")); err == nil {
+	if _, err := server.NewWithWorkspaces(embeddedAssets, filepath.Join(blockingFile, "sub")); err == nil {
 		t.Fatalf("expected NewWithWorkspaces to return error when workspacesDir cannot be created")
+	}
+
+	// 5. Local LAN / reverse-proxy Host allowlist, default-port Origin normalization, and Sec-Fetch-Site guard
+	webSub, err := fs.Sub(embeddedAssets, "web")
+	if err != nil {
+		t.Fatal(err)
+	}
+	lanSrv, err := server.NewWithWorkspaces(embeddedAssets, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	lanSrv.SetAllowedHost("0.0.0.0:8420")
+	lanSrv.AddAllowedHosts("192.168.1.10, [fd00::1]:8420, .local, 0.0.0.0, ::, *")
+	lanMux := http.NewServeMux()
+	lanSrv.RegisterRoutes(lanMux, webSub)
+
+	for _, allowedHost := range []string{"127.0.0.1:8420", "192.168.1.10:8420", "[fd00::1]:8420", "macbook.local:8420"} {
+		req := httptest.NewRequest(http.MethodGet, "/api/status", nil)
+		req.Host = allowedHost
+		rec := httptest.NewRecorder()
+		lanMux.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected Host %q to be allowed, got %d (%s)", allowedHost, rec.Code, rec.Body.String())
+		}
+	}
+
+	for _, deniedHost := range []string{"local:8420", "evillocal:8420", "192.168.1.99:8420"} {
+		req := httptest.NewRequest(http.MethodGet, "/api/status", nil)
+		req.Host = deniedHost
+		rec := httptest.NewRecorder()
+		lanMux.ServeHTTP(rec, req)
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("expected Host %q to be rejected with 403, got %d", deniedHost, rec.Code)
+		}
+	}
+
+	// Cross-site GET (no Origin header, Sec-Fetch-Site: cross-site) must be blocked even on an allowed LAN Host
+	crossFetchGet := httptest.NewRequest(http.MethodGet, "/api/workspaces", nil)
+	crossFetchGet.Host = "192.168.1.10:8420"
+	crossFetchGet.Header.Set("Sec-Fetch-Site", "cross-site")
+	recCrossGet := httptest.NewRecorder()
+	lanMux.ServeHTTP(recCrossGet, crossFetchGet)
+	if recCrossGet.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for Sec-Fetch-Site: cross-site GET, got %d", recCrossGet.Code)
+	}
+
+	// Same-origin HTTPS behind reverse proxy with or without explicit :443 in Host succeeds; mismatched port or null Origin fails
+	for _, hostHdr := range []string{"macbook.local", "macbook.local:443"} {
+		req := httptest.NewRequest(http.MethodPost, "/api/elaborate", strings.NewReader(`{"filename":"A.lean","source":"theorem a : True := by trivial\n"}`))
+		req.Host = hostHdr
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Origin", "https://macbook.local")
+		req.Header.Set("Sec-Fetch-Site", "same-origin")
+		rec := httptest.NewRecorder()
+		lanMux.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected same-origin HTTPS POST (Host=%q) to succeed, got %d: %s", hostHdr, rec.Code, rec.Body.String())
+		}
+	}
+
+	for _, badOrigin := range []string{"https://macbook.local:8443", "null"} {
+		req := httptest.NewRequest(http.MethodPost, "/api/elaborate", strings.NewReader(`{"filename":"A.lean","source":"theorem a : True := by trivial\n"}`))
+		req.Host = "macbook.local"
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Origin", badOrigin)
+		rec := httptest.NewRecorder()
+		lanMux.ServeHTTP(rec, req)
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("expected Origin %q against Host macbook.local to fail with 403, got %d", badOrigin, rec.Code)
+		}
 	}
 }
 
@@ -192,7 +287,7 @@ func TestSpanBasedPatcherAndStaleGuard(t *testing.T) {
 	// 1. Symptom 1 (`2-2`): `constructor` leaving 2 unsolved goals without `sorry` -> applying rule to 2nd goal hits 2nd goal!
 	unsolvedSrc := "theorem pair_unsolved (P Q : Prop) (hp : P) (hq : Q) : P ∧ Q := by\n  constructor\n"
 	f0 := lean.ElaborateLeanSource("Pair.lean", unsolvedSrc)
-	_, secondGoal := findTestNode(f0, "tree_pair_unsolved_r_1")
+	_, secondGoal := f0.FindNode("tree_pair_unsolved_r_1")
 	if secondGoal == nil || !secondGoal.CanEdit || secondGoal.Hole == nil || secondGoal.Hole.GoalIndex != 1 {
 		t.Fatalf("expected 2nd unsolved goal with GoalIndex=1, got %+v", secondGoal)
 	}
@@ -250,8 +345,8 @@ func TestSpanBasedPatcherAndStaleGuard(t *testing.T) {
 	_ = json.Unmarshal(recLogic.Body.Bytes(), &logicSnap)
 	logic := *logicSnap.Forest
 
-	openNodeID := "tree_disjunctive_frontier_r_1"
-	siblingNodeID := "tree_disjunctive_frontier_r_0"
+	openNodeID := "tree_contrapositive_or_r_1"
+	siblingNodeID := "tree_contrapositive_or_r_0"
 
 	step1 := postMutate(lean.MutateRequest{
 		Filename:   logic.Filename,
@@ -259,13 +354,13 @@ func TestSpanBasedPatcherAndStaleGuard(t *testing.T) {
 		SourceHash: logic.SourceHash,
 		Operation:  "apply_tactic",
 		NodeID:     openNodeID,
-		ActionID:   "apply_hQR",
-		Tactic:     "apply hQR",
+		ActionID:   "lemma_contrapositive",
+		Tactic:     "apply contrapositive hqr hnr",
 	})
-	if step1.SelectedNodeID != "tree_disjunctive_frontier_r_1_0" {
-		t.Fatalf("expected focus to advance to tree_disjunctive_frontier_r_1_0, got %q", step1.SelectedNodeID)
+	if step1.SelectedNodeID != "tree_contrapositive_or_r_1_0" {
+		t.Fatalf("expected focus to advance to tree_contrapositive_or_r_1_0, got %q", step1.SelectedNodeID)
 	}
-	if _, sib := findTestNode(step1.Forest, siblingNodeID); sib == nil {
+	if _, sib := step1.Forest.FindNode(siblingNodeID); sib == nil {
 		t.Fatalf("expected sibling node %s to remain stable", siblingNodeID)
 	}
 
@@ -299,10 +394,10 @@ func TestSpanBasedPatcherAndStaleGuard(t *testing.T) {
 		SourceHash: step3.Forest.SourceHash,
 		Operation:  "extract_lemma",
 		NodeID:     openNodeID,
-		DeclName:   "disj_right_branch_lem",
+		DeclName:   "glivenko_neg_lem",
 	})
-	if step4.CreatedTreeID != "tree_disj_right_branch_lem" {
-		t.Fatalf("expected extracted tree_disj_right_branch_lem, got %q", step4.CreatedTreeID)
+	if step4.CreatedTreeID != "tree_glivenko_neg_lem" {
+		t.Fatalf("expected extracted tree_glivenko_neg_lem, got %q", step4.CreatedTreeID)
 	}
 
 	step5 := postMutate(lean.MutateRequest{
@@ -334,6 +429,23 @@ func TestSpanBasedPatcherAndStaleGuard(t *testing.T) {
 			t.Fatalf("unexpected compiler error after have_cut: %+v\nsource:\n%s", d, step6.Forest.Source)
 		}
 	}
+
+	// Quantified proposition in `have_cut` containing `:` must auto-generate a fresh binder name
+	step7 := postMutate(lean.MutateRequest{
+		Filename:   step6.Forest.Filename,
+		Source:     step6.Forest.Source,
+		SourceHash: step6.Forest.SourceHash,
+		Operation:  "apply_tactic",
+		NodeID:     "tree_fresh_board_thm_r_1",
+		ActionID:   "have_cut",
+		Tactic:     "have",
+		UserInput:  "∀ n : Nat, n = n",
+	})
+	for _, d := range step7.Forest.Diagnostics {
+		if d.Severity == "error" {
+			t.Fatalf("unexpected compiler error after quantified have_cut: %+v\nsource:\n%s", d, step7.Forest.Source)
+		}
+	}
 }
 
 func TestBottomUpConnectHoistingAndRangeDiagnostics(t *testing.T) {
@@ -357,7 +469,7 @@ func TestBottomUpConnectHoistingAndRangeDiagnostics(t *testing.T) {
 	var afterAdd lean.MutateResponse
 	_ = json.Unmarshal(recAdd.Body.Bytes(), &afterAdd)
 
-	_, consumerRoot := findTestNode(afterAdd.Forest, "tree_main_consumer_r")
+	_, consumerRoot := afterAdd.Forest.FindNode("tree_main_consumer_r")
 	if consumerRoot == nil {
 		t.Fatalf("missing tree_main_consumer_r")
 	}
@@ -443,26 +555,49 @@ func TestBottomUpConnectHoistingAndRangeDiagnostics(t *testing.T) {
 	if len(mixedForest.Trees) != 1 || mixedForest.Trees[0].Verdict != "error" {
 		t.Fatalf("expected mixed branch with type mismatch to have tree verdict 'error', got %+v", mixedForest.Trees)
 	}
-	_, leftErr := findTestNode(mixedForest, "tree_mixed_branch_r_0")
-	_, rightSorry := findTestNode(mixedForest, "tree_mixed_branch_r_1")
+	_, leftErr := mixedForest.FindNode("tree_mixed_branch_r_0")
+	_, rightSorry := mixedForest.FindNode("tree_mixed_branch_r_1")
 	if leftErr == nil || !leftErr.HasError || leftErr.Status != "error" {
 		t.Fatalf("expected rejected `exact hp` branch to have Status='error', got %+v", leftErr)
 	}
 	if rightSorry == nil || rightSorry.HasError || rightSorry.Status != "open" {
 		t.Fatalf("expected unattempted sibling `sorry` branch to stay Status='open' without HasError, got %+v", rightSorry)
 	}
-}
 
-func findTestNode(f *lean.ProofForest, id string) (*lean.DerivationTree, *lean.DerivationNode) {
-	for i := range f.Trees {
-		tr := &f.Trees[i]
-		for _, n := range tr.Nodes {
-			if n.ID == id {
-				return tr, n
-			}
+	// 4. Trailing incomplete tactic before next theorem or EOF is classified as `error` without tainting the next theorem
+	trailingSrc := "theorem broken_tail : True := by\n  trivial\n  exact\n\ntheorem clean_after : True := by\n  trivial\n"
+	trailingForest := lean.ElaborateLeanSource("Trailing.lean", trailingSrc)
+	if len(trailingForest.Trees) != 2 {
+		t.Fatalf("expected 2 trees in Trailing.lean, got %+v", trailingForest.Trees)
+	}
+	if trailingForest.Trees[0].Verdict != "error" {
+		t.Fatalf("expected broken_tail verdict 'error', got %q", trailingForest.Trees[0].Verdict)
+	}
+	if trailingForest.Trees[1].Verdict != "verified" {
+		t.Fatalf("expected clean_after verdict 'verified', got %q", trailingForest.Trees[1].Verdict)
+	}
+
+	// 5. Hygienic (`_@._hyg`) and shadowed binders are marked inaccessible (`✝`) and never leak raw macro scopes
+	shadowSrc := "theorem shadow_hyg (P Q : Prop) (h : P) : Q → (∃ _ : P, Q) → Q := by\n  intro h hex\n  cases hex with\n  | intro _ hq =>\n    sorry\n"
+	shadowForest := lean.ElaborateLeanSource("Shadow.lean", shadowSrc)
+	_, shadowOpen := shadowForest.FindNode("tree_shadow_hyg_r_0_0")
+	if shadowOpen == nil {
+		t.Fatalf("missing shadow_hyg open leaf")
+	}
+	for _, hyp := range shadowOpen.Hypotheses {
+		if strings.Contains(hyp.Name, "_hyg") || strings.Contains(hyp.Name, "_@") {
+			t.Fatalf("leaked hygienic macro scope in hypothesis name: %+v", hyp)
+		}
+		if hyp.Type == "P" && !strings.Contains(hyp.Name, "✝") {
+			t.Fatalf("expected shadowed/anonymous P hypothesis to carry ✝, got %+v", hyp)
 		}
 	}
-	return nil, nil
+
+	// 6. Unclosed binder in an imported workspace file never panics `parseSignature`
+	_ = lean.ResolveWorkspaceImports("Main.lean", "import Broken\ntheorem m : True := by trivial\n", map[string]string{
+		"Broken.lean": "theorem unclosed (\n",
+		"Main.lean":   "import Broken\ntheorem m : True := by trivial\n",
+	})
 }
 
 func TestWorkspaceStoreMultiKernelPathsAndSidecarDecoupling(t *testing.T) {
@@ -504,8 +639,8 @@ func TestWorkspaceStoreMultiKernelPathsAndSidecarDecoupling(t *testing.T) {
 	if recMut.Code != http.StatusOK {
 		t.Fatalf("POST /api/mutate failed: %d %s", recMut.Code, recMut.Body.String())
 	}
-	if _, err := os.Stat(filepath.Join(wsDir, "algebra-study", "Algebra", "Monoid.prfrst.json")); err != nil {
-		t.Fatalf("expected Monoid.prfrst.json sidecar preserved after server source mutation: %v", err)
+	if _, err := os.Stat(filepath.Join(wsDir, "algebra-study", "Algebra", "Monoid.proof-forest.json")); err != nil {
+		t.Fatalf("expected Monoid.proof-forest.json sidecar preserved after server source mutation: %v", err)
 	}
 
 	// 2. Verify multi-kernel `.v` file path is preserved as `Logic/RocqDemo.v` (never `RocqDemo.v.lean`!)
@@ -522,14 +657,26 @@ func TestWorkspaceStoreMultiKernelPathsAndSidecarDecoupling(t *testing.T) {
 		t.Fatalf("expected Logic/RocqDemo.v saved with .v extension: %v", err)
 	}
 
-	// 3. Reject path traversal
+	// 3. Reject path traversal with 400 (not 500) and reject moving a folder inside itself without leaving orphans
 	recBad := httptest.NewRecorder()
 	mux.ServeHTTP(recBad, newJSONReq(t, http.MethodPut, "/api/workspaces/algebra-study/file", map[string]any{
 		"path":   "../escape.lean",
 		"source": "theorem bad : True := by trivial\n",
 	}))
-	if recBad.Code == http.StatusOK {
-		t.Fatalf("expected path traversal '../escape.lean' to be rejected")
+	if recBad.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 Bad Request for path traversal '../escape.lean', got %d", recBad.Code)
+	}
+
+	recSelfMove := httptest.NewRecorder()
+	mux.ServeHTTP(recSelfMove, newJSONReq(t, http.MethodPost, "/api/workspaces/algebra-study/rename", map[string]string{
+		"oldPath": "Algebra",
+		"newPath": "Algebra/Nested/Moved",
+	}))
+	if recSelfMove.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for moving folder inside itself, got %d", recSelfMove.Code)
+	}
+	if _, err := os.Stat(filepath.Join(wsDir, "algebra-study", "Algebra", "Nested")); !os.IsNotExist(err) {
+		t.Fatalf("expected zero orphan directories created on rejected self-move, stat err=%v", err)
 	}
 }
 
@@ -537,28 +684,46 @@ func TestWorkspaceImportResolutionAndZipRoundTrip(t *testing.T) {
 	wsDir := t.TempDir()
 	mux := newTestServer(t, wsDir)
 
-	// 1. Open seeded multi-file `04-modular` workspace (`Modular/Basic.lean` + `Modular/Main.lean`)
+	// 1. Open seeded multi-file `04-type-safety` workspace (`TypeSafety/Syntax.lean`, `Progress.lean`, `Preservation.lean`)
+	for _, modFile := range []string{"TypeSafety/Syntax.lean", "TypeSafety/Progress.lean"} {
+		recMod := httptest.NewRecorder()
+		mux.ServeHTTP(recMod, newLoopbackReq(http.MethodGet, "/api/workspaces/04-type-safety?file="+modFile, nil, ""))
+		if recMod.Code != http.StatusOK {
+			t.Fatalf("GET /api/workspaces/04-type-safety?file=%s status=%d body=%s", modFile, recMod.Code, recMod.Body.String())
+		}
+		var subSnap server.WorkspaceSnapshot
+		_ = json.Unmarshal(recMod.Body.Bytes(), &subSnap)
+		if subSnap.Forest == nil || len(subSnap.Forest.Trees) < 2 {
+			t.Fatalf("expected >=2 elaborated trees in %s, got %+v", modFile, subSnap.Forest)
+		}
+		for _, d := range subSnap.Forest.Diagnostics {
+			if d.Severity == "error" {
+				t.Fatalf("unexpected compiler error in %s: %+v", modFile, d)
+			}
+		}
+	}
+
 	recWs := httptest.NewRecorder()
-	mux.ServeHTTP(recWs, newLoopbackReq(http.MethodGet, "/api/workspaces/04-modular", nil, ""))
+	mux.ServeHTTP(recWs, newLoopbackReq(http.MethodGet, "/api/workspaces/04-type-safety?file=TypeSafety/Preservation.lean", nil, ""))
 	if recWs.Code != http.StatusOK {
-		t.Fatalf("GET /api/workspaces/04-modular status=%d body=%s", recWs.Code, recWs.Body.String())
+		t.Fatalf("GET /api/workspaces/04-type-safety status=%d body=%s", recWs.Code, recWs.Body.String())
 	}
 	var modSnap server.WorkspaceSnapshot
 	_ = json.Unmarshal(recWs.Body.Bytes(), &modSnap)
 	if modSnap.Forest == nil || len(modSnap.Forest.Trees) != 3 {
-		t.Fatalf("expected 3 elaborated trees in Modular/Main.lean, got %+v", modSnap.Forest)
+		t.Fatalf("expected 3 elaborated trees in TypeSafety/Preservation.lean, got %+v", modSnap.Forest)
 	}
 
-	// 2. Connect imported `or_elim_step` via disk-backed workspace (`3-2`, no workspaceFiles in request!)
+	// 2. Connect imported `progress` via disk-backed workspace (`3-2`, no workspaceFiles in request!)
 	recMut := httptest.NewRecorder()
 	mux.ServeHTTP(recMut, newJSONReq(t, http.MethodPost, "/api/mutate", lean.MutateRequest{
-		WorkspaceID: "04-modular",
-		Filename:    "Modular/Main.lean",
+		WorkspaceID: "04-type-safety",
+		Filename:    "TypeSafety/Preservation.lean",
 		Source:      modSnap.Forest.Source,
 		SourceHash:  modSnap.Forest.SourceHash,
 		Operation:   "connect_lemma",
-		DeclName:    "or_elim_step",
-		NodeID:      "tree_modular_open_frontier_r",
+		DeclName:    "progress",
+		NodeID:      "tree_type_safety_step_r_1",
 	}))
 	if recMut.Code != http.StatusOK {
 		t.Fatalf("connect_lemma with imported theorem failed: %d %s", recMut.Code, recMut.Body.String())
@@ -572,17 +737,17 @@ func TestWorkspaceImportResolutionAndZipRoundTrip(t *testing.T) {
 	}
 
 	// 3. Circular workspace imports on disk emit a clean cycle diagnostic
-	mux.ServeHTTP(httptest.NewRecorder(), newJSONReq(t, http.MethodPut, "/api/workspaces/04-modular/file", map[string]any{
+	mux.ServeHTTP(httptest.NewRecorder(), newJSONReq(t, http.MethodPut, "/api/workspaces/04-type-safety/file", map[string]any{
 		"path":   "Cycle/B.lean",
 		"source": "import Cycle.A\ntheorem tb (P : Prop) (hp : P) : P := by exact hp\n",
 	}))
-	mux.ServeHTTP(httptest.NewRecorder(), newJSONReq(t, http.MethodPut, "/api/workspaces/04-modular/file", map[string]any{
+	mux.ServeHTTP(httptest.NewRecorder(), newJSONReq(t, http.MethodPut, "/api/workspaces/04-type-safety/file", map[string]any{
 		"path":   "Cycle/A.lean",
 		"source": "import Cycle.B\ntheorem ta (P : Prop) (hp : P) : P := by exact hp\n",
 	}))
 	recCycle := httptest.NewRecorder()
 	mux.ServeHTTP(recCycle, newJSONReq(t, http.MethodPost, "/api/elaborate", map[string]any{
-		"workspaceId": "04-modular",
+		"workspaceId": "04-type-safety",
 		"filename":    "Cycle/A.lean",
 		"source":      "import Cycle.B\ntheorem ta (P : Prop) (hp : P) : P := by exact hp\n",
 	}))
@@ -599,13 +764,13 @@ func TestWorkspaceImportResolutionAndZipRoundTrip(t *testing.T) {
 	}
 
 	// 4. ZIP Export & Import round-trip (`sidecar` and `embedded`) + Zip-Slip rejection
-	mux.ServeHTTP(httptest.NewRecorder(), newJSONReq(t, http.MethodDelete, "/api/workspaces/04-modular/file?path=Cycle", nil))
-	mux.ServeHTTP(httptest.NewRecorder(), newJSONReq(t, http.MethodPut, "/api/workspaces/04-modular/file", map[string]any{
-		"path":   "Modular/Main.lean",
+	mux.ServeHTTP(httptest.NewRecorder(), newJSONReq(t, http.MethodDelete, "/api/workspaces/04-type-safety/file?path=Cycle", nil))
+	mux.ServeHTTP(httptest.NewRecorder(), newJSONReq(t, http.MethodPut, "/api/workspaces/04-type-safety/file", map[string]any{
+		"path":   "TypeSafety/Preservation.lean",
 		"source": mutRes.Forest.Source,
 		"layout": &lean.SidecarLayout{
 			Version:     1,
-			TreeOffsets: map[string]lean.Vec2{"composed_pipeline": {X: 410, Y: -220}},
+			TreeOffsets: map[string]lean.Vec2{"preservation": {X: 410, Y: -220}},
 			Notes: []lean.BoardNote{{
 				ID: "note_zip_1", Body: "Preserved across ZIP round-trip", Color: "amber", X: 120, Y: 80,
 			}},
@@ -614,7 +779,7 @@ func TestWorkspaceImportResolutionAndZipRoundTrip(t *testing.T) {
 
 	for _, mode := range []string{"sidecar", "embedded"} {
 		recZip := httptest.NewRecorder()
-		mux.ServeHTTP(recZip, newLoopbackReq(http.MethodGet, "/api/workspaces/04-modular/export-zip?mode="+mode, nil, ""))
+		mux.ServeHTTP(recZip, newLoopbackReq(http.MethodGet, "/api/workspaces/04-type-safety/export-zip?mode="+mode, nil, ""))
 		if recZip.Code != http.StatusOK || recZip.Body.Len() == 0 {
 			t.Fatalf("export-zip (%s) failed: code=%d", mode, recZip.Code)
 		}
@@ -629,11 +794,11 @@ func TestWorkspaceImportResolutionAndZipRoundTrip(t *testing.T) {
 		_ = json.Unmarshal(recImp.Body.Bytes(), &imported)
 		var gotMain *server.WorkspaceFileEntry
 		for i := range imported.Files {
-			if imported.Files[i].Path == "Modular/Main.lean" {
+			if imported.Files[i].Path == "TypeSafety/Preservation.lean" {
 				gotMain = &imported.Files[i]
 			}
 		}
-		if gotMain == nil || gotMain.Layout == nil || gotMain.Layout.TreeOffsets["composed_pipeline"].X != 410 {
+		if gotMain == nil || gotMain.Layout == nil || gotMain.Layout.TreeOffsets["preservation"].X != 410 {
 			t.Fatalf("layout mismatch after %s round-trip: %+v", mode, gotMain)
 		}
 	}

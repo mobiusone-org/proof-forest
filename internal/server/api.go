@@ -11,10 +11,9 @@ import (
 	"net/http"
 	"net/url"
 	"path/filepath"
-	"runtime"
 	"strings"
 
-	"prfrst/internal/lean"
+	"proof-forest/internal/lean"
 )
 
 const (
@@ -23,47 +22,90 @@ const (
 )
 
 type Server struct {
-	examplesFS  embed.FS
-	workDir     string
-	store       *WorkspaceStore
-	allowedHost string
-}
-
-// New creates an ephemeral Server backed by a temporary workspace directory (used in tests).
-func New(examplesFS embed.FS, workDir string) (*Server, error) {
-	var wsRoot string
-	if strings.TrimSpace(workDir) != "" {
-		wsRoot = filepath.Join(workDir, "workspaces")
-	}
-	return NewWithWorkspaces(examplesFS, workDir, wsRoot)
+	store        *WorkspaceStore
+	allowedHosts []string
 }
 
 // NewWithWorkspaces initializes a Server backed by workspacesDir.
-// Unlike before, if workspacesDir is explicitly configured and cannot be created or written,
+// If workspacesDir is explicitly configured and cannot be created or written,
 // it returns an error immediately instead of silently falling back to an ephemeral temp directory.
-func NewWithWorkspaces(examplesFS embed.FS, workDir, workspacesDir string) (*Server, error) {
+func NewWithWorkspaces(examplesFS embed.FS, workspacesDir string) (*Server, error) {
 	store, err := NewWorkspaceStore(examplesFS, workspacesDir)
 	if err != nil {
 		return nil, err
 	}
 	return &Server{
-		examplesFS: examplesFS,
-		workDir:    workDir,
-		store:      store,
+		store: store,
 	}, nil
 }
 
 // SetAllowedHost registers the host component of `-addr` so non-loopback explicit bindings work
 // while cross-site / DNS-rebinding requests to arbitrary Host headers are rejected.
 func (s *Server) SetAllowedHost(listenAddr string) {
-	host, _, err := net.SplitHostPort(strings.TrimSpace(listenAddr))
-	if err != nil {
-		host = strings.TrimSpace(listenAddr)
+	s.AddAllowedHosts(listenAddr)
+}
+
+// AddAllowedHosts registers comma-separated exact hosts/IPs (e.g. "192.168.1.10,macbook.local")
+// or leading-dot domain suffixes (e.g. ".local,.ts.net") permitted in incoming Host headers.
+func (s *Server) AddAllowedHosts(rawCSV string) {
+	for _, item := range strings.Split(rawCSV, ",") {
+		entry := normalizeAllowedHostEntry(item)
+		if entry == "" {
+			continue
+		}
+		dup := false
+		for _, existing := range s.allowedHosts {
+			if existing == entry {
+				dup = true
+				break
+			}
+		}
+		if !dup {
+			s.allowedHosts = append(s.allowedHosts, entry)
+		}
 	}
-	host = strings.Trim(host, "[]")
-	if host != "" && host != "0.0.0.0" && host != "::" {
-		s.allowedHost = strings.ToLower(host)
+}
+
+func normalizeAllowedHostEntry(raw string) string {
+	h := strings.TrimSpace(raw)
+	if h == "" {
+		return ""
 	}
+	if strings.Contains(h, "://") {
+		if u, err := url.Parse(h); err == nil && u.Host != "" {
+			h = u.Host
+		}
+	}
+	h = strings.TrimRight(h, "/")
+
+	if strings.HasPrefix(h, ".") {
+		if idx := strings.IndexByte(h, ':'); idx > 0 {
+			h = h[:idx]
+		}
+		h = strings.ToLower(strings.TrimSpace(h))
+		if len(h) <= 1 || strings.HasSuffix(h, ".") {
+			return ""
+		}
+		return h
+	}
+
+	h, _ = splitNormalizedHostPort(h)
+	if h == "" || h == "0.0.0.0" || h == "::" || h == "*" {
+		return ""
+	}
+	return h
+}
+
+func splitNormalizedHostPort(raw string) (host, port string) {
+	h := strings.TrimSpace(raw)
+	if h == "" {
+		return "", ""
+	}
+	if splitH, splitP, err := net.SplitHostPort(h); err == nil {
+		h = splitH
+		port = splitP
+	}
+	return strings.ToLower(strings.Trim(h, "[]")), port
 }
 
 func (s *Server) RegisterRoutes(mux *http.ServeMux, webFS fs.FS) {
@@ -87,21 +129,32 @@ func (s *Server) RegisterRoutes(mux *http.ServeMux, webFS fs.FS) {
 	api("DELETE /api/workspaces/{ws}/file", s.handleDeleteWorkspaceEntry)
 	api("GET /api/workspaces/{ws}/export-zip", s.handleExportWorkspaceZip)
 
-	mux.Handle("/", http.FileServer(http.FS(webFS)))
+	fileSrv := http.FileServer(http.FS(webFS))
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		fileSrv.ServeHTTP(w, r)
+	})
 }
 
 // guardAPI enforces same-origin / loopback boundaries, Content-Type checks, and body size caps
 // across every `/api/` route in a single place.
 func (s *Server) guardAPI(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+
 		if !s.isAllowedRequestHost(r.Host) {
 			writeError(w, http.StatusForbidden, "forbidden Host header")
 			return
 		}
 
+		if strings.EqualFold(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")), "cross-site") {
+			writeError(w, http.StatusForbidden, "cross-site API request rejected")
+			return
+		}
+
 		if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" {
 			u, err := url.Parse(origin)
-			if err != nil || !strings.EqualFold(u.Host, r.Host) {
+			if err != nil || !sameOriginHost(u, r.Host) {
 				writeError(w, http.StatusForbidden, "cross-origin API request rejected")
 				return
 			}
@@ -145,27 +198,50 @@ func (s *Server) guardAPI(next http.HandlerFunc) http.HandlerFunc {
 	}
 }
 
+func sameOriginHost(u *url.URL, rawReqHost string) bool {
+	if u == nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") {
+		return false
+	}
+	defaultPort := "80"
+	if strings.EqualFold(u.Scheme, "https") {
+		defaultPort = "443"
+	}
+	oHost := strings.ToLower(strings.Trim(u.Hostname(), "[]"))
+	oPort := u.Port()
+	if oPort == "" {
+		oPort = defaultPort
+	}
+
+	rHost, rPort := splitNormalizedHostPort(rawReqHost)
+	if rPort == "" {
+		rPort = defaultPort
+	}
+	return oHost != "" && oHost == rHost && oPort == rPort
+}
+
 func (s *Server) isAllowedRequestHost(rawHost string) bool {
-	h := strings.TrimSpace(rawHost)
+	h, _ := splitNormalizedHostPort(rawHost)
 	if h == "" {
 		return false
 	}
-	if splitH, _, err := net.SplitHostPort(h); err == nil {
-		h = splitH
-	}
-	h = strings.ToLower(strings.Trim(h, "[]"))
 	switch h {
 	case "127.0.0.1", "localhost", "::1":
 		return true
 	}
-	if s.allowedHost != "" && h == s.allowedHost {
-		return true
+	for _, allowed := range s.allowedHosts {
+		if strings.HasPrefix(allowed, ".") {
+			if len(h) > len(allowed) && strings.HasSuffix(h, allowed) {
+				return true
+			}
+		} else if h == allowed {
+			return true
+		}
 	}
 	return false
 }
 
 func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
-	st := lean.DetectLeanToolchain(runtime.GOOS + "/" + runtime.GOARCH)
+	st := lean.DetectLeanToolchain("")
 	writeJSON(w, http.StatusOK, st)
 }
 
@@ -181,18 +257,38 @@ func (s *Server) readDiskSources(workspaceID string) map[string]string {
 	return m
 }
 
+func decodeJSONBody(w http.ResponseWriter, r *http.Request, dst any, invalidMsg string) bool {
+	if err := json.NewDecoder(r.Body).Decode(dst); err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			writeError(w, http.StatusRequestEntityTooLarge, "request body exceeds size limit")
+			return false
+		}
+		writeError(w, http.StatusBadRequest, invalidMsg)
+		return false
+	}
+	return true
+}
+
+func writeStoreError(w http.ResponseWriter, err error) {
+	if errors.Is(err, ErrWorkspaceNotFound) {
+		writeError(w, http.StatusNotFound, err.Error())
+		return
+	}
+	writeError(w, http.StatusBadRequest, err.Error())
+}
+
 func (s *Server) handleElaborate(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		WorkspaceID string `json:"workspaceId,omitempty"`
 		Filename    string `json:"filename"`
 		Source      string `json:"source"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid JSON payload")
+	if !decodeJSONBody(w, r, &req, "invalid JSON payload") {
 		return
 	}
 	if strings.TrimSpace(req.Filename) == "" {
-		req.Filename = "Scratchpad.lean"
+		req.Filename = lean.DefaultLeanFilename
 	}
 	wsFiles := s.readDiskSources(req.WorkspaceID)
 	drv := lean.DriverForFilename(req.Filename)
@@ -202,12 +298,19 @@ func (s *Server) handleElaborate(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleMutate(w http.ResponseWriter, r *http.Request) {
 	var req lean.MutateRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid JSON mutation payload")
+	if !decodeJSONBody(w, r, &req, "invalid JSON mutation payload") {
 		return
 	}
 	if strings.TrimSpace(req.Filename) == "" {
-		req.Filename = "Scratchpad.lean"
+		req.Filename = lean.DefaultLeanFilename
+	}
+	if strings.TrimSpace(req.WorkspaceID) != "" {
+		normPath, nErr := lean.NormalizeSourceWorkspacePath(req.Filename)
+		if nErr != nil {
+			writeError(w, http.StatusBadRequest, nErr.Error())
+			return
+		}
+		req.Filename = normPath
 	}
 	wsFiles := s.readDiskSources(req.WorkspaceID)
 
@@ -224,7 +327,7 @@ func (s *Server) handleMutate(w http.ResponseWriter, r *http.Request) {
 
 	if strings.TrimSpace(req.WorkspaceID) != "" && s.store != nil && res.Forest != nil {
 		if _, _, saveErr := s.store.SaveSourceOnly(req.WorkspaceID, req.Filename, res.Forest.Source, true); saveErr != nil {
-			writeError(w, http.StatusInternalServerError, "failed to save mutated file: "+saveErr.Error())
+			writeStoreError(w, saveErr)
 			return
 		}
 	}
@@ -239,8 +342,7 @@ func (s *Server) handleExport(w http.ResponseWriter, r *http.Request) {
 		Mode     string              `json:"mode"` // sidecar | embedded
 		Layout   *lean.SidecarLayout `json:"layout"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid export payload")
+	if !decodeJSONBody(w, r, &req, "invalid export payload") {
 		return
 	}
 
@@ -254,8 +356,12 @@ func (s *Server) handleExport(w http.ResponseWriter, r *http.Request) {
 
 	drv := lean.DriverForFilename(baseName)
 	cleanSrc := drv.StripEmbeddedLayout(req.Source)
-	sidecarName := strings.TrimSuffix(baseName, filepath.Ext(baseName)) + ".prfrst.json"
-	sidecarBytes, _ := json.MarshalIndent(req.Layout, "", "  ")
+	sidecarName := SidecarRelPathForSource(baseName)
+	layoutToMarshal := req.Layout
+	if layoutToMarshal == nil {
+		layoutToMarshal = &lean.SidecarLayout{Version: 1}
+	}
+	sidecarBytes, _ := json.MarshalIndent(layoutToMarshal, "", "  ")
 
 	outSrc := cleanSrc
 	if req.Mode == "embedded" {
@@ -274,13 +380,13 @@ func (s *Server) elaborateActiveSnapshot(snap *WorkspaceSnapshot) {
 	if snap == nil || len(snap.Files) == 0 {
 		return
 	}
-	wsMap := make(map[string]string, len(snap.Files))
+	wsMap := SourceMapFromEntries(snap.Files)
 	var activeEntry *WorkspaceFileEntry
 	for i := range snap.Files {
 		f := &snap.Files[i]
-		wsMap[f.Path] = f.Source
 		if f.Path == snap.ActiveFile {
 			activeEntry = f
+			break
 		}
 	}
 	if activeEntry == nil {
@@ -308,13 +414,12 @@ func (s *Server) handleCreateWorkspace(w http.ResponseWriter, r *http.Request) {
 		Title      string `json:"title"`
 		TemplateID string `json:"templateId"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid JSON payload")
+	if !decodeJSONBody(w, r, &req, "invalid JSON payload") {
 		return
 	}
 	snap, err := s.store.CreateWorkspace(req.Title, req.TemplateID)
 	if err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
+		writeStoreError(w, err)
 		return
 	}
 	s.elaborateActiveSnapshot(snap)
@@ -325,7 +430,7 @@ func (s *Server) handleGetWorkspace(w http.ResponseWriter, r *http.Request) {
 	wsID := r.PathValue("ws")
 	snap, err := s.store.LoadWorkspace(wsID)
 	if err != nil {
-		writeError(w, http.StatusNotFound, err.Error())
+		writeStoreError(w, err)
 		return
 	}
 	if target := strings.TrimSpace(r.URL.Query().Get("file")); target != "" {
@@ -343,13 +448,12 @@ func (s *Server) handleUpdateWorkspace(w http.ResponseWriter, r *http.Request) {
 		Title      string `json:"title"`
 		ActiveFile string `json:"activeFile"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid JSON payload")
+	if !decodeJSONBody(w, r, &req, "invalid JSON payload") {
 		return
 	}
 	snap, err := s.store.UpdateWorkspaceMeta(wsID, req.Title, req.ActiveFile)
 	if err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
+		writeStoreError(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, snap)
@@ -358,7 +462,7 @@ func (s *Server) handleUpdateWorkspace(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleDeleteWorkspace(w http.ResponseWriter, r *http.Request) {
 	wsID := r.PathValue("ws")
 	if err := s.store.DeleteWorkspace(wsID); err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
+		writeStoreError(w, err)
 		return
 	}
 	list, err := s.store.ListWorkspaces()
@@ -381,22 +485,18 @@ func (s *Server) handleSaveWorkspaceFile(w http.ResponseWriter, r *http.Request)
 		Elaborate bool                `json:"elaborate"`
 		SetActive bool                `json:"setActive"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid file payload")
+	if !decodeJSONBody(w, r, &req, "invalid file payload") {
 		return
 	}
 	snap, normPath, err := s.store.SaveFile(wsID, req.Path, req.Source, req.Layout, req.SetActive)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+		writeStoreError(w, err)
 		return
 	}
 
 	var forest *lean.ProofForest
 	if req.Elaborate {
-		wsMap := make(map[string]string, len(snap.Files))
-		for _, f := range snap.Files {
-			wsMap[f.Path] = f.Source
-		}
+		wsMap := SourceMapFromEntries(snap.Files)
 		drv := lean.DriverForFilename(normPath)
 		forest = drv.Elaborate(normPath, req.Source, wsMap)
 	}
@@ -414,13 +514,12 @@ func (s *Server) handleRenameWorkspaceEntry(w http.ResponseWriter, r *http.Reque
 		OldPath string `json:"oldPath"`
 		NewPath string `json:"newPath"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid rename payload")
+	if !decodeJSONBody(w, r, &req, "invalid rename payload") {
 		return
 	}
 	snap, newPath, err := s.store.RenameEntry(wsID, req.OldPath, req.NewPath)
 	if err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
+		writeStoreError(w, err)
 		return
 	}
 	s.elaborateActiveSnapshot(snap)
@@ -437,7 +536,9 @@ func (s *Server) handleDeleteWorkspaceEntry(w http.ResponseWriter, r *http.Reque
 		var body struct {
 			Path string `json:"path"`
 		}
-		_ = json.NewDecoder(r.Body).Decode(&body)
+		if !decodeJSONBody(w, r, &body, "invalid delete payload") {
+			return
+		}
 		targetPath = strings.TrimSpace(body.Path)
 	}
 	if targetPath == "" {
@@ -446,11 +547,35 @@ func (s *Server) handleDeleteWorkspaceEntry(w http.ResponseWriter, r *http.Reque
 	}
 	snap, err := s.store.DeleteEntry(wsID, targetPath)
 	if err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
+		writeStoreError(w, err)
 		return
 	}
 	s.elaborateActiveSnapshot(snap)
 	writeJSON(w, http.StatusOK, snap)
+}
+
+func readBoundedStream(w http.ResponseWriter, reader io.Reader, badMsg string) ([]byte, bool) {
+	data, err := io.ReadAll(io.LimitReader(reader, maxZipTotalBytes+1024))
+	if err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			writeError(w, http.StatusRequestEntityTooLarge, "upload archive exceeds size limit")
+			return nil, false
+		}
+		writeError(w, http.StatusBadRequest, badMsg)
+		return nil, false
+	}
+	return data, true
+}
+
+func (s *Server) finalizeWorkspaceImport(w http.ResponseWriter, customTitle, targetWs string, entries []WorkspaceFileEntry) {
+	snap, err := s.store.ImportEntries(customTitle, targetWs, entries)
+	if err != nil {
+		writeStoreError(w, err)
+		return
+	}
+	s.elaborateActiveSnapshot(snap)
+	writeJSON(w, http.StatusCreated, snap)
 }
 
 func (s *Server) handleImportWorkspace(w http.ResponseWriter, r *http.Request) {
@@ -459,9 +584,8 @@ func (s *Server) handleImportWorkspace(w http.ResponseWriter, r *http.Request) {
 	customTitle := strings.TrimSpace(r.URL.Query().Get("title"))
 
 	if strings.HasPrefix(ct, "application/zip") || strings.HasPrefix(ct, "application/octet-stream") {
-		zipBytes, err := io.ReadAll(io.LimitReader(r.Body, maxZipTotalBytes+1024))
-		if err != nil {
-			writeError(w, http.StatusBadRequest, "failed to read zip stream")
+		zipBytes, ok := readBoundedStream(w, r.Body, "failed to read zip stream")
+		if !ok {
 			return
 		}
 		suggestedTitle, entries, err := ParseZipArchive(zipBytes)
@@ -472,18 +596,17 @@ func (s *Server) handleImportWorkspace(w http.ResponseWriter, r *http.Request) {
 		if customTitle == "" {
 			customTitle = suggestedTitle
 		}
-		snap, err := s.store.ImportEntries(customTitle, targetWs, entries)
-		if err != nil {
-			writeError(w, http.StatusBadRequest, err.Error())
-			return
-		}
-		s.elaborateActiveSnapshot(snap)
-		writeJSON(w, http.StatusCreated, snap)
+		s.finalizeWorkspaceImport(w, customTitle, targetWs, entries)
 		return
 	}
 
 	if strings.HasPrefix(ct, "multipart/form-data") {
 		if err := r.ParseMultipartForm(maxZipTotalBytes); err != nil {
+			var maxErr *http.MaxBytesError
+			if errors.As(err, &maxErr) {
+				writeError(w, http.StatusRequestEntityTooLarge, "multipart upload exceeds size limit")
+				return
+			}
 			writeError(w, http.StatusBadRequest, "failed to parse multipart upload")
 			return
 		}
@@ -499,9 +622,8 @@ func (s *Server) handleImportWorkspace(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		defer file.Close()
-		zipBytes, err := io.ReadAll(io.LimitReader(file, maxZipTotalBytes+1024))
-		if err != nil {
-			writeError(w, http.StatusBadRequest, "failed to read archive")
+		zipBytes, ok := readBoundedStream(w, file, "failed to read archive")
+		if !ok {
 			return
 		}
 		suggestedTitle, entries, err := ParseZipArchive(zipBytes)
@@ -516,13 +638,7 @@ func (s *Server) handleImportWorkspace(w http.ResponseWriter, r *http.Request) {
 				customTitle = strings.TrimSuffix(hdr.Filename, ".zip")
 			}
 		}
-		snap, err := s.store.ImportEntries(customTitle, targetWs, entries)
-		if err != nil {
-			writeError(w, http.StatusBadRequest, err.Error())
-			return
-		}
-		s.elaborateActiveSnapshot(snap)
-		writeJSON(w, http.StatusCreated, snap)
+		s.finalizeWorkspaceImport(w, customTitle, targetWs, entries)
 		return
 	}
 
@@ -531,8 +647,7 @@ func (s *Server) handleImportWorkspace(w http.ResponseWriter, r *http.Request) {
 		TargetWorkspaceID string          `json:"targetWorkspaceId,omitempty"`
 		Files             []RawUploadFile `json:"files"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid JSON import payload")
+	if !decodeJSONBody(w, r, &req, "invalid JSON import payload") {
 		return
 	}
 	if req.TargetWorkspaceID != "" {
@@ -549,13 +664,7 @@ func (s *Server) handleImportWorkspace(w http.ResponseWriter, r *http.Request) {
 	if customTitle == "" {
 		customTitle = suggestedTitle
 	}
-	snap, err := s.store.ImportEntries(customTitle, targetWs, entries)
-	if err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
-		return
-	}
-	s.elaborateActiveSnapshot(snap)
-	writeJSON(w, http.StatusCreated, snap)
+	s.finalizeWorkspaceImport(w, customTitle, targetWs, entries)
 }
 
 func (s *Server) handleExportWorkspaceZip(w http.ResponseWriter, r *http.Request) {

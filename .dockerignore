@@ -1,6 +1,9 @@
 # Exclude root host binaries and local metadata from Docker build contexts
-/prfrst
+/proof-forest
 /lean-worker
+/genbench
+/workspaces/
 /.git
+/.idea
 .DS_Store
 *.log

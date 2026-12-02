@@ -1,5 +1,9 @@
 package lean
 
+import "strings"
+
+const DefaultLeanFilename = "Scratchpad.lean"
+
 // ProofForest represents the kernel-verified derivation forest and diagnostics for a source file.
 // Spatial layout (offsets, folds, notes) lives exclusively in SidecarLayout and never inside ProofForest.
 type ProofForest struct {
@@ -19,8 +23,24 @@ type ProofForest struct {
 	Stats            ForestStats          `json:"stats"`
 }
 
+// FindNode locates a derivation node and its owning tree by node ID.
+func (f *ProofForest) FindNode(nodeID string) (*DerivationTree, *DerivationNode) {
+	if f == nil || nodeID == "" {
+		return nil, nil
+	}
+	for i := range f.Trees {
+		t := &f.Trees[i]
+		for _, n := range t.Nodes {
+			if n.ID == nodeID {
+				return t, n
+			}
+		}
+	}
+	return nil, nil
+}
+
 // SyntaxRange identifies a half-open UTF-8 byte span [StartByte, EndByte) and 1-based line/column coordinates
-// in clean source (without embedded @prfrst doc-comments).
+// in clean source (without embedded @proof-forest doc-comments).
 type SyntaxRange struct {
 	StartByte int `json:"startByte"`
 	EndByte   int `json:"endByte"`
@@ -179,7 +199,7 @@ type Vec2 struct {
 	Y float64 `json:"y"`
 }
 
-// SidecarLayout preserves freeform whiteboard spatial arrangement (.prfrst.json or embedded comment)
+// SidecarLayout preserves freeform whiteboard spatial arrangement (.proof-forest.json or embedded comment)
 // completely decoupled from kernel ProofForest state.
 type SidecarLayout struct {
 	Version     int             `json:"version"`
@@ -189,6 +209,34 @@ type SidecarLayout struct {
 	NodeOffsets map[string]Vec2 `json:"nodeOffsets,omitempty"`
 	FoldedNodes map[string]bool `json:"foldedNodes,omitempty"`
 	Notes       []BoardNote     `json:"notes,omitempty"`
+}
+
+// HasContent reports whether the sidecar carries any non-default spatial or board state.
+func (l *SidecarLayout) HasContent() bool {
+	if l == nil {
+		return false
+	}
+	return len(l.TreeOffsets) > 0 ||
+		len(l.NodeOffsets) > 0 ||
+		len(l.FoldedNodes) > 0 ||
+		len(l.Notes) > 0 ||
+		strings.TrimSpace(l.Title) != "" ||
+		(l.Orientation != "" && l.Orientation != "gentzen")
+}
+
+// WorkerElaborateRequest is the JSON wire request sent to `lean-worker` `/elaborate`.
+type WorkerElaborateRequest struct {
+	Module        string         `json:"module,omitempty"`
+	Filename      string         `json:"filename"`
+	Source        string         `json:"source"`
+	StdlibImports []StdlibImport `json:"stdlibImports,omitempty"`
+	Deps          []WorkspaceDep `json:"deps,omitempty"`
+}
+
+// WorkerElaborateResponse is the JSON wire response returned by `lean-worker` `/elaborate`.
+type WorkerElaborateResponse struct {
+	Error  string       `json:"error,omitempty"`
+	Forest *ProofForest `json:"forest,omitempty"`
 }
 
 type WorkspaceDep struct {

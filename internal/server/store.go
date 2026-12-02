@@ -18,14 +18,19 @@ import (
 	"sync"
 	"time"
 
-	"prfrst/internal/lean"
+	"proof-forest/internal/lean"
 )
 
 const (
-	projectMetaFilename = ".prfrst-project.json"
-	maxZipEntries       = 250
-	maxZipTotalBytes    = 32 << 20 // 32 MiB
+	SidecarExt               = ".proof-forest.json"
+	projectMetaFilename      = ".proof-forest-project.json"
+	maxZipEntries            = 250
+	maxZipTotalBytes         = 32 << 20 // 32 MiB
+	defaultStarterLeanSource = "-- Lean 4 Proof Forest Workspace\n\ntheorem starter_goal (P Q : Prop) (hp : P) (hpq : P → Q) : Q := by\n  sorry\n"
 )
+
+// ErrWorkspaceNotFound indicates the requested workspace directory does not exist.
+var ErrWorkspaceNotFound = errors.New("workspace not found")
 
 var wsSlugCharsRe = regexp.MustCompile(`[^a-zA-Z0-9._-]+`)
 
@@ -78,54 +83,54 @@ func defaultTemplates() []WorkspaceTemplate {
 		{
 			ID:          "logic",
 			Slug:        "01-logic",
-			Title:       "01 · Constructive Logic & Coupled ?m",
-			Subtitle:    "Natural Deduction Forest",
-			Description: "Forward `have` cuts, modus ponens lemma reuse, coupled existential witness `?w`, and an open `sorry` frontier.",
-			ActiveFile:  "LogicForest.lean",
-			Files:       []string{"LogicForest.lean"},
+			Title:       "01 · Intuitionistic Logic & ¬¬",
+			Subtitle:    "Gentzen NJ · Peirce's Law · Witness ?w",
+			Description: "Constructive derivations of ¬¬(P ∨ ¬P) and ¬¬Peirce, triple-negation equivalence, coupled existential witness `?w`, and an open contrapositive frontier.",
+			ActiveFile:  "IntuitionisticLogic.lean",
+			Files:       []string{"IntuitionisticLogic.lean"},
 		},
 		{
-			ID:          "nat",
-			Slug:        "02-nat",
-			Title:       "02 · Peano Arithmetic & Macro Folding",
-			Subtitle:    "Induction + Rewrite + omega",
-			Description: "Structural `induction` with `zero`/`succ` branches, equational `rw` chains, and collapsed `omega` macro leaves.",
-			ActiveFile:  "NatArithmetic.lean",
-			Files:       []string{"NatArithmetic.lean"},
+			ID:          "hoare",
+			Slug:        "02-hoare",
+			Title:       "02 · Hoare Logic & Loop Invariants",
+			Subtitle:    "IMP Semantics · Soundness · VC ω-Solver",
+			Description: "Big-step IMP operational semantics, kernel-verified Hoare rules (`Seq`, `If`, `While`, `Conseq`), and loop-invariant trees with `omega`-discharged VCs.",
+			ActiveFile:  "HoareLogic.lean",
+			Files:       []string{"HoareLogic.lean"},
 		},
 		{
-			ID:          "topology",
-			Slug:        "03-topology",
-			Title:       "03 · Continuity & Preimage Forest",
-			Subtitle:    "Set & Filter Reasoning",
-			Description: "Multi-lemma topological proof forest linking open-set intersection preservation to continuous composition.",
-			ActiveFile:  "TopologySets.lean",
-			Files:       []string{"TopologySets.lean"},
+			ID:          "compiler",
+			Slug:        "03-compiler",
+			Title:       "03 · Verified Optimizing Compiler",
+			Subtitle:    "McCarthy–Painter VM + Constant Folding",
+			Description: "Compiles expressions with non-commutative subtraction to a stack VM, verifies constant-folding optimization, and proves end-to-end semantic preservation.",
+			ActiveFile:  "StackCompiler.lean",
+			Files:       []string{"StackCompiler.lean"},
 		},
 		{
-			ID:          "modular",
-			Slug:        "04-modular",
-			Title:       "04 · Modular Multi-File Imports",
-			Subtitle:    "Folder Hierarchy + import Modular.Basic",
-			Description: "Two-file modular workspace demonstrating intra-project `import Modular.Basic` resolution and cross-file lemma suggestions.",
-			ActiveFile:  "Modular/Main.lean",
-			Files:       []string{"Modular/Basic.lean", "Modular/Main.lean"},
+			ID:          "type-safety",
+			Slug:        "04-type-safety",
+			Title:       "04 · Type Safety: Progress & Preservation",
+			Subtitle:    "3-Module Wright–Felleisen Soundness",
+			Description: "Multi-file higher-order calculus (`Syntax`, `Progress`, `Preservation`) demonstrating cross-file `import` resolution, `S K K` typing, and subject reduction.",
+			ActiveFile:  "TypeSafety/Preservation.lean",
+			Files:       []string{"TypeSafety/Syntax.lean", "TypeSafety/Progress.lean", "TypeSafety/Preservation.lean"},
 		},
 		{
-			ID:          "stress",
-			Slug:        "05-stress",
-			Title:       "05 · Large-Scale Benchmark (~1,400 Nodes)",
-			Subtitle:    "1,400-Node Stress Forest",
-			Description: "Auto-generated 29-theorem valid Lean 4 file (~1,400 derivation nodes) parsed through the standard pipeline.",
-			ActiveFile:  "StressBenchmark.lean",
-			Files:       []string{"StressBenchmark.lean"},
+			ID:          "scale",
+			Slug:        "05-scale",
+			Title:       "05 · Scale Benchmark (1,650+ Nodes)",
+			Subtitle:    "PHP_4^3 + Sorting Network + CLA BDDs",
+			Description: "1,650-node verification suite featuring Haken's cut-free vs. `have`-cut Pigeonhole trees, Knuth's 0–1 sorting network, Carry-Lookahead/Carry-Save BDDs, and 3-tier LOD.",
+			ActiveFile:  "ScaleVerification.lean",
+			Files:       []string{"ScaleVerification.lean"},
 		},
 	}
 }
 
 func NewWorkspaceStore(examplesFS embed.FS, rootDir string) (*WorkspaceStore, error) {
 	if strings.TrimSpace(rootDir) == "" {
-		tmp, err := os.MkdirTemp("", "prfrst-workspaces-*")
+		tmp, err := os.MkdirTemp("", "proof-forest-workspaces-*")
 		if err != nil {
 			return nil, err
 		}
@@ -160,20 +165,26 @@ func (s *WorkspaceStore) Templates() []WorkspaceTemplate {
 	return out
 }
 
+func hasWorkspaceDirs(rootDir string) (bool, error) {
+	entries, err := os.ReadDir(rootDir)
+	if err != nil {
+		return false, err
+	}
+	for _, ent := range entries {
+		if ent.IsDir() && !strings.HasPrefix(ent.Name(), ".") {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
 func (s *WorkspaceStore) ensureSeeded() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	entries, err := os.ReadDir(s.rootDir)
+	hasAny, err := hasWorkspaceDirs(s.rootDir)
 	if err != nil {
 		return err
-	}
-	hasAny := false
-	for _, ent := range entries {
-		if ent.IsDir() && !strings.HasPrefix(ent.Name(), ".") {
-			hasAny = true
-			break
-		}
 	}
 	if hasAny {
 		return nil
@@ -306,21 +317,19 @@ func resolveSafeFileInWorkspace(wsDir, relPath string) (string, string, error) {
 	return normRel, full, nil
 }
 
-func sidecarRelPathForSource(normSrcPath string) string {
+// SidecarRelPathForSource returns the `.proof-forest.json` sidecar path for a normalized source path.
+func SidecarRelPathForSource(normSrcPath string) string {
 	ext := path.Ext(normSrcPath)
-	return strings.TrimSuffix(normSrcPath, ext) + ".prfrst.json"
+	return strings.TrimSuffix(normSrcPath, ext) + SidecarExt
 }
 
-func hasMeaningfulLayout(layout *lean.SidecarLayout) bool {
-	if layout == nil {
-		return false
+// SourceMapFromEntries builds a `path -> source` map from workspace file entries.
+func SourceMapFromEntries(files []WorkspaceFileEntry) map[string]string {
+	out := make(map[string]string, len(files))
+	for _, f := range files {
+		out[f.Path] = f.Source
 	}
-	return len(layout.TreeOffsets) > 0 ||
-		len(layout.NodeOffsets) > 0 ||
-		len(layout.FoldedNodes) > 0 ||
-		len(layout.Notes) > 0 ||
-		strings.TrimSpace(layout.Title) != "" ||
-		(layout.Orientation != "" && layout.Orientation != "gentzen")
+	return out
 }
 
 func (s *WorkspaceStore) writeWorkspaceFileLocked(wsDir, rawSrcPath, source string, layout *lean.SidecarLayout, updateLayout bool) error {
@@ -350,12 +359,12 @@ func (s *WorkspaceStore) writeWorkspaceFileLocked(wsDir, rawSrcPath, source stri
 		return nil
 	}
 
-	scRel := sidecarRelPathForSource(normSrc)
+	scRel := SidecarRelPathForSource(normSrc)
 	_, fullSidecar, err := resolveSafeFileInWorkspace(wsDir, scRel)
 	if err != nil {
 		return err
 	}
-	if hasMeaningfulLayout(layout) {
+	if layout.HasContent() {
 		scBytes, mErr := json.MarshalIndent(layout, "", "  ")
 		if mErr != nil {
 			return mErr
@@ -373,7 +382,7 @@ func (s *WorkspaceStore) writeWorkspaceFileLocked(wsDir, rawSrcPath, source stri
 
 func atomicWriteFile(targetPath string, content []byte) error {
 	dir := filepath.Dir(targetPath)
-	tmp, err := os.CreateTemp(dir, ".prfrst-tmp-*")
+	tmp, err := os.CreateTemp(dir, ".proof-forest-tmp-*")
 	if err != nil {
 		return os.WriteFile(targetPath, content, 0o644)
 	}
@@ -467,7 +476,7 @@ func (s *WorkspaceStore) scanWorkspaceFilesLocked(wsDir string) ([]WorkspaceFile
 		drv := lean.DriverForFilename(relPOSIX)
 		var layout *lean.SidecarLayout
 
-		scRel := sidecarRelPathForSource(relPOSIX)
+		scRel := SidecarRelPathForSource(relPOSIX)
 		if _, scFull, scErr := resolveSafeFileInWorkspace(wsDir, scRel); scErr == nil {
 			if scBytes, err := os.ReadFile(scFull); err == nil {
 				var parsed lean.SidecarLayout
@@ -571,8 +580,7 @@ func (s *WorkspaceStore) CreateWorkspace(title, templateID string) (*WorkspaceSn
 		return nil, err
 	}
 
-	starterSource := "-- Lean 4 Proof Forest Workspace\n\ntheorem starter_goal (P Q : Prop) (hp : P) (hpq : P → Q) : Q := by\n  sorry\n"
-	if err := s.writeWorkspaceFileLocked(wsDir, "Main.lean", starterSource, nil, true); err != nil {
+	if err := s.writeWorkspaceFileLocked(wsDir, "Main.lean", defaultStarterLeanSource, nil, true); err != nil {
 		return nil, err
 	}
 
@@ -602,7 +610,7 @@ func (s *WorkspaceStore) loadWorkspaceLocked(wsID string) (*WorkspaceSnapshot, e
 	}
 	info, err := os.Stat(wsDir)
 	if err != nil || !info.IsDir() {
-		return nil, fmt.Errorf("workspace %q not found", wsID)
+		return nil, fmt.Errorf("%w: %q", ErrWorkspaceNotFound, wsID)
 	}
 
 	files, err := s.scanWorkspaceFilesLocked(wsDir)
@@ -610,9 +618,7 @@ func (s *WorkspaceStore) loadWorkspaceLocked(wsID string) (*WorkspaceSnapshot, e
 		return nil, err
 	}
 	if len(files) == 0 {
-		starter := "-- Empty workspace\n"
-		_ = s.writeWorkspaceFileLocked(wsDir, "Main.lean", starter, nil, true)
-		files = []WorkspaceFileEntry{{Path: "Main.lean", Source: starter}}
+		files = []WorkspaceFileEntry{{Path: "Main.lean", Source: defaultStarterLeanSource}}
 	}
 
 	meta := readProjectMetaFile(wsDir, wsID)
@@ -636,7 +642,7 @@ func (s *WorkspaceStore) UpdateWorkspaceMeta(wsID, newTitle, activeFile string) 
 		return nil, err
 	}
 	if _, err := os.Stat(wsDir); err != nil {
-		return nil, fmt.Errorf("workspace %q not found", wsID)
+		return nil, fmt.Errorf("%w: %q", ErrWorkspaceNotFound, wsID)
 	}
 
 	meta := readProjectMetaFile(wsDir, wsID)
@@ -644,9 +650,18 @@ func (s *WorkspaceStore) UpdateWorkspaceMeta(wsID, newTitle, activeFile string) 
 		meta.Title = strings.TrimSpace(newTitle)
 	}
 	if strings.TrimSpace(activeFile) != "" {
-		if norm, nErr := lean.NormalizeSourceWorkspacePath(activeFile); nErr == nil {
-			meta.ActiveFile = norm
+		norm, nErr := lean.NormalizeSourceWorkspacePath(activeFile)
+		if nErr != nil {
+			return nil, nErr
 		}
+		files, sErr := s.scanWorkspaceFilesLocked(wsDir)
+		if sErr != nil {
+			return nil, sErr
+		}
+		if !containsFilePath(files, norm) {
+			return nil, fmt.Errorf("active file %q does not exist in workspace", norm)
+		}
+		meta.ActiveFile = norm
 	}
 	meta.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
 	if err := writeProjectMetaFile(wsDir, meta); err != nil {
@@ -664,20 +679,13 @@ func (s *WorkspaceStore) DeleteWorkspace(wsID string) error {
 		return err
 	}
 	if _, err := os.Stat(wsDir); err != nil {
-		return fmt.Errorf("workspace %q not found", wsID)
+		return fmt.Errorf("%w: %q", ErrWorkspaceNotFound, wsID)
 	}
 	if err := os.RemoveAll(wsDir); err != nil {
 		return err
 	}
 
-	entries, _ := os.ReadDir(s.rootDir)
-	hasRemaining := false
-	for _, ent := range entries {
-		if ent.IsDir() && !strings.HasPrefix(ent.Name(), ".") {
-			hasRemaining = true
-			break
-		}
-	}
+	hasRemaining, _ := hasWorkspaceDirs(s.rootDir)
 	if !hasRemaining && len(s.templates) > 0 {
 		_, _ = s.materializeTemplateLocked(s.templates[0].Slug, s.templates[0].Title, s.templates[0])
 	}
@@ -689,7 +697,7 @@ func (s *WorkspaceStore) SaveFile(wsID, relPath, source string, layout *lean.Sid
 	return s.saveFileInternal(wsID, relPath, source, layout, setActive, true)
 }
 
-// SaveSourceOnly persists mutated source code without touching or deleting an existing `.prfrst.json` sidecar.
+// SaveSourceOnly persists mutated source code without touching or deleting an existing `.proof-forest.json` sidecar.
 func (s *WorkspaceStore) SaveSourceOnly(wsID, relPath, source string, setActive bool) (*WorkspaceSnapshot, string, error) {
 	return s.saveFileInternal(wsID, relPath, source, nil, setActive, false)
 }
@@ -703,7 +711,7 @@ func (s *WorkspaceStore) saveFileInternal(wsID, relPath, source string, layout *
 		return nil, "", err
 	}
 	if _, err := os.Stat(wsDir); err != nil {
-		return nil, "", fmt.Errorf("workspace %q not found", wsID)
+		return nil, "", fmt.Errorf("%w: %q", ErrWorkspaceNotFound, wsID)
 	}
 
 	normSrc, err := lean.NormalizeSourceWorkspacePath(relPath)
@@ -763,6 +771,13 @@ func (s *WorkspaceStore) RenameEntry(wsID, oldPath, newPath string) (*WorkspaceS
 		if dErr != nil {
 			return nil, "", dErr
 		}
+		if normNewDir == normOld {
+			snap, lErr := s.loadWorkspaceLocked(wsID)
+			return snap, normNewDir, lErr
+		}
+		if strings.HasPrefix(normNewDir, normOld+"/") {
+			return nil, "", fmt.Errorf("cannot move folder %q inside itself", normOld)
+		}
 		if _, existsErr := os.Stat(fullNewDir); existsErr == nil {
 			return nil, "", fmt.Errorf("destination %q already exists", normNewDir)
 		}
@@ -800,8 +815,8 @@ func (s *WorkspaceStore) RenameEntry(wsID, oldPath, newPath string) (*WorkspaceS
 			return nil, "", err
 		}
 
-		oldScRel := sidecarRelPathForSource(normOld)
-		newScRel := sidecarRelPathForSource(normNewSrc)
+		oldScRel := SidecarRelPathForSource(normOld)
+		newScRel := SidecarRelPathForSource(normNewSrc)
 		if _, fullOldSc, sErr1 := resolveSafeFileInWorkspace(wsDir, oldScRel); sErr1 == nil {
 			if _, fullNewSc, sErr2 := resolveSafeFileInWorkspace(wsDir, newScRel); sErr2 == nil {
 				if _, stErr := os.Stat(fullOldSc); stErr == nil {
@@ -851,7 +866,7 @@ func (s *WorkspaceStore) DeleteEntry(wsID, targetPath string) (*WorkspaceSnapsho
 			return nil, err
 		}
 		if lean.HasSupportedExtension(normTarget) {
-			scRel := sidecarRelPathForSource(normTarget)
+			scRel := SidecarRelPathForSource(normTarget)
 			if _, fullSc, sErr := resolveSafeFileInWorkspace(wsDir, scRel); sErr == nil {
 				_ = os.Remove(fullSc)
 			}
@@ -861,8 +876,7 @@ func (s *WorkspaceStore) DeleteEntry(wsID, targetPath string) (*WorkspaceSnapsho
 
 	files, _ := s.scanWorkspaceFilesLocked(wsDir)
 	if len(files) == 0 {
-		starter := "-- Lean 4 Proof Forest Workspace\n\ntheorem scratch_goal (P : Prop) (hp : P) : P := by\n  exact hp\n"
-		_ = s.writeWorkspaceFileLocked(wsDir, "Main.lean", starter, nil, true)
+		_ = s.writeWorkspaceFileLocked(wsDir, "Main.lean", defaultStarterLeanSource, nil, true)
 	}
 
 	meta := readProjectMetaFile(wsDir, wsID)
@@ -886,11 +900,7 @@ func (s *WorkspaceStore) ReadSourceMap(wsID string) (map[string]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	out := make(map[string]string, len(files))
-	for _, f := range files {
-		out[f.Path] = f.Source
-	}
-	return out, nil
+	return SourceMapFromEntries(files), nil
 }
 
 // ImportEntries creates a new workspace (when `targetWsID == ""`) or merges files into an existing workspace.
@@ -962,7 +972,7 @@ func (s *WorkspaceStore) ImportEntries(title, targetWsID string, entries []Works
 	return s.loadWorkspaceLocked(wsID)
 }
 
-// PairRawUploadFiles pairs `<Stem>.<ext>` source files with `<Stem>.prfrst.json` sidecar files
+// PairRawUploadFiles pairs `<Stem>.<ext>` source files with `<Stem>.proof-forest.json` sidecar files
 // and strips any shared single root folder prefix (e.g. from `webkitdirectory` or `.zip`).
 func PairRawUploadFiles(rawFiles []RawUploadFile) (suggestedTitle string, paired []WorkspaceFileEntry, err error) {
 	type cleanedRaw struct {
@@ -971,36 +981,13 @@ func PairRawUploadFiles(rawFiles []RawUploadFile) (suggestedTitle string, paired
 	}
 	var usable []cleanedRaw
 	for _, rf := range rawFiles {
-		p := strings.TrimSpace(strings.ReplaceAll(rf.Path, "\\", "/"))
-		p = strings.TrimLeft(p, "/")
-		if p == "" || strings.Contains(p, "..") {
+		norm, nErr := lean.NormalizeWorkspacePath(rf.Path)
+		if nErr != nil {
 			continue
 		}
-		segs := strings.Split(p, "/")
-		skip := false
-		cleanSegs := make([]string, 0, len(segs))
-		for _, sg := range segs {
-			sg = strings.TrimSpace(sg)
-			if sg == "" || sg == "." {
-				continue
-			}
-			lower := strings.ToLower(sg)
-			if strings.HasPrefix(sg, ".") || lower == "__macosx" || lower == "build" || lower == "node_modules" {
-				skip = true
-				break
-			}
-			cleanSegs = append(cleanSegs, sg)
-		}
-		if skip || len(cleanSegs) == 0 {
-			continue
-		}
-		lastName := cleanSegs[len(cleanSegs)-1]
-		lastLower := strings.ToLower(lastName)
-		if lastLower == "lakefile.lean" || lastLower == "_coqproject" || lastLower == "_rocqproject" {
-			continue
-		}
-		if lean.HasSupportedExtension(lastName) || strings.HasSuffix(lastLower, ".prfrst.json") {
-			usable = append(usable, cleanedRaw{segs: cleanSegs, content: rf.Content})
+		lower := strings.ToLower(norm)
+		if lean.HasSupportedExtension(norm) || strings.HasSuffix(lower, SidecarExt) {
+			usable = append(usable, cleanedRaw{segs: strings.Split(norm, "/"), content: rf.Content})
 		}
 	}
 	if len(usable) == 0 {
@@ -1043,8 +1030,8 @@ func PairRawUploadFiles(rawFiles []RawUploadFile) (suggestedTitle string, paired
 			continue
 		}
 		lower := strings.ToLower(norm)
-		if strings.HasSuffix(lower, ".prfrst.json") {
-			stem := norm[:len(norm)-len(".prfrst.json")]
+		if strings.HasSuffix(lower, SidecarExt) {
+			stem := norm[:len(norm)-len(SidecarExt)]
 			var sc lean.SidecarLayout
 			if json.Unmarshal([]byte(u.content), &sc) == nil {
 				sidecarByStem[stem] = &sc
@@ -1105,7 +1092,7 @@ func BuildZipArchive(files []WorkspaceFileEntry, rootFolder, mode string) ([]byt
 		drv := lean.DriverForFilename(normSrc)
 		cleanSrc := drv.StripEmbeddedLayout(f.Source)
 		outSrc := cleanSrc
-		if mode == "embedded" && hasMeaningfulLayout(f.Layout) {
+		if mode == "embedded" && f.Layout.HasContent() {
 			outSrc = drv.EmbedLayoutComment(cleanSrc, f.Layout)
 		}
 
@@ -1124,11 +1111,11 @@ func BuildZipArchive(files []WorkspaceFileEntry, rootFolder, mode string) ([]byt
 			return nil, err
 		}
 
-		if mode != "embedded" && hasMeaningfulLayout(f.Layout) {
+		if mode != "embedded" && f.Layout.HasContent() {
 			scBytes, mErr := json.MarshalIndent(f.Layout, "", "  ")
 			if mErr == nil {
 				scHdr := &zip.FileHeader{
-					Name:     prefix + sidecarRelPathForSource(normSrc),
+					Name:     prefix + SidecarRelPathForSource(normSrc),
 					Method:   zip.Deflate,
 					Modified: now,
 				}
@@ -1146,7 +1133,7 @@ func BuildZipArchive(files []WorkspaceFileEntry, rootFolder, mode string) ([]byt
 	return buf.Bytes(), nil
 }
 
-// ParseZipArchive safely extracts supported proof source files and `.prfrst.json` sidecars from a `.zip` archive,
+// ParseZipArchive safely extracts supported proof source files and `.proof-forest.json` sidecars from a `.zip` archive,
 // enforcing entry limits, uncompressed size limits, and strict Zip-Slip traversal checks.
 func ParseZipArchive(zipBytes []byte) (string, []WorkspaceFileEntry, error) {
 	if len(zipBytes) == 0 {
@@ -1176,7 +1163,7 @@ func ParseZipArchive(zipBytes []byte) (string, []WorkspaceFileEntry, error) {
 			return "", nil, errors.New("unsafe relative path '..' rejected in zip archive")
 		}
 		lower := strings.ToLower(entryName)
-		if !lean.HasSupportedExtension(entryName) && !strings.HasSuffix(lower, ".prfrst.json") {
+		if !lean.HasSupportedExtension(entryName) && !strings.HasSuffix(lower, SidecarExt) {
 			continue
 		}
 

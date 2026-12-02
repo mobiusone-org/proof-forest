@@ -9,10 +9,12 @@ import (
 	"net"
 	"net/http"
 	"os"
-	"runtime"
+	"path/filepath"
+	"strings"
+	"time"
 
-	"prfrst/internal/lean"
-	"prfrst/internal/server"
+	"proof-forest/internal/lean"
+	"proof-forest/internal/server"
 )
 
 //go:embed web examples
@@ -20,21 +22,23 @@ var embeddedAssets embed.FS
 
 func main() {
 	addr := flag.String("addr", "127.0.0.1:8420", "HTTP listen address")
+	allowedHosts := flag.String("allowed-hosts", "", "Comma-separated allowed Host headers or .domain suffixes (or set PROOF_FOREST_ALLOWED_HOSTS)")
 	workerURL := flag.String("lean-worker", "", "Optional URL of isolated lean-worker container (or set LEAN_WORKER_URL)")
-	workspacesFlag := flag.String("workspaces", "", "Persistent server workspaces root directory (or set PRFRST_WORKSPACES_DIR)")
+	workspacesFlag := flag.String("workspaces", "", "Persistent server workspaces root directory (or set PROOF_FOREST_WORKSPACES_DIR)")
 	flag.Parse()
 
 	if *workerURL != "" {
 		lean.SetRemoteWorkerURL(*workerURL)
 	}
 
-	workDir, _ := os.Getwd()
 	wsRoot := *workspacesFlag
 	if wsRoot == "" {
-		wsRoot = os.Getenv("PRFRST_WORKSPACES_DIR")
+		wsRoot = os.Getenv("PROOF_FOREST_WORKSPACES_DIR")
 	}
-	if wsRoot == "" && workDir != "" {
-		wsRoot = workDir + "/workspaces"
+	if wsRoot == "" {
+		if workDir, err := os.Getwd(); err == nil && workDir != "" {
+			wsRoot = filepath.Join(workDir, "workspaces")
+		}
 	}
 
 	webSub, err := fs.Sub(embeddedAssets, "web")
@@ -42,13 +46,18 @@ func main() {
 		log.Fatalf("failed to mount embedded web assets: %v", err)
 	}
 
-	st := lean.DetectLeanToolchain(runtime.GOOS + "/" + runtime.GOARCH)
+	st := lean.DetectLeanToolchain("")
 	lean.WarmupWorker()
-	srv, err := server.NewWithWorkspaces(embeddedAssets, workDir, wsRoot)
+	srv, err := server.NewWithWorkspaces(embeddedAssets, wsRoot)
 	if err != nil {
 		log.Fatalf("failed to initialize workspaces directory %q: %v", wsRoot, err)
 	}
 	srv.SetAllowedHost(*addr)
+	if rawHosts := strings.TrimSpace(*allowedHosts); rawHosts != "" {
+		srv.AddAllowedHosts(rawHosts)
+	} else {
+		srv.AddAllowedHosts(os.Getenv("PROOF_FOREST_ALLOWED_HOSTS"))
+	}
 	mux := http.NewServeMux()
 	srv.RegisterRoutes(mux, webSub)
 
@@ -60,12 +69,19 @@ func main() {
 	fmt.Printf("╭──────────────────────────────────────────────────────────╮\n")
 	fmt.Printf("│  Proof Forest // Interactive Derivation Engine           │\n")
 	fmt.Printf("├──────────────────────────────────────────────────────────┤\n")
-	fmt.Printf("│  URL      : http://%s                        │\n", ln.Addr().String())
+	fmt.Printf("│  URL      : http://%-37s │\n", ln.Addr().String())
 	fmt.Printf("│  Platform : %-44s │\n", st.GoArch)
 	fmt.Printf("│  Backend  : %-44s │\n", st.EngineMode)
 	fmt.Printf("╰──────────────────────────────────────────────────────────╯\n")
 
-	if err := http.Serve(ln, mux); err != nil {
+	httpSrv := &http.Server{
+		Handler:           mux,
+		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       30 * time.Second,
+		WriteTimeout:      75 * time.Second,
+		IdleTimeout:       120 * time.Second,
+	}
+	if err := httpSrv.Serve(ln); err != nil && err != http.ErrServerClosed {
 		log.Fatalf("server error: %v", err)
 	}
 }

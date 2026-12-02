@@ -3,7 +3,13 @@
 
 import { api } from './api.js';
 import { normalizeLayout } from './history.js';
-import { resolveLanguageProfile, getRegisteredProfiles, isSupportedSourcePath } from './languages/index.js';
+import {
+  resolveLanguageProfile,
+  getRegisteredProfiles,
+  isSupportedSourcePath,
+  isReservedProjectFile,
+  SIDECAR_EXT,
+} from './languages/index.js';
 
 export function hasModuleImports(source, filename = '') {
   if (!source) return false;
@@ -39,7 +45,7 @@ function sortMapEntries(obj) {
 
 export function normalizeClientSourcePath(raw, defaultExt = '.lean') {
   let s = String(raw || '').replace(/\\/g, '/').trim().replace(/^\/+/, '');
-  if (!s) throw new Error(`Enter a file name (e.g. Helper${defaultExt} or Modular/Helper${defaultExt}).`);
+  if (!s) throw new Error(`Enter a file name (e.g. Helper${defaultExt} or TypeSafety/Helper${defaultExt}).`);
   if (s.includes('..') || s.includes(':')) {
     throw new Error('Relative parent traversal ("..") is not allowed.');
   }
@@ -56,9 +62,7 @@ export function normalizeClientSourcePath(raw, defaultExt = '.lean') {
   if (!knownExts.some((ext) => lower.endsWith(ext))) {
     joined += defaultExt;
   }
-  const prof = resolveLanguageProfile({ filename: joined });
-  const baseLower = parts[parts.length - 1].toLowerCase();
-  if (prof.reservedBasenames?.includes(baseLower)) {
+  if (isReservedProjectFile(joined)) {
     throw new Error(`${parts[parts.length - 1]} is reserved; choose a module file name.`);
   }
   return joined;
@@ -185,36 +189,35 @@ export class WorkspaceController {
     }
   }
 
-  async openWorkspace(wsId, preferredFile = '') {
-    await this.flushPendingSave();
-    const snap = await api.openWorkspace(wsId, preferredFile);
-    this.current.files.clear();
-    this._hydrateSnapshot(snap);
-    await this.refreshWorkspaceList();
-
-    const active = this.activeFile;
-    if (active?.forest) {
-      this.cb.onActivateFile(active, { fitAfter: true });
-    } else if (active) {
-      await this._elaborateAndActivate(active, { fitAfter: true });
+  async _applySnapshot(snap, { fitAfter = true, clearFiles = false, refreshList = true } = {}) {
+    if (clearFiles) {
+      this.current.files.clear();
     }
-    this.cb.onTreeChanged?.();
-  }
-
-  async createWorkspace({ title = '', templateId = '' } = {}) {
-    await this.flushPendingSave();
-    const snap = await api.createWorkspace({ title, templateId });
-    this.current.files.clear();
     this._hydrateSnapshot(snap);
-    await this.refreshWorkspaceList();
+    if (refreshList) {
+      await this.refreshWorkspaceList();
+    }
     const active = this.activeFile;
     if (active?.forest) {
-      this.cb.onActivateFile(active, { fitAfter: true });
+      const shouldFit = typeof fitAfter === 'function' ? fitAfter(active) : fitAfter;
+      this.cb.onActivateFile(active, { fitAfter: shouldFit });
     } else if (active) {
       await this._elaborateAndActivate(active, { fitAfter: true });
     }
     this.cb.onTreeChanged?.();
     return snap;
+  }
+
+  async openWorkspace(wsId, preferredFile = '') {
+    await this.flushPendingSave();
+    const snap = await api.openWorkspace(wsId, preferredFile);
+    await this._applySnapshot(snap, { fitAfter: true, clearFiles: true, refreshList: true });
+  }
+
+  async createWorkspace({ title = '', templateId = '' } = {}) {
+    await this.flushPendingSave();
+    const snap = await api.createWorkspace({ title, templateId });
+    return this._applySnapshot(snap, { fitAfter: true, clearFiles: true, refreshList: true });
   }
 
   async renameWorkspace(newTitle, targetWsId = this.current.id) {
@@ -234,13 +237,21 @@ export class WorkspaceController {
       clearTimeout(this._saveTimer);
       this._saveTimer = null;
     }
-    if (this.current.id && this.current.id !== wsId) {
+    const deletingCurrent = this.current.id === wsId;
+    if (this.current.id && !deletingCurrent) {
       await this.flushPendingSave();
     }
     const data = await api.deleteWorkspace(wsId);
     this.workspaces = data.workspaces || [];
-    if (this.current.id === wsId && this.workspaces.length > 0) {
-      await this.openWorkspace(this.workspaces[0].id);
+    if (deletingCurrent) {
+      this.current.id = '';
+      this.current.activePath = '';
+      this.current.files.clear();
+      if (this.workspaces.length > 0) {
+        await this.openWorkspace(this.workspaces[0].id);
+      } else {
+        this.cb.onWorkspaceListChanged?.();
+      }
     } else {
       this.cb.onWorkspaceListChanged?.();
     }
@@ -481,8 +492,8 @@ export class WorkspaceController {
       const migrated = this.current.files.get(newPath);
       migrated.camera = oldRec.camera;
       migrated.selectedNodeId = oldRec.selectedNodeId;
-      migrated.undoStack = oldRec.undoStack;
-      migrated.redoStack = oldRec.redoStack;
+      migrated.undoStack = (oldRec.undoStack || []).map((s) => ({ ...s, filename: newPath }));
+      migrated.redoStack = (oldRec.redoStack || []).map((s) => ({ ...s, filename: newPath }));
     }
 
     const active = this.activeFile;
@@ -496,18 +507,17 @@ export class WorkspaceController {
   }
 
   async deleteEntry(targetPath) {
+    const deletingActive = targetPath === this.current.activePath || this.current.activePath.startsWith(`${targetPath}/`);
+    if (deletingActive && this.activeFile) {
+      this.activeFile.dirty = false;
+    }
     await this.flushPendingSave();
     const snap = await api.deleteWorkspaceEntry(this.current.id, targetPath);
-    this._hydrateSnapshot(snap);
-    await this.refreshWorkspaceList();
-
-    const active = this.activeFile;
-    if (active?.forest) {
-      this.cb.onActivateFile(active, { fitAfter: !active.camera });
-    } else if (active) {
-      await this._elaborateAndActivate(active, { fitAfter: true });
-    }
-    this.cb.onTreeChanged?.();
+    await this._applySnapshot(snap, {
+      fitAfter: (active) => !active.camera,
+      clearFiles: false,
+      refreshList: true,
+    });
   }
 
   async importBrowserFiles(fileList, { intoCurrent = false, customTitle = '' } = {}) {
@@ -523,20 +533,20 @@ export class WorkspaceController {
       else if (!intoCurrent) qs.set('title', zipFile.name.replace(/\.zip$/i, ''));
 
       const snap = await api.importWorkspaceZip(qs.toString(), await zipFile.arrayBuffer());
-      return this._activateImportedSnapshot(snap);
+      return this._applySnapshot(snap, { fitAfter: true, clearFiles: true, refreshList: true });
     }
 
     const rawUploads = [];
     for (const f of arr) {
       const rel = f.webkitRelativePath || f._droppedRelativePath || f.name;
       const lower = rel.toLowerCase();
-      if (!isSupportedSourcePath(lower) && !lower.endsWith('.prfrst.json')) continue;
-      if (lower.endsWith('lakefile.lean') || lower.endsWith('_coqproject') || lower.endsWith('_rocqproject')) continue;
+      if (!isSupportedSourcePath(lower) && !lower.endsWith(SIDECAR_EXT)) continue;
+      if (isReservedProjectFile(lower)) continue;
       const text = await f.text();
       rawUploads.push({ path: rel, content: text });
     }
     if (rawUploads.length === 0) {
-      throw new Error('No supported proof source (.lean, .v) or .prfrst.json files found in selection.');
+      throw new Error(`No supported proof source (.lean, .v) or ${SIDECAR_EXT} files found in selection.`);
     }
 
     const snap = await api.importWorkspaceJson({
@@ -544,7 +554,7 @@ export class WorkspaceController {
       targetWorkspaceId: intoCurrent ? this.current.id : '',
       files: rawUploads,
     });
-    return this._activateImportedSnapshot(snap);
+    return this._applySnapshot(snap, { fitAfter: true, clearFiles: true, refreshList: true });
   }
 
   async importDataTransfer(dataTransfer, { intoCurrent = false } = {}) {
@@ -569,20 +579,6 @@ export class WorkspaceController {
 
     return this.importBrowserFiles(dataTransfer.files, { intoCurrent });
   }
-
-  async _activateImportedSnapshot(snap) {
-    this.current.files.clear();
-    this._hydrateSnapshot(snap);
-    await this.refreshWorkspaceList();
-    const active = this.activeFile;
-    if (active?.forest) {
-      this.cb.onActivateFile(active, { fitAfter: true });
-    } else if (active) {
-      await this._elaborateAndActivate(active, { fitAfter: true });
-    }
-    this.cb.onTreeChanged?.();
-    return snap;
-  }
 }
 
 async function readEntryRecursive(entry, parentPath, outFiles) {
@@ -602,7 +598,7 @@ async function readEntryRecursive(entry, parentPath, outFiles) {
       await readEntryRecursive(ch, curPath, outFiles);
     }
   } else if (entry.isFile) {
-    if (!isSupportedSourcePath(lower) && !lower.endsWith('.prfrst.json')) return;
+    if ((!isSupportedSourcePath(lower) && !lower.endsWith(SIDECAR_EXT)) || isReservedProjectFile(lower)) return;
     const file = await new Promise((resolve, reject) => entry.file(resolve, reject));
     Object.defineProperty(file, '_droppedRelativePath', { value: curPath, configurable: true });
     outFiles.push(file);

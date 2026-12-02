@@ -45,7 +45,7 @@ func NormalizeWorkspacePath(raw string) (string, error) {
 			return "", fmt.Errorf("hidden path segment %q is not allowed", p)
 		}
 		lower := strings.ToLower(p)
-		if lower == "build" || lower == "node_modules" {
+		if lower == "build" || lower == "node_modules" || lower == "__macosx" {
 			return "", fmt.Errorf("reserved build directory %q is ignored", p)
 		}
 		cleanParts = append(cleanParts, p)
@@ -89,8 +89,8 @@ func NormalizeLeanWorkspacePath(raw string) (string, error) {
 	return norm, nil
 }
 
-// PathToModuleName converts a workspace-relative `.lean` path (e.g. `Modular/Basic.lean`)
-// into its hierarchical Lean 4 module name (`Modular.Basic`).
+// PathToModuleName converts a workspace-relative `.lean` path (e.g. `TypeSafety/Syntax.lean`)
+// into its hierarchical Lean 4 module name (`TypeSafety.Syntax`).
 func PathToModuleName(relPath string) string {
 	s := strings.TrimSpace(strings.ReplaceAll(relPath, "\\", "/"))
 	s = strings.TrimLeft(s, "/")
@@ -111,11 +111,11 @@ func PathToModuleName(relPath string) string {
 	return strings.Join(out, ".")
 }
 
-// ModuleNameToPath converts a Lean 4 module name (`Modular.Basic`) into `Modular/Basic.lean`.
+// ModuleNameToPath converts a Lean 4 module name (`TypeSafety.Syntax`) into `TypeSafety/Syntax.lean`.
 func ModuleNameToPath(modName string) string {
 	s := strings.TrimSpace(modName)
 	if s == "" {
-		return "Scratchpad.lean"
+		return DefaultLeanFilename
 	}
 	return strings.ReplaceAll(s, ".", "/") + ".lean"
 }
@@ -130,37 +130,7 @@ func ParseLeanImportHeader(cleanSource string) []StdlibImport {
 
 	for idx, rawLine := range lines {
 		lineNo := idx + 1
-		i := 0
-		var codeBuf strings.Builder
-
-		for i < len(rawLine) {
-			if blockDepth > 0 {
-				if i+1 < len(rawLine) && rawLine[i] == '/' && rawLine[i+1] == '-' {
-					blockDepth++
-					i += 2
-					continue
-				}
-				if i+1 < len(rawLine) && rawLine[i] == '-' && rawLine[i+1] == '/' {
-					blockDepth--
-					i += 2
-					continue
-				}
-				i++
-				continue
-			}
-			if i+1 < len(rawLine) && rawLine[i] == '/' && rawLine[i+1] == '-' {
-				blockDepth++
-				i += 2
-				continue
-			}
-			if i+1 < len(rawLine) && rawLine[i] == '-' && rawLine[i+1] == '-' {
-				break
-			}
-			codeBuf.WriteByte(rawLine[i])
-			i++
-		}
-
-		trimmed := strings.TrimSpace(codeBuf.String())
+		trimmed := strings.TrimSpace(stripLineComments(rawLine, &blockDepth))
 		if trimmed == "" {
 			continue
 		}
@@ -218,7 +188,7 @@ type wsModEntry struct {
 func ResolveWorkspaceImports(filename, cleanSource string, workspaceFiles map[string]string) WorkspaceResolution {
 	normMain, err := NormalizeLeanWorkspacePath(filename)
 	if err != nil {
-		normMain = "Scratchpad.lean"
+		normMain = DefaultLeanFilename
 	}
 	mainMod := PathToModuleName(normMain)
 	mainImports := ParseLeanImportHeader(cleanSource)
@@ -351,13 +321,9 @@ func ResolveWorkspaceImports(filename, cleanSource string, workspaceFiles map[st
 			if !seenThm[thm.Name] {
 				seenThm[thm.Name] = true
 				res.ImportedTheorems = append(res.ImportedTheorems, thm)
-				shortName := thm.Name
-				if dotIdx := strings.LastIndex(thm.Name, "."); dotIdx >= 0 {
-					shortName = thm.Name[dotIdx+1:]
-				}
 				res.ExternalRefs = append(res.ExternalRefs, ExternalTheoremRef{
 					Name:      thm.Name,
-					ShortName: shortName,
+					ShortName: shortDeclName(thm.Name),
 					Module:    dep.Module,
 					FilePath:  dep.Filename,
 					DeclKind:  thm.DeclKind,
@@ -388,21 +354,37 @@ func dedupStdlibImports(in []StdlibImport) []StdlibImport {
 	return out
 }
 
-// extractImportedTheoremsFromSource scans top-level and namespaced `theorem`/`lemma` declarations
-// in an imported sibling `.lean` file so rule suggestions and the portable AST fallback can reference them.
+// extractImportedTheoremsFromSource scans public top-level and namespaced `theorem`/`lemma` declarations
+// in an imported sibling `.lean` file so rule suggestions and definition jumps can reference them.
 func extractImportedTheoremsFromSource(moduleName, filePath, cleanSource string) []DerivationTree {
 	nsByLine := scanNamespacePrefixesByLine(cleanSource)
-	decls := scanDeclarationsForImports(cleanSource)
+	decls := scanDeclarationsWithOptions(cleanSource, true)
+	srcLines := strings.Split(cleanSource, "\n")
 	out := make([]DerivationTree, 0, len(decls))
 
 	for _, d := range decls {
-		if d.kind == "example" || d.name == "" || strings.HasPrefix(d.name, "example_") {
+		if d.isPrivate || d.kind == "example" || d.name == "" || strings.HasPrefix(d.name, "example_") {
 			continue
 		}
 		_, initHyps, goal := parseSignature(d.header)
 		qualName := d.name
 		if d.startLine > 0 && d.startLine <= len(nsByLine) && nsByLine[d.startLine-1] != "" {
 			qualName = nsByLine[d.startLine-1] + "." + d.name
+		}
+		sLn := d.startLine - 1
+		if sLn < 0 {
+			sLn = 0
+		}
+		eLn := d.endLine
+		if eLn > len(srcLines) {
+			eLn = len(srcLines)
+		}
+		declSlice := strings.Join(srcLines[sLn:eLn], "\n")
+		verdict := "verified"
+		nodeStatus := "closed"
+		if containsIdentifier(declSlice, "sorry") || containsIdentifier(declSlice, "admit") {
+			verdict = "incomplete"
+			nodeStatus = "open"
 		}
 		treeID := "import_" + sanitizeID(moduleName) + "_" + sanitizeID(qualName)
 		rootID := treeID + "_r"
@@ -411,7 +393,7 @@ func extractImportedTheoremsFromSource(moduleName, filePath, cleanSource string)
 			TreeID:     treeID,
 			Goal:       goal,
 			Hypotheses: initHyps,
-			Status:     "closed",
+			Status:     nodeStatus,
 		}
 		out = append(out, DerivationTree{
 			ID:           treeID,
@@ -420,7 +402,7 @@ func extractImportedTheoremsFromSource(moduleName, filePath, cleanSource string)
 			OriginFile:   filePath,
 			DeclKind:     d.kind,
 			Statement:    goal,
-			Verdict:      "verified",
+			Verdict:      verdict,
 			StartLine:    d.startLine,
 			EndLine:      d.endLine,
 			RootID:       rootID,
@@ -438,7 +420,7 @@ func scanNamespacePrefixesByLine(cleanSource string) []string {
 		name string
 	}
 	var stack []scopeFrame
-	inBlock := 0
+	blockDepth := 0
 
 	currentNS := func() string {
 		var parts []string
@@ -451,25 +433,8 @@ func scanNamespacePrefixesByLine(cleanSource string) []string {
 	}
 
 	for idx, raw := range lines {
-		trimmed := strings.TrimSpace(raw)
-		if strings.Contains(trimmed, "/-") {
-			inBlock += strings.Count(trimmed, "/-")
-		}
-		if inBlock > 0 {
-			if strings.Contains(trimmed, "-/") {
-				inBlock -= strings.Count(trimmed, "-/")
-				if inBlock < 0 {
-					inBlock = 0
-				}
-			}
-			out[idx] = currentNS()
-			continue
-		}
-		if cIdx := strings.Index(trimmed, "--"); cIdx >= 0 {
-			trimmed = strings.TrimSpace(trimmed[:cIdx])
-		}
 		out[idx] = currentNS()
-
+		trimmed := strings.TrimSpace(stripLineComments(raw, &blockDepth))
 		fields := strings.Fields(trimmed)
 		if len(fields) == 0 {
 			continue
@@ -503,96 +468,4 @@ func scanNamespacePrefixesByLine(cleanSource string) []string {
 		}
 	}
 	return out
-}
-
-// scanDeclarationsForImports scans declarations even when indented inside a `namespace` block.
-func scanDeclarationsForImports(cleanSource string) []declBlock {
-	rawLines := strings.Split(cleanSource, "\n")
-	var decls []declBlock
-	inBlockComment := 0
-	var cur *declBlock
-	inByBody := false
-
-	for idx, raw := range rawLines {
-		lineNo := idx + 1
-		trimmed := strings.TrimSpace(raw)
-
-		if strings.Contains(trimmed, "/-") {
-			inBlockComment += strings.Count(trimmed, "/-")
-		}
-		if inBlockComment > 0 {
-			if strings.Contains(trimmed, "-/") {
-				inBlockComment -= strings.Count(trimmed, "-/")
-				if inBlockComment < 0 {
-					inBlockComment = 0
-				}
-			}
-			continue
-		}
-		if cIdx := strings.Index(raw, "--"); cIdx >= 0 {
-			raw = raw[:cIdx]
-			trimmed = strings.TrimSpace(raw)
-		}
-		if trimmed == "" {
-			continue
-		}
-
-		if strings.HasPrefix(trimmed, "private ") {
-			if cur != nil {
-				decls = append(decls, *cur)
-				cur = nil
-				inByBody = false
-			}
-			continue
-		}
-
-		candDecl := strings.TrimSpace(strings.TrimPrefix(trimmed, "protected "))
-		if m := declHeaderRe.FindStringSubmatch(candDecl); m != nil {
-			if cur != nil {
-				decls = append(decls, *cur)
-			}
-			name := m[2]
-			rest := m[3]
-			inByBody = false
-			if byIdx := findByAssign(rest); byIdx >= 0 {
-				rest = strings.TrimSpace(rest[:byIdx])
-				inByBody = true
-			} else if assignIdx := strings.Index(rest, ":="); assignIdx >= 0 {
-				rest = strings.TrimSpace(rest[:assignIdx])
-				inByBody = true
-			}
-			cur = &declBlock{
-				kind:      m[1],
-				name:      name,
-				header:    rest,
-				startLine: lineNo,
-				endLine:   lineNo,
-			}
-			continue
-		}
-
-		if cur != nil && !inByBody {
-			cur.endLine = lineNo
-			if byIdx := findByAssign(trimmed); byIdx >= 0 {
-				before := strings.TrimSpace(trimmed[:byIdx])
-				if before != "" {
-					cur.header += " " + before
-				}
-				inByBody = true
-			} else if assignIdx := strings.Index(trimmed, ":="); assignIdx >= 0 {
-				before := strings.TrimSpace(trimmed[:assignIdx])
-				if before != "" {
-					cur.header += " " + before
-				}
-				inByBody = true
-			} else {
-				cur.header += " " + trimmed
-			}
-		}
-	}
-
-	if cur != nil {
-		decls = append(decls, *cur)
-	}
-	return decls
 }

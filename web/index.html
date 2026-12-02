@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="ja" data-theme="dark">
+<html lang="en" data-theme="dark">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -7,200 +7,194 @@
   <meta name="color-scheme" content="light dark">
   <script>
     try {
-      const savedTheme = localStorage.getItem('prfrst.theme');
+      const savedTheme = localStorage.getItem('proof-forest.theme');
       const activeTheme = (savedTheme === 'light' || savedTheme === 'dark') ? savedTheme : 'dark';
       document.documentElement.dataset.theme = activeTheme;
-      document.querySelector('meta[name="color-scheme"]').content = savedTheme ?? 'dark';
+      document.querySelector('meta[name="color-scheme"]').content = activeTheme;
     } catch {}
   </script>
   <title>Proof Forest</title>
-  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%23101318' stroke='%2318e299' stroke-opacity='0.45' stroke-width='1.5'/%3E%3Ctext x='16' y='20' text-anchor='middle' font-family='STIX Two Math,Cambria Math,Georgia,serif' font-weight='700' font-size='15' fill='%2318e299'%3E%CE%93%E2%8A%A2%3C/text%3E%3Cline x1='6.5' y1='24.5' x2='25.5' y2='24.5' stroke='%2318e299' stroke-width='1.8' stroke-linecap='round'/%3E%3C/svg%3E">
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%23101318' stroke='%2318e299' stroke-opacity='0.45' stroke-width='1.5'/%3E%3Ctext x='16' y='20' text-anchor='middle' font-family='STIX Two Text,STIX Two Math,Cambria Math,Georgia,serif' font-weight='700' font-size='15' fill='%2318e299'%3E%CE%93%E2%8A%A2%3C/text%3E%3Cline x1='6.5' y1='24.5' x2='25.5' y2='24.5' stroke='%2318e299' stroke-width='1.8' stroke-linecap='round'/%3E%3C/svg%3E">
   <link rel="stylesheet" href="/styles.css">
 </head>
 <body>
   <!-- Geometric 1.5px-Stroke SVG Icon Sprite (explicitly display:none so Safari SVG namespace never reserves 300x150px) -->
   <svg class="svg-sprite" width="0" height="0" hidden aria-hidden="true">
-    <symbol id="prfrst-ico-sidebar" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
-      <rect x="1.75" y="2.25" width="12.5" height="11.5" rx="2"></rect>
-      <line x1="9.75" y1="2.25" x2="9.75" y2="13.75"></line>
-      <line x1="11.2" y1="5.25" x2="12.7" y2="5.25"></line>
-      <line x1="11.2" y1="7.75" x2="12.7" y2="7.75"></line>
-    </symbol>
-    <symbol id="prfrst-ico-file" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
+    <symbol id="ico-file" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
       <path d="M4 1.75h5.5L13 5.25v8a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1v-10.5a1 1 0 0 1 1-1Z"></path>
       <path d="M9.25 1.75v3.75H13"></path>
     </symbol>
-    <symbol id="prfrst-ico-benchmark" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
-      <line x1="3" y1="13" x2="3" y2="9"></line>
-      <line x1="6.3" y1="13" x2="6.3" y2="6"></line>
-      <line x1="9.7" y1="13" x2="9.7" y2="7.5"></line>
-      <line x1="13" y1="13" x2="13" y2="3"></line>
-    </symbol>
-    <symbol id="prfrst-ico-sun" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
+    <symbol id="ico-sun" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
       <circle cx="8" cy="8" r="3"></circle>
       <path d="M8 1.75v1.5M8 12.75v1.5M1.75 8h1.5M12.75 8h1.5M3.58 3.58l1.06 1.06M11.36 11.36l1.06 1.06M12.42 3.58l-1.06 1.06M4.64 11.36l-1.06 1.06"></path>
     </symbol>
-    <symbol id="prfrst-ico-moon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
+    <symbol id="ico-moon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
       <path d="M13.2 9.8A5.5 5.5 0 0 1 6.2 2.8a5.5 5.5 0 1 0 7 7Z"></path>
     </symbol>
-    <symbol id="prfrst-ico-export" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
+    <symbol id="ico-export" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
       <path d="M8 2.25v8M5.25 7.5L8 10.25 10.75 7.5"></path>
       <path d="M2.75 10.25v2.5a1 1 0 0 0 1 1h8.5a1 1 0 0 0 1-1v-2.5"></path>
     </symbol>
-    <symbol id="prfrst-ico-import" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
+    <symbol id="ico-import" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
       <path d="M8 10.25V2.5M5.25 5.25L8 2.5l2.75 2.75"></path>
       <path d="M2.75 10.25v2.5a1 1 0 0 0 1 1h8.5a1 1 0 0 0 1-1v-2.5"></path>
     </symbol>
-    <symbol id="prfrst-ico-cursor" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
+    <symbol id="ico-cursor" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
       <path d="M3.25 2.25l9.25 4.3-4.1 1.35-1.35 4.1-3.8-9.75Z"></path>
       <path d="M8.5 8l3.75 3.75"></path>
     </symbol>
-    <symbol id="prfrst-ico-pan" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
+    <symbol id="ico-pan" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
       <path d="M8 1.75v12.5M1.75 8h12.5"></path>
       <path d="M6 3.75L8 1.75l2 2M6 12.25L8 14.25l2-2M3.75 6L1.75 8l2 2M12.25 6l2 2-2 2"></path>
     </symbol>
-    <symbol id="prfrst-ico-gentzen" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
+    <symbol id="ico-gentzen" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
       <line x1="2" y1="4.5" x2="6.5" y2="4.5"></line>
       <line x1="9.5" y1="4.5" x2="14" y2="4.5"></line>
       <line x1="1.75" y1="8.25" x2="14.25" y2="8.25"></line>
       <line x1="4.5" y1="11.75" x2="11.5" y2="11.75"></line>
     </symbol>
-    <symbol id="prfrst-ico-topdown" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
+    <symbol id="ico-topdown" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
       <line x1="4.5" y1="4.25" x2="11.5" y2="4.25"></line>
       <line x1="1.75" y1="7.75" x2="14.25" y2="7.75"></line>
       <line x1="2" y1="11.5" x2="6.5" y2="11.5"></line>
       <line x1="9.5" y1="11.5" x2="14" y2="11.5"></line>
     </symbol>
-    <symbol id="prfrst-ico-gamma" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+    <symbol id="ico-gamma" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
       <path d="M4.25 13V3h7.25v2.25"></path>
       <line x1="9.5" y1="9.5" x2="13" y2="9.5"></line>
     </symbol>
-    <symbol id="prfrst-ico-links" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
+    <symbol id="ico-links" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
       <circle cx="3.5" cy="11.5" r="1.75"></circle>
       <circle cx="12.5" cy="4.5" r="1.75"></circle>
       <path d="M5.2 11c3.3 0 2.3-6 5.6-6"></path>
     </symbol>
-    <symbol id="prfrst-ico-note" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
+    <symbol id="ico-note" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
       <path d="M3.25 2.25h9.5a1 1 0 0 1 1 1v6.5l-3.5 3.5h-7a1 1 0 0 1-1-1v-9a1 1 0 0 1 1-1Z"></path>
       <path d="M9.75 13.25v-3.5h3.5"></path>
       <path d="M8 5.5v3M6.5 7h3"></path>
     </symbol>
-    <symbol id="prfrst-ico-fold" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
+    <symbol id="ico-fold" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
       <path d="M5.5 2.5L8 5l2.5-2.5"></path>
       <line x1="2.25" y1="7" x2="13.75" y2="7"></line>
       <line x1="2.25" y1="9.25" x2="13.75" y2="9.25"></line>
       <path d="M5.5 13.75L8 11.25l2.5 2.5"></path>
     </symbol>
-    <symbol id="prfrst-ico-arrange" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
+    <symbol id="ico-arrange" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
       <rect x="2" y="2.25" width="5" height="4.5" rx="1"></rect>
       <rect x="9" y="2.25" width="5" height="4.5" rx="1"></rect>
       <rect x="4.5" y="9.25" width="7" height="4.5" rx="1"></rect>
     </symbol>
-    <symbol id="prfrst-ico-fit" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
+    <symbol id="ico-fit" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
       <path d="M2.25 5.5V3.25a1 1 0 0 1 1-1H5.5M10.5 2.25h2.25a1 1 0 0 1 1 1V5.5M13.75 10.5v2.25a1 1 0 0 1-1 1H10.5M5.5 13.75H3.25a1 1 0 0 1-1-1V10.5"></path>
       <circle cx="8" cy="8" r="1.5"></circle>
     </symbol>
-    <symbol id="prfrst-ico-chevron" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+    <symbol id="ico-chevron" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
       <path d="M4.5 6.25L8 9.75l3.5-3.5"></path>
     </symbol>
-    <symbol id="prfrst-ico-chevron-left" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+    <symbol id="ico-chevron-left" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
       <path d="M9.75 4.25L6 8l3.75 3.75"></path>
     </symbol>
-    <symbol id="prfrst-ico-chevron-right" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+    <symbol id="ico-chevron-right" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
       <path d="M6.25 4.25L10 8l-3.75 3.75"></path>
     </symbol>
-    <symbol id="prfrst-ico-maximize" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
+    <symbol id="ico-maximize" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
       <path d="M2.5 6V2.5H6M10 2.5h3.5V6M13.5 10v3.5H10M6 13.5H2.5V10"></path>
       <path d="M2.75 2.75L6.25 6.25M13.25 2.75L9.75 6.25M13.25 13.25L9.75 9.75M2.75 13.25L6.25 9.75"></path>
     </symbol>
-    <symbol id="prfrst-ico-minimize" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
+    <symbol id="ico-minimize" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
       <path d="M6 2.5V6H2.5M13.5 6H10V2.5M10 13.5V10h3.5M2.5 10H6v3.5"></path>
     </symbol>
-    <symbol id="prfrst-ico-map" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
+    <symbol id="ico-map" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
       <rect x="2" y="3" width="12" height="10" rx="1.75"></rect>
       <rect x="7.5" y="6.5" width="4.5" height="4" rx="0.75"></rect>
     </symbol>
-    <symbol id="prfrst-ico-sequent" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+    <symbol id="ico-sequent" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
       <line x1="3.5" y1="3" x2="3.5" y2="13"></line>
       <line x1="3.5" y1="8" x2="12.5" y2="8"></line>
     </symbol>
-    <symbol id="prfrst-ico-code" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
+    <symbol id="ico-code" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
       <path d="M5.25 4.75L2 8l3.25 3.25M10.75 4.75L14 8l-3.25 3.25"></path>
     </symbol>
-    <symbol id="prfrst-ico-play" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
+    <symbol id="ico-play" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
       <polygon points="4.5,3 12.5,8 4.5,13" fill="currentColor" stroke="none"></polygon>
     </symbol>
-    <symbol id="prfrst-ico-check" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+    <symbol id="ico-check" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
       <path d="M3.25 8.5l3 3 6.5-6.75"></path>
     </symbol>
-    <symbol id="prfrst-ico-open-goal" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+    <symbol id="ico-open-goal" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
       <circle cx="8" cy="8" r="5" stroke-dasharray="2.5 2.5"></circle>
     </symbol>
-    <symbol id="prfrst-ico-copy" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
+    <symbol id="ico-copy" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
       <rect x="5.5" y="5.5" width="8" height="8" rx="1.5"></rect>
       <path d="M10.5 5.5V3.75a1.25 1.25 0 0 0-1.25-1.25h-5.5A1.25 1.25 0 0 0 2.5 3.75v5.5a1.25 1.25 0 0 0 1.25 1.25H5.5"></path>
     </symbol>
-    <symbol id="prfrst-ico-folder" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
+    <symbol id="ico-folder" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
       <path d="M2 4.25a1 1 0 0 1 1-1h3.3l1.4 1.5H13a1 1 0 0 1 1 1v6.5a1 1 0 0 1-1 1H3a1 1 0 0 1-1-1v-8Z"></path>
     </symbol>
-    <symbol id="prfrst-ico-close" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+    <symbol id="ico-close" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
       <path d="M4.25 4.25l7.5 7.5M11.75 4.25l-7.5 7.5"></path>
     </symbol>
-    <symbol id="prfrst-ico-undo" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
+    <symbol id="ico-undo" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
       <path d="M5.5 4L2.5 7l3 3"></path>
       <path d="M3 7h6.5a3.75 3.75 0 1 1 0 7.5H7"></path>
     </symbol>
-    <symbol id="prfrst-ico-redo" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
+    <symbol id="ico-redo" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
       <path d="M10.5 4l3 3-3 3"></path>
       <path d="M13 7H6.5a3.75 3.75 0 1 0 0 7.5H9"></path>
     </symbol>
-    <symbol id="prfrst-ico-plus" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+    <symbol id="ico-plus" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
       <path d="M8 3v10M3 8h10"></path>
     </symbol>
-    <symbol id="prfrst-ico-extract" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
+    <symbol id="ico-extract" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
       <path d="M9.5 2.75h3.75V6.5M13 3L7.5 8.5"></path>
       <path d="M6.5 4H3.75a1 1 0 0 0-1 1v7.25a1 1 0 0 0 1 1H11a1 1 0 0 0 1-1V9.5"></path>
     </symbol>
-    <symbol id="prfrst-ico-reset" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
+    <symbol id="ico-reset" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
       <path d="M3.25 4.5v3.25H6.5"></path>
       <path d="M3.6 7.5a5 5 0 1 1 1.1 4.1"></path>
     </symbol>
-    <symbol id="prfrst-ico-wand" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
+    <symbol id="ico-wand" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
       <path d="M2.75 13.25l7.5-7.5M11.5 2.25v2.5M10.25 3.5h2.5M13.25 7.5v1.8M12.35 8.4h1.8"></path>
     </symbol>
-    <symbol id="prfrst-ico-gauge" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
+    <symbol id="ico-gauge" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
       <path d="M2.75 11.5a6 6 0 1 1 10.5 0"></path>
       <path d="M8 8.5l2.75-2.75"></path>
       <circle cx="8" cy="8.5" r="1"></circle>
     </symbol>
-    <symbol id="prfrst-ico-text-size" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
+    <symbol id="ico-text-size" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
       <path d="M2.25 12.75L6 3.25l3.75 9.5"></path>
       <line x1="3.55" y1="9.6" x2="8.45" y2="9.6"></line>
       <path d="M10.75 12.75l2-5.25 2 5.25"></path>
       <line x1="11.35" y1="11.1" x2="14.15" y2="11.1"></line>
     </symbol>
-    <symbol id="prfrst-ico-files" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
+    <symbol id="ico-files" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
       <rect x="1.75" y="2.25" width="12.5" height="11.5" rx="2"></rect>
       <line x1="6.25" y1="2.25" x2="6.25" y2="13.75"></line>
       <line x1="3.3" y1="5.25" x2="4.8" y2="5.25"></line>
       <line x1="3.3" y1="7.75" x2="4.8" y2="7.75"></line>
       <line x1="3.3" y1="10.25" x2="4.8" y2="10.25"></line>
     </symbol>
-    <symbol id="prfrst-ico-edit" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
+    <symbol id="ico-edit" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
       <path d="M11.1 2.4l2.5 2.5-8.1 8.1-3.1.6.6-3.1 8.1-8.1Z"></path>
     </symbol>
-    <symbol id="prfrst-ico-trash" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
+    <symbol id="ico-trash" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
       <path d="M2.75 4.25h10.5M6 4.25V2.75h4v1.5M4.25 4.25l.6 8.5a1 1 0 0 0 1 .9h4.3a1 1 0 0 0 1-.9l.6-8.5"></path>
     </symbol>
-    <symbol id="prfrst-ico-archive" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
+    <symbol id="ico-archive" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
       <rect x="2" y="2.5" width="12" height="3" rx="0.8"></rect>
       <path d="M3 5.5v7a1 1 0 0 0 1 1h8a1 1 0 0 0 1-1v-7"></path>
       <line x1="6.5" y1="8.5" x2="9.5" y2="8.5"></line>
     </symbol>
-    <symbol id="prfrst-ico-help" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
+    <symbol id="ico-help" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
       <circle cx="8" cy="8" r="6.25"></circle>
       <path d="M6.35 6.2a1.75 1.75 0 1 1 2.55 1.55c-.55.3-.9.68-.9 1.35"></path>
       <circle cx="8" cy="11.5" r="0.55" fill="currentColor" stroke="none"></circle>
+    </symbol>
+    <symbol id="ico-board" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
+      <rect x="2" y="2.5" width="4.75" height="3.5" rx="1"></rect>
+      <rect x="9.25" y="2.5" width="4.75" height="3.5" rx="1"></rect>
+      <line x1="1.75" y1="8.75" x2="14.25" y2="8.75"></line>
+      <rect x="4.75" y="11" width="6.5" height="2.75" rx="1"></rect>
     </symbol>
   </svg>
 
@@ -214,21 +208,21 @@
         </span>
         <span class="brand-name">Proof Forest</span>
         <span class="status-dot" aria-hidden="true"></span>
-        <span class="engine-status" id="engine-badge">PORTABLE ENGINE</span>
+        <span class="engine-status" id="engine-badge">CHECKING KERNEL…</span>
       </div>
 
       <div class="module-group">
         <button type="button" id="btn-workspace-menu" class="flat-btn ws-picker-btn" popovertarget="workspace-popover" title="Switch, rename, or import cloud workspace">
-          <svg class="ui-icon" width="14" height="14" aria-hidden="true"><use href="#prfrst-ico-folder"></use></svg>
-          <span id="topbar-ws-title" class="ws-picker-label">01 · Constructive Logic</span>
-          <svg class="ui-icon ws-picker-caret" width="11" height="11" aria-hidden="true"><use href="#prfrst-ico-chevron"></use></svg>
+          <svg class="ui-icon" width="14" height="14" aria-hidden="true"><use href="#ico-folder"></use></svg>
+          <span id="topbar-ws-title" class="ws-picker-label">01 · Intuitionistic Logic &amp; ¬¬</span>
+          <svg class="ui-icon ws-picker-caret" width="11" height="11" aria-hidden="true"><use href="#ico-chevron"></use></svg>
         </button>
 
         <div id="workspace-popover" popover="auto" class="settings-popover ws-popover" role="region" aria-label="Cloud workspaces">
           <div class="settings-pop-head">
             <span class="settings-pop-title">Workspaces</span>
             <button type="button" id="btn-ws-new-blank" class="flat-btn compact" title="Create a clean empty workspace on server">
-              <svg class="ui-icon" width="11" height="11" aria-hidden="true"><use href="#prfrst-ico-plus"></use></svg>
+              <svg class="ui-icon" width="11" height="11" aria-hidden="true"><use href="#ico-plus"></use></svg>
               <span>Blank Project</span>
             </button>
           </div>
@@ -260,33 +254,51 @@
             <span class="ws-pop-kicker">Import New Workspace</span>
             <div class="ws-pop-actions">
               <button type="button" id="btn-ws-import-files" class="flat-btn compact">
-                <svg class="ui-icon" width="12" height="12" aria-hidden="true"><use href="#prfrst-ico-import"></use></svg>
+                <svg class="ui-icon" width="12" height="12" aria-hidden="true"><use href="#ico-import"></use></svg>
                 <span>Import .lean / .zip…</span>
               </button>
               <button type="button" id="btn-ws-import-folder" class="flat-btn compact">
-                <svg class="ui-icon" width="12" height="12" aria-hidden="true"><use href="#prfrst-ico-import"></use></svg>
+                <svg class="ui-icon" width="12" height="12" aria-hidden="true"><use href="#ico-import"></use></svg>
                 <span>Import Folder…</span>
               </button>
             </div>
           </div>
         </div>
 
-        <input type="file" id="file-open-input" accept=".lean,.json,.zip" multiple hidden>
+        <input type="file" id="file-open-input" accept=".lean,.v,.json,.zip" multiple hidden>
         <input type="file" id="folder-open-input" webkitdirectory directory multiple hidden>
-        <input type="file" id="workspace-add-files-input" accept=".lean,.json,.zip" multiple hidden>
+        <input type="file" id="workspace-add-files-input" accept=".lean,.v,.json,.zip" multiple hidden>
+
+        <button type="button" id="btn-open-export" class="flat-btn export-topbar-btn" aria-label="Export proof workspace" title="Export workspace (.zip) or current proof file">
+          <svg class="ui-icon" width="14" height="14" aria-hidden="true"><use href="#ico-export"></use></svg>
+          <span>Export</span>
+        </button>
 
         <span class="v-divider" aria-hidden="true"></span>
         <button type="button" id="btn-undo" class="flat-btn icon-btn" disabled aria-label="Undo proof action" title="Undo (Cmd/Ctrl + Z)">
-          <svg class="ui-icon" width="14" height="14" aria-hidden="true"><use href="#prfrst-ico-undo"></use></svg>
+          <svg class="ui-icon" width="14" height="14" aria-hidden="true"><use href="#ico-undo"></use></svg>
         </button>
         <button type="button" id="btn-redo" class="flat-btn icon-btn" disabled aria-label="Redo proof action" title="Redo (Cmd/Ctrl + Shift + Z)">
-          <svg class="ui-icon" width="14" height="14" aria-hidden="true"><use href="#prfrst-ico-redo"></use></svg>
+          <svg class="ui-icon" width="14" height="14" aria-hidden="true"><use href="#ico-redo"></use></svg>
         </button>
       </div>
 
       <div class="topbar-actions">
+        <div class="layout-switch" id="layout-switch" role="group" aria-label="Workspace view mode">
+          <button type="button" id="btn-layout-board" class="layout-switch-btn" aria-pressed="true" title="Board-first view: Derivation whiteboard in center (Cmd/Ctrl + \)">
+            <svg class="ui-icon" width="13" height="13" aria-hidden="true"><use href="#ico-board"></use></svg>
+            <span>Board</span>
+          </button>
+          <button type="button" id="btn-layout-code" class="layout-switch-btn" aria-pressed="false" title="Code-first view: Source studio in center, map on side (Cmd/Ctrl + \)">
+            <svg class="ui-icon" width="13" height="13" aria-hidden="true"><use href="#ico-code"></use></svg>
+            <span>Code</span>
+          </button>
+        </div>
+
+        <span class="v-divider" aria-hidden="true"></span>
+
         <button type="button" id="btn-font-size" class="flat-btn" popovertarget="font-size-popover" title="Adjust UI and derivation font size">
-          <svg class="ui-icon" width="14" height="14" aria-hidden="true"><use href="#prfrst-ico-text-size"></use></svg>
+          <svg class="ui-icon" width="14" height="14" aria-hidden="true"><use href="#ico-text-size"></use></svg>
           <span id="font-btn-label">100%</span>
         </button>
         <div id="font-size-popover" popover="auto" class="settings-popover" role="region" aria-label="Font size settings">
@@ -308,16 +320,19 @@
           <p class="settings-pop-note">Scales UI panels, code editor, and derivation sequents together.</p>
         </div>
 
-        <button type="button" id="btn-theme" class="flat-btn" title="Switch between Dark Graphite and Paper Light">
-          <svg class="ui-icon" width="14" height="14" aria-hidden="true"><use id="theme-icon-use" href="#prfrst-ico-sun"></use></svg>
-          <span id="theme-btn-label">Paper Light</span>
+        <button type="button" id="btn-theme" class="theme-switch" title="Theme: Dark Graphite · Click for Paper Light">
+          <span class="visually-hidden theme-label-to-light">Switch to Paper Light theme</span>
+          <span class="visually-hidden theme-label-to-dark">Switch to Dark Graphite theme</span>
+          <span class="theme-switch-slot is-dark" aria-hidden="true">
+            <svg class="ui-icon" width="13" height="13" aria-hidden="true"><use href="#ico-moon"></use></svg>
+          </span>
+          <span class="theme-switch-slot is-light" aria-hidden="true">
+            <svg class="ui-icon" width="13" height="13" aria-hidden="true"><use href="#ico-sun"></use></svg>
+          </span>
         </button>
-        <button type="button" id="btn-open-export" class="flat-btn" title="Export workspace (.zip) or current proof file">
-          <svg class="ui-icon" width="14" height="14" aria-hidden="true"><use href="#prfrst-ico-export"></use></svg>
-          <span>Export</span>
-        </button>
+
         <button type="button" id="btn-open-help" class="flat-btn icon-btn" aria-label="Shortcuts and math input reference" title="Shortcuts &amp; Math Input (?)">
-          <svg class="ui-icon" width="14" height="14" aria-hidden="true"><use href="#prfrst-ico-help"></use></svg>
+          <svg class="ui-icon" width="14" height="14" aria-hidden="true"><use href="#ico-help"></use></svg>
         </button>
       </div>
     </header>
@@ -328,19 +343,19 @@
       <aside id="file-drawer" class="file-drawer" aria-label="Workspace files explorer">
         <div class="section-bar file-drawer-bar">
           <span class="section-tab is-active">
-            <svg class="ui-icon" width="13" height="13" aria-hidden="true"><use href="#prfrst-ico-files"></use></svg>
+            <svg class="ui-icon" width="13" height="13" aria-hidden="true"><use href="#ico-files"></use></svg>
             <span>Files</span>
             <span id="explorer-file-count" class="section-meta">1</span>
           </span>
           <div class="section-bar-right file-drawer-tools">
             <button type="button" id="btn-explorer-new-file" class="flat-btn icon-btn compact" aria-label="New Lean file" title="New .lean file in this workspace">
-              <svg class="ui-icon" width="12" height="12" aria-hidden="true"><use href="#prfrst-ico-plus"></use></svg>
+              <svg class="ui-icon" width="12" height="12" aria-hidden="true"><use href="#ico-plus"></use></svg>
             </button>
-            <button type="button" id="btn-explorer-import" class="flat-btn icon-btn compact" aria-label="Import files into current workspace" title="Import .lean / .prfrst.json files into this workspace">
-              <svg class="ui-icon" width="12" height="12" aria-hidden="true"><use href="#prfrst-ico-import"></use></svg>
+            <button type="button" id="btn-explorer-import" class="flat-btn icon-btn compact" aria-label="Import files into current workspace" title="Import .lean / .proof-forest.json files into this workspace">
+              <svg class="ui-icon" width="12" height="12" aria-hidden="true"><use href="#ico-import"></use></svg>
             </button>
             <button type="button" id="btn-collapse-files" class="flat-btn icon-btn compact pane-collapse-btn" aria-label="Collapse Files pane" title="Collapse Files pane (E)">
-              <svg class="ui-icon" width="12" height="12" aria-hidden="true"><use href="#prfrst-ico-chevron-left"></use></svg>
+              <svg class="ui-icon" width="12" height="12" aria-hidden="true"><use href="#ico-chevron-left"></use></svg>
             </button>
           </div>
         </div>
@@ -352,7 +367,7 @@
             id="explorer-inline-input"
             class="flat-input code-input compact-input"
             required
-            placeholder="Modular/Helper.lean"
+            placeholder="TypeSafety/Helper.lean"
             autocorrect="off"
             autocapitalize="none"
             spellcheck="false"
@@ -370,36 +385,37 @@
 
       <!-- Vertical Resizer for Left File Explorer -->
       <div id="file-resizer" class="drawer-resizer" role="separator" aria-orientation="vertical" aria-label="Resize files explorer width" aria-controls="file-drawer" aria-valuemin="170" aria-valuemax="380" aria-valuenow="220" tabindex="0" title="Drag to resize Files explorer · Double-click to reset"></div>
-      <!-- Infinite Derivation Tree Stage -->
-      <section class="canvas-stage" id="canvas-stage" aria-label="Infinite bussproofs derivation whiteboard">
-        <canvas id="forest-canvas"></canvas>
-        <div id="dom-overlay" class="dom-overlay"></div>
 
-        <!-- Vertical-Center Edge Reopen Tabs (shown whenever the corresponding pane is collapsed, including Fullscreen) -->
+      <!-- Center Primary Column Edge Reopen Handles -->
+      <div id="primary-slot" class="primary-slot">
         <button type="button" id="btn-reopen-files" class="pane-edge-reopen is-left" hidden aria-label="Expand Files pane" title="Expand Files pane (E)">
-          <svg class="ui-icon" width="13" height="13" aria-hidden="true"><use href="#prfrst-ico-chevron-right"></use></svg>
+          <svg class="ui-icon" width="13" height="13" aria-hidden="true"><use href="#ico-chevron-right"></use></svg>
         </button>
         <button type="button" id="btn-reopen-inspector" class="pane-edge-reopen is-right" hidden aria-label="Expand Inspector pane" title="Expand Inspector pane (B)">
-          <svg class="ui-icon" width="13" height="13" aria-hidden="true"><use href="#prfrst-ico-chevron-left"></use></svg>
+          <svg class="ui-icon" width="13" height="13" aria-hidden="true"><use href="#ico-chevron-left"></use></svg>
         </button>
+      </div>
 
-        <!-- Top-Left Stage Status -->
-        <div class="stage-top-left">
-          <div class="stage-meta">
-            <span id="stat-active-file" class="meta-file" hidden></span>
-            <span id="stat-active-file-dot" class="meta-dot" hidden>·</span>
-            <span id="stat-zoom">100%</span>
-            <span class="meta-dot">·</span>
-            <span id="stat-forest-summary">0 theorems</span>
-            <span class="meta-dot meta-hint">·</span>
-            <span class="meta-hint" id="stat-hint">Drag theorem ○ port onto sorry to connect · Right-click anywhere for actions</span>
+      <!-- Infinite Derivation Tree Stage -->
+      <section class="canvas-stage" id="canvas-stage" aria-label="Infinite bussproofs derivation whiteboard">
+          <canvas id="forest-canvas"></canvas>
+          <div id="dom-overlay" class="dom-overlay"></div>
+
+          <!-- Top-Left Stage Status -->
+          <div class="stage-top-left">
+            <div class="stage-meta">
+              <span id="stat-active-file" class="meta-file" hidden></span>
+              <span id="stat-active-file-dot" class="meta-dot" hidden>·</span>
+              <span id="stat-zoom">100%</span>
+              <span class="meta-dot">·</span>
+              <span id="stat-forest-summary">0 theorems</span>
+            </div>
           </div>
-        </div>
 
         <!-- Top-Right Canvas Fullscreen Toggle -->
         <div class="stage-top-right">
           <button type="button" id="btn-fullscreen" class="stage-corner-btn" aria-pressed="false" aria-label="Fullscreen whiteboard" title="Toggle Fullscreen whiteboard (\)">
-            <svg class="ui-icon" width="13" height="13" aria-hidden="true"><use id="fullscreen-icon-use" href="#prfrst-ico-maximize"></use></svg>
+            <svg class="ui-icon" width="13" height="13" aria-hidden="true"><use id="fullscreen-icon-use" href="#ico-maximize"></use></svg>
             <span id="fullscreen-btn-label">Fullscreen</span>
           </button>
         </div>
@@ -408,8 +424,8 @@
         <details class="perf-card" id="perf-details" aria-label="Engine performance telemetry">
           <summary class="minimap-header" title="Toggle engine performance metrics">
             <span class="minimap-title-group">
-              <svg class="ui-icon minimap-chevron" width="12" height="12" aria-hidden="true"><use href="#prfrst-ico-chevron"></use></svg>
-              <svg class="ui-icon" width="12" height="12" aria-hidden="true"><use href="#prfrst-ico-gauge"></use></svg>
+              <svg class="ui-icon minimap-chevron" width="12" height="12" aria-hidden="true"><use href="#ico-chevron"></use></svg>
+              <svg class="ui-icon" width="12" height="12" aria-hidden="true"><use href="#ico-gauge"></use></svg>
               <span>METRICS</span>
             </span>
           </summary>
@@ -448,11 +464,11 @@
         <div role="toolbar" focusgroup="toolbar wrap" aria-label="Whiteboard controls" aria-controls="canvas-stage" id="board-toolbar" class="floating-toolbar">
           <div role="group" aria-label="Pointer mode" class="toolbar-island toolbar-segmented">
             <button type="button" class="seg-btn" data-tool="select" aria-pressed="true" aria-label="Select and move" title="Select & Move (V)">
-              <svg class="ui-icon" width="14" height="14" aria-hidden="true"><use href="#prfrst-ico-cursor"></use></svg>
+              <svg class="ui-icon" width="14" height="14" aria-hidden="true"><use href="#ico-cursor"></use></svg>
               <span>Select</span>
             </button>
             <button type="button" class="seg-btn" data-tool="pan" aria-pressed="false" aria-label="Pan canvas" title="Pan Mode (H / Space)">
-              <svg class="ui-icon" width="14" height="14" aria-hidden="true"><use href="#prfrst-ico-pan"></use></svg>
+              <svg class="ui-icon" width="14" height="14" aria-hidden="true"><use href="#ico-pan"></use></svg>
               <span>Pan</span>
             </button>
           </div>
@@ -461,11 +477,11 @@
 
           <div role="group" aria-label="Tree orientation" class="toolbar-island toolbar-segmented">
             <button type="button" class="seg-btn" id="btn-orient-gentzen" aria-pressed="true" aria-label="Gentzen bottom-up style" title="bussproofs Gentzen style (Premises above line)">
-              <svg class="ui-icon" width="14" height="14" aria-hidden="true"><use href="#prfrst-ico-gentzen"></use></svg>
+              <svg class="ui-icon" width="14" height="14" aria-hidden="true"><use href="#ico-gentzen"></use></svg>
               <span>Gentzen</span>
             </button>
             <button type="button" class="seg-btn" id="btn-orient-topdown" aria-pressed="false" aria-label="Top-down goal tree" title="Top-down goal tree">
-              <svg class="ui-icon" width="14" height="14" aria-hidden="true"><use href="#prfrst-ico-topdown"></use></svg>
+              <svg class="ui-icon" width="14" height="14" aria-hidden="true"><use href="#ico-topdown"></use></svg>
               <span>Top-Down</span>
             </button>
           </div>
@@ -473,18 +489,18 @@
           <span role="separator" aria-orientation="vertical" class="toolbar-sep"></span>
 
           <div role="group" aria-label="Display switches" class="toolbar-island is-switches">
-            <button type="button" class="tool-switch" id="btn-compact-gamma" aria-pressed="true" aria-label="Compact context Gamma" title="Abbreviate inherited theorem hypotheses as Γ">
-              <svg class="ui-icon" width="14" height="14" aria-hidden="true"><use href="#prfrst-ico-gamma"></use></svg>
+            <button type="button" class="tool-switch" id="btn-compact-gamma" aria-pressed="true" aria-label="Compact Γ context" title="Abbreviate inherited theorem hypotheses as Γ">
+              <svg class="ui-icon" width="14" height="14" aria-hidden="true"><use href="#ico-gamma"></use></svg>
               <span>Compact Γ</span>
               <span class="switch-track" aria-hidden="true"><span class="switch-thumb"></span></span>
             </button>
             <button type="button" class="tool-switch" id="btn-toggle-links" aria-pressed="false" aria-label="Show cross-lemma links" title="Show cross-theorem lemma & metavariable links">
-              <svg class="ui-icon" width="14" height="14" aria-hidden="true"><use href="#prfrst-ico-links"></use></svg>
+              <svg class="ui-icon" width="14" height="14" aria-hidden="true"><use href="#ico-links"></use></svg>
               <span>Links</span>
               <span class="switch-track" aria-hidden="true"><span class="switch-thumb"></span></span>
             </button>
             <button type="button" class="tool-switch" id="btn-fold-depth" aria-pressed="false" aria-disabled="false" aria-label="Fold deep subtrees" title="Fold subtrees at depth ≥ 2">
-              <svg class="ui-icon" width="14" height="14" aria-hidden="true"><use href="#prfrst-ico-fold"></use></svg>
+              <svg class="ui-icon" width="14" height="14" aria-hidden="true"><use href="#ico-fold"></use></svg>
               <span>Fold Deep</span>
               <span class="switch-track" aria-hidden="true"><span class="switch-thumb"></span></span>
             </button>
@@ -494,11 +510,11 @@
 
           <div role="group" aria-label="Layout and viewport" class="toolbar-island is-actions">
             <button type="button" class="tool-action" id="btn-reset-layout" aria-disabled="true" aria-label="Arrange moved trees without overlap" title="All theorem trees are already arranged">
-              <svg class="ui-icon" width="14" height="14" aria-hidden="true"><use href="#prfrst-ico-arrange"></use></svg>
+              <svg class="ui-icon" width="14" height="14" aria-hidden="true"><use href="#ico-arrange"></use></svg>
               <span>Arrange</span>
             </button>
             <button type="button" class="tool-action" id="btn-fit" aria-label="Fit all trees in view" title="Fit All (F)">
-              <svg class="ui-icon" width="14" height="14" aria-hidden="true"><use href="#prfrst-ico-fit"></use></svg>
+              <svg class="ui-icon" width="14" height="14" aria-hidden="true"><use href="#ico-fit"></use></svg>
               <span>Fit</span>
             </button>
           </div>
@@ -507,11 +523,11 @@
 
           <div role="group" aria-label="Create on whiteboard" class="toolbar-island is-actions">
             <button type="button" class="tool-action" id="btn-new-theorem" aria-label="Add new theorem tree" title="New Theorem on Whiteboard (T)">
-              <svg class="ui-icon" width="14" height="14" aria-hidden="true"><use href="#prfrst-ico-plus"></use></svg>
+              <svg class="ui-icon" width="14" height="14" aria-hidden="true"><use href="#ico-plus"></use></svg>
               <span>Theorem</span>
             </button>
             <button type="button" class="tool-action" id="btn-add-note" aria-label="Add whiteboard note" title="Add note card (N)">
-              <svg class="ui-icon" width="14" height="14" aria-hidden="true"><use href="#prfrst-ico-note"></use></svg>
+              <svg class="ui-icon" width="14" height="14" aria-hidden="true"><use href="#ico-note"></use></svg>
               <span>Note</span>
             </button>
           </div>
@@ -524,8 +540,8 @@
         <details class="minimap-card" id="minimap-details" open aria-label="Proof forest overview">
           <summary class="minimap-header" title="Toggle Overview minimap">
             <span class="minimap-title-group">
-              <svg class="ui-icon minimap-chevron" width="12" height="12" aria-hidden="true"><use href="#prfrst-ico-chevron"></use></svg>
-              <svg class="ui-icon" width="12" height="12" aria-hidden="true"><use href="#prfrst-ico-map"></use></svg>
+              <svg class="ui-icon minimap-chevron" width="12" height="12" aria-hidden="true"><use href="#ico-chevron"></use></svg>
+              <svg class="ui-icon" width="12" height="12" aria-hidden="true"><use href="#ico-map"></use></svg>
               <span>OVERVIEW</span>
             </span>
             <span id="stat-open-goals" class="minimap-open-count">0 OPEN</span>
@@ -537,75 +553,74 @@
       </section>
 
       <!-- Vertical Width Resizer Handle (Drag or ArrowLeft/ArrowRight, Double-click to reset) -->
-      <div id="drawer-resizer" class="drawer-resizer" role="separator" aria-orientation="vertical" aria-label="Resize inspector width" aria-controls="side-drawer" aria-valuemin="250" aria-valuemax="820" aria-valuenow="390" tabindex="0" title="Drag to resize Inspector width · Double-click to reset"></div>
+      <div id="drawer-resizer" class="drawer-resizer" role="separator" aria-orientation="vertical" aria-label="Resize inspector width" aria-controls="inspector-pane" aria-valuemin="250" aria-valuemax="820" aria-valuenow="400" tabindex="0" title="Drag to resize Inspector width · Double-click to reset"></div>
 
-      <!-- Resizable Right-Side Inspector & Proof Source Drawer -->
-      <aside id="side-drawer" class="side-drawer" aria-label="Sequent inspector and proof source">
-        <section class="inspector-pane" id="inspector-pane">
-          <div class="section-bar">
+      <!-- Resizable Right-Side Sequent Inspector & Proof Source Studio -->
+      <section class="inspector-pane" id="inspector-pane" aria-label="Sequent inspector">
+        <div class="section-bar">
+          <span class="section-tab is-active">
+            <svg class="ui-icon" width="13" height="13" aria-hidden="true"><use href="#ico-sequent"></use></svg>
+            <span>Inspector</span>
+          </span>
+          <div class="section-bar-right">
+            <span class="section-meta" id="insp-rule-kind">—</span>
+            <button type="button" id="btn-collapse-inspector" class="flat-btn icon-btn compact pane-collapse-btn" aria-label="Collapse Inspector pane" title="Collapse Inspector pane (B)">
+              <svg class="ui-icon" width="12" height="12" aria-hidden="true"><use href="#ico-chevron-right"></use></svg>
+            </button>
+          </div>
+        </div>
+        <div id="inspector-body" class="inspector-body">
+          <p class="empty-hint">Select any sequent on the canvas to inspect its full context Γ, rule application, and proof tactic line.</p>
+        </div>
+      </section>
+
+      <!-- Horizontal Splitter between Inspector and Secondary Pane (Proof Source or Whiteboard) -->
+      <div id="pane-resizer" class="pane-resizer" role="separator" aria-orientation="horizontal" aria-label="Resize inspector height" aria-controls="inspector-pane" tabindex="0" title="Drag to resize Inspector height · Double-click to reset"></div>
+
+      <section class="editor-pane" id="source-pane" aria-label="Proof source studio">
+        <div class="section-bar source-bar">
+          <div class="source-bar-left">
             <span class="section-tab is-active">
-              <svg class="ui-icon" width="13" height="13" aria-hidden="true"><use href="#prfrst-ico-sequent"></use></svg>
-              <span>Inspector</span>
+              <svg class="ui-icon" width="13" height="13" aria-hidden="true"><use href="#ico-code"></use></svg>
+              <span>Source</span>
             </span>
-            <div class="section-bar-right">
-              <span class="section-meta" id="insp-rule-kind">—</span>
-              <button type="button" id="btn-collapse-inspector" class="flat-btn icon-btn compact pane-collapse-btn" aria-label="Collapse Inspector pane" title="Collapse Inspector pane (B)">
-                <svg class="ui-icon" width="12" height="12" aria-hidden="true"><use href="#prfrst-ico-chevron-right"></use></svg>
-              </button>
+            <span id="source-active-file" class="section-meta" hidden></span>
+            <button type="button" id="btn-source-outline" class="flat-btn compact source-outline-btn" popovertarget="source-outline-popover" hidden title="Jump to theorem declaration in current file">
+              <span id="source-outline-dot" class="outline-status-dot" data-tone="proven" aria-hidden="true"></span>
+              <span id="source-outline-label" class="source-outline-label">theorems</span>
+              <svg class="ui-icon outline-caret" width="10" height="10" aria-hidden="true"><use href="#ico-chevron"></use></svg>
+            </button>
+            <div id="source-outline-popover" popover="auto" class="settings-popover outline-popover" role="region" aria-label="Theorem declarations in current file">
+              <div id="source-outline-list" class="outline-pop-list"></div>
             </div>
           </div>
-          <div id="inspector-body" class="inspector-body">
-            <p class="empty-hint">Select any sequent on the canvas to inspect its full context Γ, rule application, and proof tactic line.</p>
+          <div class="section-bar-right editor-bar-actions">
+            <button type="button" id="btn-source-next-issue" class="flat-btn compact source-issue-btn" hidden title="Jump to next open goal or diagnostic (Alt + Down)">
+              <span id="source-issue-label">1 open</span>
+            </button>
+            <button type="button" id="btn-save-cloud" class="flat-btn compact sync-btn" title="Save file to cloud workspace (Cmd/Ctrl + S)">
+              <span id="topbar-sync-state" class="sync-state is-saved" aria-live="off">Saved</span>
+            </button>
+            <button type="button" id="btn-elaborate" class="flat-btn compact elaborate-btn" title="Re-elaborate proof source (Cmd/Ctrl + Enter)">
+              <svg class="ui-icon" width="11" height="11" aria-hidden="true"><use href="#ico-play"></use></svg>
+              <span>Elaborate ⌘↵</span>
+            </button>
           </div>
-        </section>
-
-        <!-- Horizontal Splitter between Inspector and Proof Source Studio -->
-        <div id="pane-resizer" class="pane-resizer" role="separator" aria-orientation="horizontal" aria-label="Resize inspector height" tabindex="0"></div>
-
-        <section class="editor-pane">
-          <div class="section-bar source-bar">
-            <div class="source-bar-left">
-              <span class="section-tab is-active">
-                <svg class="ui-icon" width="13" height="13" aria-hidden="true"><use href="#prfrst-ico-code"></use></svg>
-                <span>Source</span>
-              </span>
-              <button type="button" id="btn-source-outline" class="flat-btn compact source-outline-btn" popovertarget="source-outline-popover" hidden title="Jump to theorem declaration in current file">
-                <span id="source-outline-dot" class="outline-status-dot" data-tone="proven" aria-hidden="true"></span>
-                <span id="source-outline-label" class="source-outline-label">theorems</span>
-                <svg class="ui-icon outline-caret" width="10" height="10" aria-hidden="true"><use href="#prfrst-ico-chevron"></use></svg>
-              </button>
-              <div id="source-outline-popover" popover="auto" class="settings-popover outline-popover" role="region" aria-label="Theorem declarations in current file">
-                <div id="source-outline-list" class="outline-pop-list"></div>
-              </div>
+        </div>
+        <div class="editor-wrap">
+          <div id="line-gutter" class="line-gutter"></div>
+          <div class="editor-code-stack">
+            <div id="editor-band-layer" class="editor-band-layer" aria-hidden="true">
+              <div id="editor-thm-band" class="editor-thm-band" hidden></div>
+              <div id="editor-line-band" class="editor-line-band" hidden></div>
             </div>
-            <div class="section-bar-right editor-bar-actions">
-              <button type="button" id="btn-source-next-issue" class="flat-btn compact source-issue-btn" hidden title="Jump to next open goal or diagnostic (Alt + Down)">
-                <span id="source-issue-label">1 open</span>
-              </button>
-              <button type="button" id="btn-save-cloud" class="flat-btn compact sync-btn" title="Save file to cloud workspace (Cmd/Ctrl + S)">
-                <span id="topbar-sync-state" class="sync-state is-saved" aria-live="off">Saved</span>
-              </button>
-              <button type="button" id="btn-elaborate" class="flat-btn compact elaborate-btn" title="Re-elaborate proof source (Cmd/Ctrl + Enter)">
-                <svg class="ui-icon" width="11" height="11" aria-hidden="true"><use href="#prfrst-ico-play"></use></svg>
-                <span>Elaborate ⌘↵</span>
-              </button>
-            </div>
+            <pre id="editor-highlight-layer" class="editor-highlight-layer" aria-hidden="true"></pre>
+            <textarea id="lean-editor" class="lean-editor" wrap="off" spellcheck="false" autocapitalize="none" autocorrect="off" aria-label="Proof source code editor"></textarea>
+            <div id="editor-abbrev-hint" class="editor-abbrev-hint" hidden aria-hidden="true"></div>
           </div>
-          <div class="editor-wrap">
-            <div id="line-gutter" class="line-gutter"></div>
-            <div class="editor-code-stack">
-              <div id="editor-band-layer" class="editor-band-layer" aria-hidden="true">
-                <div id="editor-thm-band" class="editor-thm-band" hidden></div>
-                <div id="editor-line-band" class="editor-line-band" hidden></div>
-              </div>
-              <pre id="editor-highlight-layer" class="editor-highlight-layer" aria-hidden="true"></pre>
-              <textarea id="lean-editor" class="lean-editor" wrap="off" spellcheck="false" autocapitalize="none" autocorrect="off" aria-label="Proof source code editor"></textarea>
-              <div id="editor-abbrev-hint" class="editor-abbrev-hint" hidden aria-hidden="true"></div>
-            </div>
-          </div>
-          <div id="diag-drawer" class="diag-drawer" hidden aria-label="Proof kernel diagnostics"></div>
-        </section>
-      </aside>
+        </div>
+        <div id="diag-drawer" class="diag-drawer" hidden aria-label="Proof kernel diagnostics"></div>
+      </section>
     </main>
   </div>
 
@@ -617,7 +632,7 @@
           <h1 id="export-dialog-title">Export Proof Workspace</h1>
           <form method="dialog">
             <button type="submit" value="close" class="flat-btn compact" aria-label="Close export dialog">
-              <svg class="ui-icon" width="13" height="13" aria-hidden="true"><use href="#prfrst-ico-close"></use></svg>
+              <svg class="ui-icon" width="13" height="13" aria-hidden="true"><use href="#ico-close"></use></svg>
               <span>Close</span>
             </button>
           </form>
@@ -630,23 +645,23 @@
       <div class="export-controls-row">
         <div class="toolbar-segmented export-mode-bar" role="group" aria-label="Export target">
           <button type="button" class="seg-btn" id="scope-workspace" aria-pressed="true">
-            <svg class="ui-icon" width="14" height="14" aria-hidden="true"><use href="#prfrst-ico-archive"></use></svg>
+            <svg class="ui-icon" width="14" height="14" aria-hidden="true"><use href="#ico-archive"></use></svg>
             <span>Workspace Archive (<code>.zip</code>)</span>
           </button>
           <button type="button" class="seg-btn" id="scope-file" aria-pressed="false">
-            <svg class="ui-icon" width="14" height="14" aria-hidden="true"><use href="#prfrst-ico-file"></use></svg>
+            <svg class="ui-icon" width="14" height="14" aria-hidden="true"><use href="#ico-file"></use></svg>
             <span id="scope-file-label">Current File (<code>.lean</code>)</span>
           </button>
         </div>
 
         <div class="toolbar-segmented export-mode-bar" role="group" aria-label="Layout metadata format">
           <button type="button" class="seg-btn" id="mode-sidecar" aria-pressed="true">
-            <svg class="ui-icon" width="14" height="14" aria-hidden="true"><use href="#prfrst-ico-arrange"></use></svg>
-            <span>Pure <code>.lean</code> + Sidecar <code>.prfrst.json</code></span>
+            <svg class="ui-icon" width="14" height="14" aria-hidden="true"><use href="#ico-arrange"></use></svg>
+            <span>Pure <code>.lean</code> + Sidecar <code>.proof-forest.json</code></span>
           </button>
           <button type="button" class="seg-btn" id="mode-embedded" aria-pressed="false">
-            <svg class="ui-icon" width="14" height="14" aria-hidden="true"><use href="#prfrst-ico-code"></use></svg>
-            <span>Embedded <code>/-! @prfrst -/</code></span>
+            <svg class="ui-icon" width="14" height="14" aria-hidden="true"><use href="#ico-code"></use></svg>
+            <span>Embedded <code>/-! @proof-forest -/</code></span>
           </button>
         </div>
       </div>
@@ -666,15 +681,15 @@
         <span id="export-feedback" class="export-feedback"></span>
         <div class="dialog-btn-row">
           <button type="button" id="btn-copy-lean" class="flat-btn">
-            <svg class="ui-icon" width="13" height="13" aria-hidden="true"><use href="#prfrst-ico-copy"></use></svg>
+            <svg class="ui-icon" width="13" height="13" aria-hidden="true"><use href="#ico-copy"></use></svg>
             <span>Copy .lean</span>
           </button>
           <button type="button" id="btn-download-sidecar" class="flat-btn" hidden>
-            <svg class="ui-icon" width="13" height="13" aria-hidden="true"><use href="#prfrst-ico-export"></use></svg>
-            <span>Download .prfrst.json</span>
+            <svg class="ui-icon" width="13" height="13" aria-hidden="true"><use href="#ico-export"></use></svg>
+            <span>Download .proof-forest.json</span>
           </button>
           <button type="button" id="btn-download-primary" class="flat-btn primary" autofocus>
-            <svg class="ui-icon" width="13" height="13" aria-hidden="true"><use href="#prfrst-ico-export"></use></svg>
+            <svg class="ui-icon" width="13" height="13" aria-hidden="true"><use href="#ico-export"></use></svg>
             <span id="btn-download-primary-label">Download Workspace .zip</span>
           </button>
         </div>
@@ -709,7 +724,7 @@
           <h1 id="theorem-dialog-title">New Theorem on Whiteboard</h1>
           <form method="dialog">
             <button type="submit" value="close" class="flat-btn compact" aria-label="Close theorem dialog">
-              <svg class="ui-icon" width="13" height="13" aria-hidden="true"><use href="#prfrst-ico-close"></use></svg>
+              <svg class="ui-icon" width="13" height="13" aria-hidden="true"><use href="#ico-close"></use></svg>
               <span>Close</span>
             </button>
           </form>
@@ -818,7 +833,7 @@
           <h1 id="help-dialog-title">Shortcuts &amp; Math Input</h1>
           <form method="dialog">
             <button type="submit" value="close" class="flat-btn compact" autofocus aria-label="Close shortcuts reference">
-              <svg class="ui-icon" width="13" height="13" aria-hidden="true"><use href="#prfrst-ico-close"></use></svg>
+              <svg class="ui-icon" width="13" height="13" aria-hidden="true"><use href="#ico-close"></use></svg>
               <span>Close</span>
             </button>
           </form>
@@ -832,11 +847,14 @@
         <div class="help-section">
           <h2 class="help-section-title">Whiteboard &amp; Panels</h2>
           <dl class="shortcut-dl">
+            <div class="shortcut-row"><dt><kbd>⌘/Ctrl</kbd> + <kbd>\</kbd></dt><dd>Switch Board / Code view (<kbd>|</kbd> on board)</dd></div>
             <div class="shortcut-row"><dt><kbd>\</kbd></dt><dd>Toggle Fullscreen whiteboard</dd></div>
             <div class="shortcut-row"><dt><kbd>E</kbd> / <kbd>B</kbd></dt><dd>Toggle Files / Inspector pane</dd></div>
             <div class="shortcut-row"><dt><kbd>F</kbd></dt><dd>Fit proof forest in viewport</dd></div>
             <div class="shortcut-row"><dt><kbd>T</kbd> / <kbd>N</kbd></dt><dd>New theorem tree / Whiteboard note</dd></div>
             <div class="shortcut-row"><dt><kbd>V</kbd> / <kbd>H</kbd></dt><dd>Select mode / Pan mode (<kbd>Space</kbd> + drag)</dd></div>
+            <div class="shortcut-row"><dt><kbd>Right-Click</kbd></dt><dd>Open rule &amp; proof action menu</dd></div>
+            <div class="shortcut-row"><dt>Drag <kbd>○</kbd> port</dt><dd>Connect proven theorem onto open <code>sorry</code></dd></div>
             <div class="shortcut-row"><dt><kbd>⌘/Ctrl</kbd> + <kbd>Z</kbd></dt><dd>Undo proof or layout action (<kbd>⇧Z</kbd> Redo)</dd></div>
             <div class="shortcut-row"><dt><kbd>?</kbd></dt><dd>Open this reference</dd></div>
           </dl>

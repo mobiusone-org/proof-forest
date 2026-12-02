@@ -2,25 +2,26 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"log"
 	"net"
 	"net/http"
-	"runtime"
 	"strings"
+	"time"
 
-	"prfrst/internal/lean"
+	"proof-forest/internal/lean"
 )
 
 // lean-worker is the isolated Lean 4 InfoTree elaboration microservice daemon.
 // It runs inside the sandboxed `lean-worker` container with no external network access,
-// keeping `lean --run PrfrstExtractor.lean` warm in memory and serving requests over HTTP.
+// keeping `lean --run ProofForestExtractor.lean` warm in memory and serving requests over HTTP.
 func main() {
 	addr := flag.String("addr", "0.0.0.0:8421", "HTTP listen address inside worker container")
 	flag.Parse()
 
-	st := lean.DetectLocalLeanToolchain(runtime.GOOS + "/" + runtime.GOARCH)
+	st := lean.DetectLocalLeanToolchain("")
 	if !st.LeanDetected || st.LeanPath == "" {
 		log.Fatalf("lean-worker requires a native Lean 4 binary on PATH, none found")
 	}
@@ -35,7 +36,7 @@ func main() {
 	mux := http.NewServeMux()
 
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
-		cur := lean.DetectLocalLeanToolchain(runtime.GOOS + "/" + runtime.GOARCH)
+		cur := lean.DetectLocalLeanToolchain("")
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
 		if !cur.LeanDetected {
 			w.WriteHeader(http.StatusServiceUnavailable)
@@ -49,20 +50,22 @@ func main() {
 	})
 
 	mux.HandleFunc("POST /elaborate", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
 		r.Body = http.MaxBytesReader(w, r.Body, 16<<20)
-		var req struct {
-			Module        string              `json:"module,omitempty"`
-			Filename      string              `json:"filename"`
-			Source        string              `json:"source"`
-			StdlibImports []lean.StdlibImport `json:"stdlibImports,omitempty"`
-			Deps          []lean.WorkspaceDep `json:"deps,omitempty"`
-		}
+		var req lean.WorkerElaborateRequest
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-			http.Error(w, `{"error":"invalid JSON request"}`, http.StatusBadRequest)
+			var maxErr *http.MaxBytesError
+			if errors.As(err, &maxErr) {
+				w.WriteHeader(http.StatusRequestEntityTooLarge)
+				_ = json.NewEncoder(w).Encode(lean.WorkerElaborateResponse{Error: "elaboration request exceeds 16 MiB limit"})
+				return
+			}
+			w.WriteHeader(http.StatusBadRequest)
+			_ = json.NewEncoder(w).Encode(lean.WorkerElaborateResponse{Error: "invalid JSON request"})
 			return
 		}
 		if strings.TrimSpace(req.Filename) == "" {
-			req.Filename = "Scratchpad.lean"
+			req.Filename = lean.DefaultLeanFilename
 		}
 
 		clean := lean.StripEmbeddedLayout(req.Source)
@@ -76,15 +79,12 @@ func main() {
 		}
 
 		forest, err := lean.ElaborateWithLocalWorkerDeps(req.Filename, clean, res)
-		w.Header().Set("Content-Type", "application/json; charset=utf-8")
 		if err != nil {
 			w.WriteHeader(http.StatusInternalServerError)
-			_ = json.NewEncoder(w).Encode(map[string]string{"error": err.Error()})
+			_ = json.NewEncoder(w).Encode(lean.WorkerElaborateResponse{Error: err.Error()})
 			return
 		}
-		_ = json.NewEncoder(w).Encode(map[string]any{
-			"forest": forest,
-		})
+		_ = json.NewEncoder(w).Encode(lean.WorkerElaborateResponse{Forest: forest})
 	})
 
 	ln, err := net.Listen("tcp", *addr)
@@ -92,7 +92,14 @@ func main() {
 		log.Fatalf("failed to listen on %s: %v", *addr, err)
 	}
 	fmt.Printf("lean-worker listening on http://%s (%s)\n", ln.Addr().String(), st.LeanVersion)
-	if err := http.Serve(ln, mux); err != nil {
+	httpSrv := &http.Server{
+		Handler:           mux,
+		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       30 * time.Second,
+		WriteTimeout:      75 * time.Second,
+		IdleTimeout:       120 * time.Second,
+	}
+	if err := httpSrv.Serve(ln); err != nil && err != http.ErrServerClosed {
 		log.Fatalf("lean-worker server error: %v", err)
 	}
 }

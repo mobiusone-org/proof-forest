@@ -1,7 +1,9 @@
 package server
 
 import (
+	"crypto/sha256"
 	"embed"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -10,6 +12,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"path"
 	"path/filepath"
 	"strings"
 
@@ -129,11 +132,42 @@ func (s *Server) RegisterRoutes(mux *http.ServeMux, webFS fs.FS) {
 	api("DELETE /api/workspaces/{ws}/file", s.handleDeleteWorkspaceEntry)
 	api("GET /api/workspaces/{ws}/export-zip", s.handleExportWorkspaceZip)
 
+	staticETags := computeStaticAssetETags(webFS)
 	fileSrv := http.FileServer(http.FS(webFS))
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("Cache-Control", "no-cache")
+		if (r.Method == http.MethodGet || r.Method == http.MethodHead) && !strings.HasSuffix(r.URL.Path, "/index.html") {
+			lookupPath := strings.TrimPrefix(path.Clean("/"+r.URL.Path), "/")
+			if lookupPath == "" {
+				lookupPath = "index.html"
+			}
+			if etag, ok := staticETags[lookupPath]; ok {
+				w.Header().Set("ETag", etag)
+			}
+		}
 		fileSrv.ServeHTTP(w, r)
 	})
+}
+
+func computeStaticAssetETags(webFS fs.FS) map[string]string {
+	etags := make(map[string]string)
+	if webFS == nil {
+		return etags
+	}
+	_ = fs.WalkDir(webFS, ".", func(p string, d fs.DirEntry, err error) error {
+		if err != nil || d == nil || d.IsDir() {
+			return nil
+		}
+		data, rerr := fs.ReadFile(webFS, p)
+		if rerr != nil {
+			return nil
+		}
+		sum := sha256.Sum256(data)
+		etags[p] = `"` + hex.EncodeToString(sum[:16]) + `"`
+		return nil
+	})
+	return etags
 }
 
 // guardAPI enforces same-origin / loopback boundaries, Content-Type checks, and body size caps

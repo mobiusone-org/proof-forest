@@ -53,7 +53,7 @@ func newJSONReq(t *testing.T, method, target string, payload any) *http.Request 
 func TestStaticAssetsTemplatesAndKernelHonesty(t *testing.T) {
 	mux := newTestServer(t, t.TempDir())
 
-	// 1. Verify embedded index.html & JS modules (including api.js & history.js) are served
+	// 1. Verify embedded index.html & JS modules (including api.js & history.js) are served with revalidation ETag headers
 	for _, path := range []string{
 		"/", "/styles.css", "/js/app.js", "/js/api.js", "/js/history.js",
 		"/js/workspace.js", "/js/rtree.js", "/js/layout.js", "/js/renderer.js",
@@ -62,6 +62,20 @@ func TestStaticAssetsTemplatesAndKernelHonesty(t *testing.T) {
 		mux.ServeHTTP(rec, newLoopbackReq(http.MethodGet, path, nil, ""))
 		if rec.Code != http.StatusOK || rec.Body.Len() == 0 {
 			t.Fatalf("GET %s failed: status=%d len=%d", path, rec.Code, rec.Body.Len())
+		}
+		if cc := rec.Header().Get("Cache-Control"); cc != "no-cache" {
+			t.Fatalf("GET %s expected Cache-Control=no-cache, got %q", path, cc)
+		}
+		etag := rec.Header().Get("ETag")
+		if etag == "" {
+			t.Fatalf("GET %s expected non-empty ETag", path)
+		}
+		condReq := newLoopbackReq(http.MethodGet, path, nil, "")
+		condReq.Header.Set("If-None-Match", etag)
+		condRec := httptest.NewRecorder()
+		mux.ServeHTTP(condRec, condReq)
+		if condRec.Code != http.StatusNotModified {
+			t.Fatalf("GET %s with matching If-None-Match expected 304, got %d", path, condRec.Code)
 		}
 	}
 

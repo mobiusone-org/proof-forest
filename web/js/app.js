@@ -12,7 +12,7 @@ import {
   setTreeOffset,
   hasAnyTreeOffsets,
 } from './history.js';
-import { computeForestLayout } from './layout.js';
+import { computeForestLayout, resolveStageClickTarget } from './layout.js';
 import { ForestRenderer } from './renderer.js';
 import { formatFormulaHTML, escapeHTML, statusBadgeMeta, verdictBadgeMeta, setTypographyScale, clamp } from './math.js';
 import { WorkspaceController, buildFolderTree } from './workspace.js';
@@ -74,6 +74,7 @@ const state = {
     minimapOpen: true,
     boardStale: false,
     selectedNodeId: null,
+    openMenuNodeId: null,
     hoveredNodeId: null,
     hoveredBarNodeId: null,
     hoveredStubTargetId: null,
@@ -1104,12 +1105,29 @@ function wirePopoverFallback(triggerEl, popEl, onOpen = null) {
   });
 }
 
+let activeContextMenuKey = '';
+let pendingStageMenuTimer = 0;
+
+function cancelPendingStageMenuOpen() {
+  if (pendingStageMenuTimer) {
+    clearTimeout(pendingStageMenuTimer);
+    pendingStageMenuTimer = 0;
+  }
+}
+
 function hidePopoverSafe(popEl) {
   if (!popEl) return;
+  if (popEl === nodeContextMenu) {
+    cancelPendingStageMenuOpen();
+  }
   if (typeof popEl.hidePopover === 'function') {
     try { popEl.hidePopover(); } catch {}
   }
   popEl.classList.remove('is-manual-open');
+  if (popEl === nodeContextMenu) {
+    activeContextMenuKey = '';
+    state.ui.openMenuNodeId = null;
+  }
   const trig = manualFallbackPopovers.get(popEl);
   if (trig?.hasAttribute('aria-expanded')) {
     trig.setAttribute('aria-expanded', 'false');
@@ -1117,6 +1135,7 @@ function hidePopoverSafe(popEl) {
 }
 
 function closeAllOpenPopovers() {
+  cancelPendingStageMenuOpen();
   document.querySelectorAll('[popover]').forEach((pop) => {
     let open = pop.classList.contains('is-manual-open');
     if (!open) {
@@ -1314,6 +1333,7 @@ function setLayoutMode(mode, { persist = true } = {}) {
   }
 
   syncPaneLayoutControls();
+  hidePopoverSafe(nodeContextMenu);
   if (typeof sourceStudio !== 'undefined' && sourceStudio) {
     sourceStudio.refreshAfterLayoutChange();
   }
@@ -1393,6 +1413,7 @@ function setPaneVisibility({ filesOpen, inspectorOpen, persist = true } = {}) {
     }
   }
   syncPaneLayoutControls();
+  hidePopoverSafe(nodeContextMenu);
   syncCanvasViewport();
 }
 
@@ -1919,6 +1940,7 @@ function syncEngineBadge({ engineMode = '', leanVersion = '', language = '' } = 
 }
 
 function applyForest(forest, fitAfter = false, preferredNodeId = null) {
+  hidePopoverSafe(nodeContextMenu);
   state.forest = forest;
   state.ui.pendingParamAction = null;
   state.ui.boardStale = false;
@@ -2048,6 +2070,7 @@ function setCameraTarget(wx, wy, zoom, { instant = false } = {}) {
 
 function fitForestToScreen(instant = false) {
   if (!state.scene) return;
+  hidePopoverSafe(nodeContextMenu);
   const b = state.scene.bounds;
   const targetX = (b.minX + b.maxX) * 0.5;
   const targetY = (b.minY + b.maxY) * 0.5;
@@ -2077,6 +2100,7 @@ function flyToWorld(wx, wy, minZoom = 0.92) {
 }
 
 const STAGE_CHROME_SELECTOR = '.floating-toolbar, .board-view-popover, .minimap-card, .perf-card, .stage-top-right, .stage-top-left, .pane-edge-tab';
+const PRIMARY_DRAG_SLOP_PX = 4;
 const RIGHT_DRAG_SLOP_PX = 3.5;
 
 function isStageChromeTarget(target) {
@@ -2131,6 +2155,7 @@ function wireCanvasInteractions() {
       return; // Allow native vertical scrolling inside a focused overflowing note
     }
     e.preventDefault();
+    cancelPendingStageMenuOpen();
     state.camera.animating = false;
 
     const rect = canvasStage.getBoundingClientRect();
@@ -2157,6 +2182,7 @@ function wireCanvasInteractions() {
   canvasStage.addEventListener('dblclick', (e) => {
     if (isStageChromeTarget(e.target)) return;
     if (!state.scene) return;
+    hidePopoverSafe(nodeContextMenu);
     const rect = canvasStage.getBoundingClientRect();
     const world = renderer.screenToWorld(e.clientX - rect.left, e.clientY - rect.top, state.camera);
     const hit = state.scene.rtree.hitTest(world.x, world.y, (it) =>
@@ -2198,10 +2224,12 @@ function wireCanvasInteractions() {
   });
 
   domOverlay.addEventListener('mouseover', (e) => {
+    if (state.drag) return;
     const sub = e.target.closest('.subexpr');
     state.ui.hoveredSymbol = sub ? sub.dataset.subexpr || '' : '';
   });
   domOverlay.addEventListener('mouseout', (e) => {
+    if (state.drag) return;
     if (e.target.closest('.subexpr')) {
       state.ui.hoveredSymbol = '';
     }
@@ -2284,7 +2312,7 @@ function wireCanvasInteractions() {
   // 1. Sequent / Inference Bar / Stub -> Node Proof Menu
   // 2. Theorem Caption Pill -> Theorem Menu
   // 3. Empty Canvas -> Whiteboard Creation & View Menu (places new theorem/note right at cursor!)
-  const openStageContextMenuAt = (clientX, clientY) => {
+  const openStageContextMenuAt = (clientX, clientY, { fromKeyboard = false } = {}) => {
     if (!state.scene) return;
     const rect = canvasStage.getBoundingClientRect();
     const world = renderer.screenToWorld(clientX - rect.left, clientY - rect.top, state.camera);
@@ -2295,7 +2323,7 @@ function wireCanvasInteractions() {
     if (hit && hit.kind === 'caption') {
       const layoutTree = state.scene.treesById.get(hit.ref.treeId);
       if (layoutTree?.rootPlaced) selectNode(layoutTree.rootPlaced.id, false);
-      openTheoremContextMenu(hit.ref.treeId, clientX, clientY);
+      openTheoremContextMenu(hit.ref.treeId, clientX, clientY, { focusFirst: fromKeyboard });
       return;
     }
 
@@ -2304,11 +2332,11 @@ function wireCanvasInteractions() {
         ? hit.ref.targetNodeId
         : (hit.kind === 'bar' ? hit.ref.nodeId : hit.ref.id);
       selectNode(nid, false);
-      openNodeContextMenu(nid, clientX, clientY, hit.kind === 'stub');
+      openNodeContextMenu(nid, clientX, clientY, hit.kind === 'stub', { focusFirst: fromKeyboard });
       return;
     }
 
-    openCanvasContextMenu(world.x, world.y, clientX, clientY);
+    openCanvasContextMenu(world.x, world.y, clientX, clientY, { focusFirst: fromKeyboard });
   };
 
   canvasStage.addEventListener('pointerdown', (e) => {
@@ -2343,6 +2371,9 @@ function wireCanvasInteractions() {
     if (e.button !== 0 && e.button !== 1) return;
     if (e.button === 0 && (e.target.closest('[data-action]') || activeTextEl)) return;
 
+    const prevMenuKey = isContextMenuOpen() ? activeContextMenuKey : '';
+    closeAllOpenPopovers();
+
     const rect = canvasStage.getBoundingClientRect();
     const sx = e.clientX - rect.left;
     const sy = e.clientY - rect.top;
@@ -2369,7 +2400,6 @@ function wireCanvasInteractions() {
             moved: false,
             preSnap: preDragSnap,
           };
-          canvasStage.classList.add('is-dragging');
           try { canvasStage.setPointerCapture(e.pointerId); } catch {}
           return;
         }
@@ -2378,19 +2408,39 @@ function wireCanvasInteractions() {
       const hit = state.scene.rtree.hitTest(world.x, world.y, (item) =>
         item.kind === 'node' || item.kind === 'caption' || item.kind === 'bar' || item.kind === 'stub' || item.kind === 'note'
       );
+      const clickAction = resolveStageClickTarget(hit, world.x, prevMenuKey);
 
       if (hit && hit.kind === 'stub') {
         selectNode(hit.ref.targetNodeId, false);
+        state.drag = {
+          kind: 'pan',
+          pointerId: e.pointerId,
+          startSx: sx,
+          startSy: sy,
+          origX: state.camera.x,
+          origY: state.camera.y,
+          moved: false,
+          clickAction,
+        };
+        try { canvasStage.setPointerCapture(e.pointerId); } catch {}
         return;
       }
 
-      if (hit && hit.kind === 'bar' && world.x >= hit.ref.x2 + 2) {
+      if (hit && hit.kind === 'bar' && (hit.ref.status === 'open' || world.x >= hit.ref.x2 + 2)) {
         if (hit.ref.status === 'open') {
           selectNode(hit.ref.nodeId, false);
-          openNodeContextMenu(hit.ref.nodeId, e.clientX, e.clientY);
-        } else {
-          toggleFoldNode(hit.ref.nodeId);
         }
+        state.drag = {
+          kind: 'pan',
+          pointerId: e.pointerId,
+          startSx: sx,
+          startSy: sy,
+          origX: state.camera.x,
+          origY: state.camera.y,
+          moved: false,
+          clickAction,
+        };
+        try { canvasStage.setPointerCapture(e.pointerId); } catch {}
         return;
       }
 
@@ -2427,7 +2477,6 @@ function wireCanvasInteractions() {
             moved: false,
             preSnap: preDragSnap,
           };
-          canvasStage.classList.add('is-dragging');
           try { canvasStage.setPointerCapture(e.pointerId); } catch {}
           return;
         }
@@ -2454,6 +2503,7 @@ function wireCanvasInteractions() {
             origY: 0,
             moved: false,
             preSnap: preDragSnap,
+            clickAction,
           };
         } else if (rawTree) {
           const rawNode = rawTree.nodes.find((n) => n.id === placedNode.id);
@@ -2470,11 +2520,11 @@ function wireCanvasInteractions() {
               origWorldCy: placedNode.cy,
               moved: false,
               preSnap: preDragSnap,
+              clickAction,
             };
           }
         }
         if (state.drag) {
-          canvasStage.classList.add('is-dragging');
           try { canvasStage.setPointerCapture(e.pointerId); } catch {}
         }
         return;
@@ -2490,7 +2540,9 @@ function wireCanvasInteractions() {
       origY: state.camera.y,
       moved: false,
     };
-    canvasStage.classList.add('is-dragging');
+    if (forcePan) {
+      canvasStage.classList.add('is-dragging');
+    }
     try { canvasStage.setPointerCapture(e.pointerId); } catch {}
   });
 
@@ -2507,7 +2559,9 @@ function wireCanvasInteractions() {
           it.kind === 'node' || it.kind === 'bar' || it.kind === 'stub' || it.kind === 'caption'
         );
         state.ui.hoveredNodeId = hit && hit.kind === 'node' ? hit.ref.id : null;
-        state.ui.hoveredBarNodeId = hit && hit.kind === 'bar' && world.x >= hit.ref.x2 + 2 ? hit.ref.nodeId : null;
+        state.ui.hoveredBarNodeId = hit && hit.kind === 'bar' && (hit.ref.status === 'open' || world.x >= hit.ref.x2 + 2)
+          ? hit.ref.nodeId
+          : null;
         state.ui.hoveredStubTargetId = hit && hit.kind === 'stub' ? hit.ref.targetNodeId : null;
         const onPort = hit && hit.kind === 'caption' && hit.ref.canConnect &&
           Math.hypot(world.x - hit.ref.portX, world.y - hit.ref.portY) <= 13;
@@ -2560,7 +2614,7 @@ function wireCanvasInteractions() {
     const dyScreen = sy - state.drag.startSy;
     const exceededSlop = state.drag.isSecondary
       ? Math.hypot(dxScreen, dyScreen) > RIGHT_DRAG_SLOP_PX
-      : (Math.abs(dxScreen) > 2 || Math.abs(dyScreen) > 2);
+      : Math.hypot(dxScreen, dyScreen) > PRIMARY_DRAG_SLOP_PX;
 
     if (exceededSlop && !state.drag.moved) {
       state.drag.moved = true;
@@ -2646,6 +2700,7 @@ function wireCanvasInteractions() {
     const wasMoved = state.drag.moved;
     const dragKind = state.drag.kind;
     const isSecondary = Boolean(state.drag.isSecondary);
+    const clickAction = state.drag.clickAction || null;
     const draggedNodeRef = state.drag.nodeRef;
     const connectFromName = state.drag.fromTreeName;
     const connectTargetId = state.drag.targetNodeId;
@@ -2659,6 +2714,12 @@ function wireCanvasInteractions() {
       try { canvasStage.releasePointerCapture(releasePtrId); } catch {}
     }
     state.drag = null;
+    if (e?.type === 'pointerup' && Number.isFinite(e.clientX) && Number.isFinite(e.clientY)) {
+      const elUnder = document.elementFromPoint(e.clientX, e.clientY);
+      state.ui.hoveredSymbol = elUnder?.closest?.('.subexpr')?.dataset?.subexpr || '';
+    } else if (e?.type === 'pointercancel') {
+      state.ui.hoveredSymbol = '';
+    }
 
     if (isSecondary) {
       suppressNextContextMenuUntil = performance.now() + 350;
@@ -2677,6 +2738,25 @@ function wireCanvasInteractions() {
           declName: connectFromName,
           nodeId: connectTargetId,
         }).catch(() => {});
+      }
+      return;
+    }
+
+    if (!wasMoved && e?.type === 'pointerup' && clickAction) {
+      if (clickAction.kind === 'open-node-menu') {
+        const cx = e.clientX;
+        const cy = e.clientY;
+        cancelPendingStageMenuOpen();
+        // Defer past the synchronous primary pointerup/mouseup light-dismiss step
+        // so browsers do not immediately close the cursor-anchored popover on `<canvas>` clicks.
+        pendingStageMenuTimer = window.setTimeout(() => {
+          pendingStageMenuTimer = 0;
+          openNodeContextMenu(clickAction.nodeId, cx, cy, clickAction.fromStub, {
+            menuKey: clickAction.menuKey,
+          });
+        }, 0);
+      } else if (clickAction.kind === 'fold-bar') {
+        toggleFoldNode(clickAction.nodeId);
       }
       return;
     }
@@ -2750,7 +2830,7 @@ function wireCanvasInteractions() {
           cy = Math.round(rect.top + rect.height * 0.5);
         }
       }
-      openStageContextMenuAt(cx, cy);
+      openStageContextMenuAt(cx, cy, { fromKeyboard: true });
     }
   });
 
@@ -4037,6 +4117,13 @@ function wireTheoremModalAndContextMenu() {
   });
 
   // Contextual Proof & Whiteboard Popover click actions
+  nodeContextMenu.addEventListener('toggle', (e) => {
+    if (e.newState === 'closed' && !isContextMenuOpen()) {
+      activeContextMenuKey = '';
+      state.ui.openMenuNodeId = null;
+    }
+  });
+
   nodeContextMenu.addEventListener('click', async (e) => {
     const btn = e.target.closest('[data-ctx-op]');
     if (!btn || btn.disabled) return;
@@ -4173,7 +4260,8 @@ function wireTheoremModalAndContextMenu() {
 
     const cur = items.indexOf(document.activeElement);
     if (cur < 0) {
-      // Enter menu on first ArrowDown/ArrowUp after a pointer right-click open
+      if (document.activeElement?.matches?.('input, textarea, select, [contenteditable="true"]')) return;
+      // Enter menu on first ArrowDown/ArrowUp after a pointer click open
       e.preventDefault();
       const entry = (e.key === 'ArrowUp' || e.key === 'End') ? items[items.length - 1] : items[0];
       entry?.focus({ preventScroll: true });
@@ -4368,7 +4456,7 @@ function buildPopoverHistoryBarHTML() {
   `;
 }
 
-function openCanvasContextMenu(worldX, worldY, clientX, clientY) {
+function openCanvasContextMenu(worldX, worldY, clientX, clientY, { focusFirst = false } = {}) {
   const wx = Math.round(worldX);
   const wy = Math.round(worldY);
   const linksChecked = Boolean(state.ui.showLinks);
@@ -4417,10 +4505,10 @@ function openCanvasContextMenu(worldX, worldY, clientX, clientY) {
     ${buildPopoverHistoryBarHTML()}
   `;
 
-  presentContextMenuAt(html, clientX, clientY);
+  presentContextMenuAt(html, clientX, clientY, { focusFirst, menuKey: 'canvas', nodeId: null });
 }
 
-function openTheoremContextMenu(treeId, clientX, clientY) {
+function openTheoremContextMenu(treeId, clientX, clientY, { focusFirst = false } = {}) {
   const rawTree = state.forest?.trees?.find((t) => t.id === treeId);
   const rootNode = rawTree ? state.scene?.nodesById.get(rawTree.rootId) : null;
   if (!rawTree) return;
@@ -4480,10 +4568,14 @@ function openTheoremContextMenu(treeId, clientX, clientY) {
     ${buildPopoverHistoryBarHTML()}
   `;
 
-  presentContextMenuAt(html, clientX, clientY);
+  presentContextMenuAt(html, clientX, clientY, {
+    focusFirst,
+    menuKey: `thm:${rawTree.id}`,
+    nodeId: null,
+  });
 }
 
-function openNodeContextMenu(nodeId, clientX, clientY, fromStub = false) {
+function openNodeContextMenu(nodeId, clientX, clientY, fromStub = false, { focusFirst = false, menuKey = '' } = {}) {
   const node = state.scene?.nodesById.get(nodeId);
   if (!node) return;
   const stale = isBoardStale();
@@ -4514,9 +4606,31 @@ function openNodeContextMenu(nodeId, clientX, clientY, fromStub = false) {
       </button>
     `).join('');
     listHtml += `<hr class="popover-sep">`;
+    if (!node.hasError) {
+      listHtml += `
+        <button type="button" class="popover-item" data-ctx-op="extract" data-node-id="${escapeHTML(node.id)}"${disAttr}>
+          <span>Extract as Standalone Theorem…</span>
+        </button>
+      `;
+    }
+    if (node.isPinned && !fromStub) {
+      listHtml += `
+        <button type="button" class="popover-item" data-ctx-op="unpin" data-node-id="${escapeHTML(node.id)}">
+          <span>Snap Branch Back to Tree</span>
+        </button>
+      `;
+    }
+    if (node.hasError && node.canPrune) {
+      listHtml += `
+        <button type="button" class="popover-item is-danger" data-ctx-op="prune" data-node-id="${escapeHTML(node.id)}"${disAttr}>
+          <span>Reset Subtree to sorry</span>
+        </button>
+      `;
+    }
     listHtml += `
-      <button type="button" class="popover-item" data-ctx-op="extract" data-node-id="${escapeHTML(node.id)}"${disAttr}>
-        <span>Extract as Standalone Theorem…</span>
+      <button type="button" class="popover-item" data-ctx-op="node-focus-source" data-node-id="${escapeHTML(node.id)}">
+        <span>Focus in Source</span>
+        <span class="popover-item-code" aria-hidden="true">L${node.sourceLine || 1}</span>
       </button>
     `;
   } else {
@@ -4527,7 +4641,7 @@ function openNodeContextMenu(nodeId, clientX, clientY, fromStub = false) {
         </button>
       `;
     }
-    if (node.isPinned) {
+    if (node.isPinned && !fromStub) {
       listHtml += `
         <button type="button" class="popover-item" data-ctx-op="unpin" data-node-id="${escapeHTML(node.id)}">
           <span>Snap Branch Back to Tree</span>
@@ -4574,22 +4688,37 @@ function openNodeContextMenu(nodeId, clientX, clientY, fromStub = false) {
     ${buildPopoverHistoryBarHTML()}
   `;
 
-  presentContextMenuAt(html, clientX, clientY);
+  const resolvedKey = menuKey || (fromStub ? `stub:${node.id}` : `node:${node.id}`);
+  presentContextMenuAt(html, clientX, clientY, {
+    focusFirst,
+    menuKey: resolvedKey,
+    nodeId: node.id,
+  });
 }
 
-function presentContextMenuAt(html, clientX, clientY) {
+function presentContextMenuAt(html, clientX, clientY, { focusFirst = false, menuKey = '', nodeId = null } = {}) {
+  cancelPendingStageMenuOpen();
   nodeContextMenu.innerHTML = html;
 
-  const group = nodeContextMenu.querySelector('.popover-menu-list');
-  if (group) {
-    group.setAttribute('role', 'menu');
-    group.querySelectorAll('button:not([role])').forEach((item) => {
-      item.setAttribute('role', 'menuitem');
-    });
+  if (!('focusGroup' in HTMLElement.prototype)) {
+    const group = nodeContextMenu.querySelector('.popover-menu-list');
+    if (group) {
+      group.setAttribute('role', 'menu');
+      group.querySelectorAll('button:not([role])').forEach((item) => {
+        item.setAttribute('role', 'menuitem');
+      });
+    }
   }
 
   menuCursorAnchor.style.left = `${clientX}px`;
   menuCursorAnchor.style.top = `${clientY}px`;
+  if (
+    CSS.supports('position-area: block-end') &&
+    (typeof ToggleEvent === 'undefined' || !('source' in ToggleEvent.prototype))
+  ) {
+    menuCursorAnchor.style.anchorName = '--menu-cursor-anchor';
+    nodeContextMenu.style.positionAnchor = '--menu-cursor-anchor';
+  }
 
   if (typeof nodeContextMenu.showPopover === 'function') {
     try { nodeContextMenu.hidePopover(); } catch {}
@@ -4602,6 +4731,9 @@ function presentContextMenuAt(html, clientX, clientY) {
     nodeContextMenu.classList.add('is-manual-open');
   }
 
+  activeContextMenuKey = menuKey;
+  state.ui.openMenuNodeId = nodeId;
+
   if (!CSS.supports('position-area: block-end')) {
     const r = nodeContextMenu.getBoundingClientRect();
     const w = r.width || 256;
@@ -4612,8 +4744,10 @@ function presentContextMenuAt(html, clientX, clientY) {
     nodeContextMenu.style.top = `${top}px`;
   }
 
-  const firstItem = nodeContextMenu.querySelector('.popover-menu-list button:not(:disabled)');
-  firstItem?.focus({ preventScroll: true });
+  if (focusFirst) {
+    const firstItem = nodeContextMenu.querySelector('.popover-menu-list button:not(:disabled)');
+    firstItem?.focus({ preventScroll: true });
+  }
 }
 
 function isContextMenuOpen() {
@@ -4810,7 +4944,7 @@ function computeRenderSignature() {
   const u = state.ui;
   const wire = u.activeConnectDrag;
   const wireKey = wire ? `${wire.x1},${wire.y1},${wire.x2},${wire.y2},${wire.hasTarget}` : '';
-  return `${sceneEpoch}|${renderer.resizeEpoch}|${c.x.toFixed(3)}|${c.y.toFixed(3)}|${c.zoom.toFixed(4)}|${u.theme}|${u.fontScalePct}|${u.compactGamma}|${u.showLinks}|${u.minimapOpen}|${u.selectedNodeId}|${u.hoveredNodeId}|${u.hoveredBarNodeId}|${u.hoveredStubTargetId}|${u.hoveredCapPortTreeId}|${u.connectTargetNodeId}|${wireKey}|${u.hoveredSymbol}|${u.activeSourceLine}`;
+  return `${sceneEpoch}|${renderer.resizeEpoch}|${c.x.toFixed(3)}|${c.y.toFixed(3)}|${c.zoom.toFixed(4)}|${u.theme}|${u.fontScalePct}|${u.compactGamma}|${u.showLinks}|${u.minimapOpen}|${u.selectedNodeId}|${u.openMenuNodeId}|${u.hoveredNodeId}|${u.hoveredBarNodeId}|${u.hoveredStubTargetId}|${u.hoveredCapPortTreeId}|${u.connectTargetNodeId}|${wireKey}|${u.hoveredSymbol}|${u.activeSourceLine}`;
 }
 
 function renderSceneNow() {

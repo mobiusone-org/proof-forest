@@ -583,16 +583,20 @@ export class ForestRenderer {
         if (!bar.ruleName) continue;
         const isOpen = bar.status === 'open';
         const isHoveredBar = uiState.hoveredBarNodeId === bar.nodeId;
+        const isActiveOpen = isOpen && (
+          isHoveredBar ||
+          uiState.hoveredNodeId === bar.nodeId ||
+          uiState.openMenuNodeId === bar.nodeId
+        );
         ctx.fillStyle = bar.hasError
           ? pal.error
           : isOpen
-            ? pal.amber
+            ? (isActiveOpen ? pal.ink : pal.amber)
             : (bar.folded || isHoveredBar)
               ? pal.ruleFolded
               : pal.rule;
-        const label = (isOpen && isHoveredBar) ? `${bar.ruleName} ▾` : bar.ruleName;
         const p = toScreen(bar.x2 + 8, bar.y + 0.5);
-        ctx.fillText(label, p.x, p.y);
+        ctx.fillText(bar.ruleName, p.x, p.y);
       }
 
       // 2. Theorem Captions

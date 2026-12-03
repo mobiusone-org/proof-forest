@@ -58,7 +58,7 @@ Open `http://127.0.0.1:8420` in your browser (detects the local `lean` toolchain
 | **Drag caption `○` port (or `Shift` + drag)** | Connect proven theorem onto an open `sorry` goal (auto-reorders `.lean` declarations if needed) |
 | **Drag premise sequent** | Detach subtree onto free canvas space (leaves `◦ ⊢ φ` stub + dashed leader; double-click to snap back) |
 | **Right-click empty canvas** | Create new theorem at cursor (`New Theorem Here…`), add note, auto-arrange, or Undo/Redo |
-| **Right-click sequent or caption / Inspector chips** | Apply inference rule, extract standalone theorem, fold/unfold premises, or `Reset to sorry` |
+| **Click open goal (`sorry`) / Right-click sequent / Inspector** | Apply inference rule, extract standalone theorem, fold/unfold premises, or `Reset to sorry` |
 | **Topbar `Board` / `Code` switch (`⌘\` / `|`)** | Swap between Whiteboard-first (`Board`) and Code-first (`Code`: full-height center editor + side map) |
 | **Canvas top-right `Fullscreen` (`\`)** | Collapse/restore both side panes for fullscreen whiteboard (split-edge `‹` / `›` tabs or `E` / `B` toggle individually) |
 | **`\to` + `Space` / `Tab` in `Source`** | Expand Lean 4 backslash math/logic abbreviations (also active in `Inspector` and `New Theorem`; JIS `¥` / KS `₩` map to `\`) |

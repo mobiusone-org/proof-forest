@@ -712,3 +712,47 @@ export function computeForestLayout(forest, layout = null, options = {}) {
     rtree,
   };
 }
+
+/**
+ * Resolves the post-release (`pointerup` without drag) action for a primary click on the whiteboard.
+ * Deferring menu presentation until after pointer release and synchronous light-dismiss keeps the rule menu open,
+ * while preserving drag-to-move / drag-to-detach / drag-to-pan when pointer movement exceeds drag slop.
+ */
+export function resolveStageClickTarget(hit, worldX, prevMenuKey = '') {
+  if (!hit) return null;
+
+  if (hit.kind === 'bar') {
+    if (hit.ref.status === 'open') {
+      const menuKey = `node:${hit.ref.nodeId}`;
+      return prevMenuKey === menuKey
+        ? { kind: 'dismiss-menu', nodeId: hit.ref.nodeId }
+        : { kind: 'open-node-menu', nodeId: hit.ref.nodeId, fromStub: false, menuKey };
+    }
+    if (worldX >= hit.ref.x2 + 2) {
+      return { kind: 'fold-bar', nodeId: hit.ref.nodeId };
+    }
+    return null;
+  }
+
+  if (hit.kind === 'node') {
+    if (hit.ref.canEdit || hit.ref.hasError) {
+      const menuKey = `node:${hit.ref.id}`;
+      return prevMenuKey === menuKey
+        ? { kind: 'dismiss-menu', nodeId: hit.ref.id }
+        : { kind: 'open-node-menu', nodeId: hit.ref.id, fromStub: false, menuKey };
+    }
+    return null;
+  }
+
+  if (hit.kind === 'stub') {
+    if (hit.ref.status === 'open') {
+      const menuKey = `stub:${hit.ref.targetNodeId}`;
+      return prevMenuKey === menuKey
+        ? { kind: 'dismiss-menu', nodeId: hit.ref.targetNodeId }
+        : { kind: 'open-node-menu', nodeId: hit.ref.targetNodeId, fromStub: true, menuKey };
+    }
+    return null;
+  }
+
+  return null;
+}

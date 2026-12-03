@@ -1706,8 +1706,6 @@ summary:focus-visible,
 }
 
 [popover].proof-popover {
-  margin: 0;
-  inset: auto;
   padding: 6px;
   min-inline-size: calc(15.25rem * var(--ui-scale));
   max-inline-size: min(calc(21.5rem * var(--ui-scale)), 92dvw);
@@ -1725,6 +1723,8 @@ summary:focus-visible,
 
 @supports (position-area: block-end) {
   [popover].proof-popover {
+    margin: 0;
+    inset: auto;
     position-area: block-end span-inline-end;
     position-try-fallbacks: flip-block, flip-inline, flip-block flip-inline;
   }

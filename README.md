@@ -52,7 +52,7 @@ Open `http://127.0.0.1:8420` in your browser (detects the local `lean` toolchain
 
 | Input | Action |
 | :--- | :--- |
-| **Background drag / Two-finger scroll** | Pan canvas |
+| **Right-drag / Background drag / Two-finger scroll** | Pan canvas from anywhere (direct right-drag, or `Space` + drag) |
 | **Pinch / Scroll wheel** | Smooth cursor-anchored zoom |
 | **Drag bottom caption / root conclusion** | Move entire theorem derivation tree |
 | **Drag caption `○` port (or `Shift` + drag)** | Connect proven theorem onto an open `sorry` goal (auto-reorders `.lean` declarations if needed) |
@@ -60,8 +60,8 @@ Open `http://127.0.0.1:8420` in your browser (detects the local `lean` toolchain
 | **Right-click empty canvas** | Create new theorem at cursor (`New Theorem Here…`), add note, auto-arrange, or Undo/Redo |
 | **Right-click sequent or caption / Inspector chips** | Apply inference rule, extract standalone theorem, fold/unfold premises, or `Reset to sorry` |
 | **Topbar `Board` / `Code` switch (`⌘\` / `|`)** | Swap between Whiteboard-first (`Board`) and Code-first (`Code`: full-height center editor + side map) |
-| **Canvas top-right `Fullscreen` (`\`)** | Collapse/restore both side panes for fullscreen whiteboard (`›` / `‹` edge handles or `E` / `B` toggle individually) |
-| **`\to` + `Space` / `Tab` in `Source`** | Expand Lean 4 backslash math/logic abbreviations (also active in the `+ Theorem` dialog) |
+| **Canvas top-right `Fullscreen` (`\`)** | Collapse/restore both side panes for fullscreen whiteboard (split-edge `‹` / `›` tabs or `E` / `B` toggle individually) |
+| **`\to` + `Space` / `Tab` in `Source`** | Expand Lean 4 backslash math/logic abbreviations (also active in `Inspector` and `New Theorem`; JIS `¥` / KS `₩` map to `\`) |
 | **`⌘/` · `Alt + ↑/↓` · `⌘↵` · `⌘S` in `Source`** | Toggle comment · Step through open goals/errors · Elaborate · Save to workspace & elaborate |
 | **Gutter `↗` · `F12` · `⌘ + Click` · Inspector `↗` chip** | Jump directly to imported module file or referenced theorem declaration & derivation tree (cross-file) |
 | **Topbar `?` button (`?` key)** | Open keyboard shortcuts & backslash math input reference |

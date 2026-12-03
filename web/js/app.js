@@ -16,8 +16,19 @@ import { computeForestLayout } from './layout.js';
 import { ForestRenderer } from './renderer.js';
 import { formatFormulaHTML, escapeHTML, statusBadgeMeta, verdictBadgeMeta, setTypographyScale, clamp } from './math.js';
 import { WorkspaceController, buildFolderTree } from './workspace.js';
-import { SourceStudio, attachMathAbbreviationInput } from './editor.js';
+import {
+  SourceStudio,
+  attachMathAbbreviationInput,
+  formatPlatformShortcuts,
+  installGlobalImeTracker,
+  isImeComposingEvent,
+  isModBackslashShortcut,
+  resolveModLetterKey,
+  resolveBoardShortcutKey,
+} from './editor.js';
 import { resolveLanguageProfile, matchesTheoremName, sidecarPathForSource } from './languages/index.js';
+
+const SHORTCUTS = formatPlatformShortcuts();
 
 const STORAGE_KEYS = {
   layoutMode: 'proof-forest.layoutMode',
@@ -97,10 +108,10 @@ const btnLayoutCode = document.getElementById('btn-layout-code');
 const btnFullscreen = document.getElementById('btn-fullscreen');
 const fullscreenIconUse = document.getElementById('fullscreen-icon-use');
 const fullscreenBtnLabel = document.getElementById('fullscreen-btn-label');
-const btnCollapseFiles = document.getElementById('btn-collapse-files');
-const btnCollapseInspector = document.getElementById('btn-collapse-inspector');
-const btnReopenFiles = document.getElementById('btn-reopen-files');
-const btnReopenInspector = document.getElementById('btn-reopen-inspector');
+const btnToggleFiles = document.getElementById('btn-toggle-files');
+const filesEdgeIconUse = document.getElementById('files-edge-icon-use');
+const btnToggleInspector = document.getElementById('btn-toggle-inspector');
+const inspectorEdgeIconUse = document.getElementById('inspector-edge-icon-use');
 const statActiveFile = document.getElementById('stat-active-file');
 const statActiveFileDot = document.getElementById('stat-active-file-dot');
 const sourceActiveFile = document.getElementById('source-active-file');
@@ -212,9 +223,17 @@ const btnSubmitThm = document.getElementById('btn-submit-thm');
 
 const renderer = new ForestRenderer(forestCanvas, domOverlay, minimapCanvas);
 
+function syncBoardViewIndicator() {
+  const dot = document.getElementById('board-view-dot');
+  if (dot) {
+    dot.hidden = !(state.orientation === 'topdown' || state.deepFolded);
+  }
+}
+
 function syncOrientationButtons(orient) {
   document.getElementById('btn-orient-gentzen')?.setAttribute('aria-pressed', String(orient === 'gentzen'));
   document.getElementById('btn-orient-topdown')?.setAttribute('aria-pressed', String(orient === 'topdown'));
+  syncBoardViewIndicator();
 }
 
 function selectNodeForSourceLine(line, { announceKind = '' } = {}) {
@@ -446,6 +465,8 @@ async function init() {
     }
   });
 
+  installGlobalImeTracker();
+  syncPlatformShortcutLabels();
   wireSplitResizers();
   wireFileExplorerAndCloudMenu();
   wireMinimapDisclosure();
@@ -636,98 +657,256 @@ function clampDrawerWidthToViewport() {
 }
 
 function wireSplitResizers() {
-  // 0. Vertical Left File Explorer Resizer
-  let draggingFiles = false;
-  fileResizer.addEventListener('pointerdown', (e) => {
-    e.preventDefault();
-    draggingFiles = true;
-    fileResizer.classList.add('is-active');
-    workspaceLayout.classList.add('is-resizing');
-    fileResizer.setPointerCapture(e.pointerId);
-  });
+  const clearRevealCallbacks = [];
 
-  fileResizer.addEventListener('pointermove', (e) => {
-    if (!draggingFiles) return;
-    const layoutRect = workspaceLayout.getBoundingClientRect();
-    setFileDrawerWidth(e.clientX - layoutRect.left, false);
-    syncCanvasViewport();
-  });
+  function wireVerticalPaneEdge({
+    side,
+    tabBtn,
+    resizerEl,
+    isCollapsed,
+    computeWidthFromClientX,
+    applyWidth,
+    measureActualWidth,
+    defaultWidth,
+    resetMsg,
+    expandMsg,
+    collapseMsg,
+    arrowStep,
+    shiftArrowStep,
+    invertArrow = false,
+  }) {
+    if (!resizerEl) return;
+    let hideTimer = 0;
+    let draggingResizer = false;
+    let suppressClickUntil = 0;
 
-  const finishFilesDrag = (e) => {
-    if (!draggingFiles) return;
-    draggingFiles = false;
-    fileResizer.classList.remove('is-active');
-    workspaceLayout.classList.remove('is-resizing');
-    try { fileResizer.releasePointerCapture(e.pointerId); } catch {}
-    setFileDrawerWidth(fileDrawer.getBoundingClientRect().width, true);
-    syncCanvasViewport();
-  };
-  fileResizer.addEventListener('pointerup', finishFilesDrag);
-  fileResizer.addEventListener('pointercancel', finishFilesDrag);
+    const clearReveal = () => {
+      clearTimeout(hideTimer);
+      hideTimer = 0;
+      tabBtn?.classList.remove('is-revealed');
+    };
+    clearRevealCallbacks.push(clearReveal);
 
-  fileResizer.addEventListener('dblclick', () => {
-    setFileDrawerWidth(220, true);
-    syncCanvasViewport();
-    announceStatus('Files explorer width reset to default');
-  });
+    const showTabNow = () => {
+      if (!tabBtn || isCollapsed()) return;
+      clearTimeout(hideTimer);
+      hideTimer = 0;
+      tabBtn.classList.add('is-revealed');
+    };
 
-  fileResizer.addEventListener('keydown', (e) => {
-    const step = e.shiftKey ? 48 : 20;
-    const cur = fileDrawer.getBoundingClientRect().width || 220;
-    if (e.key === 'ArrowRight' || e.key === 'ArrowLeft') {
+    const scheduleHideTab = (delayMs = 360) => {
+      if (!tabBtn) return;
+      clearTimeout(hideTimer);
+      hideTimer = window.setTimeout(() => {
+        hideTimer = 0;
+        const stillInteracting =
+          resizerEl.matches(':hover, :focus-visible') ||
+          resizerEl.classList.contains('is-active') ||
+          tabBtn.matches(':hover, :focus-visible') ||
+          tabBtn.classList.contains('is-dragging');
+        if (isCollapsed() || !stillInteracting) {
+          tabBtn.classList.remove('is-revealed');
+        }
+      }, delayMs);
+    };
+
+    const showTabOnKeyboardFocus = (el) => {
+      try {
+        if (el.matches(':focus-visible')) showTabNow();
+      } catch {
+        showTabNow();
+      }
+    };
+
+    resizerEl.addEventListener('pointerenter', showTabNow);
+    resizerEl.addEventListener('focus', () => showTabOnKeyboardFocus(resizerEl));
+    resizerEl.addEventListener('pointerleave', () => scheduleHideTab(360));
+    resizerEl.addEventListener('blur', () => scheduleHideTab(220));
+
+    resizerEl.addEventListener('pointerdown', (e) => {
+      if (e.button !== 0) return;
       e.preventDefault();
-      setFileDrawerWidth(cur + (e.key === 'ArrowRight' ? step : -step), true);
+      draggingResizer = true;
+      resizerEl.classList.add('is-active');
+      workspaceLayout.classList.add('is-resizing');
+      showTabNow();
+      try { resizerEl.setPointerCapture(e.pointerId); } catch {}
+    });
+
+    resizerEl.addEventListener('pointermove', (e) => {
+      if (!draggingResizer) return;
+      const layoutRect = workspaceLayout.getBoundingClientRect();
+      applyWidth(computeWidthFromClientX(e.clientX, layoutRect), false);
       syncCanvasViewport();
-    }
-  });
+    });
 
-  // 1. Vertical Right Inspector Width Resizer (Drag + Double-Click Reset + Keyboard Arrows)
-  let draggingWidth = false;
+    const finishResizerDrag = (e) => {
+      if (!draggingResizer) return;
+      draggingResizer = false;
+      resizerEl.classList.remove('is-active');
+      workspaceLayout.classList.remove('is-resizing');
+      try { resizerEl.releasePointerCapture(e.pointerId); } catch {}
+      applyWidth(measureActualWidth(), true);
+      syncCanvasViewport();
+      scheduleHideTab(360);
+    };
+    resizerEl.addEventListener('pointerup', finishResizerDrag);
+    resizerEl.addEventListener('pointercancel', finishResizerDrag);
+    resizerEl.addEventListener('lostpointercapture', finishResizerDrag);
 
-  drawerResizer.addEventListener('pointerdown', (e) => {
-    e.preventDefault();
-    draggingWidth = true;
-    drawerResizer.classList.add('is-active');
-    workspaceLayout.classList.add('is-resizing');
-    drawerResizer.setPointerCapture(e.pointerId);
-  });
+    resizerEl.addEventListener('dblclick', () => {
+      applyWidth(defaultWidth, true);
+      syncCanvasViewport();
+      announceStatus(resetMsg);
+    });
 
-  drawerResizer.addEventListener('pointermove', (e) => {
-    if (!draggingWidth) return;
-    const layoutRect = workspaceLayout.getBoundingClientRect();
-    setDrawerWidth(layoutRect.right - e.clientX, false);
-    syncCanvasViewport();
-  });
-
-  const finishWidthDrag = (e) => {
-    if (!draggingWidth) return;
-    draggingWidth = false;
-    drawerResizer.classList.remove('is-active');
-    workspaceLayout.classList.remove('is-resizing');
-    try { drawerResizer.releasePointerCapture(e.pointerId); } catch {}
-    setDrawerWidth(inspectorPane.getBoundingClientRect().width, true);
-    syncCanvasViewport();
-  };
-  drawerResizer.addEventListener('pointerup', finishWidthDrag);
-  drawerResizer.addEventListener('pointercancel', finishWidthDrag);
-
-  drawerResizer.addEventListener('dblclick', () => {
-    setDrawerWidth(400, true);
-    syncCanvasViewport();
-    announceStatus('Inspector width reset to default');
-  });
-
-  drawerResizer.addEventListener('keydown', (e) => {
-    const step = e.shiftKey ? 64 : 24;
-    const cur = inspectorPane.getBoundingClientRect().width || 400;
-    if (e.key === 'ArrowRight') {
+    resizerEl.addEventListener('keydown', (e) => {
+      if (e.key !== 'ArrowRight' && e.key !== 'ArrowLeft') return;
       e.preventDefault();
-      setDrawerWidth(cur - step, true);
+      const step = e.shiftKey ? shiftArrowStep : arrowStep;
+      const cur = measureActualWidth() || defaultWidth;
+      const dir = (e.key === 'ArrowRight' ? 1 : -1) * (invertArrow ? -1 : 1);
+      applyWidth(cur + dir * step, true);
       syncCanvasViewport();
-    } else if (e.key === 'ArrowLeft') {
-      e.preventDefault();
-      setDrawerWidth(cur + step, true);
-      syncCanvasViewport();
+      showTabNow();
+    });
+
+    if (!tabBtn) return;
+
+    tabBtn.addEventListener('pointerenter', showTabNow);
+    tabBtn.addEventListener('focus', () => showTabOnKeyboardFocus(tabBtn));
+    tabBtn.addEventListener('pointerleave', () => scheduleHideTab(220));
+    tabBtn.addEventListener('blur', () => scheduleHideTab(180));
+
+    // Seamless dual-affordance on the edge tab:
+    // - Short click (<= 4px movement) toggles collapse / restore.
+    // - Horizontal drag (> 4px when open, or > 16px inward pull when collapsed) resizes smoothly.
+    tabBtn.addEventListener('pointerdown', (e) => {
+      if (e.button !== 0) return;
+      const activePointerId = e.pointerId;
+      const startX = e.clientX;
+      const wasCollapsed = isCollapsed();
+      let didDrag = false;
+      let finished = false;
+
+      const onMove = (ev) => {
+        if (ev.pointerId !== activePointerId) return;
+        if (ev.pointerType === 'mouse' && typeof ev.buttons === 'number' && (ev.buttons & 1) === 0) {
+          onFinish(ev);
+          return;
+        }
+        const dx = ev.clientX - startX;
+        if (!didDrag) {
+          const crossed = wasCollapsed
+            ? (side === 'files' ? dx > 16 : dx < -16)
+            : Math.abs(dx) > 4;
+          if (!crossed) return;
+          didDrag = true;
+          try { tabBtn.setPointerCapture(activePointerId); } catch {}
+          if (wasCollapsed) {
+            preFullscreenPanes.active = false;
+            setPaneVisibility(side === 'files' ? { filesOpen: true } : { inspectorOpen: true });
+          }
+          resizerEl.classList.add('is-active');
+          workspaceLayout.classList.add('is-resizing');
+          tabBtn.classList.add('is-dragging');
+          showTabNow();
+        }
+        const layoutRect = workspaceLayout.getBoundingClientRect();
+        applyWidth(computeWidthFromClientX(ev.clientX, layoutRect), false);
+        syncCanvasViewport();
+      };
+
+      const onFinish = (ev) => {
+        if (finished) return;
+        if (ev?.pointerId != null && ev.pointerId !== activePointerId) return;
+        finished = true;
+        window.removeEventListener('pointermove', onMove);
+        window.removeEventListener('pointerup', onFinish);
+        window.removeEventListener('pointercancel', onFinish);
+        window.removeEventListener('blur', onWindowBlur);
+        tabBtn.removeEventListener('lostpointercapture', onFinish);
+        if (!didDrag) return;
+        suppressClickUntil = performance.now() + 250;
+        resizerEl.classList.remove('is-active');
+        workspaceLayout.classList.remove('is-resizing');
+        tabBtn.classList.remove('is-dragging');
+        try { tabBtn.releasePointerCapture(activePointerId); } catch {}
+        applyWidth(measureActualWidth(), true);
+        syncCanvasViewport();
+        if (wasCollapsed) announceStatus(expandMsg());
+        scheduleHideTab(360);
+      };
+
+      const onWindowBlur = () => onFinish(null);
+
+      window.addEventListener('pointermove', onMove);
+      window.addEventListener('pointerup', onFinish);
+      window.addEventListener('pointercancel', onFinish);
+      window.addEventListener('blur', onWindowBlur);
+      tabBtn.addEventListener('lostpointercapture', onFinish);
+    });
+
+    tabBtn.addEventListener('click', (e) => {
+      if (performance.now() < suppressClickUntil) {
+        suppressClickUntil = 0;
+        e.preventDefault();
+        e.stopPropagation();
+        return;
+      }
+      const nextOpen = isCollapsed();
+      preFullscreenPanes.active = false;
+      setPaneVisibility(side === 'files' ? { filesOpen: nextOpen } : { inspectorOpen: nextOpen });
+      if (nextOpen) {
+        showTabNow();
+        scheduleHideTab(480);
+        announceStatus(expandMsg());
+      } else {
+        clearReveal();
+        announceStatus(collapseMsg());
+      }
+    });
+  }
+
+  // 0. Vertical Left File Explorer Resizer + Unified Edge Tab
+  wireVerticalPaneEdge({
+    side: 'files',
+    tabBtn: btnToggleFiles,
+    resizerEl: fileResizer,
+    isCollapsed: () => workspaceLayout.classList.contains('files-collapsed'),
+    computeWidthFromClientX: (clientX, rect) => clientX - rect.left,
+    applyWidth: setFileDrawerWidth,
+    measureActualWidth: () => fileDrawer.getBoundingClientRect().width,
+    defaultWidth: 220,
+    resetMsg: 'Files explorer width reset to default',
+    expandMsg: () => 'Expanded Files pane',
+    collapseMsg: () => 'Collapsed Files pane',
+    arrowStep: 20,
+    shiftArrowStep: 48,
+    invertArrow: false,
+  });
+
+  // 1. Vertical Right Inspector Width Resizer + Unified Edge Tab
+  wireVerticalPaneEdge({
+    side: 'inspector',
+    tabBtn: btnToggleInspector,
+    resizerEl: drawerResizer,
+    isCollapsed: () => workspaceLayout.classList.contains('drawer-collapsed'),
+    computeWidthFromClientX: (clientX, rect) => rect.right - clientX,
+    applyWidth: setDrawerWidth,
+    measureActualWidth: () => inspectorPane.getBoundingClientRect().width,
+    defaultWidth: 400,
+    resetMsg: 'Inspector width reset to default',
+    expandMsg: () => 'Expanded Inspector pane',
+    collapseMsg: () => 'Collapsed Inspector pane',
+    arrowStep: 24,
+    shiftArrowStep: 64,
+    invertArrow: true,
+  });
+
+  workspaceLayout?.addEventListener('pointerdown', (e) => {
+    if (!e.target?.closest?.('.pane-edge-tab, .drawer-resizer')) {
+      for (const fn of clearRevealCallbacks) fn();
     }
   });
 
@@ -735,11 +914,12 @@ function wireSplitResizers() {
   let draggingHeight = false;
 
   paneResizer.addEventListener('pointerdown', (e) => {
+    if (e.button !== 0) return;
     e.preventDefault();
     draggingHeight = true;
     paneResizer.classList.add('is-active');
     workspaceLayout.classList.add('is-resizing');
-    paneResizer.setPointerCapture(e.pointerId);
+    try { paneResizer.setPointerCapture(e.pointerId); } catch {}
   });
 
   paneResizer.addEventListener('pointermove', (e) => {
@@ -767,6 +947,7 @@ function wireSplitResizers() {
   };
   paneResizer.addEventListener('pointerup', finishHeightDrag);
   paneResizer.addEventListener('pointercancel', finishHeightDrag);
+  paneResizer.addEventListener('lostpointercapture', finishHeightDrag);
 
   paneResizer.addEventListener('dblclick', () => {
     document.documentElement.style.setProperty('--inspector-ratio', '45%');
@@ -842,7 +1023,7 @@ function installModernWebFallbacks() {
     }
   });
   document.addEventListener('keydown', (e) => {
-    if (e.key !== 'Escape') return;
+    if (e.key !== 'Escape' || isImeComposingEvent(e)) return;
     if (nodeContextMenu.classList.contains('is-manual-open')) {
       hidePopoverSafe(nodeContextMenu);
     }
@@ -907,7 +1088,7 @@ function askConfirmation({ title, desc, note = '', confirmLabel = 'Delete' }) {
 
 const manualFallbackPopovers = new Map();
 
-function wirePopoverFallback(triggerEl, popEl) {
+function wirePopoverFallback(triggerEl, popEl, onOpen = null) {
   if (!triggerEl || !popEl || typeof popEl.showPopover === 'function') return;
   manualFallbackPopovers.set(popEl, triggerEl);
   triggerEl.addEventListener('click', () => {
@@ -916,6 +1097,10 @@ function wirePopoverFallback(triggerEl, popEl) {
       if (other !== popEl) hidePopoverSafe(other);
     }
     popEl.classList.toggle('is-manual-open', willOpen);
+    if (triggerEl.hasAttribute('aria-expanded')) {
+      triggerEl.setAttribute('aria-expanded', String(willOpen));
+    }
+    if (willOpen && onOpen) onOpen();
   });
 }
 
@@ -925,6 +1110,20 @@ function hidePopoverSafe(popEl) {
     try { popEl.hidePopover(); } catch {}
   }
   popEl.classList.remove('is-manual-open');
+  const trig = manualFallbackPopovers.get(popEl);
+  if (trig?.hasAttribute('aria-expanded')) {
+    trig.setAttribute('aria-expanded', 'false');
+  }
+}
+
+function closeAllOpenPopovers() {
+  document.querySelectorAll('[popover]').forEach((pop) => {
+    let open = pop.classList.contains('is-manual-open');
+    if (!open) {
+      try { open = pop.matches(':popover-open'); } catch {}
+    }
+    if (open) hidePopoverSafe(pop);
+  });
 }
 
 function activeWorkspaceProfile() {
@@ -1245,23 +1444,21 @@ function syncPaneLayoutControls() {
     }
   }
 
-  if (btnCollapseInspector) {
-    btnCollapseInspector.title = isCode
-      ? 'Collapse Inspector & Map pane (B)'
-      : 'Collapse Inspector & Source pane (B)';
+  // Sync unified vertical-center edge tabs (`‹` / `›`) for both expanded and collapsed states
+  const rightPaneDesc = isCode ? 'Inspector & Map pane' : 'Inspector & Source pane';
+  if (btnToggleFiles) {
+    btnToggleFiles.setAttribute('aria-expanded', String(!filesCollapsed));
+    btnToggleFiles.title = filesCollapsed ? 'Expand Files pane (E)' : 'Collapse Files pane (E)';
+    filesEdgeIconUse?.setAttribute('href', filesCollapsed ? '#ico-chevron-right' : '#ico-chevron-left');
+    if (filesCollapsed) btnToggleFiles.classList.remove('is-revealed');
   }
-  if (btnReopenInspector) {
-    btnReopenInspector.title = isCode
-      ? 'Expand Inspector & Map pane (B)'
-      : 'Expand Inspector & Source pane (B)';
-  }
-
-  // Show vertical-center edge `›` / `‹` handles whenever the corresponding pane is collapsed (including Fullscreen)
-  if (btnReopenFiles) {
-    btnReopenFiles.hidden = !filesCollapsed;
-  }
-  if (btnReopenInspector) {
-    btnReopenInspector.hidden = !inspCollapsed;
+  if (btnToggleInspector) {
+    btnToggleInspector.setAttribute('aria-expanded', String(!inspCollapsed));
+    btnToggleInspector.setAttribute('aria-label', rightPaneDesc);
+    btnToggleInspector.setAttribute('aria-controls', isCode ? 'inspector-pane canvas-stage' : 'inspector-pane source-pane');
+    btnToggleInspector.title = `${inspCollapsed ? 'Expand' : 'Collapse'} ${rightPaneDesc} (B)`;
+    inspectorEdgeIconUse?.setAttribute('href', inspCollapsed ? '#ico-chevron-left' : '#ico-chevron-right');
+    if (inspCollapsed) btnToggleInspector.classList.remove('is-revealed');
   }
 
   // Show active file path in the primary center pane ONLY when Files explorer is collapsed (zero duplication)
@@ -1299,7 +1496,7 @@ function syncCloudTopbarUI() {
       topbarSyncState.textContent = 'Saving…';
       topbarSyncState.className = 'sync-state';
     } else if (active?.dirty) {
-      topbarSyncState.textContent = '● Save ⌘S';
+      topbarSyncState.textContent = `● Save ${SHORTCUTS.mod}S`;
       topbarSyncState.className = 'sync-state is-dirty';
     } else {
       topbarSyncState.textContent = 'Saved';
@@ -1451,30 +1648,6 @@ function wireFileExplorerAndCloudMenu() {
     toggleFullscreenMode();
   });
 
-  btnCollapseFiles?.addEventListener('click', () => {
-    preFullscreenPanes.active = false;
-    setPaneVisibility({ filesOpen: false });
-    announceStatus('Collapsed Files pane');
-  });
-
-  btnReopenFiles?.addEventListener('click', () => {
-    preFullscreenPanes.active = false;
-    setPaneVisibility({ filesOpen: true });
-    announceStatus('Expanded Files pane');
-  });
-
-  btnCollapseInspector?.addEventListener('click', () => {
-    preFullscreenPanes.active = false;
-    setPaneVisibility({ inspectorOpen: false });
-    announceStatus('Collapsed Inspector pane');
-  });
-
-  btnReopenInspector?.addEventListener('click', () => {
-    preFullscreenPanes.active = false;
-    setPaneVisibility({ inspectorOpen: true });
-    announceStatus('Expanded Inspector pane');
-  });
-
   syncPaneLayoutControls();
 
   wsRenameForm?.addEventListener('submit', async (e) => {
@@ -1496,7 +1669,7 @@ function wireFileExplorerAndCloudMenu() {
   });
 
   wsRenameInput?.addEventListener('keydown', (e) => {
-    if (e.key === 'Escape') {
+    if (e.key === 'Escape' && !isImeComposingEvent(e)) {
       e.preventDefault();
       e.stopPropagation();
       closeWorkspaceRenameForm();
@@ -1606,7 +1779,7 @@ function wireFileExplorerAndCloudMenu() {
   });
 
   explorerInlineInput?.addEventListener('keydown', (e) => {
-    if (e.key === 'Escape') {
+    if (e.key === 'Escape' && !isImeComposingEvent(e)) {
       e.preventDefault();
       closeExplorerInlineForm();
     }
@@ -1784,7 +1957,7 @@ function applyForest(forest, fitAfter = false, preferredNodeId = null) {
   } else if (forest.trees && forest.trees.length > 0) {
     selectNode(forest.trees[0].rootId, false);
   } else {
-    inspectorBody.innerHTML = '<p class="empty-hint">No declarations found. Write a theorem in Source or press "+ Theorem" (T) on the board.</p>';
+    inspectorBody.innerHTML = '<p class="empty-hint">No declarations found. Write a theorem in Source or press "New Theorem" (T) on the board.</p>';
   }
 }
 
@@ -1824,19 +1997,26 @@ function syncToolbarState() {
     if (foldDisabled !== prevFoldDisabled) {
       prevFoldDisabled = foldDisabled;
       btnFold.setAttribute('aria-disabled', String(foldDisabled));
-      btnFold.title = foldDisabled
-        ? 'No subtrees at depth ≥ 2 in current proof'
-        : 'Fold subtrees at depth ≥ 2';
+      const foldTip = document.getElementById('fold-depth-tip');
+      if (foldTip) {
+        foldTip.textContent = foldDisabled
+          ? 'No subtrees at depth ≥ 2 in current proof'
+          : 'Collapse premises at depth ≥ 2';
+      }
     }
   }
+  syncBoardViewIndicator();
 
   const arrangeDisabled = !hasManualTreeOffsets;
   if (btnArrange && arrangeDisabled !== prevArrangeDisabled) {
     prevArrangeDisabled = arrangeDisabled;
     btnArrange.setAttribute('aria-disabled', String(arrangeDisabled));
-    btnArrange.title = arrangeDisabled
-      ? 'All theorem trees are already arranged'
-      : 'Re-arrange moved theorem trees without overlap';
+    const arrangeTip = document.getElementById('arrange-tip');
+    if (arrangeTip) {
+      arrangeTip.textContent = arrangeDisabled
+        ? 'All Trees Arranged'
+        : 'Arrange Moved Trees';
+    }
   }
 }
 
@@ -1896,21 +2076,27 @@ function flyToWorld(wx, wy, minZoom = 0.92) {
   setCameraTarget(wx, wy, Math.max(state.camera.zoom, minZoom));
 }
 
-const STAGE_CHROME_SELECTOR = '.floating-toolbar, .minimap-card, .perf-card, .stage-top-right, .stage-top-left, .pane-edge-reopen';
+const STAGE_CHROME_SELECTOR = '.floating-toolbar, .board-view-popover, .minimap-card, .perf-card, .stage-top-right, .stage-top-left, .pane-edge-tab';
+const RIGHT_DRAG_SLOP_PX = 3.5;
 
 function isStageChromeTarget(target) {
   return Boolean(target?.closest?.(STAGE_CHROME_SELECTOR));
 }
 
+function syncCanvasCursorMode() {
+  canvasStage?.classList.toggle('is-pan-mode', state.toolMode === 'pan' || state.spaceHeld);
+}
+
 function wireCanvasInteractions() {
   const beginConnectLemmaDrag = (e, rawTree, startX, startY, sx, sy, world, selectNodeId = null) => {
     if (isBoardStale()) {
-      announceStatus('Source has un-elaborated edits — press Elaborate (⌘↵) before connecting theorems');
+      announceStatus(`Source has un-elaborated edits — press Elaborate (${SHORTCUTS.mod}↵) before connecting theorems`);
       return true;
     }
     if (selectNodeId) selectNode(selectNodeId, false);
     state.drag = {
       kind: 'connect-lemma',
+      pointerId: e.pointerId,
       fromTreeId: rawTree.id,
       fromTreeName: rawTree.name,
       startX,
@@ -1928,7 +2114,8 @@ function wireCanvasInteractions() {
       y2: world.y,
       hasTarget: false,
     };
-    canvasStage.setPointerCapture(e.pointerId);
+    canvasStage.classList.add('is-dragging');
+    try { canvasStage.setPointerCapture(e.pointerId); } catch {}
     return true;
   };
 
@@ -1989,12 +2176,6 @@ function wireCanvasInteractions() {
   const NOTE_COLOR_CYCLE = ['mint', 'amber', 'sky'];
   const supportsFieldSizing = typeof CSS !== 'undefined' && CSS.supports?.('field-sizing', 'content');
   let activeNoteEdit = null;
-  let lastNoteCompositionEndAt = null;
-
-  const isNoteImeConfirming = (e) =>
-    e.isComposing ||
-    e.keyCode === 229 ||
-    (lastNoteCompositionEndAt !== null && Math.abs(e.timeStamp - lastNoteCompositionEndAt) < 50);
 
   domOverlay.addEventListener('click', (e) => {
     const actionBtn = e.target.closest('[data-action]');
@@ -2058,18 +2239,11 @@ function wireCanvasInteractions() {
     activeNoteEdit = null;
   });
 
-  domOverlay.addEventListener('compositionend', (e) => {
-    if (e.target.closest('.v-board-note')) {
-      lastNoteCompositionEndAt = e.timeStamp;
-    }
-  });
-
   domOverlay.addEventListener('keydown', (e) => {
     const card = e.target.closest('.v-board-note');
-    if (!card) return;
+    if (!card || isImeComposingEvent(e)) return;
 
     if (e.key === 'Escape') {
-      if (isNoteImeConfirming(e)) return;
       e.preventDefault();
       e.stopPropagation();
       e.target.blur();
@@ -2104,9 +2278,70 @@ function wireCanvasInteractions() {
     }
   });
 
+  let suppressNextContextMenuUntil = 0;
+
+  // Contextual menu dispatcher across the entire whiteboard:
+  // 1. Sequent / Inference Bar / Stub -> Node Proof Menu
+  // 2. Theorem Caption Pill -> Theorem Menu
+  // 3. Empty Canvas -> Whiteboard Creation & View Menu (places new theorem/note right at cursor!)
+  const openStageContextMenuAt = (clientX, clientY) => {
+    if (!state.scene) return;
+    const rect = canvasStage.getBoundingClientRect();
+    const world = renderer.screenToWorld(clientX - rect.left, clientY - rect.top, state.camera);
+    const hit = state.scene.rtree.hitTest(world.x, world.y, (it) =>
+      it.kind === 'node' || it.kind === 'bar' || it.kind === 'stub' || it.kind === 'caption'
+    );
+
+    if (hit && hit.kind === 'caption') {
+      const layoutTree = state.scene.treesById.get(hit.ref.treeId);
+      if (layoutTree?.rootPlaced) selectNode(layoutTree.rootPlaced.id, false);
+      openTheoremContextMenu(hit.ref.treeId, clientX, clientY);
+      return;
+    }
+
+    if (hit) {
+      const nid = hit.kind === 'stub'
+        ? hit.ref.targetNodeId
+        : (hit.kind === 'bar' ? hit.ref.nodeId : hit.ref.id);
+      selectNode(nid, false);
+      openNodeContextMenu(nid, clientX, clientY, hit.kind === 'stub');
+      return;
+    }
+
+    openCanvasContextMenu(world.x, world.y, clientX, clientY);
+  };
+
   canvasStage.addEventListener('pointerdown', (e) => {
     if (isStageChromeTarget(e.target)) return;
-    if (e.target.closest('[data-action]') || e.target.closest('textarea, input, [contenteditable="true"]')) return;
+    if (state.drag) return;
+
+    const isSecondaryGesture =
+      e.button === 2 || (SHORTCUTS.isApple && e.button === 0 && e.ctrlKey && e.pointerType === 'mouse');
+    const activeTextEl = e.target.closest('textarea, input, [contenteditable="true"]');
+
+    if (isSecondaryGesture) {
+      // Preserve native OS Cut/Copy/Paste when right-clicking inside an actively edited note field
+      if (activeTextEl && document.activeElement === activeTextEl) return;
+      closeAllOpenPopovers();
+
+      const rect = canvasStage.getBoundingClientRect();
+      state.camera.animating = false;
+      state.drag = {
+        kind: 'pan',
+        pointerId: e.pointerId,
+        isSecondary: true,
+        startSx: e.clientX - rect.left,
+        startSy: e.clientY - rect.top,
+        origX: state.camera.x,
+        origY: state.camera.y,
+        moved: false,
+      };
+      try { canvasStage.setPointerCapture(e.pointerId); } catch {}
+      return;
+    }
+
+    if (e.button !== 0 && e.button !== 1) return;
+    if (e.button === 0 && (e.target.closest('[data-action]') || activeTextEl)) return;
 
     const rect = canvasStage.getBoundingClientRect();
     const sx = e.clientX - rect.left;
@@ -2115,10 +2350,6 @@ function wireCanvasInteractions() {
     state.camera.animating = false;
 
     const forcePan = state.toolMode === 'pan' || state.spaceHeld || e.button === 1;
-
-    if (e.button === 2 || (e.button === 0 && e.ctrlKey)) {
-      return;
-    }
 
     const preDragSnap = captureSnapshot('Move on canvas');
 
@@ -2129,6 +2360,7 @@ function wireCanvasInteractions() {
         if (nt) {
           state.drag = {
             kind: 'note',
+            pointerId: e.pointerId,
             noteRef: nt,
             startSx: sx,
             startSy: sy,
@@ -2138,7 +2370,7 @@ function wireCanvasInteractions() {
             preSnap: preDragSnap,
           };
           canvasStage.classList.add('is-dragging');
-          canvasStage.setPointerCapture(e.pointerId);
+          try { canvasStage.setPointerCapture(e.pointerId); } catch {}
           return;
         }
       }
@@ -2186,6 +2418,7 @@ function wireCanvasInteractions() {
           if (layoutTree.rootPlaced) selectNode(layoutTree.rootPlaced.id, false);
           state.drag = {
             kind: 'tree',
+            pointerId: e.pointerId,
             treeRef: rawTree,
             startSx: sx,
             startSy: sy,
@@ -2195,7 +2428,7 @@ function wireCanvasInteractions() {
             preSnap: preDragSnap,
           };
           canvasStage.classList.add('is-dragging');
-          canvasStage.setPointerCapture(e.pointerId);
+          try { canvasStage.setPointerCapture(e.pointerId); } catch {}
           return;
         }
       }
@@ -2213,6 +2446,7 @@ function wireCanvasInteractions() {
         if (placedNode.isRoot && rawTree) {
           state.drag = {
             kind: 'tree',
+            pointerId: e.pointerId,
             treeRef: rawTree,
             startSx: sx,
             startSy: sy,
@@ -2226,6 +2460,7 @@ function wireCanvasInteractions() {
           if (rawNode) {
             state.drag = {
               kind: 'branch',
+              pointerId: e.pointerId,
               nodeRef: rawNode,
               startSx: sx,
               startSy: sy,
@@ -2238,14 +2473,17 @@ function wireCanvasInteractions() {
             };
           }
         }
-        canvasStage.classList.add('is-dragging');
-        canvasStage.setPointerCapture(e.pointerId);
+        if (state.drag) {
+          canvasStage.classList.add('is-dragging');
+          try { canvasStage.setPointerCapture(e.pointerId); } catch {}
+        }
         return;
       }
     }
 
     state.drag = {
       kind: 'pan',
+      pointerId: e.pointerId,
       startSx: sx,
       startSy: sy,
       origX: state.camera.x,
@@ -2253,7 +2491,7 @@ function wireCanvasInteractions() {
       moved: false,
     };
     canvasStage.classList.add('is-dragging');
-    canvasStage.setPointerCapture(e.pointerId);
+    try { canvasStage.setPointerCapture(e.pointerId); } catch {}
   });
 
   canvasStage.addEventListener('pointermove', (e) => {
@@ -2285,6 +2523,8 @@ function wireCanvasInteractions() {
       }
       return;
     }
+
+    if (state.drag.pointerId != null && e.pointerId !== state.drag.pointerId) return;
 
     if (state.drag.kind === 'connect-lemma') {
       const world = renderer.screenToWorld(sx, sy, state.camera);
@@ -2318,23 +2558,33 @@ function wireCanvasInteractions() {
 
     const dxScreen = sx - state.drag.startSx;
     const dyScreen = sy - state.drag.startSy;
-    if (Math.abs(dxScreen) > 2 || Math.abs(dyScreen) > 2) {
-      if (!state.drag.moved) {
-        state.drag.moved = true;
-        if (state.drag.kind === 'tree') {
-          materializeAllAutoTreeOffsets();
-          const curOff = getTreeOffset(state.layout, state.drag.treeRef) || { x: 0, y: 0 };
-          setTreeOffset(state.layout, state.drag.treeRef, { ...curOff }, state.forest?.trees);
-          state.drag.origX = curOff.x;
-          state.drag.origY = curOff.y;
-        } else if (state.drag.kind === 'branch') {
-          materializeAllAutoTreeOffsets();
-          const nid = state.drag.nodeRef.id;
-          const curPin = state.layout.nodeOffsets[nid] || { x: 0, y: 0 };
-          state.layout.nodeOffsets[nid] = { ...curPin };
-          state.drag.origX = curPin.x;
-          state.drag.origY = curPin.y;
-        }
+    const exceededSlop = state.drag.isSecondary
+      ? Math.hypot(dxScreen, dyScreen) > RIGHT_DRAG_SLOP_PX
+      : (Math.abs(dxScreen) > 2 || Math.abs(dyScreen) > 2);
+
+    if (exceededSlop && !state.drag.moved) {
+      state.drag.moved = true;
+      canvasStage.classList.add('is-dragging');
+      canvasStage.style.cursor = '';
+      if (state.drag.kind === 'pan') {
+        state.ui.hoveredNodeId = null;
+        state.ui.hoveredBarNodeId = null;
+        state.ui.hoveredStubTargetId = null;
+        state.ui.hoveredCapPortTreeId = null;
+        state.ui.hoveredSymbol = '';
+      } else if (state.drag.kind === 'tree') {
+        materializeAllAutoTreeOffsets();
+        const curOff = getTreeOffset(state.layout, state.drag.treeRef) || { x: 0, y: 0 };
+        setTreeOffset(state.layout, state.drag.treeRef, { ...curOff }, state.forest?.trees);
+        state.drag.origX = curOff.x;
+        state.drag.origY = curOff.y;
+      } else if (state.drag.kind === 'branch') {
+        materializeAllAutoTreeOffsets();
+        const nid = state.drag.nodeRef.id;
+        const curPin = state.layout.nodeOffsets[nid] || { x: 0, y: 0 };
+        state.layout.nodeOffsets[nid] = { ...curPin };
+        state.drag.origX = curPin.x;
+        state.drag.origY = curPin.y;
       }
     }
     if (!state.drag.moved) return;
@@ -2391,18 +2641,32 @@ function wireCanvasInteractions() {
 
   const endDrag = async (e) => {
     if (!state.drag) return;
+    if (state.drag.pointerId != null && e?.pointerId != null && e.pointerId !== state.drag.pointerId) return;
+
     const wasMoved = state.drag.moved;
     const dragKind = state.drag.kind;
+    const isSecondary = Boolean(state.drag.isSecondary);
     const draggedNodeRef = state.drag.nodeRef;
     const connectFromName = state.drag.fromTreeName;
     const connectTargetId = state.drag.targetNodeId;
     const preSnap = state.drag.preSnap;
+    const releasePtrId = state.drag.pointerId;
     state.draggingPinnedId = null;
     state.ui.activeConnectDrag = null;
     state.ui.connectTargetNodeId = null;
     canvasStage.classList.remove('is-dragging');
-    try { canvasStage.releasePointerCapture(e.pointerId); } catch {}
+    if (releasePtrId != null) {
+      try { canvasStage.releasePointerCapture(releasePtrId); } catch {}
+    }
     state.drag = null;
+
+    if (isSecondary) {
+      suppressNextContextMenuUntil = performance.now() + 350;
+      if (!wasMoved && e?.type === 'pointerup') {
+        openStageContextMenuAt(e.clientX, e.clientY);
+      }
+      return;
+    }
 
     if (dragKind === 'connect-lemma') {
       if (connectFromName && connectTargetId) {
@@ -2437,46 +2701,60 @@ function wireCanvasInteractions() {
       if (updated) renderInspector(updated);
     }
   };
+  let miniDragging = false;
+  let miniPointerId = null;
+  let miniIsSecondary = false;
+
   canvasStage.addEventListener('pointerup', endDrag);
   canvasStage.addEventListener('pointercancel', endDrag);
+  canvasStage.addEventListener('lostpointercapture', endDrag);
+  window.addEventListener('blur', () => {
+    if (state.drag) endDrag({ type: 'pointercancel' });
+  });
 
-  // Right-click contextual menu across the entire whiteboard:
-  // 1. Sequent / Inference Bar / Stub -> Node Proof Menu
-  // 2. Theorem Caption Pill -> Theorem Menu
-  // 3. Empty Canvas -> Whiteboard Creation & View Menu (places new theorem/note right at cursor!)
+  // Suppress native browser context menu anywhere in the window during or right after a right-drag pan
+  window.addEventListener('contextmenu', (e) => {
+    if (
+      state.drag?.isSecondary ||
+      (miniDragging && miniIsSecondary) ||
+      performance.now() < suppressNextContextMenuUntil
+    ) {
+      e.preventDefault();
+      e.stopPropagation();
+    }
+  }, true);
+
+  // Prevent native context menu on the whiteboard while preserving keyboard ContextMenu / Shift+F10 access
   canvasStage.addEventListener('contextmenu', (e) => {
     if (isStageChromeTarget(e.target)) return;
-    if (e.target.closest('textarea, input, [contenteditable="true"]')) return; // Preserve native Copy/Paste inside note fields!
+    const activeTextEl = e.target.closest('textarea, input, [contenteditable="true"]');
+    if (activeTextEl && document.activeElement === activeTextEl) return;
     if (!state.scene) return;
 
     e.preventDefault();
-    const rect = canvasStage.getBoundingClientRect();
-    const world = renderer.screenToWorld(e.clientX - rect.left, e.clientY - rect.top, state.camera);
-    const hit = state.scene.rtree.hitTest(world.x, world.y, (it) =>
-      it.kind === 'node' || it.kind === 'bar' || it.kind === 'stub' || it.kind === 'caption'
-    );
+    if (state.drag?.isSecondary || performance.now() < suppressNextContextMenuUntil) return;
 
-    if (hit && hit.kind === 'caption') {
-      const layoutTree = state.scene.treesById.get(hit.ref.treeId);
-      if (layoutTree?.rootPlaced) selectNode(layoutTree.rootPlaced.id, false);
-      openTheoremContextMenu(hit.ref.treeId, e.clientX, e.clientY);
-      return;
+    // Keyboard ContextMenu / Shift+F10 invocation (no secondary pointerdown gesture)
+    if (e.button === 0 && !e.ctrlKey) {
+      const rect = canvasStage.getBoundingClientRect();
+      let cx = e.clientX;
+      let cy = e.clientY;
+      if (cx <= 0 && cy <= 0) {
+        const selNode = state.ui.selectedNodeId ? state.scene.nodesById.get(state.ui.selectedNodeId) : null;
+        if (selNode) {
+          const sp = renderer.worldToScreen(selNode.cx, selNode.cy, state.camera);
+          cx = Math.round(rect.left + clamp(sp.x, 24, Math.max(24, rect.width - 24)));
+          cy = Math.round(rect.top + clamp(sp.y, 24, Math.max(24, rect.height - 24)));
+        } else {
+          cx = Math.round(rect.left + rect.width * 0.5);
+          cy = Math.round(rect.top + rect.height * 0.5);
+        }
+      }
+      openStageContextMenuAt(cx, cy);
     }
-
-    if (hit) {
-      const nid = hit.kind === 'stub'
-        ? hit.ref.targetNodeId
-        : (hit.kind === 'bar' ? hit.ref.nodeId : hit.ref.id);
-      selectNode(nid, false);
-      openNodeContextMenu(nid, e.clientX, e.clientY, hit.kind === 'stub');
-      return;
-    }
-
-    openCanvasContextMenu(world.x, world.y, e.clientX, e.clientY);
   });
 
-  // Minimap click / drag navigation
-  let miniDragging = false;
+  // Minimap click / drag navigation (supports both left-drag and right-drag)
   const jumpFromMinimap = (e) => {
     const t = renderer.minimapTransform;
     if (!t) return;
@@ -2487,15 +2765,34 @@ function wireCanvasInteractions() {
     state.camera.x = (mx - t.mw * 0.5) / t.scale + t.cx;
     state.camera.y = (my - t.mh * 0.5) / t.scale + t.cy;
   };
-  const stopMiniDrag = () => { miniDragging = false; };
+  const stopMiniDrag = (e) => {
+    if (!miniDragging) return;
+    if (miniPointerId != null && e?.pointerId != null && e.pointerId !== miniPointerId) return;
+    const wasSec = miniIsSecondary;
+    const relId = miniPointerId;
+    miniDragging = false;
+    miniPointerId = null;
+    miniIsSecondary = false;
+    if (relId != null) {
+      try { minimapCanvas.releasePointerCapture(relId); } catch {}
+    }
+    if (wasSec) {
+      suppressNextContextMenuUntil = performance.now() + 350;
+    }
+  };
+  minimapCanvas.addEventListener('contextmenu', (e) => e.preventDefault());
   minimapCanvas.addEventListener('pointerdown', (e) => {
-    if (e.button !== 0) return;
+    if (e.button !== 0 && e.button !== 2) return;
     miniDragging = true;
-    minimapCanvas.setPointerCapture(e.pointerId);
+    miniPointerId = e.pointerId;
+    miniIsSecondary = e.button === 2;
+    try { minimapCanvas.setPointerCapture(e.pointerId); } catch {}
     jumpFromMinimap(e);
   });
   minimapCanvas.addEventListener('pointermove', (e) => {
-    if (miniDragging) jumpFromMinimap(e);
+    if (miniDragging && (miniPointerId == null || e.pointerId === miniPointerId)) {
+      jumpFromMinimap(e);
+    }
   });
   minimapCanvas.addEventListener('pointerup', stopMiniDrag);
   minimapCanvas.addEventListener('pointercancel', stopMiniDrag);
@@ -2605,6 +2902,11 @@ async function triggerNodeRuleAction(nodeId, ruleIdx, { selectAndOpenInspector =
 }
 
 function wireInspectorActions() {
+  attachMathAbbreviationInput(inspectorBody, {
+    inputSelector: 'input.code-input',
+    getProfile: () => sourceStudio.profile,
+  });
+
   inspectorBody.addEventListener('click', async (e) => {
     const jumpChip = e.target.closest('[data-jump-thm-name]');
     if (jumpChip) {
@@ -2620,7 +2922,7 @@ function wireInspectorActions() {
     const ruleBtn = e.target.closest('[data-rule-idx]');
     if (ruleBtn && state.ui.selectedNodeId) {
       if (ruleBtn.getAttribute('aria-disabled') === 'true' || isBoardStale()) {
-        announceStatus('Source has un-elaborated edits — press Elaborate (⌘↵) before applying rules');
+        announceStatus(`Source has un-elaborated edits — press Elaborate (${SHORTCUTS.mod}↵) before applying rules`);
         return;
       }
       await triggerNodeRuleAction(state.ui.selectedNodeId, ruleBtn.dataset.ruleIdx);
@@ -2636,7 +2938,7 @@ function wireInspectorActions() {
       return;
     }
     if (btn.getAttribute('aria-disabled') === 'true') {
-      announceStatus('Source has un-elaborated edits — press Elaborate (⌘↵) first');
+      announceStatus(`Source has un-elaborated edits — press Elaborate (${SHORTCUTS.mod}↵) first`);
       return;
     }
     if (act === 'fold') toggleFoldNode(nid);
@@ -2664,7 +2966,7 @@ function wireInspectorActions() {
     if (e.target.id === 'insp-tactic-form') {
       e.preventDefault();
       if (isBoardStale()) {
-        announceStatus('Source has un-elaborated edits — press Elaborate (⌘↵) before applying tactics');
+        announceStatus(`Source has un-elaborated edits — press Elaborate (${SHORTCUTS.mod}↵) before applying tactics`);
         return;
       }
       const inp = document.getElementById('insp-tactic-input');
@@ -2679,7 +2981,7 @@ function wireInspectorActions() {
     } else if (e.target.id === 'insp-param-form') {
       e.preventDefault();
       if (isBoardStale()) {
-        announceStatus('Source has un-elaborated edits — press Elaborate (⌘↵) before applying rules');
+        announceStatus(`Source has un-elaborated edits — press Elaborate (${SHORTCUTS.mod}↵) before applying rules`);
         return;
       }
       const inp = document.getElementById('insp-param-input');
@@ -2713,7 +3015,7 @@ function renderInspector(node) {
   const staleBannerHtml = stale
     ? `<div id="insp-stale-banner" class="insp-stale-banner">
          <span>Source edited — elaborate to sync board before applying rules.</span>
-         <button type="button" class="flat-btn primary compact" data-insp-action="elaborate-now">Elaborate ⌘↵</button>
+         <button type="button" class="flat-btn primary compact" data-insp-action="elaborate-now">Elaborate ${SHORTCUTS.mod}↵</button>
        </div>`
     : '';
 
@@ -2758,7 +3060,7 @@ function renderInspector(node) {
     const undoBtn = history.canUndo
       ? `<button type="button" class="flat-btn compact" data-insp-action="undo" data-node-id="${escapeHTML(node.id)}">
            <svg class="ui-icon" width="12" height="12" aria-hidden="true"><use href="#ico-undo"></use></svg>
-           <span>Undo ⌘Z</span>
+           <span>Undo ${SHORTCUTS.mod}Z</span>
          </button>`
       : '';
     errorBoxHtml = `
@@ -2890,6 +3192,39 @@ function renderInspector(node) {
   `;
 }
 
+function syncPlatformShortcutLabels() {
+  const elabSpan = document.querySelector('#btn-elaborate > span');
+  if (elabSpan) elabSpan.textContent = `Elaborate ${SHORTCUTS.mod}↵`;
+  const btnElab = document.getElementById('btn-elaborate');
+  if (btnElab) btnElab.title = `Re-elaborate proof source (${SHORTCUTS.mod}Enter)`;
+  if (btnSaveCloud) btnSaveCloud.title = `Save file to cloud workspace (${SHORTCUTS.mod}S)`;
+  if (btnUndo) btnUndo.title = `Undo (${SHORTCUTS.mod}Z)`;
+  if (btnRedo) btnRedo.title = `Redo (${SHORTCUTS.modShift}Z)`;
+  if (btnLayoutBoard) btnLayoutBoard.title = `Board-first view: Derivation whiteboard in center (${SHORTCUTS.mod}\\)`;
+  if (btnLayoutCode) btnLayoutCode.title = `Code-first view: Source studio in center, map on side (${SHORTCUTS.mod}\\)`;
+  if (btnSourceNextIssue) btnSourceNextIssue.title = `Jump to next open goal or diagnostic (${SHORTCUTS.altKey}+Down)`;
+
+  document.querySelectorAll('[data-mod-kbd]').forEach((kbd) => {
+    switch (kbd.dataset.modKbd) {
+      case 'mod':
+        kbd.textContent = SHORTCUTS.modKey;
+        break;
+      case 'alt':
+        kbd.textContent = SHORTCUTS.altKey;
+        break;
+      case 'mod-click':
+        kbd.textContent = `${SHORTCUTS.modKey}+Click`;
+        break;
+      case 'shift-z':
+        kbd.textContent = `${SHORTCUTS.shiftPrefix}Z`;
+        break;
+      case 'shift-tab':
+        kbd.textContent = `${SHORTCUTS.shiftPrefix}Tab`;
+        break;
+    }
+  });
+}
+
 function wireToolbarAndShortcuts() {
   btnSaveCloud?.addEventListener('click', () => {
     saveAndElaborateCloud();
@@ -2912,6 +3247,30 @@ function wireToolbarAndShortcuts() {
   });
   wirePopoverFallback(btnFontSize, fontSizePopover);
 
+  // Upward-opening Board View Options Popover (Tree Orientation + Fold Deep Subtrees)
+  const btnBoardView = document.getElementById('btn-board-view');
+  const boardViewPopover = document.getElementById('board-view-popover');
+  const positionBoardViewPopoverFallback = () => {
+    if (!btnBoardView || !boardViewPopover || CSS.supports('position-area: block-start center')) return;
+    const btnRect = btnBoardView.getBoundingClientRect();
+    const popRect = boardViewPopover.getBoundingClientRect();
+    const popW = popRect.width || 256;
+    const left = clamp(
+      Math.round(btnRect.left + btnRect.width * 0.5 - popW * 0.5),
+      12,
+      Math.max(12, window.innerWidth - popW - 12),
+    );
+    const bottom = Math.max(12, Math.round(window.innerHeight - btnRect.top + 8));
+    boardViewPopover.style.inset = `auto auto ${bottom}px ${left}px`;
+    boardViewPopover.style.translate = '0 0';
+  };
+  boardViewPopover?.addEventListener('toggle', (e) => {
+    const isOpen = e.newState === 'open';
+    btnBoardView?.setAttribute('aria-expanded', String(isOpen));
+    if (isOpen) positionBoardViewPopoverFallback();
+  });
+  wirePopoverFallback(btnBoardView, boardViewPopover, positionBoardViewPopoverFallback);
+
   // Theme toggle (Dark Graphite vs Paper Light) with atomic single-frame switch
   const btnTheme = document.getElementById('btn-theme');
   btnTheme.addEventListener('click', () => {
@@ -2925,6 +3284,7 @@ function wireToolbarAndShortcuts() {
     btn.addEventListener('click', () => {
       state.toolMode = btn.dataset.tool;
       modeBtns.forEach((b) => b.setAttribute('aria-pressed', String(b === btn)));
+      syncCanvasCursorMode();
     });
   });
 
@@ -3023,6 +3383,8 @@ function wireToolbarAndShortcuts() {
     Boolean(exportDialog.open || theoremDialog.open || confirmDialog.open || helpDialog?.open);
 
   window.addEventListener('keydown', (e) => {
+    if (isImeComposingEvent(e)) return;
+
     if (
       e.code === 'Space' &&
       !e.metaKey &&
@@ -3030,70 +3392,85 @@ function wireToolbarAndShortcuts() {
       !e.altKey &&
       !isEditingText(e.target) &&
       !isAnyDialogOpen() &&
+      !isContextMenuOpen() &&
       !e.target?.closest?.('button, a, summary, select, details, [popover], dialog')
     ) {
       e.preventDefault();
       state.spaceHeld = true;
+      syncCanvasCursorMode();
     }
-    if ((e.metaKey || e.ctrlKey) && (e.key === 's' || e.key === 'S')) {
-      e.preventDefault();
-      saveAndElaborateCloud();
-      return;
-    }
-    if ((e.metaKey || e.ctrlKey) && !isEditingText(e.target) && (e.key === 'z' || e.key === 'Z')) {
-      e.preventDefault();
-      if (e.shiftKey) performRedo();
-      else performUndo();
-      return;
-    }
-    if ((e.metaKey || e.ctrlKey) && !isEditingText(e.target) && (e.key === 'y' || e.key === 'Y')) {
-      e.preventDefault();
-      performRedo();
-      return;
-    }
-    if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
-      e.preventDefault();
-      elaborateEditorSource();
-      return;
-    }
-    if ((e.metaKey || e.ctrlKey) && !e.altKey && (e.key === '\\' || e.key === '|' || e.code === 'Backslash')) {
-      if (!isAnyDialogOpen()) {
+
+    if (e.metaKey || e.ctrlKey) {
+      const modLetter = !e.altKey ? resolveModLetterKey(e) : '';
+      if (modLetter === 's') {
         e.preventDefault();
-        toggleLayoutMode();
+        saveAndElaborateCloud();
         return;
       }
+      if (!isEditingText(e.target) && modLetter === 'z') {
+        e.preventDefault();
+        if (e.shiftKey) performRedo();
+        else performUndo();
+        return;
+      }
+      if (!isEditingText(e.target) && modLetter === 'y') {
+        e.preventDefault();
+        performRedo();
+        return;
+      }
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        elaborateEditorSource();
+        return;
+      }
+      if (isModBackslashShortcut(e)) {
+        if (!isAnyDialogOpen()) {
+          e.preventDefault();
+          toggleLayoutMode();
+          return;
+        }
+      }
     }
-    if (isEditingText(e.target) || isAnyDialogOpen()) return;
-    if (e.metaKey || e.ctrlKey || e.altKey) return;
 
-    if (e.key === '?') {
+    if (isEditingText(e.target) || isAnyDialogOpen() || isContextMenuOpen()) return;
+
+    const boardKey = resolveBoardShortcutKey(e);
+    if (!boardKey) return;
+
+    if (boardKey === '?') {
       e.preventDefault();
       openHelpDialog();
-    } else if (e.key === 'f' || e.key === 'F') fitForestToScreen(false);
-    else if (e.key === '\\') toggleFullscreenMode();
-    else if (e.key === '|') toggleLayoutMode();
-    else if (e.key === 'e' || e.key === 'E') {
+    } else if (boardKey === 'f') fitForestToScreen(false);
+    else if (boardKey === '\\') toggleFullscreenMode();
+    else if (boardKey === '|') toggleLayoutMode();
+    else if (boardKey === 'e') {
       preFullscreenPanes.active = false;
       const open = workspaceLayout.classList.contains('files-collapsed');
       setPaneVisibility({ filesOpen: open });
-    } else if (e.key === 'b' || e.key === 'B') {
+    } else if (boardKey === 'b') {
       preFullscreenPanes.active = false;
       const open = workspaceLayout.classList.contains('drawer-collapsed');
       setPaneVisibility({ inspectorOpen: open });
-    }
-    else if (e.key === 'v' || e.key === 'V') modeBtns[0].click();
-    else if (e.key === 'h' || e.key === 'H') modeBtns[1].click();
-    else if (e.key === 'n' || e.key === 'N') document.getElementById('btn-add-note').click();
-    else if (e.key === 't' || e.key === 'T') openNewTheoremModal();
+    } else if (boardKey === 'v') modeBtns[0].click();
+    else if (boardKey === 'h') modeBtns[1].click();
+    else if (boardKey === 'n') document.getElementById('btn-add-note').click();
+    else if (boardKey === 't') openNewTheoremModal();
   });
   window.addEventListener('keyup', (e) => {
-    if (e.code === 'Space') state.spaceHeld = false;
+    if (e.code === 'Space') {
+      state.spaceHeld = false;
+      syncCanvasCursorMode();
+    }
   });
   window.addEventListener('blur', () => {
     state.spaceHeld = false;
+    syncCanvasCursorMode();
   });
   document.addEventListener('visibilitychange', () => {
-    if (document.hidden) state.spaceHeld = false;
+    if (document.hidden) {
+      state.spaceHeld = false;
+      syncCanvasCursorMode();
+    }
   });
 }
 
@@ -3116,7 +3493,7 @@ function openHelpDialog() {
   if (helpMathGrid) {
     if (prof?.enableAbbreviations && prof.abbreviations) {
       if (helpMathNote) {
-        helpMathNote.textContent = `Active profile (${prof.displayName}): type \\command in Source or New Theorem and press Space or Tab.`;
+        helpMathNote.textContent = `Active profile (${prof.displayName}): type \\command in Source, Inspector, or New Theorem and press Space or Tab.`;
       }
       const frag = document.createDocumentFragment();
       const seenSyms = new Set();
@@ -3505,7 +3882,7 @@ async function performRedo() {
 async function mutateProof(payload) {
   if (!state.forest || state.mutating) return null;
   if (isBoardStale()) {
-    announceStatus('Source has un-elaborated edits — press Elaborate (⌘↵) before applying rules');
+    announceStatus(`Source has un-elaborated edits — press Elaborate (${SHORTCUTS.mod}↵) before applying rules`);
     return null;
   }
   state.mutating = true;
@@ -3907,7 +4284,7 @@ function addBoardNoteAt(worldX, worldY, opts = {}) {
 
 function openNewTheoremModal(customPos = null) {
   if (isBoardStale()) {
-    announceStatus('Source edited — press Elaborate (⌘↵) before adding a theorem');
+    announceStatus(`Source edited — press Elaborate (${SHORTCUTS.mod}↵) before adding a theorem`);
     return;
   }
   state.ui.pendingTheoremPos = customPos;
@@ -3978,14 +4355,14 @@ function buildPopoverHistoryBarHTML() {
           <svg class="ui-icon" width="12" height="12" aria-hidden="true"><use href="#ico-undo"></use></svg>
           <span>Undo</span>
         </span>
-        <span class="popover-kbd" aria-hidden="true">⌘Z</span>
+        <span class="popover-kbd" aria-hidden="true">${SHORTCUTS.mod}Z</span>
       </button>
       <button type="button" class="popover-undo-btn" data-ctx-op="redo" ${canRedo ? '' : 'disabled'} aria-label="Redo">
         <span class="popover-undo-label">
           <svg class="ui-icon" width="12" height="12" aria-hidden="true"><use href="#ico-redo"></use></svg>
           <span>Redo</span>
         </span>
-        <span class="popover-kbd" aria-hidden="true">⌘⇧Z</span>
+        <span class="popover-kbd" aria-hidden="true">${SHORTCUTS.modShift}Z</span>
       </button>
     </div>
   `;
@@ -4003,7 +4380,7 @@ function openCanvasContextMenu(worldX, worldY, clientX, clientY) {
     <div focusgroup="menu nomemory" class="popover-menu-list" aria-label="Whiteboard actions">
       <button type="button" class="popover-item is-recommended" data-ctx-op="new-theorem-here" data-wx="${wx}" data-wy="${wy}" ${stale ? 'disabled' : ''}>
         <span class="popover-item-main">
-          <svg class="ui-icon popover-item-icon" width="13" height="13" aria-hidden="true"><use href="#ico-plus"></use></svg>
+          <svg class="ui-icon popover-item-icon" width="13" height="13" aria-hidden="true"><use href="#ico-theorem-add"></use></svg>
           <span>New Theorem Here…</span>
         </span>
         <span class="popover-item-code" aria-hidden="true">T</span>
@@ -4203,14 +4580,12 @@ function openNodeContextMenu(nodeId, clientX, clientY, fromStub = false) {
 function presentContextMenuAt(html, clientX, clientY) {
   nodeContextMenu.innerHTML = html;
 
-  if (!('focusGroup' in HTMLElement.prototype)) {
-    const group = nodeContextMenu.querySelector('.popover-menu-list');
-    if (group) {
-      group.setAttribute('role', 'menu');
-      group.querySelectorAll('button:not([role])').forEach((item) => {
-        item.setAttribute('role', 'menuitem');
-      });
-    }
+  const group = nodeContextMenu.querySelector('.popover-menu-list');
+  if (group) {
+    group.setAttribute('role', 'menu');
+    group.querySelectorAll('button:not([role])').forEach((item) => {
+      item.setAttribute('role', 'menuitem');
+    });
   }
 
   menuCursorAnchor.style.left = `${clientX}px`;
@@ -4236,6 +4611,9 @@ function presentContextMenuAt(html, clientX, clientY) {
     nodeContextMenu.style.left = `${left}px`;
     nodeContextMenu.style.top = `${top}px`;
   }
+
+  const firstItem = nodeContextMenu.querySelector('.popover-menu-list button:not(:disabled)');
+  firstItem?.focus({ preventScroll: true });
 }
 
 function isContextMenuOpen() {

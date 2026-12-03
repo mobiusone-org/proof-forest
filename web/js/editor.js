@@ -82,7 +82,8 @@ export function replaceControlRangeUndoable(
   finalSelStart = replaceStart + insertText.length,
   finalSelEnd = finalSelStart,
 ) {
-  if (!inputEl) return;
+  if (!inputEl || inputEl.readOnly || inputEl.disabled) return;
+  const beforeVal = inputEl.value;
   const prevScrollTop = inputEl.scrollTop;
   const prevScrollLeft = inputEl.scrollLeft;
 
@@ -94,7 +95,6 @@ export function replaceControlRangeUndoable(
   let appliedViaExecCommand = false;
   if (typeof document !== 'undefined' && typeof document.execCommand === 'function') {
     try {
-      const beforeVal = inputEl.value;
       const expectedVal = beforeVal.slice(0, replaceStart) + insertText + beforeVal.slice(replaceEnd);
       if (document.execCommand('insertText', false, insertText) && inputEl.value === expectedVal) {
         appliedViaExecCommand = true;
@@ -105,6 +105,7 @@ export function replaceControlRangeUndoable(
   }
 
   if (!appliedViaExecCommand) {
+    if (inputEl.value !== beforeVal) inputEl.value = beforeVal;
     inputEl.setRangeText(insertText, replaceStart, replaceEnd, 'end');
     inputEl.setSelectionRange(finalSelStart, finalSelEnd);
     inputEl.scrollTop = prevScrollTop;
@@ -118,16 +119,179 @@ export function replaceControlRangeUndoable(
   inputEl.scrollLeft = prevScrollLeft;
 }
 
+const lastCompositionEndByTarget = new WeakMap();
+let globalImeTrackerInstalled = false;
+
+export function detectApplePlatform(nav = globalThis.navigator) {
+  const platform = nav?.userAgentData?.platform || nav?.platform || nav?.userAgent || '';
+  return /Mac|iPhone|iPad|iPod/i.test(platform);
+}
+
+export function formatPlatformShortcuts(isApple = detectApplePlatform()) {
+  return {
+    isApple,
+    mod: isApple ? '⌘' : 'Ctrl+',
+    modKey: isApple ? '⌘' : 'Ctrl',
+    modShift: isApple ? '⌘⇧' : 'Ctrl+Shift+',
+    altKey: isApple ? '⌥' : 'Alt',
+    shiftPrefix: isApple ? '⇧' : 'Shift+',
+  };
+}
+
+export function recordCompositionEnd(target, timeStamp) {
+  if (target && typeof target === 'object' && typeof timeStamp === 'number') {
+    lastCompositionEndByTarget.set(target, timeStamp);
+  }
+}
+
 /**
- * Attaches backslash symbol expansion (e.g. `\to` + Space/Tab -> `→`) to any `<textarea>` or `<input>`.
- * Safe with IME composition (`e.isComposing` and Safari `e.keyCode === 229`).
+ * Installs a single document-wide capture listener for `compositionend` and blocks
+ * Safari's post-composition confirming `Enter` (WebKit bug 165004) from implicitly submitting `<input>` forms.
  */
-export function attachMathAbbreviationInput(inputEl, {
+export function installGlobalImeTracker(doc = globalThis.document) {
+  if (globalImeTrackerInstalled || !doc?.addEventListener) return;
+  globalImeTrackerInstalled = true;
+  doc.addEventListener('compositionend', (e) => {
+    recordCompositionEnd(e.target, e.timeStamp);
+  }, true);
+  doc.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' && !e.isComposing && isImeComposingEvent(e) && e.target?.tagName === 'INPUT') {
+      e.preventDefault();
+    }
+  }, true);
+}
+
+/**
+ * Cross-browser IME composition guard covering active composition, `keyCode === 229`,
+ * and Safari's out-of-order `compositionend` -> `keydown` 50ms timestamp window.
+ */
+export function isImeComposingEvent(e) {
+  if (!e) return false;
+  if (e.isComposing || e.keyCode === 229) return true;
+  const target = e.target;
+  if (target && typeof target === 'object' && typeof e.timeStamp === 'number') {
+    const lastEnd = lastCompositionEndByTarget.get(target);
+    if (lastEnd !== undefined && Math.abs(e.timeStamp - lastEnd) < 50) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Detects unmodified regional currency-sign substitutions for ASCII `\` (0x5C):
+ * - Japanese JIS `¥` (U+00A5)
+ * - Korean KS `₩` (U+20A9)
+ * Preserves IME composition (`ー` / `￥`), `Cmd/Ctrl` shortcuts, and intentional `Option + ¥`.
+ */
+export function isRegionalBackslashKeyEvent(e) {
+  if (!e || isImeComposingEvent(e)) return false;
+  if (e.metaKey || e.ctrlKey || e.altKey) return false;
+  return e.key === '\u00a5' || e.key === '\u20a9';
+}
+
+function isSinglePrintableAscii(key) {
+  return typeof key === 'string' && key.length === 1 && /^[\x20-\x7e]$/.test(key);
+}
+
+export function isCommentToggleShortcut(e) {
+  if (!e || isImeComposingEvent(e)) return false;
+  if (!(e.metaKey || e.ctrlKey) || e.altKey) return false;
+  if (e.key === '/') return true;
+  if (isSinglePrintableAscii(e.key)) return false;
+  return !e.shiftKey && e.code === 'Slash';
+}
+
+export function isModBackslashShortcut(e) {
+  if (!e || isImeComposingEvent(e)) return false;
+  if (!(e.metaKey || e.ctrlKey) || e.altKey) return false;
+  if (
+    e.key === '\\' ||
+    e.key === '|' ||
+    e.key === '\u00a5' ||
+    e.key === '\u20a9' ||
+    e.key === '\uffe5' ||
+    e.key === '\uff3c' ||
+    e.key === '\uff5c'
+  ) {
+    return true;
+  }
+  // Never let physical `e.code` (e.g. JIS `]`/`}` on `Backslash`, UK `#`, French `*`) override a distinct ASCII key
+  if (isSinglePrintableAscii(e.key)) return false;
+  return (
+    e.code === 'Backslash' ||
+    e.code === 'IntlYen' ||
+    (!e.shiftKey && e.code === 'IntlRo')
+  );
+}
+
+export function resolveModLetterKey(e) {
+  if (!e || isImeComposingEvent(e)) return '';
+  if (isSinglePrintableAscii(e.key)) {
+    return /^[A-Za-z]$/.test(e.key) ? e.key.toLowerCase() : '';
+  }
+  if (typeof e.code === 'string' && /^Key[A-Z]$/.test(e.code)) {
+    return e.code.slice(3).toLowerCase();
+  }
+  return '';
+}
+
+/**
+ * Resolves single-key whiteboard shortcuts (`\`, `|`, `?`, `f`, `v`, `h`, `e`, `b`, `t`, `n`).
+ * Honors printable ASCII `e.key` first (preserving JIS `]`/`}`, Dvorak, Colemak, AZERTY, QWERTZ) and
+ * falls back to physical `e.code` (`IntlYen`, `IntlRo`, `KeyF`, etc.) when non-Latin IME mode is active.
+ */
+export function resolveBoardShortcutKey(e) {
+  if (!e || isImeComposingEvent(e)) return '';
+  if (e.metaKey || e.ctrlKey || e.altKey) return '';
+
+  if (e.key === '?' || e.key === '\uff1f') return '?';
+  if (e.key === '|' || e.key === '\uff5c') return '|';
+  if (
+    !e.shiftKey &&
+    (
+      e.key === '\\' ||
+      e.key === '\u00a5' ||
+      e.key === '\u20a9' ||
+      e.key === '\uffe5' ||
+      e.key === '\uff3c'
+    )
+  ) {
+    return '\\';
+  }
+
+  if (isSinglePrintableAscii(e.key)) {
+    return e.key.toLowerCase();
+  }
+
+  if (e.shiftKey && e.code === 'Slash') return '?';
+  if (e.shiftKey && (e.code === 'Backslash' || e.code === 'IntlYen')) return '|';
+  if (!e.shiftKey && (e.code === 'Backslash' || e.code === 'IntlYen' || e.code === 'IntlRo')) return '\\';
+  if (typeof e.code === 'string' && /^Key[A-Z]$/.test(e.code)) {
+    return e.code.slice(3).toLowerCase();
+  }
+  return '';
+}
+
+/**
+ * Attaches regional `¥`/`₩` -> `\` normalization and backslash math symbol expansion
+ * (e.g. `\to` + Space/Tab -> `→`) to an `<input>`/`<textarea>` or a delegated container (`inputSelector`).
+ */
+export function attachMathAbbreviationInput(rootEl, {
+  inputSelector = null,
   getProfile = null,
   fallbackAbbreviations = LEAN4_ABBREVIATIONS,
   hintEl = null,
 } = {}) {
-  if (!inputEl) return;
+  if (!rootEl) return;
+
+  let lastKeyHadAltOrMod = false;
+
+  const resolveInput = (e) => {
+    const el = inputSelector ? (e?.target?.closest?.(inputSelector) || null) : rootEl;
+    if (!el || el.readOnly || el.disabled) return null;
+    return el;
+  };
 
   const activeAbbrevs = () => {
     const prof = getProfile ? getProfile() : null;
@@ -137,7 +301,8 @@ export function attachMathAbbreviationInput(inputEl, {
     return fallbackAbbreviations;
   };
 
-  const findSlashTokenBeforeCaret = () => {
+  const findSlashTokenBeforeCaret = (inputEl) => {
+    if (!inputEl) return null;
     const abbrevs = activeAbbrevs();
     if (!abbrevs) return null;
     if (inputEl.selectionStart !== inputEl.selectionEnd) return null;
@@ -169,9 +334,9 @@ export function attachMathAbbreviationInput(inputEl, {
     };
   };
 
-  const updateHint = () => {
+  const updateHint = (inputEl) => {
     if (!hintEl) return;
-    const tok = findSlashTokenBeforeCaret();
+    const tok = findSlashTokenBeforeCaret(inputEl);
     if (!tok) {
       hintEl.hidden = true;
       return;
@@ -182,14 +347,30 @@ export function attachMathAbbreviationInput(inputEl, {
     hintEl.hidden = false;
   };
 
-  inputEl.addEventListener('keydown', (e) => {
-    if (e.isComposing || e.keyCode === 229) return;
+  rootEl.addEventListener('keydown', (e) => {
+    const inputEl = resolveInput(e);
+    if (!inputEl) return;
+    lastKeyHadAltOrMod = Boolean(e.altKey || e.metaKey || e.ctrlKey);
+    if (isImeComposingEvent(e)) return;
+
+    if (isRegionalBackslashKeyEvent(e)) {
+      e.preventDefault();
+      replaceControlRangeUndoable(
+        inputEl,
+        inputEl.selectionStart ?? 0,
+        inputEl.selectionEnd ?? 0,
+        '\\',
+      );
+      updateHint(inputEl);
+      return;
+    }
+
     if (e.key === 'Escape' && hintEl && !hintEl.hidden) {
       hintEl.hidden = true;
       return;
     }
     if (e.key === ' ' || e.key === 'Tab' || e.key === 'Enter') {
-      const tok = findSlashTokenBeforeCaret();
+      const tok = findSlashTokenBeforeCaret(inputEl);
       if (tok?.exact) {
         e.preventDefault();
         if (hintEl) hintEl.hidden = true;
@@ -198,16 +379,45 @@ export function attachMathAbbreviationInput(inputEl, {
     }
   });
 
-  inputEl.addEventListener('input', (e) => {
-    if (e.isComposing) return;
-    updateHint();
+  rootEl.addEventListener('beforeinput', (e) => {
+    const inputEl = resolveInput(e);
+    if (!inputEl) return;
+    if (
+      !e.isComposing &&
+      e.inputType === 'insertText' &&
+      (e.data === '\u00a5' || e.data === '\u20a9') &&
+      !lastKeyHadAltOrMod
+    ) {
+      e.preventDefault();
+      replaceControlRangeUndoable(
+        inputEl,
+        inputEl.selectionStart ?? 0,
+        inputEl.selectionEnd ?? 0,
+        '\\',
+      );
+      updateHint(inputEl);
+    }
   });
 
-  inputEl.addEventListener('blur', () => {
+  rootEl.addEventListener('input', (e) => {
+    const inputEl = resolveInput(e);
+    if (!inputEl || e.isComposing) return;
+    updateHint(inputEl);
+  });
+
+  rootEl.addEventListener('keyup', () => {
+    lastKeyHadAltOrMod = false;
+  });
+
+  rootEl.addEventListener('blur', () => {
+    lastKeyHadAltOrMod = false;
     if (hintEl) hintEl.hidden = true;
-  });
+  }, Boolean(inputSelector));
 
-  inputEl.addEventListener('click', updateHint);
+  rootEl.addEventListener('click', (e) => {
+    const inputEl = resolveInput(e);
+    if (inputEl) updateHint(inputEl);
+  });
 }
 
 export class SourceStudio {
@@ -327,7 +537,7 @@ export class SourceStudio {
     });
 
     this.textarea.addEventListener('keydown', (e) => {
-      if (e.isComposing || (e.key === 'Enter' && e.keyCode === 229)) return;
+      if (isImeComposingEvent(e)) return;
 
       // Accessibility escape hatch: Escape unlocks Tab focus navigation for the next keypress
       if (e.key === 'Escape') {
@@ -335,8 +545,8 @@ export class SourceStudio {
         return;
       }
 
-      // Cmd/Ctrl + / : Toggle comments (`--` in Lean 4, `(* ... *)` in Rocq)
-      if ((e.metaKey || e.ctrlKey) && e.key === '/') {
+      // Cmd/Ctrl + / (or ISO physical Slash) : Toggle comments (`--` in Lean 4, `(* ... *)` in Rocq)
+      if (isCommentToggleShortcut(e)) {
         e.preventDefault();
         const res = toggleSourceComments(
           this.textarea.value,
@@ -1173,7 +1383,8 @@ export class SourceStudio {
         impBtn.className = 'gutter-import-btn';
         impBtn.dataset.openImport = imp.resolvedPath;
         impBtn.setAttribute('aria-label', `Open imported file ${imp.resolvedPath}`);
-        impBtn.title = `Open ${imp.resolvedPath} (Cmd/Ctrl + Click import)`;
+        const modKey = detectApplePlatform() ? '⌘' : 'Ctrl';
+        impBtn.title = `Open ${imp.resolvedPath} (${modKey}+Click import)`;
         impBtn.textContent = '↗';
         row.appendChild(impBtn);
       }

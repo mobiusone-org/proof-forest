@@ -1,12 +1,60 @@
 // Proof Forest — Lean 4 LanguageProfile (`lean4` / `.lean`)
 // Declarative Lean 4 profile built on the shared prover tokenizer core.
 
-import { createProverTokenizer, stripHeaderCommentsOnLine } from './index.js';
+import { createProverTokenizer, createIdentMatcher, stripHeaderCommentsOnLine } from './index.js';
 
 const LEAN4_DECL_STARTERS = new Set([
   'theorem', 'lemma', 'example', 'def', 'abbrev', 'axiom', 'opaque',
   'structure', 'inductive', 'class', 'instance',
 ]);
+
+const LEAN4_KEYWORDS = new Set([
+  ...LEAN4_DECL_STARTERS,
+  'namespace', 'section', 'end', 'open', 'import', 'prelude', 'public', 'meta',
+  'variable', 'variables', 'universe', 'universes', 'export', 'mutual',
+  'private', 'protected', 'noncomputable', 'unsafe', 'partial', 'scoped', 'local',
+  'by', 'where', 'have', 'let', 'show', 'suffices', 'calc', 'from',
+  'match', 'with', 'if', 'then', 'else', 'fun', 'do', 'in', 'return', 'at',
+]);
+
+const LEAN4_TACTICS = new Set([
+  'intro', 'intros', 'rintro', 'apply', 'exact', 'refine', 'use', 'exists',
+  'rw', 'rewrite', 'erw', 'simp', 'simp_all', 'dsimp',
+  'cases', 'rcases', 'obtain', 'induction', 'constructor',
+  'left', 'right', 'And.intro', 'Or.inl', 'Or.inr',
+  'assumption', 'contradiction', 'absurd', 'exfalso', 'trivial', 'rfl',
+  'symm', 'trans', 'congr', 'ext', 'funext', 'propext',
+  'ring', 'linarith', 'nlinarith', 'omega', 'decide', 'aesop', 'tauto',
+  'specialize', 'revert', 'clear', 'rename_i', 'change', 'unfold',
+  'repeat', 'first', 'try', 'all_goals', 'any_goals',
+]);
+
+const LEAN4_HOLES = new Set(['sorry', 'admit']);
+
+const LEAN4_TYPES = new Set([
+  'Prop', 'Type', 'Sort', 'Nat', 'Int', 'Bool', 'String', 'Char', 'Unit', 'Empty',
+  'List', 'Array', 'Option', 'Sum', 'Prod', 'Sigma', 'Subtype',
+  'True', 'False', 'And', 'Or', 'Not', 'Iff', 'Eq', 'Exists',
+]);
+
+const LEAN4_RESERVED_WORDS = new Set([
+  ...LEAN4_KEYWORDS,
+  ...LEAN4_HOLES,
+  'Prop', 'Type', 'Sort', 'for', 'unless', 'try', 'catch', 'finally',
+]);
+
+const isLean4IdentExtra = (ch) =>
+  ch === '\'' ||
+  ch === '?' ||
+  ch === '!' ||
+  (ch >= '₀' && ch <= '₉') ||
+  (ch >= 'ₐ' && ch <= 'ₜ') ||
+  (ch >= '⁰' && ch <= '⁹');
+
+const lean4IdentMatcher = createIdentMatcher({
+  isIdentExtra: isLean4IdentExtra,
+  reservedWords: LEAN4_RESERVED_WORDS,
+});
 
 export const LEAN4_ABBREVIATIONS = Object.freeze({
   to: '→', r: '→', imp: '→', '->': '→',
@@ -46,32 +94,11 @@ export const tokenizeLean4 = createProverTokenizer({
   ]),
   declStarters: LEAN4_DECL_STARTERS,
   anonDeclStarter: 'example',
-  keywords: new Set([
-    ...LEAN4_DECL_STARTERS,
-    'namespace', 'section', 'end', 'open', 'import', 'prelude', 'public', 'meta',
-    'variable', 'variables', 'universe', 'universes', 'export', 'mutual',
-    'private', 'protected', 'noncomputable', 'unsafe', 'partial',
-    'by', 'where', 'have', 'let', 'show', 'suffices', 'calc', 'from',
-    'match', 'with', 'if', 'then', 'else', 'fun', 'do', 'in', 'return', 'at',
-  ]),
-  tactics: new Set([
-    'intro', 'intros', 'rintro', 'apply', 'exact', 'refine', 'use', 'exists',
-    'rw', 'rewrite', 'erw', 'simp', 'simp_all', 'dsimp',
-    'cases', 'rcases', 'obtain', 'induction', 'constructor',
-    'left', 'right', 'And.intro', 'Or.inl', 'Or.inr',
-    'assumption', 'contradiction', 'absurd', 'exfalso', 'trivial', 'rfl',
-    'symm', 'trans', 'congr', 'ext', 'funext', 'propext',
-    'ring', 'linarith', 'nlinarith', 'omega', 'decide', 'aesop', 'tauto',
-    'specialize', 'revert', 'clear', 'rename_i', 'change', 'unfold',
-    'repeat', 'first', 'try', 'all_goals', 'any_goals',
-  ]),
-  holes: new Set(['sorry', 'admit']),
-  types: new Set([
-    'Prop', 'Type', 'Sort', 'Nat', 'Int', 'Bool', 'String', 'Char', 'Unit', 'Empty',
-    'List', 'Array', 'Option', 'Sum', 'Prod', 'Sigma', 'Subtype',
-    'True', 'False', 'And', 'Or', 'Not', 'Iff', 'Eq', 'Exists',
-  ]),
-  isIdentExtra: (ch) => ch === '\'' || ch === '?' || ch === '!' || (ch >= '₀' && ch <= '₉'),
+  keywords: LEAN4_KEYWORDS,
+  tactics: LEAN4_TACTICS,
+  holes: LEAN4_HOLES,
+  types: LEAN4_TYPES,
+  isIdentExtra: isLean4IdentExtra,
 });
 
 export function parseLean4Imports(source, workspacePathSet = null) {
@@ -172,6 +199,24 @@ export const lean4Profile = Object.freeze({
   blockComment: { open: '/-', close: '-/', nested: true },
   enableAbbreviations: true,
   abbreviations: LEAN4_ABBREVIATIONS,
+  vocabulary: Object.freeze({
+    declStarters: LEAN4_DECL_STARTERS,
+    keywords: LEAN4_KEYWORDS,
+    tactics: LEAN4_TACTICS,
+    types: LEAN4_TYPES,
+    holes: LEAN4_HOLES,
+    reservedWords: LEAN4_RESERVED_WORDS,
+  }),
+  isIdentStart: lean4IdentMatcher.isIdentStart,
+  isIdentPart: lean4IdentMatcher.isIdentPart,
+  isValidIdentifier: lean4IdentMatcher.isValidIdentifier,
+  pathToModuleName(relPath) {
+    const clean = String(relPath || '')
+      .replace(/\\/g, '/')
+      .replace(/^\/+/, '')
+      .replace(/\.lean$/i, '');
+    return clean.split('/').map((s) => s.trim()).filter(Boolean).join('.');
+  },
   starterTemplate(stem) {
     return `-- ${stem}.lean\n\ntheorem ${stem}_step (P Q : Prop) (hp : P) (hpq : P → Q) : Q := by\n  sorry\n`;
   },
@@ -182,7 +227,10 @@ export const lean4Profile = Object.freeze({
   computeAutoIndent(lineBeforeCursor) {
     const leading = (/^[ \t]*/.exec(lineBeforeCursor) || [''])[0];
     const code = lineBeforeCursor.replace(/--.*$/, '').trimEnd();
-    if (/(?::=\s*by|\bby|\bwhere|\bdo)\s*$/.test(code) || /^\s*·\s*$/.test(code)) {
+    if (/^\s*·(?:\s|$)/.test(code)) {
+      return `${leading}  `;
+    }
+    if (/(?::=\s*by|\bby|\bwhere|\bdo|\bwith|=>)\s*$/.test(code)) {
       return `${leading}  `;
     }
     return leading;

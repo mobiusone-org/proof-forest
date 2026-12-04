@@ -71,6 +71,14 @@ type RawUploadFile struct {
 	Content string `json:"content"`
 }
 
+// BatchFileUpdate describes one workspace file update inside an atomic multi-file save (`SaveFiles`).
+type BatchFileUpdate struct {
+	Path         string              `json:"path"`
+	Source       string              `json:"source"`
+	Layout       *lean.SidecarLayout `json:"layout,omitempty"`
+	UpdateLayout bool                `json:"updateLayout,omitempty"`
+}
+
 type WorkspaceStore struct {
 	mu         sync.RWMutex
 	rootDir    string
@@ -733,6 +741,92 @@ func (s *WorkspaceStore) saveFileInternal(wsID, relPath, source string, layout *
 
 	snap, err := s.loadWorkspaceLocked(wsID)
 	return snap, normSrc, err
+}
+
+// SaveFiles atomically validates and persists multiple workspace files under a single store lock.
+// Files with `UpdateLayout == false && Layout == nil` preserve any existing `.proof-forest.json` sidecar untouched.
+func (s *WorkspaceStore) SaveFiles(wsID string, updates []BatchFileUpdate, activeFile string, setActive bool) (*WorkspaceSnapshot, []string, error) {
+	if len(updates) == 0 {
+		return nil, nil, errors.New("files batch cannot be empty")
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	wsDir, err := s.resolveWorkspaceDirLocked(wsID)
+	if err != nil {
+		return nil, nil, err
+	}
+	if _, err := os.Stat(wsDir); err != nil {
+		return nil, nil, fmt.Errorf("%w: %q", ErrWorkspaceNotFound, wsID)
+	}
+
+	type validatedItem struct {
+		normPath     string
+		source       string
+		layout       *lean.SidecarLayout
+		updateLayout bool
+	}
+
+	validated := make([]validatedItem, 0, len(updates))
+	seen := make(map[string]int, len(updates))
+	for _, u := range updates {
+		normSrc, nErr := lean.NormalizeSourceWorkspacePath(u.Path)
+		if nErr != nil {
+			return nil, nil, nErr
+		}
+		if _, _, sErr := resolveSafeFileInWorkspace(wsDir, normSrc); sErr != nil {
+			return nil, nil, sErr
+		}
+		item := validatedItem{
+			normPath:     normSrc,
+			source:       u.Source,
+			layout:       u.Layout,
+			updateLayout: u.UpdateLayout || u.Layout != nil,
+		}
+		if prevIdx, dup := seen[normSrc]; dup {
+			validated[prevIdx] = item
+		} else {
+			seen[normSrc] = len(validated)
+			validated = append(validated, item)
+		}
+	}
+
+	var normActive string
+	if strings.TrimSpace(activeFile) != "" {
+		na, aErr := lean.NormalizeSourceWorkspacePath(activeFile)
+		if aErr != nil {
+			return nil, nil, aErr
+		}
+		if _, _, sErr := resolveSafeFileInWorkspace(wsDir, na); sErr != nil {
+			return nil, nil, sErr
+		}
+		normActive = na
+	}
+
+	savedPaths := make([]string, 0, len(validated))
+	for _, item := range validated {
+		if err := s.writeWorkspaceFileLocked(wsDir, item.normPath, item.source, item.layout, item.updateLayout); err != nil {
+			return nil, nil, err
+		}
+		savedPaths = append(savedPaths, item.normPath)
+	}
+
+	meta := readProjectMetaFile(wsDir, wsID)
+	if (setActive && normActive != "") || meta.ActiveFile == "" {
+		if normActive != "" {
+			meta.ActiveFile = normActive
+		} else if len(savedPaths) > 0 {
+			meta.ActiveFile = savedPaths[0]
+		}
+	}
+	meta.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
+	if err := writeProjectMetaFile(wsDir, meta); err != nil {
+		return nil, nil, err
+	}
+
+	snap, err := s.loadWorkspaceLocked(wsID)
+	return snap, savedPaths, err
 }
 
 func (s *WorkspaceStore) RenameEntry(wsID, oldPath, newPath string) (*WorkspaceSnapshot, string, error) {

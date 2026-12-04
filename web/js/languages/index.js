@@ -2,10 +2,39 @@
 // Routes `ProofForest.language` or workspace file extensions (`.lean`, `.v`, ...)
 // to compact declarative LanguageProfiles without duplicating tokenizer loops.
 
-function defaultIdentStart(ch) {
+export function defaultIdentStart(ch) {
   if (!ch) return false;
   const code = ch.charCodeAt(0);
   return (code >= 65 && code <= 90) || (code >= 97 && code <= 122) || ch === '_' || (code >= 0x0370 && code <= 0x03ff);
+}
+
+/**
+ * Builds identifier character predicates and reserved-word-aware identifier validation
+ * shared between the syntax tokenizer, completion engine, and symbol rename validator.
+ */
+export function createIdentMatcher({
+  isIdentStart = defaultIdentStart,
+  isIdentExtra = () => false,
+  reservedWords = new Set(),
+} = {}) {
+  const isIdentPart = (ch) => {
+    if (!ch) return false;
+    if (isIdentStart(ch)) return true;
+    const code = ch.charCodeAt(0);
+    return (code >= 48 && code <= 57) || isIdentExtra(ch);
+  };
+
+  const isValidIdentifier = (word) => {
+    if (typeof word !== 'string' || word.length === 0 || word === '_') return false;
+    if (reservedWords.has(word)) return false;
+    if (!isIdentStart(word[0])) return false;
+    for (let i = 1; i < word.length; i++) {
+      if (!isIdentPart(word[i])) return false;
+    }
+    return true;
+  };
+
+  return Object.freeze({ isIdentStart, isIdentPart, isValidIdentifier });
 }
 
 /**

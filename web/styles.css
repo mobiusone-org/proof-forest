@@ -2452,6 +2452,16 @@ hr.popover-sep {
   text-decoration: underline dotted var(--sky);
 }
 
+::highlight(pf-syn-occurrence) {
+  background-color: var(--sky-tint);
+  text-decoration: underline dotted var(--sky);
+}
+
+::highlight(pf-syn-rename-target) {
+  background-color: var(--mint-tint);
+  text-decoration: underline solid var(--mint);
+}
+
 ::highlight(pf-diag-warning) {
   text-decoration: wavy underline var(--amber);
 }
@@ -2477,6 +2487,18 @@ hr.popover-sep {
 .editor-highlight-layer .syn-operator { color: var(--syn-operator); }
 .editor-highlight-layer .syn-number { color: var(--syn-number); }
 .editor-highlight-layer .syn-import-link { text-decoration: underline dotted var(--sky); }
+.editor-highlight-layer .syn-occurrence {
+  background: var(--sky-tint);
+  color: inherit;
+  text-decoration: underline dotted var(--sky);
+  border-radius: 2px;
+}
+.editor-highlight-layer .syn-rename-target {
+  background: var(--mint-tint);
+  color: inherit;
+  text-decoration: underline solid var(--mint);
+  border-radius: 2px;
+}
 .editor-highlight-layer .diag-squiggle-warn { text-decoration: wavy underline var(--amber); }
 .editor-highlight-layer .diag-squiggle-err { text-decoration: wavy underline var(--danger); }
 
@@ -2494,6 +2516,267 @@ hr.popover-sep {
   font-family: var(--font-mono);
   font-size: var(--fs-2xs);
   box-shadow: var(--shadow-float);
+}
+
+/* Caret-Tethered Lightweight Source IDE Popovers (Completion & Symbol Rename) */
+.editor-caret-anchor {
+  inline-size: 1px;
+  block-size: 18px;
+}
+
+[popover].editor-ide-popover {
+  padding: 5px;
+  border-radius: 9px;
+  border: 1px solid var(--border-mid);
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  box-shadow: var(--shadow-popover);
+  contain: layout paint;
+  flex-direction: column;
+  gap: 3px;
+}
+
+@supports (position-area: block-end) {
+  [popover].editor-ide-popover {
+    margin: 2px 0;
+    inset: auto;
+    position-area: block-end span-inline-end;
+    position-try-fallbacks: flip-block, flip-inline, flip-block flip-inline;
+  }
+}
+
+@supports not (position-area: block-end) {
+  [popover].editor-ide-popover {
+    position: fixed;
+    inset: auto;
+    margin: 0;
+  }
+}
+
+[popover].editor-ide-popover:is(:popover-open, .\:popover-open, .is-manual-open) {
+  display: flex;
+}
+
+@supports not selector(:popover-open) {
+  [popover].editor-ide-popover:not(.\:popover-open):not(.is-manual-open) {
+    display: none;
+  }
+}
+
+.editor-suggest-popover {
+  min-inline-size: calc(16.5rem * var(--ui-scale));
+  max-inline-size: min(calc(26rem * var(--ui-scale)), 92dvw);
+}
+
+.suggest-list {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  max-block-size: min(calc(15rem * var(--ui-scale)), 48dvh);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+.suggest-item {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 7px;
+  min-block-size: 26px;
+  padding: 3px 7px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-primary);
+  font-family: var(--font-mono);
+  font-size: var(--fs-xs);
+  text-align: left;
+  cursor: pointer;
+
+  @media (hover: hover) {
+    &:hover {
+      background: var(--bg-hover);
+    }
+  }
+}
+
+.suggest-item[aria-current="true"] {
+  background: var(--bg-elevated);
+  outline: 1px solid var(--border-strong);
+  outline-offset: -1px;
+}
+
+.suggest-kind {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-inline-size: calc(2.35rem * var(--ui-scale));
+  padding: 1px 4px;
+  border-radius: 4px;
+  font-family: var(--font-sans);
+  font-size: var(--fs-2xs);
+  font-weight: 700;
+  letter-spacing: 0.03em;
+  text-transform: uppercase;
+  background: var(--bg-elevated);
+  color: var(--text-secondary);
+  border: 1px solid var(--border-subtle);
+}
+
+.suggest-kind[data-kind="hyp"],
+.suggest-kind[data-kind="act"] {
+  background: var(--mint-tint);
+  color: var(--mint);
+  border-color: color-mix(in oklab, var(--mint) 30%, transparent);
+}
+
+.suggest-kind[data-kind="thm"],
+.suggest-kind[data-kind="def"],
+.suggest-kind[data-kind="axm"],
+.suggest-kind[data-kind="mod"] {
+  background: var(--sky-tint);
+  color: var(--sky);
+  border-color: color-mix(in oklab, var(--sky) 30%, transparent);
+}
+
+.suggest-kind[data-kind="ind"],
+.suggest-kind[data-kind="ctor"] {
+  background: color-mix(in oklab, var(--syn-type) 13%, transparent);
+  color: var(--syn-type);
+  border-color: color-mix(in oklab, var(--syn-type) 30%, transparent);
+}
+
+.suggest-kind[data-kind="snip"] {
+  background: var(--amber-tint);
+  color: var(--amber);
+  border-color: color-mix(in oklab, var(--amber) 30%, transparent);
+}
+
+.suggest-label {
+  font-weight: 600;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.suggest-star {
+  color: var(--mint);
+  margin-inline-end: 3px;
+}
+
+.suggest-detail {
+  max-inline-size: calc(12rem * var(--ui-scale));
+  color: var(--text-secondary);
+  font-size: var(--fs-2xs);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.suggest-foot {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 9px;
+  padding: 3px 6px 1px;
+  border-block-start: 1px solid var(--border-subtle);
+  color: var(--text-muted);
+  font-family: var(--font-sans);
+  font-size: var(--fs-2xs);
+}
+
+.suggest-foot kbd {
+  padding: 0 3px;
+  border-radius: 3px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-elevated);
+  font-family: var(--font-mono);
+  font-size: inherit;
+}
+
+.editor-rename-popover {
+  padding: 8px 9px;
+  min-inline-size: calc(18.5rem * var(--ui-scale));
+  max-inline-size: min(calc(25rem * var(--ui-scale)), 92dvw);
+}
+
+.editor-rename-form {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.editor-rename-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-inline-size: 0;
+}
+
+.editor-rename-badge {
+  flex: none;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: var(--mint-tint);
+  color: var(--mint);
+  border: 1px solid color-mix(in oklab, var(--mint) 32%, transparent);
+  font-family: var(--font-sans);
+  font-size: var(--fs-2xs);
+  font-weight: 700;
+  letter-spacing: 0.04em;
+}
+
+.editor-rename-badge[data-scope="decl"] {
+  background: var(--sky-tint);
+  color: var(--sky);
+  border-color: color-mix(in oklab, var(--sky) 32%, transparent);
+}
+
+.editor-rename-meta {
+  color: var(--text-secondary);
+  font-family: var(--font-mono);
+  font-size: var(--fs-2xs);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.editor-rename-row {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.editor-rename-row .code-input {
+  flex: 1;
+  min-inline-size: 0;
+}
+
+.editor-rename-ws-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--text-secondary);
+  font-family: var(--font-sans);
+  font-size: var(--fs-xs);
+}
+
+.editor-rename-ws-row input[type="checkbox"] {
+  accent-color: var(--mint);
+  inline-size: 14px;
+  block-size: 14px;
+  margin: 0;
+}
+
+.editor-rename-feedback {
+  font-family: var(--font-sans);
+  font-size: var(--fs-2xs);
+  line-height: 1.35;
+  color: var(--danger);
+}
+
+.editor-rename-feedback[data-tone="warning"] {
+  color: var(--amber);
 }
 
 /* Proof Kernel Diagnostics Strip */

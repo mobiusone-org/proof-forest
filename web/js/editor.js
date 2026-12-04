@@ -10,6 +10,18 @@ import {
   matchesTheoremName,
   LEAN4_ABBREVIATIONS,
 } from './languages/index.js';
+import {
+  WorkspaceSymbolIndex,
+  buildLineStartOffsets,
+  computeCompletions,
+  planSymbolRename,
+  validateRenameTarget,
+  buildRenameEdits,
+  collectCaretOccurrences,
+  computeSmartBracketEdit,
+  computeSmartBackspaceEdit,
+  computeSmartEnterEdit,
+} from './ide.js';
 import { clamp } from './math.js';
 
 const SYNTAX_KINDS = [
@@ -28,6 +40,8 @@ const SYNTAX_KINDS = [
 const HIGHLIGHT_NAMES = [
   ...SYNTAX_KINDS.map((k) => `pf-syn-${k}`),
   'pf-syn-import-link',
+  'pf-syn-occurrence',
+  'pf-syn-rename-target',
   'pf-diag-warning',
   'pf-diag-error',
 ];
@@ -36,16 +50,6 @@ const SUPPORTS_CUSTOM_HIGHLIGHTS =
   typeof CSS !== 'undefined' &&
   Boolean(CSS.highlights) &&
   typeof Highlight === 'function';
-
-function buildLineStartOffsets(text) {
-  const starts = [0];
-  for (let i = 0; i < text.length; i++) {
-    if (text.charCodeAt(i) === 10) {
-      starts.push(i + 1);
-    }
-  }
-  return starts;
-}
 
 function lineColToOffset(lineStarts, textLen, line1, col1) {
   const lineIdx = clamp((line1 || 1) - 1, 0, lineStarts.length - 1);
@@ -436,13 +440,32 @@ export class SourceStudio {
     outlineListEl,
     nextIssueBtn,
     issueLabelEl,
+    renameBtn,
+    caretAnchorEl,
+    suggestPopover,
+    suggestListEl,
+    renamePopover,
+    renameFormEl,
+    renameBadgeEl,
+    renameMetaEl,
+    renameInputEl,
+    renameSubmitBtn,
+    renameCancelBtn,
+    renameWsRowEl,
+    renameWsCheckEl,
+    renameWsLabelEl,
+    renameFeedbackEl,
     getWorkspacePathSet,
+    getWorkspaceFiles,
+    getForest,
     onSourceEdited,
     onCursorNavigate,
     onSelectTree,
     onOpenImportPath,
     onJumpTheoremRef,
     onJumpDiagnostic,
+    onRenameSymbol,
+    onIdeStatus,
   }) {
     this.textarea = textarea;
     this.highlightPre = highlightPre;
@@ -458,15 +481,35 @@ export class SourceStudio {
     this.outlineListEl = outlineListEl;
     this.nextIssueBtn = nextIssueBtn;
     this.issueLabelEl = issueLabelEl;
+    this.renameBtn = renameBtn;
+    this.caretAnchorEl = caretAnchorEl;
+    this.suggestPopover = suggestPopover;
+    this.suggestListEl = suggestListEl;
+    this.renamePopover = renamePopover;
+    this.renameFormEl = renameFormEl;
+    this.renameBadgeEl = renameBadgeEl;
+    this.renameMetaEl = renameMetaEl;
+    this.renameInputEl = renameInputEl;
+    this.renameSubmitBtn = renameSubmitBtn;
+    this.renameCancelBtn = renameCancelBtn;
+    this.renameWsRowEl = renameWsRowEl;
+    this.renameWsCheckEl = renameWsCheckEl;
+    this.renameWsLabelEl = renameWsLabelEl;
+    this.renameFeedbackEl = renameFeedbackEl;
 
     this.getWorkspacePathSet = getWorkspacePathSet || (() => new Set());
+    this.getWorkspaceFiles = getWorkspaceFiles || (() => null);
+    this.getForest = getForest || (() => null);
     this.onSourceEdited = onSourceEdited || (() => {});
     this.onCursorNavigate = onCursorNavigate || (() => {});
     this.onSelectTree = onSelectTree || (() => {});
     this.onOpenImportPath = onOpenImportPath || (() => {});
     this.onJumpTheoremRef = onJumpTheoremRef || (() => {});
     this.onJumpDiagnostic = onJumpDiagnostic || (() => {});
+    this.onRenameSymbol = onRenameSymbol || (async () => {});
+    this.onIdeStatus = onIdeStatus || (() => {});
 
+    this.symbolIndex = new WorkspaceSymbolIndex();
     this.profile = resolveLanguageProfile({ language: 'lean4', filename: 'Main.lean' });
     this.filename = 'Main.lean';
     this.diagnostics = [];
@@ -488,6 +531,20 @@ export class SourceStudio {
     this._issueCursor = -1;
     this._cachedLineHeight = 0;
     this._cachedPadTop = 12;
+    this._cachedPadLeft = 14;
+    this._cachedCharWidth = 7.8;
+
+    this._suggestState = null;
+    this._suggestIndex = 0;
+    this._suggestUserNavigated = false;
+    this._suppressNextAutoSuggest = false;
+    this._activeRenamePlan = null;
+    this._renameOriginCaret = 0;
+    this._renameSubmitting = false;
+    this._lastFallbackOccSig = '';
+    this._lastTokenizedSrc = null;
+    this._lastTokenizedProfileId = '';
+    this._lastTokens = [];
 
     this._initDOM();
     this._bindEvents();
@@ -510,18 +567,28 @@ export class SourceStudio {
       getProfile: () => this.profile,
       hintEl: this.abbrevHintEl,
     });
+
+    if (this.renameInputEl) {
+      attachMathAbbreviationInput(this.renameInputEl, {
+        getProfile: () => this.profile,
+      });
+    }
   }
 
   _measureMetrics() {
     if (!this.textarea || typeof getComputedStyle !== 'function') {
-      return { lineHeight: 20, padTop: 12 };
+      return { lineHeight: 20, padTop: 12, padLeft: 14, charWidth: 7.8 };
     }
     const cs = getComputedStyle(this.textarea);
     const lh = parseFloat(cs.lineHeight) || 20;
     const pt = parseFloat(cs.paddingTop) || 12;
+    const pl = parseFloat(cs.paddingLeft) || 14;
+    const fs = parseFloat(cs.fontSize) || 13;
     this._cachedLineHeight = lh;
     this._cachedPadTop = pt;
-    return { lineHeight: lh, padTop: pt };
+    this._cachedPadLeft = pl;
+    this._cachedCharWidth = fs * 0.6;
+    return { lineHeight: lh, padTop: pt, padLeft: pl, charWidth: this._cachedCharWidth };
   }
 
   _bindEvents() {
@@ -529,15 +596,90 @@ export class SourceStudio {
 
     this.textarea.addEventListener('scroll', () => {
       this.syncScroll();
+      if (this._isSuggestOpen()) {
+        this._closeSuggestPopover();
+      }
+      if (this._isRenameOpen() && this._activeRenamePlan) {
+        this._positionIdePopoverAtOffset(this.renamePopover, this._activeRenamePlan.activeTokenRange.start);
+      }
     }, { passive: true });
 
-    this.textarea.addEventListener('input', () => {
-      this._handleLiveInput();
+    this.textarea.addEventListener('input', (e) => {
+      this._handleLiveInput(e);
       this.onSourceEdited(this.textarea.value);
+    });
+
+    this.textarea.addEventListener('blur', () => {
+      if (this._isSuggestOpen()) {
+        this._closeSuggestPopover();
+      }
     });
 
     this.textarea.addEventListener('keydown', (e) => {
       if (isImeComposingEvent(e)) return;
+
+      // Ctrl + Space or Alt + Escape : Manual sequent-aware completion trigger
+      if (
+        (e.ctrlKey && !e.metaKey && !e.altKey && (e.code === 'Space' || e.key === ' ')) ||
+        (e.altKey && !e.metaKey && !e.ctrlKey && e.key === 'Escape')
+      ) {
+        e.preventDefault();
+        this._openCompletions({ manual: true });
+        return;
+      }
+
+      // F2 : Scoped local or workspace-wide symbol rename
+      if (e.key === 'F2' && !e.metaKey && !e.ctrlKey && !e.altKey && !e.shiftKey) {
+        e.preventDefault();
+        this.openRenameAtCaret();
+        return;
+      }
+
+      // Active completion listbox keyboard navigation (focus stays inside `<textarea>`)
+      if (this._isSuggestOpen() && this._suggestState?.items?.length) {
+        if (e.key === 'Escape') {
+          e.preventDefault();
+          this._closeSuggestPopover();
+          return;
+        }
+        if (!e.metaKey && !e.ctrlKey && !e.altKey && (e.key === 'ArrowDown' || e.key === 'ArrowUp')) {
+          e.preventDefault();
+          const len = this._suggestState.items.length;
+          const step = e.key === 'ArrowDown' ? 1 : -1;
+          this._suggestIndex = (this._suggestIndex + step + len) % len;
+          this._suggestUserNavigated = true;
+          this._syncSuggestSelectionDOM();
+          return;
+        }
+        if (
+          !e.metaKey &&
+          !e.ctrlKey &&
+          !e.altKey &&
+          !e.shiftKey &&
+          !e.defaultPrevented &&
+          (e.key === 'Tab' || e.key === 'Enter')
+        ) {
+          const picked = this._suggestState.items[this._suggestIndex];
+          const curPrefix = this._suggestState.prefix || '';
+          const isAlreadyCompleteToken =
+            e.key === 'Enter' &&
+            !this._suggestUserNavigated &&
+            curPrefix.length > 0 &&
+            (
+              picked?.insertText === curPrefix ||
+              this.profile.vocabulary?.tactics?.has(curPrefix) ||
+              this.profile.vocabulary?.keywords?.has(curPrefix)
+            );
+          if (isAlreadyCompleteToken) {
+            // Let Enter insert a newline cleanly instead of clobbering `exact hp` into `exact hpq`
+            this._closeSuggestPopover();
+          } else if (picked) {
+            e.preventDefault();
+            this._acceptCompletionItem(picked);
+            return;
+          }
+        }
+      }
 
       // Accessibility escape hatch: Escape unlocks Tab focus navigation for the next keypress
       if (e.key === 'Escape') {
@@ -548,6 +690,7 @@ export class SourceStudio {
       // Cmd/Ctrl + / (or ISO physical Slash) : Toggle comments (`--` in Lean 4, `(* ... *)` in Rocq)
       if (isCommentToggleShortcut(e)) {
         e.preventDefault();
+        this._closeSuggestPopover();
         const res = toggleSourceComments(
           this.textarea.value,
           this.textarea.selectionStart,
@@ -555,8 +698,7 @@ export class SourceStudio {
           this.profile,
         );
         if (res.text !== this.textarea.value) {
-          replaceControlRangeUndoable(
-            this.textarea,
+          this._applyProgrammaticEdit(
             res.replaceStart,
             res.replaceEnd,
             res.insertText,
@@ -578,6 +720,7 @@ export class SourceStudio {
       // Alt + ArrowDown / ArrowUp : Step to next / previous open hole or diagnostic
       if (e.altKey && !e.metaKey && !e.ctrlKey && (e.key === 'ArrowDown' || e.key === 'ArrowUp')) {
         e.preventDefault();
+        this._closeSuggestPopover();
         this.stepToIssue(e.key === 'ArrowUp' ? -1 : 1);
         return;
       }
@@ -597,18 +740,73 @@ export class SourceStudio {
 
       this._tabMovesFocusOnce = false;
 
-      // Enter : Prover-aware smart auto-indent
+      // Smart Backspace: empty bracket pair `(|)` or 2-space soft-tab outdent
+      if (e.key === 'Backspace' && !e.metaKey && !e.ctrlKey && !e.altKey && !e.shiftKey) {
+        const bsEdit = computeSmartBackspaceEdit(
+          this.textarea.value,
+          this.textarea.selectionStart,
+          this.textarea.selectionEnd,
+        );
+        if (bsEdit) {
+          e.preventDefault();
+          this._applyProgrammaticEdit(
+            bsEdit.replaceStart,
+            bsEdit.replaceEnd,
+            bsEdit.insertText,
+            bsEdit.selectionStart,
+            bsEdit.selectionEnd,
+          );
+          return;
+        }
+      }
+
+      // Smart Bracket Pair Wrapping, Auto-Closing & Skip-Over (`()`, `{}`, `[]`, `⟨⟩`)
+      if (!e.metaKey && !e.ctrlKey && !e.altKey && !e.defaultPrevented && e.key.length === 1) {
+        const brEdit = computeSmartBracketEdit(
+          this.textarea.value,
+          this.textarea.selectionStart,
+          this.textarea.selectionEnd,
+          e.key,
+          this.profile,
+          this.symbolIndex,
+          this.filename,
+        );
+        if (brEdit) {
+          e.preventDefault();
+          if (brEdit.skipOnly) {
+            this.textarea.setSelectionRange(brEdit.selectionStart, brEdit.selectionEnd);
+            this._closeSuggestPopover();
+          } else {
+            this._applyProgrammaticEdit(
+              brEdit.replaceStart,
+              brEdit.replaceEnd,
+              brEdit.insertText,
+              brEdit.selectionStart,
+              brEdit.selectionEnd,
+            );
+          }
+          return;
+        }
+      }
+
+      // Enter : Smart proof bullet / arm continuation, bracket expansion & prover auto-indent
       if (e.key === 'Enter' && !e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey) {
         if (e.defaultPrevented) return;
-        const start = this.textarea.selectionStart;
-        const end = this.textarea.selectionEnd;
-        const val = this.textarea.value;
-        const lineStart = val.lastIndexOf('\n', Math.max(0, start - 1)) + 1;
-        const lineBefore = val.slice(lineStart, start);
-        const indent = this.profile.computeAutoIndent(lineBefore);
-        if (indent.length > 0) {
+        const enterEdit = computeSmartEnterEdit(
+          this.textarea.value,
+          this.textarea.selectionStart,
+          this.textarea.selectionEnd,
+          this.profile,
+        );
+        if (enterEdit) {
           e.preventDefault();
-          replaceControlRangeUndoable(this.textarea, start, end, `\n${indent}`);
+          this._applyProgrammaticEdit(
+            enterEdit.replaceStart,
+            enterEdit.replaceEnd,
+            enterEdit.insertText,
+            enterEdit.selectionStart,
+            enterEdit.selectionEnd,
+          );
         }
       }
     });
@@ -706,6 +904,13 @@ export class SourceStudio {
     this.nextIssueBtn?.addEventListener('click', () => {
       this.stepToIssue(1);
     });
+
+    // Source bar Rename button (`F2`)
+    this.renameBtn?.addEventListener('click', () => {
+      this.openRenameAtCaret();
+    });
+
+    this._bindIdeOverlayEvents();
   }
 
   _closeOutlinePopover() {
@@ -753,6 +958,7 @@ export class SourceStudio {
   }
 
   setForest(forest, { filename = '' } = {}) {
+    const prevFile = this.filename;
     const nextFile = filename || forest?.filename || this.filename || 'Main.lean';
     this.filename = nextFile;
     this.profile = resolveLanguageProfile({
@@ -761,7 +967,8 @@ export class SourceStudio {
     });
 
     const src = forest?.source ?? '';
-    if (this.textarea && this.textarea.value !== src) {
+    const sourceChanged = Boolean(this.textarea && this.textarea.value !== src);
+    if (sourceChanged) {
       const curVal = this.textarea.value;
       const isFocused = document.activeElement === this.textarea;
       const onlyTrailingDiff =
@@ -769,6 +976,9 @@ export class SourceStudio {
       if (!(isFocused && onlyTrailingDiff)) {
         this.textarea.value = src;
       }
+    }
+    if (this._activeRenamePlan && (nextFile !== prevFile || sourceChanged)) {
+      this._closeRenamePopover({ restoreFocus: false });
     }
     this.diagnostics = Array.isArray(forest?.diagnostics) ? forest.diagnostics : [];
     this.externalTheorems = Array.isArray(forest?.externalTheorems) ? forest.externalTheorems : [];
@@ -818,6 +1028,7 @@ export class SourceStudio {
 
     this._prevLineCount = src.split('\n').length;
     this._issueCursor = -1;
+    this._closeSuggestPopover();
     this.refreshAll();
   }
 
@@ -828,7 +1039,7 @@ export class SourceStudio {
     this._renderGutter();
   }
 
-  _handleLiveInput() {
+  _handleLiveInput(e = null) {
     const src = this.textarea?.value || '';
     const newLineStarts = buildLineStartOffsets(src);
     const newCount = newLineStarts.length;
@@ -862,13 +1073,46 @@ export class SourceStudio {
     }
 
     this._prevLineCount = newCount;
-    this.refreshAll();
+    if (this._activeRenamePlan) {
+      this._closeRenamePopover({ restoreFocus: false });
+    }
+    this.refreshAll(newLineStarts);
     this._syncFromCaret({ reason: 'input', panCanvas: false });
+
+    const suppressSuggest = this._suppressNextAutoSuggest;
+    this._suppressNextAutoSuggest = false;
+    if (suppressSuggest || e?.isComposing) {
+      this._closeSuggestPopover();
+      return;
+    }
+    const inputType = String(e?.inputType || '');
+    if (inputType.startsWith('history') || inputType.startsWith('insertFromPaste')) {
+      this._closeSuggestPopover();
+      return;
+    }
+    if (inputType.startsWith('delete')) {
+      if (this._isSuggestOpen()) {
+        this._openCompletions({ manual: false });
+      }
+      return;
+    }
+    this._openCompletions({ manual: false });
   }
 
-  refreshAll() {
+  _getTokens(src) {
+    if (this._lastTokenizedSrc === src && this._lastTokenizedProfileId === this.profile.id) {
+      return this._lastTokens;
+    }
+    const tokens = this.profile.tokenize(src);
+    this._lastTokenizedSrc = src;
+    this._lastTokenizedProfileId = this.profile.id;
+    this._lastTokens = tokens;
+    return tokens;
+  }
+
+  refreshAll(precomputedLineStarts = null) {
     const src = this.textarea?.value || '';
-    this.lineStarts = buildLineStartOffsets(src);
+    this.lineStarts = precomputedLineStarts || buildLineStartOffsets(src);
     this.resolvedImports = this.profile.parseImports(src, this.getWorkspacePathSet());
     this._measureMetrics();
     this._renderSyntaxAndDiagnostics();
@@ -883,9 +1127,18 @@ export class SourceStudio {
     this._measureMetrics();
     this._renderBands();
     this.syncScroll();
+    if (this._isSuggestOpen()) {
+      this._closeSuggestPopover();
+    }
+    if (this._isRenameOpen() && this._activeRenamePlan) {
+      this._positionIdePopoverAtOffset(this.renamePopover, this._activeRenamePlan.activeTokenRange.start);
+    }
   }
 
   refreshAfterLayoutChange() {
+    if (this._isSuggestOpen()) {
+      this._closeSuggestPopover();
+    }
     const prevLh = this._cachedLineHeight;
     const prevPt = this._cachedPadTop;
     this._measureMetrics();
@@ -909,6 +1162,9 @@ export class SourceStudio {
           this._renderBands();
         }
         this.syncScroll();
+        if (this._isRenameOpen() && this._activeRenamePlan) {
+          this._positionIdePopoverAtOffset(this.renamePopover, this._activeRenamePlan.activeTokenRange.start);
+        }
       });
     }
   }
@@ -1013,6 +1269,16 @@ export class SourceStudio {
       this._renderOutlineUI();
     }
 
+    if (reason !== 'input') {
+      if (this._isSuggestOpen()) {
+        const st = this._suggestState;
+        if (!st || caret < st.replaceStart || caret > st.replaceEnd) {
+          this._closeSuggestPopover();
+        }
+      }
+      this._renderOccurrenceHighlights();
+    }
+
     this.onCursorNavigate({
       line,
       treeId: nextTreeId,
@@ -1104,6 +1370,33 @@ export class SourceStudio {
         };
       }
     }
+
+    // 3. Same-file or imported workspace `def` / `inductive` / constructor declaration
+    const shortRaw = rawSym.includes('.') ? rawSym.slice(rawSym.lastIndexOf('.') + 1) : rawSym;
+    const analysis = this.symbolIndex.getFileAnalysis(this.filename, src, this.profile);
+    const localDecl = analysis.declarations.find((d) => d.shortName === shortRaw);
+    if (localDecl) {
+      return {
+        name: localDecl.shortName,
+        filePath: '',
+        treeId: '',
+        startLine: localDecl.startLine || 1,
+      };
+    }
+    const wsFiles = this.getWorkspaceFiles();
+    if (wsFiles) {
+      for (const impA of this.symbolIndex.getImportedAnalyses(this.filename, src, wsFiles, this.profile)) {
+        const impDecl = impA.declarations.find((d) => !d.isPrivate && d.shortName === shortRaw);
+        if (impDecl) {
+          return {
+            name: impDecl.shortName,
+            filePath: impA.filePath,
+            treeId: '',
+            startLine: impDecl.startLine || 1,
+          };
+        }
+      }
+    }
     return null;
   }
 
@@ -1179,7 +1472,7 @@ export class SourceStudio {
     if (!this.highlightPre) return;
     const src = this.textarea?.value || '';
     const mirrorText = src.endsWith('\n') ? `${src} ` : src;
-    const tokens = this.profile.tokenize(src);
+    const tokens = this._getTokens(src);
     const diagRanges = this._computeDiagByteRanges(src);
     const importLinks = this.resolvedImports.filter((imp) => Boolean(imp.resolvedPath));
 
@@ -1225,12 +1518,13 @@ export class SourceStudio {
       for (const [key, rangeList] of buckets.entries()) {
         if (!rangeList.length) continue;
         const hl = new Highlight(...rangeList);
-        if (key === 'pf-diag-error') hl.priority = 3;
-        else if (key === 'pf-diag-warning') hl.priority = 2;
+        if (key === 'pf-diag-error') hl.priority = 4;
+        else if (key === 'pf-diag-warning') hl.priority = 3;
         else if (key === 'pf-syn-hole' || key === 'pf-syn-import-link') hl.priority = 1;
         else hl.priority = 0;
         CSS.highlights.set(key, hl);
       }
+      this._renderOccurrenceHighlights(src);
       return;
     }
 
@@ -1239,6 +1533,8 @@ export class SourceStudio {
     if (!mirrorText.length) return;
 
     const extRanges = this._collectExternalSymbolRanges(src, tokens);
+    const { occRanges, occKind } = this._computeActiveOccurrenceRanges(src);
+    this._lastFallbackOccSig = `${occKind}:${occRanges.map((r) => `${r.start}-${r.end}`).join(',')}`;
     const boundaries = new Set([0, mirrorText.length]);
     const addSpan = (s, e) => {
       boundaries.add(clamp(s, 0, mirrorText.length));
@@ -1247,6 +1543,7 @@ export class SourceStudio {
     for (const tok of tokens) addSpan(tok.start, tok.end);
     for (const imp of importLinks) addSpan(imp.startOffset, imp.endOffset);
     for (const ext of extRanges) addSpan(ext.start, ext.end);
+    for (const occ of occRanges) addSpan(occ.start, occ.end);
     for (const dr of diagRanges) addSpan(dr.start, dr.end);
 
     const sortedBounds = [...boundaries].sort((a, b) => a - b);
@@ -1265,6 +1562,7 @@ export class SourceStudio {
       const isLink =
         importLinks.some((imp) => imp.startOffset < segEnd && imp.endOffset > segStart) ||
         extRanges.some((ext) => ext.start < segEnd && ext.end > segStart);
+      const isOcc = occRanges.some((occ) => occ.start < segEnd && occ.end > segStart);
       let diagSev = '';
       for (const dr of diagRanges) {
         if (dr.start < segEnd && dr.end > segStart) {
@@ -1277,14 +1575,15 @@ export class SourceStudio {
       }
 
       const textSlice = mirrorText.slice(segStart, segEnd);
-      if (!tok && !isLink && !diagSev) {
+      if (!tok && !isLink && !isOcc && !diagSev) {
         frag.append(textSlice);
         continue;
       }
-      const el = tok?.kind === 'hole' ? document.createElement('mark') : document.createElement('span');
+      const el = (tok?.kind === 'hole' || isOcc) ? document.createElement('mark') : document.createElement('span');
       const classes = [];
       if (tok) classes.push(`syn-${tok.kind}`);
       if (isLink) classes.push('syn-import-link');
+      if (isOcc) classes.push(occKind === 'rename' ? 'syn-rename-target' : 'syn-occurrence');
       if (diagSev === 'error') classes.push('diag-squiggle-err');
       else if (diagSev === 'warning') classes.push('diag-squiggle-warn');
       el.className = classes.join(' ');
@@ -1478,7 +1777,7 @@ export class SourceStudio {
       items.push({ kind: d.severity, line, column: col, message: d.message });
     }
 
-    const tokens = this.profile.tokenize(src);
+    const tokens = this._getTokens(src);
     for (const tok of tokens) {
       if (tok.kind !== 'hole') continue;
       const pos = offsetToLineCol(this.lineStarts, tok.start);
@@ -1523,5 +1822,530 @@ export class SourceStudio {
     const target = issues[this._issueCursor];
     this.focusLineColumn(target.line, target.column, { scroll: true, focusTextarea: true });
     this.onJumpDiagnostic(target);
+  }
+
+  // ==========================================================================
+  // Lightweight Source IDE: Occurrence Highlights, Completion & Scoped Rename
+  // ==========================================================================
+
+  _applyProgrammaticEdit(replaceStart, replaceEnd, insertText, selStart, selEnd) {
+    this._suppressNextAutoSuggest = true;
+    replaceControlRangeUndoable(this.textarea, replaceStart, replaceEnd, insertText, selStart, selEnd);
+    this._suppressNextAutoSuggest = false;
+  }
+
+  _computeActiveOccurrenceRanges(src = this.textarea?.value || '') {
+    if (this._activeRenamePlan?.primaryFileEdit?.ranges?.length) {
+      return {
+        occKind: 'rename',
+        occRanges: this._activeRenamePlan.primaryFileEdit.ranges,
+      };
+    }
+    if (!this.textarea || typeof document === 'undefined' || document.activeElement !== this.textarea) {
+      return { occKind: 'occurrence', occRanges: [] };
+    }
+    const selStart = this.textarea.selectionStart ?? 0;
+    const selEnd = this.textarea.selectionEnd ?? selStart;
+    const occRanges = collectCaretOccurrences({
+      source: src,
+      caretOffset: selStart,
+      selStart,
+      selEnd,
+      filePath: this.filename,
+      profile: this.profile,
+      workspaceFiles: this.getWorkspaceFiles(),
+      symbolIndex: this.symbolIndex,
+    });
+    return { occKind: 'occurrence', occRanges };
+  }
+
+  _renderOccurrenceHighlights(src = this.textarea?.value || '') {
+    if (SUPPORTS_CUSTOM_HIGHLIGHTS && this._mirrorTextNode) {
+      CSS.highlights.delete('pf-syn-occurrence');
+      CSS.highlights.delete('pf-syn-rename-target');
+      const textLen = this._mirrorTextNode.length;
+      if (!textLen) return;
+      const { occKind, occRanges } = this._computeActiveOccurrenceRanges(src);
+      if (!occRanges.length) return;
+      const domRanges = [];
+      for (const r of occRanges) {
+        const s = Math.max(0, Math.min(textLen, r.start));
+        const e = Math.max(s, Math.min(textLen, r.end));
+        if (e <= s) continue;
+        const rng = new Range();
+        rng.setStart(this._mirrorTextNode, s);
+        rng.setEnd(this._mirrorTextNode, e);
+        domRanges.push(rng);
+      }
+      if (!domRanges.length) return;
+      const hl = new Highlight(...domRanges);
+      hl.priority = occKind === 'rename' ? 2 : 1;
+      CSS.highlights.set(occKind === 'rename' ? 'pf-syn-rename-target' : 'pf-syn-occurrence', hl);
+      return;
+    }
+
+    if (!SUPPORTS_CUSTOM_HIGHLIGHTS && this.highlightPre) {
+      const { occKind, occRanges } = this._computeActiveOccurrenceRanges(src);
+      const nextSig = `${occKind}:${occRanges.map((r) => `${r.start}-${r.end}`).join(',')}`;
+      if (nextSig !== this._lastFallbackOccSig) {
+        this._renderSyntaxAndDiagnostics();
+      }
+    }
+  }
+
+  _bindIdeOverlayEvents() {
+    if (this.suggestPopover) {
+      // Keep focus in `<textarea>` when clicking a completion item
+      this.suggestPopover.addEventListener('pointerdown', (e) => {
+        if (e.target?.closest?.('[data-suggest-idx]')) {
+          e.preventDefault();
+        }
+      });
+      this.suggestPopover.addEventListener('click', (e) => {
+        const btn = e.target?.closest?.('[data-suggest-idx]');
+        if (!btn || !this._suggestState) return;
+        const idx = Number(btn.dataset.suggestIdx);
+        const item = this._suggestState.items[idx];
+        if (item) {
+          this._acceptCompletionItem(item);
+        }
+      });
+      this.suggestPopover.addEventListener('toggle', (e) => {
+        if (e.newState === 'closed') {
+          this._suggestState = null;
+        }
+      });
+    }
+
+    if (this.renamePopover) {
+      this.renamePopover.addEventListener('toggle', (e) => {
+        if (e.newState === 'closed' && this._activeRenamePlan) {
+          this._activeRenamePlan = null;
+          this._renderOccurrenceHighlights();
+        }
+      });
+    }
+
+    this.renameInputEl?.addEventListener('input', () => {
+      this._refreshRenameValidationUI();
+    });
+
+    this.renameInputEl?.addEventListener('keydown', (e) => {
+      if (isImeComposingEvent(e)) return;
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        this._closeRenamePopover({ restoreFocus: true });
+      }
+    });
+
+    this.renameCancelBtn?.addEventListener('click', () => {
+      this._closeRenamePopover({ restoreFocus: true });
+    });
+
+    this.renameFormEl?.addEventListener('submit', (e) => {
+      e.preventDefault();
+      this._submitRename();
+    });
+
+    if (typeof document !== 'undefined') {
+      document.addEventListener('pointerdown', (e) => {
+        if (this._isSuggestOpen() && !this.suggestPopover?.contains(e.target) && e.target !== this.textarea) {
+          this._closeSuggestPopover();
+        }
+        if (
+          this._isRenameOpen() &&
+          !this.renamePopover?.contains(e.target) &&
+          !this.renameBtn?.contains?.(e.target)
+        ) {
+          this._closeRenamePopover({ restoreFocus: false });
+        }
+      });
+    }
+  }
+
+  _isPopoverOpen(popEl) {
+    if (!popEl) return false;
+    try {
+      if (popEl.matches(':popover-open')) return true;
+    } catch {}
+    return popEl.classList.contains('is-manual-open');
+  }
+
+  _isSuggestOpen() {
+    return this._isPopoverOpen(this.suggestPopover);
+  }
+
+  _isRenameOpen() {
+    return this._isPopoverOpen(this.renamePopover);
+  }
+
+  _measureCaretViewportAnchor(offset) {
+    if (!this.textarea) return { x: 24, y: 24, lineHeight: 20 };
+    const { lineHeight, padTop, padLeft, charWidth } = this._measureMetrics();
+    const taRect = this.textarea.getBoundingClientRect();
+
+    let x = 0;
+    let y = 0;
+    let measuredViaRange = false;
+
+    if (this._mirrorTextNode && this._mirrorTextNode.length > 0 && typeof Range === 'function') {
+      try {
+        const textLen = this._mirrorTextNode.length;
+        const clamped = clamp(offset, 0, textLen);
+        const rng = new Range();
+        rng.setStart(this._mirrorTextNode, clamped);
+        rng.setEnd(this._mirrorTextNode, clamped);
+        let r = rng.getBoundingClientRect();
+        if (r.width === 0 && r.height === 0 && clamped > 0 && this._mirrorTextNode.nodeValue[clamped - 1] !== '\n') {
+          rng.setStart(this._mirrorTextNode, clamped - 1);
+          rng.setEnd(this._mirrorTextNode, clamped);
+          r = rng.getBoundingClientRect();
+          if (r.top > 0 || r.left > 0) {
+            x = r.right;
+            y = r.top;
+            measuredViaRange = true;
+          }
+        } else if (r.top > 0 || r.left > 0) {
+          x = r.left;
+          y = r.top;
+          measuredViaRange = true;
+        }
+      } catch {
+        measuredViaRange = false;
+      }
+    }
+
+    if (!measuredViaRange) {
+      const pos = offsetToLineCol(this.lineStarts, offset);
+      x = taRect.left + padLeft + (pos.column - 1) * charWidth - this.textarea.scrollLeft;
+      y = taRect.top + padTop + (pos.line - 1) * lineHeight - this.textarea.scrollTop;
+    }
+
+    const clampedX = clamp(Math.round(x), Math.round(taRect.left + 8), Math.round(taRect.right - 16));
+    const clampedY = clamp(Math.round(y), Math.round(taRect.top + 4), Math.round(taRect.bottom - lineHeight));
+    return { x: clampedX, y: clampedY, lineHeight };
+  }
+
+  _positionIdePopoverAtOffset(popEl, offset, anchorId = '--editor-caret-anchor') {
+    if (!popEl || !this.caretAnchorEl) return;
+    const { x, y, lineHeight } = this._measureCaretViewportAnchor(offset);
+    this.caretAnchorEl.style.left = `${x}px`;
+    this.caretAnchorEl.style.top = `${y}px`;
+    this.caretAnchorEl.style.blockSize = `${Math.round(lineHeight)}px`;
+
+    const supportsAnchorArea = typeof CSS !== 'undefined' && CSS.supports?.('position-area: block-end');
+    if (
+      supportsAnchorArea &&
+      (typeof ToggleEvent === 'undefined' || !('source' in ToggleEvent.prototype))
+    ) {
+      this.caretAnchorEl.style.anchorName = anchorId;
+      popEl.style.positionAnchor = anchorId;
+    }
+
+    if (!this._isPopoverOpen(popEl)) {
+      if (typeof popEl.showPopover === 'function') {
+        try {
+          popEl.showPopover({ source: this.caretAnchorEl });
+        } catch {
+          popEl.showPopover();
+        }
+      } else {
+        popEl.classList.add('is-manual-open');
+      }
+    }
+
+    if (!supportsAnchorArea && typeof window !== 'undefined') {
+      const r = popEl.getBoundingClientRect();
+      const w = r.width || 280;
+      const h = r.height || 180;
+      const left = x + w + 12 > window.innerWidth ? Math.max(12, window.innerWidth - w - 12) : x;
+      const belowY = y + lineHeight + 4;
+      const top = belowY + h + 12 > window.innerHeight ? Math.max(12, y - h - 4) : belowY;
+      popEl.style.left = `${Math.round(left)}px`;
+      popEl.style.top = `${Math.round(top)}px`;
+    }
+  }
+
+  _closeSuggestPopover() {
+    this._suggestState = null;
+    this._suggestIndex = 0;
+    this._suggestUserNavigated = false;
+    if (!this.suggestPopover) return;
+    this.suggestPopover.classList.remove('is-manual-open');
+    if (typeof this.suggestPopover.hidePopover === 'function') {
+      try { this.suggestPopover.hidePopover(); } catch {}
+    }
+  }
+
+  _openCompletions({ manual = false } = {}) {
+    if (!this.textarea || !this.suggestPopover || !this.suggestListEl) return;
+    if (this.textarea.selectionStart !== this.textarea.selectionEnd) {
+      this._closeSuggestPopover();
+      return;
+    }
+    const caret = this.textarea.selectionStart ?? 0;
+    const result = computeCompletions({
+      source: this.textarea.value,
+      caretOffset: caret,
+      filePath: this.filename,
+      profile: this.profile,
+      forest: this.getForest(),
+      workspaceFiles: this.getWorkspaceFiles(),
+      symbolIndex: this.symbolIndex,
+      manual,
+    });
+
+    if (!result || !result.items.length) {
+      this._closeSuggestPopover();
+      if (manual) {
+        this.onIdeStatus('No completions at current cursor position');
+      }
+      return;
+    }
+
+    this._suggestState = result;
+    this._suggestIndex = 0;
+    this._suggestUserNavigated = false;
+    this._renderSuggestListDOM();
+    this._positionIdePopoverAtOffset(this.suggestPopover, result.replaceStart);
+  }
+
+  _renderSuggestListDOM() {
+    if (!this.suggestListEl || !this._suggestState) return;
+    const frag = document.createDocumentFragment();
+    this._suggestState.items.forEach((item, idx) => {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'suggest-item';
+      btn.tabIndex = -1;
+      btn.dataset.suggestIdx = String(idx);
+      if (idx === this._suggestIndex) {
+        btn.setAttribute('aria-current', 'true');
+      }
+
+      const kindEl = document.createElement('span');
+      kindEl.className = 'suggest-kind';
+      kindEl.dataset.kind = item.kind;
+      kindEl.textContent = item.kind;
+
+      const labelEl = document.createElement('span');
+      labelEl.className = 'suggest-label';
+      if (item.recommended) {
+        const star = document.createElement('span');
+        star.className = 'suggest-star';
+        star.setAttribute('aria-hidden', 'true');
+        star.textContent = '★';
+        labelEl.appendChild(star);
+      }
+      labelEl.append(item.label);
+
+      const detailEl = document.createElement('span');
+      detailEl.className = 'suggest-detail';
+      detailEl.textContent = item.detail || '';
+
+      btn.append(kindEl, labelEl, detailEl);
+      frag.appendChild(btn);
+    });
+    this.suggestListEl.replaceChildren(frag);
+  }
+
+  _syncSuggestSelectionDOM() {
+    if (!this.suggestListEl) return;
+    const rows = this.suggestListEl.querySelectorAll('[data-suggest-idx]');
+    rows.forEach((row, idx) => {
+      if (idx === this._suggestIndex) {
+        row.setAttribute('aria-current', 'true');
+        row.scrollIntoView?.({ block: 'nearest' });
+      } else {
+        row.removeAttribute('aria-current');
+      }
+    });
+  }
+
+  _acceptCompletionItem(item) {
+    if (!this.textarea || !this._suggestState || !item) return;
+    const { replaceStart } = this._suggestState;
+    const liveEnd = Math.max(replaceStart, this.textarea.selectionStart ?? this._suggestState.replaceEnd);
+    const insertText = item.insertText;
+    const finalStart = typeof item.selectOffsetStart === 'number'
+      ? replaceStart + item.selectOffsetStart
+      : replaceStart + insertText.length;
+    const finalEnd = typeof item.selectOffsetEnd === 'number'
+      ? replaceStart + item.selectOffsetEnd
+      : finalStart;
+
+    this._closeSuggestPopover();
+    this._applyProgrammaticEdit(replaceStart, liveEnd, insertText, finalStart, finalEnd);
+  }
+
+  openRenameAtCaret() {
+    if (!this.textarea || this.textarea.readOnly || this.textarea.disabled || !this.renamePopover || !this.renameInputEl) return false;
+    this._closeSuggestPopover();
+
+    const caret = this.textarea.selectionStart ?? 0;
+    const plan = planSymbolRename({
+      source: this.textarea.value,
+      caretOffset: caret,
+      filePath: this.filename,
+      profile: this.profile,
+      forest: this.getForest(),
+      workspaceFiles: this.getWorkspaceFiles(),
+      symbolIndex: this.symbolIndex,
+    });
+
+    if (!plan.canRename) {
+      this.onIdeStatus(plan.reason || 'Symbol at cursor cannot be renamed');
+      return false;
+    }
+
+    this._activeRenamePlan = plan;
+    this._renameOriginCaret = caret;
+
+    if (this.renameBadgeEl) {
+      this.renameBadgeEl.textContent = plan.badge;
+      this.renameBadgeEl.dataset.scope = plan.scopeKind;
+    }
+
+    const primaryCount = plan.primaryFileEdit.ranges.length;
+    const crossRefCount = plan.crossFileEdits.reduce((s, f) => s + f.ranges.length, 0);
+    const totalFiles = (primaryCount > 0 ? 1 : 0) + plan.crossFileEdits.length;
+
+    if (this.renameMetaEl) {
+      if (plan.scopeKind === 'local') {
+        this.renameMetaEl.textContent = `in ${plan.enclosingDeclName} · ${primaryCount} ${primaryCount === 1 ? 'ref' : 'refs'}`;
+      } else if (totalFiles > 1) {
+        const totalRefs = primaryCount + crossRefCount;
+        this.renameMetaEl.textContent = `${plan.oldName} · ${totalRefs} refs in ${totalFiles} files`;
+      } else {
+        this.renameMetaEl.textContent = `${plan.oldName} · ${primaryCount} ${primaryCount === 1 ? 'ref' : 'refs'}`;
+      }
+    }
+
+    if (this.renameWsRowEl && this.renameWsCheckEl && this.renameWsLabelEl) {
+      const invokedFromImporter = plan.scopeKind === 'decl' && plan.definingFilePath !== this.filename;
+      if (plan.crossFileEdits.length > 0 && !invokedFromImporter) {
+        const otherNames = plan.crossFileEdits
+          .slice(0, 2)
+          .map((f) => f.filePath.split('/').pop())
+          .join(', ');
+        const more = plan.crossFileEdits.length > 2 ? ` +${plan.crossFileEdits.length - 2}` : '';
+        this.renameWsCheckEl.checked = true;
+        this.renameWsCheckEl.disabled = false;
+        this.renameWsLabelEl.textContent =
+          `Update ${crossRefCount} ${crossRefCount === 1 ? 'ref' : 'refs'} in ${otherNames}${more}`;
+        this.renameWsRowEl.hidden = false;
+      } else if (invokedFromImporter) {
+        const extraImporterCount = Math.max(0, plan.crossFileEdits.length - 1);
+        const extraNote = extraImporterCount > 0 ? ` + ${extraImporterCount} more` : '';
+        this.renameWsCheckEl.checked = true;
+        this.renameWsCheckEl.disabled = true;
+        this.renameWsLabelEl.textContent =
+          `Updates definition in ${plan.definingFilePath}${extraNote} (${crossRefCount} ${crossRefCount === 1 ? 'ref' : 'refs'})`;
+        this.renameWsRowEl.hidden = false;
+      } else {
+        this.renameWsCheckEl.checked = true;
+        this.renameWsCheckEl.disabled = false;
+        this.renameWsRowEl.hidden = true;
+      }
+    }
+
+    this.renameInputEl.value = plan.oldName;
+    this._refreshRenameValidationUI();
+    this._renderOccurrenceHighlights();
+    this._positionIdePopoverAtOffset(this.renamePopover, plan.activeTokenRange.start);
+
+    this.renameInputEl.focus({ preventScroll: true });
+    this.renameInputEl.select();
+    return true;
+  }
+
+  _refreshRenameValidationUI() {
+    if (!this._activeRenamePlan || !this.renameInputEl) return { valid: false };
+    const check = validateRenameTarget(this._activeRenamePlan, this.renameInputEl.value);
+    if (this.renameFeedbackEl) {
+      if (check.error) {
+        this.renameFeedbackEl.textContent = check.error;
+        this.renameFeedbackEl.dataset.tone = 'error';
+        this.renameFeedbackEl.hidden = false;
+        this.renameInputEl.setAttribute('aria-invalid', 'true');
+      } else if (check.warning) {
+        this.renameFeedbackEl.textContent = check.warning;
+        this.renameFeedbackEl.dataset.tone = 'warning';
+        this.renameFeedbackEl.hidden = false;
+        this.renameInputEl.removeAttribute('aria-invalid');
+      } else {
+        this.renameFeedbackEl.textContent = '';
+        this.renameFeedbackEl.hidden = true;
+        this.renameInputEl.removeAttribute('aria-invalid');
+      }
+    }
+    if (this.renameSubmitBtn) {
+      const canSubmit = check.valid || Boolean(check.allowWithWarning);
+      this.renameSubmitBtn.disabled = !canSubmit || this._renameSubmitting;
+    }
+    return check;
+  }
+
+  _closeRenamePopover({ restoreFocus = false } = {}) {
+    this._activeRenamePlan = null;
+    if (this.renamePopover) {
+      this.renamePopover.classList.remove('is-manual-open');
+      if (typeof this.renamePopover.hidePopover === 'function') {
+        try { this.renamePopover.hidePopover(); } catch {}
+      }
+    }
+    this._renderOccurrenceHighlights();
+    if (restoreFocus && this.textarea) {
+      this.textarea.focus({ preventScroll: true });
+    }
+  }
+
+  async _submitRename() {
+    if (!this._activeRenamePlan || !this.renameInputEl || this._renameSubmitting) return;
+    const plan = this._activeRenamePlan;
+    const rawNewName = this.renameInputEl.value.trim();
+    if (rawNewName === plan.oldName) {
+      this._closeRenamePopover({ restoreFocus: true });
+      return;
+    }
+    const check = validateRenameTarget(plan, rawNewName);
+    if (!check.valid && !check.allowWithWarning) {
+      this._refreshRenameValidationUI();
+      return;
+    }
+
+    const includeCrossFile =
+      plan.definingFilePath !== this.filename ||
+      Boolean(!this.renameWsCheckEl || this.renameWsCheckEl.checked);
+
+    const edits = buildRenameEdits(plan, rawNewName, {
+      includeCrossFile,
+      caretOffset: this._renameOriginCaret,
+    });
+
+    if (!edits.fileEdits.length) {
+      this._closeRenamePopover({ restoreFocus: true });
+      return;
+    }
+
+    this._renameSubmitting = true;
+    if (this.renameSubmitBtn) this.renameSubmitBtn.disabled = true;
+
+    try {
+      this._closeRenamePopover({ restoreFocus: true });
+      if (edits.activeReplacement.changed) {
+        this._applyProgrammaticEdit(
+          edits.activeReplacement.replaceStart,
+          edits.activeReplacement.replaceEnd,
+          edits.activeReplacement.insertText,
+          edits.activeReplacement.nextCaretOffset,
+          edits.activeReplacement.nextCaretOffset,
+        );
+      }
+      await this.onRenameSymbol(edits);
+    } finally {
+      this._renameSubmitting = false;
+    }
   }
 }

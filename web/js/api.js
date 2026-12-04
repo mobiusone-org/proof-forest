@@ -125,6 +125,11 @@ export const api = {
       method: 'PUT',
       body: payload,
     }),
+  saveWorkspaceFiles: (wsId, payload) =>
+    requestJSON(`/api/workspaces/${encodeURIComponent(wsId)}/files`, {
+      method: 'PUT',
+      body: payload,
+    }),
   renameWorkspaceEntry: (wsId, { oldPath, newPath }) =>
     requestJSON(`/api/workspaces/${encodeURIComponent(wsId)}/rename`, {
       method: 'POST',

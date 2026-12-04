@@ -1,13 +1,55 @@
 // Proof Forest — Rocq LanguageProfile (`rocq` / `.v`)
 // Compact declarative profile sharing `createProverTokenizer` for Gallina / Vernacular / Ltac.
 
-import { createProverTokenizer, stripHeaderCommentsOnLine } from './index.js';
+import { createProverTokenizer, createIdentMatcher, stripHeaderCommentsOnLine } from './index.js';
 
 const ROCQ_DECL_STARTERS = new Set([
   'Theorem', 'Lemma', 'Fact', 'Remark', 'Corollary', 'Proposition', 'Property',
   'Example', 'Definition', 'Fixpoint', 'CoFixpoint', 'Inductive', 'CoInductive',
   'Record', 'Structure', 'Class', 'Instance', 'Axiom', 'Hypothesis', 'Parameter',
 ]);
+
+const ROCQ_KEYWORDS = new Set([
+  ...ROCQ_DECL_STARTERS,
+  'Proof', 'Qed', 'Defined', 'Abort',
+  'Module', 'Section', 'End', 'Require', 'Import', 'Export', 'From', 'Open', 'Close', 'Scope',
+  'Variables', 'Variable', 'Context', 'Let', 'Notation', 'Infix', 'Ltac', 'Local', 'Global',
+  'match', 'with', 'end', 'fun', 'let', 'in', 'if', 'then', 'else', 'fix', 'cofix', 'as', 'return',
+  'forall', 'exists', 'struct',
+]);
+
+const ROCQ_TACTICS = new Set([
+  'intro', 'intros', 'apply', 'eapply', 'exact', 'refine',
+  'rewrite', 'simpl', 'cbn', 'cbv', 'unfold', 'fold', 'change',
+  'destruct', 'induction', 'inversion', 'injection', 'discriminate', 'subst',
+  'split', 'left', 'right', 'exists', 'eexists', 'constructor', 'econstructor',
+  'assumption', 'eassumption', 'contradiction', 'absurd', 'exfalso',
+  'reflexivity', 'symmetry', 'transitivity', 'congruence', 'f_equal',
+  'assert', 'pose', 'specialize', 'generalize', 'dependent', 'revert', 'clear',
+  'auto', 'eauto', 'tauto', 'intuition', 'firstorder', 'lia', 'nia', 'ring', 'field', 'easy', 'now',
+]);
+
+const ROCQ_HOLES = new Set(['admit', 'Admitted', 'give_up']);
+
+const ROCQ_TYPES = new Set([
+  'Prop', 'Set', 'Type', 'SProp',
+  'nat', 'bool', 'Z', 'N', 'positive', 'Q', 'R', 'unit', 'Empty_set',
+  'list', 'option', 'sum', 'prod', 'sig', 'sigT',
+  'True', 'False', 'and', 'or', 'iff', 'eq', 'not', 'ex',
+]);
+
+const ROCQ_RESERVED_WORDS = new Set([
+  ...ROCQ_KEYWORDS,
+  ...ROCQ_HOLES,
+  'Prop', 'Set', 'Type', 'SProp',
+]);
+
+const isRocqIdentExtra = (ch) => ch === '\'';
+
+const rocqIdentMatcher = createIdentMatcher({
+  isIdentExtra: isRocqIdentExtra,
+  reservedWords: ROCQ_RESERVED_WORDS,
+});
 
 export const tokenizeRocq = createProverTokenizer({
   lineComment: null,
@@ -22,32 +64,11 @@ export const tokenizeRocq = createProverTokenizer({
   declStarters: ROCQ_DECL_STARTERS,
   anonDeclStarter: 'Example',
   declStopChars: new Set([':', '(', '{', '.']),
-  keywords: new Set([
-    ...ROCQ_DECL_STARTERS,
-    'Proof', 'Qed', 'Defined', 'Abort',
-    'Module', 'Section', 'End', 'Require', 'Import', 'Export', 'From', 'Open', 'Close', 'Scope',
-    'Variables', 'Variable', 'Context', 'Let', 'Notation', 'Infix', 'Ltac', 'Local', 'Global',
-    'match', 'with', 'end', 'fun', 'let', 'in', 'if', 'then', 'else', 'fix', 'cofix', 'as', 'return',
-    'forall', 'exists', 'struct',
-  ]),
-  tactics: new Set([
-    'intro', 'intros', 'apply', 'eapply', 'exact', 'refine',
-    'rewrite', 'simpl', 'cbn', 'cbv', 'unfold', 'fold', 'change',
-    'destruct', 'induction', 'inversion', 'injection', 'discriminate', 'subst',
-    'split', 'left', 'right', 'exists', 'eexists', 'constructor', 'econstructor',
-    'assumption', 'eassumption', 'contradiction', 'absurd', 'exfalso',
-    'reflexivity', 'symmetry', 'transitivity', 'congruence', 'f_equal',
-    'assert', 'pose', 'specialize', 'generalize', 'dependent', 'revert', 'clear',
-    'auto', 'eauto', 'tauto', 'intuition', 'firstorder', 'lia', 'nia', 'ring', 'field', 'easy', 'now',
-  ]),
-  holes: new Set(['admit', 'Admitted', 'give_up']),
-  types: new Set([
-    'Prop', 'Set', 'Type', 'SProp',
-    'nat', 'bool', 'Z', 'N', 'positive', 'Q', 'R', 'unit', 'Empty_set',
-    'list', 'option', 'sum', 'prod', 'sig', 'sigT',
-    'True', 'False', 'and', 'or', 'iff', 'eq', 'not', 'ex',
-  ]),
-  isIdentExtra: (ch) => ch === '\'',
+  keywords: ROCQ_KEYWORDS,
+  tactics: ROCQ_TACTICS,
+  holes: ROCQ_HOLES,
+  types: ROCQ_TYPES,
+  isIdentExtra: isRocqIdentExtra,
 });
 
 export function parseRocqImports(source, workspacePathSet = null) {
@@ -138,6 +159,24 @@ export const rocqProfile = Object.freeze({
   blockComment: { open: '(*', close: '*)', nested: true },
   enableAbbreviations: false,
   abbreviations: {},
+  vocabulary: Object.freeze({
+    declStarters: ROCQ_DECL_STARTERS,
+    keywords: ROCQ_KEYWORDS,
+    tactics: ROCQ_TACTICS,
+    types: ROCQ_TYPES,
+    holes: ROCQ_HOLES,
+    reservedWords: ROCQ_RESERVED_WORDS,
+  }),
+  isIdentStart: rocqIdentMatcher.isIdentStart,
+  isIdentPart: rocqIdentMatcher.isIdentPart,
+  isValidIdentifier: rocqIdentMatcher.isValidIdentifier,
+  pathToModuleName(relPath) {
+    const clean = String(relPath || '')
+      .replace(/\\/g, '/')
+      .replace(/^\/+/, '')
+      .replace(/\.v$/i, '');
+    return clean.split('/').map((s) => s.trim()).filter(Boolean).join('.');
+  },
   starterTemplate(stem) {
     return `(* ${stem}.v *)\n\nTheorem ${stem}_step : forall P Q : Prop, P -> (P -> Q) -> Q.\nProof.\n  admit.\nAdmitted.\n`;
   },
@@ -148,6 +187,9 @@ export const rocqProfile = Object.freeze({
   computeAutoIndent(lineBeforeCursor) {
     const leading = (/^[ \t]*/.exec(lineBeforeCursor) || [''])[0];
     const trimmed = lineBeforeCursor.trim();
-    return (/^Proof\s*\.$/.test(trimmed) || /^[-+*]\s*$/.test(trimmed)) ? `${leading}  ` : leading;
+    if (/^Proof\s*\.$/.test(trimmed) || /^[-+*](?:\s|$)/.test(trimmed) || /=>\s*$/.test(trimmed)) {
+      return `${leading}  `;
+    }
+    return leading;
   },
 });

@@ -11,6 +11,7 @@ import {
   getTreeOffset,
   setTreeOffset,
   hasAnyTreeOffsets,
+  migrateLayoutForRenamedTree,
 } from './history.js';
 import { computeForestLayout, resolveStageClickTarget } from './layout.js';
 import { ForestRenderer } from './renderer.js';
@@ -177,6 +178,21 @@ const sourceOutlinePopover = document.getElementById('source-outline-popover');
 const sourceOutlineList = document.getElementById('source-outline-list');
 const btnSourceNextIssue = document.getElementById('btn-source-next-issue');
 const sourceIssueLabel = document.getElementById('source-issue-label');
+const btnSourceRename = document.getElementById('btn-source-rename');
+const editorCaretAnchor = document.getElementById('editor-caret-anchor');
+const editorSuggestPopover = document.getElementById('editor-suggest-popover');
+const editorSuggestList = document.getElementById('editor-suggest-list');
+const editorRenamePopover = document.getElementById('editor-rename-popover');
+const editorRenameForm = document.getElementById('editor-rename-form');
+const editorRenameBadge = document.getElementById('editor-rename-badge');
+const editorRenameMeta = document.getElementById('editor-rename-meta');
+const editorRenameInput = document.getElementById('editor-rename-input');
+const editorRenameSubmit = document.getElementById('editor-rename-submit');
+const editorRenameCancel = document.getElementById('editor-rename-cancel');
+const editorRenameWsRow = document.getElementById('editor-rename-ws-row');
+const editorRenameWsCheck = document.getElementById('editor-rename-ws-check');
+const editorRenameWsLabel = document.getElementById('editor-rename-ws-label');
+const editorRenameFeedback = document.getElementById('editor-rename-feedback');
 const diagDrawer = document.getElementById('diag-drawer');
 const fileOpenInput = document.getElementById('file-open-input');
 const folderOpenInput = document.getElementById('folder-open-input');
@@ -342,7 +358,24 @@ const sourceStudio = new SourceStudio({
   outlineListEl: sourceOutlineList,
   nextIssueBtn: btnSourceNextIssue,
   issueLabelEl: sourceIssueLabel,
+  renameBtn: btnSourceRename,
+  caretAnchorEl: editorCaretAnchor,
+  suggestPopover: editorSuggestPopover,
+  suggestListEl: editorSuggestList,
+  renamePopover: editorRenamePopover,
+  renameFormEl: editorRenameForm,
+  renameBadgeEl: editorRenameBadge,
+  renameMetaEl: editorRenameMeta,
+  renameInputEl: editorRenameInput,
+  renameSubmitBtn: editorRenameSubmit,
+  renameCancelBtn: editorRenameCancel,
+  renameWsRowEl: editorRenameWsRow,
+  renameWsCheckEl: editorRenameWsCheck,
+  renameWsLabelEl: editorRenameWsLabel,
+  renameFeedbackEl: editorRenameFeedback,
   getWorkspacePathSet: () => new Set(ws.current.files.keys()),
+  getWorkspaceFiles: () => ws.current.files,
+  getForest: () => state.forest,
 
   onSourceEdited(nextSource) {
     ws.markEditorEdited(nextSource, state.layout);
@@ -422,6 +455,14 @@ const sourceStudio = new SourceStudio({
 
   onJumpDiagnostic(target) {
     selectNodeForSourceLine(target.line, { announceKind: target.kind });
+  },
+
+  async onRenameSymbol(edits) {
+    await executeWorkspaceSymbolRename(edits);
+  },
+
+  onIdeStatus(msg) {
+    if (msg) announceStatus(msg);
   },
 });
 
@@ -3881,15 +3922,33 @@ async function elaborateEditorSource(announceSaved = false) {
 // Interactive Proof Mutation, Undo/Redo History, Context Menu & Theorem Dialog
 // ============================================================================
 
-function captureSnapshot(label = 'Proof edit') {
+function captureSnapshot(label = 'Proof edit', { sourceOverride = undefined, extraFilePaths = null } = {}) {
   if (!state.forest) return null;
   state.layout.orientation = state.orientation;
+  const activePath = ws.current.activePath || state.forest.filename || 'Scratchpad.lean';
+  let extraFiles = null;
+  if (Array.isArray(extraFilePaths) && extraFilePaths.length > 0) {
+    extraFiles = [];
+    for (const p of extraFilePaths) {
+      if (!p || p === activePath) continue;
+      const rec = ws.current.files.get(p);
+      if (rec) {
+        extraFiles.push({
+          path: rec.path,
+          source: rec.source,
+          layout: normalizeLayout(rec.layout),
+          updateLayout: true,
+        });
+      }
+    }
+  }
   return history.capture({
     label,
-    filename: ws.current.activePath || state.forest.filename || 'Scratchpad.lean',
-    source: leanEditor.value,
+    filename: activePath,
+    source: sourceOverride !== undefined ? sourceOverride : leanEditor.value,
     layout: state.layout,
     selectedNodeId: state.ui.selectedNodeId,
+    extraFiles,
   });
 }
 
@@ -3915,6 +3974,33 @@ async function restoreSnapshot(snap) {
   syncOrientationButtons(state.orientation);
 
   const targetFilename = ws.current.activePath || snap.filename;
+
+  if (Array.isArray(snap.extraFiles) && snap.extraFiles.length > 0 && ws.current.id) {
+    const batchFiles = [
+      ...snap.extraFiles.map((ef) => ({
+        path: ef.path,
+        source: ef.source,
+        layout: ef.layout ? normalizeLayout(ef.layout) : undefined,
+        updateLayout: Boolean(ef.updateLayout || ef.layout),
+      })),
+      {
+        path: targetFilename,
+        source: snap.source,
+        layout: normalizeLayout(state.layout, state.orientation),
+        updateLayout: true,
+      },
+    ];
+    const data = await ws.saveBatchFiles({
+      files: batchFiles,
+      activePath: targetFilename,
+      elaborate: true,
+    });
+    if (data?.forest) {
+      applyForest(data.forest, false, snap.selectedNodeId);
+    }
+    return;
+  }
+
   const res = await api.elaborate({
     workspaceId: ws.current.id || undefined,
     filename: targetFilename,
@@ -3933,9 +4019,109 @@ async function restoreSnapshot(snap) {
   }
 }
 
+async function executeWorkspaceSymbolRename(edits) {
+  if (!edits || !Array.isArray(edits.fileEdits) || edits.fileEdits.length === 0 || state.mutating) return;
+  state.mutating = true;
+
+  const activePath = ws.current.activePath || state.forest?.filename || 'Scratchpad.lean';
+  const activeEdit = edits.fileEdits.find((f) => f.path === activePath) || null;
+  const siblingEdits = edits.fileEdits.filter((f) => f.path !== activePath);
+
+  // Capture pre-rename snapshot (including pre-rename active source, layout, and any sibling files)
+  state.layout.orientation = state.orientation;
+  const preExtraFiles = siblingEdits.map((se) => {
+    const sibRec = ws.current.files.get(se.path);
+    return {
+      path: se.path,
+      source: se.prevSource,
+      layout: sibRec ? normalizeLayout(sibRec.layout) : null,
+      updateLayout: Boolean(sibRec),
+    };
+  });
+  const preSnap = history.capture({
+    label: `Rename ${edits.oldName} → ${edits.newName}`,
+    filename: activePath,
+    source: activeEdit ? activeEdit.prevSource : leanEditor.value,
+    layout: state.layout,
+    selectedNodeId: state.ui.selectedNodeId,
+    extraFiles: preExtraFiles,
+  });
+
+  // Migrate SidecarLayout (`treeOffsets`, `nodeOffsets`, `foldedNodes`) on copies first so state stays clean on error
+  const nextActiveLayout = normalizeLayout(state.layout, state.orientation);
+  const migratedSiblingLayouts = new Map();
+  if (edits.scopeKind === 'decl' && edits.isTheoremTree) {
+    if (edits.definingFilePath === activePath) {
+      migrateLayoutForRenamedTree(nextActiveLayout, edits.oldQualifiedName || edits.oldName, edits.newQualifiedName || edits.newName);
+      migrateLayoutForRenamedTree(nextActiveLayout, edits.oldName, edits.newName);
+    } else {
+      const defRec = ws.current.files.get(edits.definingFilePath);
+      if (defRec) {
+        const nextDefLayout = normalizeLayout(defRec.layout);
+        migrateLayoutForRenamedTree(nextDefLayout, edits.oldQualifiedName || edits.oldName, edits.newQualifiedName || edits.newName);
+        migrateLayoutForRenamedTree(nextDefLayout, edits.oldName, edits.newName);
+        migratedSiblingLayouts.set(edits.definingFilePath, nextDefLayout);
+      }
+    }
+  }
+
+  // Always persist all affected files atomically and re-elaborate through the Lean kernel
+  const batchFiles = edits.fileEdits.map((fe) => {
+    if (fe.path === activePath) {
+      return {
+        path: fe.path,
+        source: fe.source,
+        layout: nextActiveLayout,
+        updateLayout: true,
+      };
+    }
+    const migratedLayout = migratedSiblingLayouts.get(fe.path) || null;
+    return {
+      path: fe.path,
+      source: fe.source,
+      layout: migratedLayout || undefined,
+      updateLayout: Boolean(migratedLayout),
+    };
+  });
+
+  if (!batchFiles.some((bf) => bf.path === activePath)) {
+    batchFiles.push({
+      path: activePath,
+      source: leanEditor.value,
+      layout: nextActiveLayout,
+      updateLayout: true,
+    });
+  }
+
+  try {
+    const data = await ws.saveBatchFiles({
+      files: batchFiles,
+      activePath,
+      elaborate: true,
+    });
+    state.layout = nextActiveLayout;
+    commitUndoSnapshot(preSnap);
+    if (data?.forest) {
+      applyForest(data.forest, false, state.ui.selectedNodeId);
+    }
+    const fileNote = edits.fileEdits.length > 1 ? ` across ${edits.fileEdits.length} files` : '';
+    announceStatus(
+      `Renamed ${edits.oldName} → ${edits.newName} (${edits.totalOccurrences} ${edits.totalOccurrences === 1 ? 'ref' : 'refs'}${fileNote})`,
+    );
+  } catch (err) {
+    ws.markEditorEdited(leanEditor.value, state.layout);
+    syncBoardStaleState();
+    announceStatus(`Rename failed: ${err.message}`);
+  } finally {
+    state.mutating = false;
+  }
+}
+
 async function performUndo() {
   if (!history.canUndo || state.mutating) return;
-  const prev = history.popUndo(captureSnapshot('Current'));
+  const topUndo = history.undoStack[history.undoStack.length - 1];
+  const extraPaths = topUndo?.extraFiles?.map((ef) => ef.path) || null;
+  const prev = history.popUndo(captureSnapshot('Current', { extraFilePaths: extraPaths }));
   syncHistoryButtons();
   if (!prev) return;
   try {
@@ -3948,7 +4134,9 @@ async function performUndo() {
 
 async function performRedo() {
   if (!history.canRedo || state.mutating) return;
-  const next = history.popRedo(captureSnapshot('Current'));
+  const topRedo = history.redoStack[history.redoStack.length - 1];
+  const extraPaths = topRedo?.extraFiles?.map((ef) => ef.path) || null;
+  const next = history.popRedo(captureSnapshot('Current', { extraFilePaths: extraPaths }));
   syncHistoryButtons();
   if (!next) return;
   try {

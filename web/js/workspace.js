@@ -363,6 +363,92 @@ export class WorkspaceController {
     }
   }
 
+  /**
+   * Atomically persists one or more workspace files (e.g. symbol rename or multi-file Undo/Redo)
+   * and re-elaborates `activePath` against the updated workspace on the server.
+   */
+  async saveBatchFiles({ files, activePath = this.current.activePath, elaborate = true, setActive = false }) {
+    if (!Array.isArray(files) || files.length === 0) return null;
+    if (this._saveTimer) {
+      clearTimeout(this._saveTimer);
+      this._saveTimer = null;
+    }
+
+    if (!this.current.id) {
+      const activeUpdate = files.find((f) => f.path === activePath) || files[0];
+      const forest = elaborate
+        ? await api.elaborate({
+            filename: activeUpdate.path,
+            source: activeUpdate.source,
+          })
+        : null;
+      return { savedPaths: files.map((f) => f.path), forest };
+    }
+
+    const touchedRecs = [];
+    for (const f of files) {
+      const rec = this.current.files.get(f.path);
+      if (rec) {
+        rec.saving = true;
+        touchedRecs.push(rec);
+      }
+    }
+    this._inFlightSaves++;
+    this.cb.onSyncStatusChanged?.();
+
+    try {
+      const payloadFiles = files.map((f) => ({
+        path: f.path,
+        source: f.source,
+        layout: f.layout ? normalizeLayout(f.layout) : undefined,
+        updateLayout: Boolean(f.updateLayout || f.layout),
+      }));
+
+      const data = await api.saveWorkspaceFiles(this.current.id, {
+        files: payloadFiles,
+        activeFile: activePath || undefined,
+        elaborate,
+        setActive,
+      });
+
+      this.current.sourceRev++;
+      for (const f of payloadFiles) {
+        const rec = this.current.files.get(f.path);
+        if (!rec) continue;
+        rec.source = f.source;
+        rec.savedSource = f.source;
+        if (f.updateLayout && f.layout) {
+          rec.layout = normalizeLayout(f.layout);
+          rec.savedLayoutSig = canonicalLayoutSig(rec.layout);
+        }
+        if (f.path !== activePath) {
+          // Sibling source changed on disk; invalidate cached forest so switching to it re-elaborates cleanly
+          rec.forest = null;
+          rec.elaboratedSource = null;
+          rec.elaboratedAtRev = 0;
+        }
+        this._recomputeDirty(rec);
+      }
+
+      if (data.forest && activePath) {
+        const activeRec = this.current.files.get(activePath);
+        if (activeRec) {
+          activeRec.forest = data.forest;
+          activeRec.elaboratedSource = data.forest.source || activeRec.source;
+          activeRec.elaboratedAtRev = this.current.sourceRev;
+        }
+      }
+
+      return data;
+    } finally {
+      for (const rec of touchedRecs) {
+        rec.saving = false;
+      }
+      this._inFlightSaves = Math.max(0, this._inFlightSaves - 1);
+      this.cb.onTreeChanged?.();
+    }
+  }
+
   recordServerMutatedResult(forest, layout) {
     const cur = this.activeFile;
     if (!cur || !forest) return;

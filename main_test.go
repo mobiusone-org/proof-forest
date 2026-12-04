@@ -56,7 +56,7 @@ func TestStaticAssetsTemplatesAndKernelHonesty(t *testing.T) {
 	// 1. Verify embedded index.html & JS modules (including api.js & history.js) are served with revalidation ETag headers
 	for _, path := range []string{
 		"/", "/styles.css", "/js/app.js", "/js/api.js", "/js/history.js",
-		"/js/workspace.js", "/js/rtree.js", "/js/layout.js", "/js/renderer.js",
+		"/js/editor.js", "/js/ide.js", "/js/workspace.js", "/js/rtree.js", "/js/layout.js", "/js/renderer.js",
 	} {
 		rec := httptest.NewRecorder()
 		mux.ServeHTTP(rec, newLoopbackReq(http.MethodGet, path, nil, ""))
@@ -827,5 +827,119 @@ func TestWorkspaceImportResolutionAndZipRoundTrip(t *testing.T) {
 	mux.ServeHTTP(recSlip, newLoopbackReq(http.MethodPost, "/api/workspaces/import", bytes.NewReader(slipBuf.Bytes()), "application/zip"))
 	if recSlip.Code == http.StatusCreated || recSlip.Code == http.StatusOK {
 		t.Fatalf("expected Zip-Slip archive to be rejected, got %d", recSlip.Code)
+	}
+}
+
+func TestBatchSaveFilesCrossFileRenameAndSidecarPreservation(t *testing.T) {
+	wsDir := t.TempDir()
+	mux := newTestServer(t, wsDir)
+
+	// Seed an untouched sidecar on Syntax.lean and an offset on Progress.lean
+	recSeedSyntax := httptest.NewRecorder()
+	mux.ServeHTTP(recSeedSyntax, newLoopbackReq(http.MethodGet, "/api/workspaces/04-type-safety?file=TypeSafety/Syntax.lean", nil, ""))
+	var initSnap server.WorkspaceSnapshot
+	if err := json.Unmarshal(recSeedSyntax.Body.Bytes(), &initSnap); err != nil {
+		t.Fatalf("unmarshal snapshot: %v", err)
+	}
+
+	var syntaxSrc, progressSrc, preservationSrc string
+	for _, f := range initSnap.Files {
+		switch f.Path {
+		case "TypeSafety/Syntax.lean":
+			syntaxSrc = f.Source
+		case "TypeSafety/Progress.lean":
+			progressSrc = f.Source
+		case "TypeSafety/Preservation.lean":
+			preservationSrc = f.Source
+		}
+	}
+
+	mux.ServeHTTP(httptest.NewRecorder(), newJSONReq(t, http.MethodPut, "/api/workspaces/04-type-safety/file", map[string]any{
+		"path":   "TypeSafety/Syntax.lean",
+		"source": syntaxSrc,
+		"layout": &lean.SidecarLayout{
+			Version:     1,
+			TreeOffsets: map[string]lean.Vec2{"skk_type": {X: 120, Y: -60}},
+		},
+	}))
+
+	// 1. Reject batch containing an invalid traversal path BEFORE modifying any file on disk
+	recInvalid := httptest.NewRecorder()
+	mux.ServeHTTP(recInvalid, newJSONReq(t, http.MethodPut, "/api/workspaces/04-type-safety/files", map[string]any{
+		"files": []map[string]any{
+			{"path": "TypeSafety/Progress.lean", "source": "-- overwritten\n"},
+			{"path": "../escape.lean", "source": "theorem bad : True := by trivial\n"},
+		},
+		"elaborate": false,
+	}))
+	if recInvalid.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 Bad Request on invalid path in batch, got %d", recInvalid.Code)
+	}
+	diskProgressAfterReject, err := os.ReadFile(filepath.Join(wsDir, "04-type-safety", "TypeSafety", "Progress.lean"))
+	if err != nil || string(diskProgressAfterReject) != progressSrc {
+		t.Fatalf("expected Progress.lean on disk untouched after rejected batch")
+	}
+
+	// 2. Atomically rename `theorem progress` -> `theorem progress_verified` across Progress.lean & Preservation.lean
+	renamedProgress := strings.Replace(progressSrc, "theorem progress ", "theorem progress_verified ", 1)
+	updatedPreservation := strings.Replace(
+		preservationSrc,
+		"  sorry",
+		"  exact progress_verified ht",
+		1,
+	)
+
+	recBatch := httptest.NewRecorder()
+	mux.ServeHTTP(recBatch, newJSONReq(t, http.MethodPut, "/api/workspaces/04-type-safety/files", map[string]any{
+		"activeFile": "TypeSafety/Preservation.lean",
+		"elaborate":  true,
+		"files": []map[string]any{
+			{
+				"path":         "TypeSafety/Progress.lean",
+				"source":       renamedProgress,
+				"updateLayout": true,
+				"layout": &lean.SidecarLayout{
+					Version:     1,
+					TreeOffsets: map[string]lean.Vec2{"progress_verified": {X: 260, Y: -140}},
+				},
+			},
+			{
+				"path":         "TypeSafety/Preservation.lean",
+				"source":       updatedPreservation,
+				"updateLayout": false,
+			},
+		},
+	}))
+	if recBatch.Code != http.StatusOK {
+		t.Fatalf("PUT /api/workspaces/04-type-safety/files failed: %d %s", recBatch.Code, recBatch.Body.String())
+	}
+
+	var batchRes struct {
+		SavedPaths []string                 `json:"savedPaths"`
+		Workspace  server.WorkspaceSnapshot `json:"workspace"`
+		Forest     *lean.ProofForest        `json:"forest"`
+	}
+	if err := json.Unmarshal(recBatch.Body.Bytes(), &batchRes); err != nil {
+		t.Fatalf("unmarshal batch response: %v", err)
+	}
+	if batchRes.Forest == nil {
+		t.Fatalf("expected elaborated ProofForest in batch response")
+	}
+	for _, d := range batchRes.Forest.Diagnostics {
+		if d.Severity == "error" {
+			t.Fatalf("unexpected Lean kernel error after cross-file rename batch: %+v", d)
+		}
+	}
+	if batchRes.Forest.Stats.OpenGoals != 0 {
+		t.Fatalf("expected 0 open goals in Preservation.lean after applying progress_verified, got %d", batchRes.Forest.Stats.OpenGoals)
+	}
+
+	// Untouched Syntax.proof-forest.json and updated Progress.proof-forest.json must both exist on disk
+	if _, err := os.Stat(filepath.Join(wsDir, "04-type-safety", "TypeSafety", "Syntax.proof-forest.json")); err != nil {
+		t.Fatalf("expected Syntax.proof-forest.json preserved untouched: %v", err)
+	}
+	progScBytes, err := os.ReadFile(filepath.Join(wsDir, "04-type-safety", "TypeSafety", "Progress.proof-forest.json"))
+	if err != nil || !strings.Contains(string(progScBytes), "progress_verified") {
+		t.Fatalf("expected Progress.proof-forest.json to store migrated offset 'progress_verified', got %s (err=%v)", string(progScBytes), err)
 	}
 }

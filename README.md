@@ -16,7 +16,7 @@ An interactive proof-engineering environment that renders **`bussproofs.sty`-sty
   - Resolves intra-workspace `import` graphs (e.g., `import TypeSafety.Syntax`) in topological order, surfaces exported theorems as `Lem (...)` rule candidates, and automatically diagnoses circular `import` chains.
 - **Multi-Kernel-Ready `Source Studio` & Bidirectional Sync**
   - Isolates prover-specific syntax, vocabulary, and comment conventions behind [`driver.go`](internal/lean/driver.go) (`ProverDriver`) on the backend and [`web/js/languages/`](web/js/languages/) (`LanguageProfile`) on the frontend to accommodate additional kernels (such as Rocq `.v`).
-  - Includes zero-dependency syntax highlighting (CSS Custom Highlight API with DOM fallback), focused theorem range brackets & spotlight bands, inline diagnostic squiggles, a theorem outline jumper, one-click local `import` navigation, and backslash math input (`\to` → `→`).
+  - Includes zero-dependency syntax highlighting (CSS Custom Highlight API with DOM fallback), scoped symbol occurrence highlights, sequent-aware ($\Gamma$ / $\phi$) code completion, scoped & workspace-wide symbol rename (preserving whiteboard layout sidecars with immediate kernel re-elaboration), focused theorem range brackets & spotlight bands, inline diagnostic squiggles, a theorem outline jumper, one-click local `import` navigation, and backslash math input (`\to` → `→`).
 - **Interactive Proof Construction on the Whiteboard**
   - Synthesizes context-aware inference rule candidates for open obligations (`sorry`) from hypotheses $\Gamma$, target goal $\phi$, and in-scope theorems (same-file and imported) for one-click application.
   - Supports free-form tactic entry, contextual right-click menus on empty canvas and sequents, subgoal extraction (`Extract Theorem…`), drag-to-connect `○` ports onto open `sorry` goals (with automatic declaration reordering), detachable premise subtrees (`◦ ⊢ φ` reference stubs), and per-file Undo / Redo (`⌘Z` / `⌘⇧Z`).
@@ -62,6 +62,7 @@ Open `http://127.0.0.1:8420` in your browser (detects the local `lean` toolchain
 | **Topbar `Board` / `Code` switch (`⌘\` / `|`)** | Swap between Whiteboard-first (`Board`) and Code-first (`Code`: full-height center editor + side map) |
 | **Canvas top-right `Fullscreen` (`\`)** | Collapse/restore both side panes for fullscreen whiteboard (split-edge `‹` / `›` tabs or `E` / `B` toggle individually) |
 | **`\to` + `Space` / `Tab` in `Source`** | Expand Lean 4 backslash math/logic abbreviations (also active in `Inspector` and `New Theorem`; JIS `¥` / KS `₩` map to `\`) |
+| **`Ctrl + Space` / Auto-complete · `F2` (`Rename`) in `Source`** | Sequent-aware ($\Gamma$ / $\phi$) code completion · Scoped hypothesis or workspace-wide theorem rename |
 | **`⌘/` · `Alt + ↑/↓` · `⌘↵` · `⌘S` in `Source`** | Toggle comment · Step through open goals/errors · Elaborate · Save to workspace & elaborate |
 | **Gutter `↗` · `F12` · `⌘ + Click` · Inspector `↗` chip** | Jump directly to imported module file or referenced theorem declaration & derivation tree (cross-file) |
 | **Topbar `?` button (`?` key)** | Open keyboard shortcuts & backslash math input reference |

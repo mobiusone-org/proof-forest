@@ -620,6 +620,10 @@
             <button type="button" id="btn-source-next-issue" class="flat-btn compact source-issue-btn" hidden title="Jump to next open goal or diagnostic (Alt + Down)">
               <span id="source-issue-label">1 open</span>
             </button>
+            <button type="button" id="btn-source-rename" class="flat-btn compact source-rename-btn" title="Rename hypothesis or theorem at cursor (F2)">
+              <svg class="ui-icon" width="11" height="11" aria-hidden="true"><use href="#ico-edit"></use></svg>
+              <span>Rename</span>
+            </button>
             <button type="button" id="btn-save-cloud" class="flat-btn compact sync-btn" title="Save file to cloud workspace (Cmd/Ctrl + S)">
               <span id="topbar-sync-state" class="sync-state is-saved" aria-live="off">Saved</span>
             </button>
@@ -642,6 +646,47 @@
           </div>
         </div>
         <div id="diag-drawer" class="diag-drawer" hidden aria-label="Proof kernel diagnostics"></div>
+
+        <!-- Caret-Tethered Lightweight Source IDE Overlays (Completion & Scoped Symbol Rename) -->
+        <span id="editor-caret-anchor" class="menu-anchor editor-caret-anchor" aria-hidden="true"></span>
+        <div id="editor-suggest-popover" popover="manual" class="editor-ide-popover editor-suggest-popover" role="region" aria-label="Code completions">
+          <div id="editor-suggest-list" class="suggest-list"></div>
+          <div class="suggest-foot" aria-hidden="true">
+            <span><kbd>↑↓</kbd> move</span>
+            <span><kbd>Tab</kbd>/<kbd>↵</kbd> accept</span>
+            <span><kbd>Esc</kbd> dismiss</span>
+          </div>
+        </div>
+
+        <div id="editor-rename-popover" popover="manual" class="editor-ide-popover editor-rename-popover" role="dialog" aria-labelledby="editor-rename-label">
+          <form id="editor-rename-form" class="editor-rename-form" novalidate>
+            <div class="editor-rename-head">
+              <span id="editor-rename-badge" class="editor-rename-badge">LOCAL</span>
+              <span id="editor-rename-meta" class="editor-rename-meta"></span>
+            </div>
+            <label for="editor-rename-input" id="editor-rename-label" class="visually-hidden">New symbol identifier</label>
+            <div class="editor-rename-row">
+              <input
+                type="text"
+                id="editor-rename-input"
+                class="flat-input code-input compact-input"
+                required
+                autocorrect="off"
+                autocapitalize="none"
+                spellcheck="false"
+                enterkeyhint="done"
+                aria-describedby="editor-rename-feedback"
+              >
+              <button type="submit" id="editor-rename-submit" class="flat-btn primary compact">Rename</button>
+              <button type="button" id="editor-rename-cancel" class="flat-btn compact">Cancel</button>
+            </div>
+            <div id="editor-rename-ws-row" class="editor-rename-ws-row" hidden>
+              <input type="checkbox" id="editor-rename-ws-check" checked>
+              <label for="editor-rename-ws-check" id="editor-rename-ws-label">Update importing workspace files</label>
+            </div>
+            <div id="editor-rename-feedback" class="editor-rename-feedback" hidden></div>
+          </form>
+        </div>
       </section>
     </main>
   </div>
@@ -888,6 +933,8 @@
             <div class="shortcut-row"><dt><kbd data-mod-kbd="mod">⌘</kbd> + <kbd>S</kbd></dt><dd>Save to cloud workspace &amp; elaborate</dd></div>
             <div class="shortcut-row"><dt><kbd data-mod-kbd="mod">⌘</kbd> + <kbd>/</kbd></dt><dd>Toggle line or block comment</dd></div>
             <div class="shortcut-row"><dt><kbd data-mod-kbd="alt">⌥</kbd> + <kbd>↓</kbd> / <kbd>↑</kbd></dt><dd>Jump to next / previous open goal or error</dd></div>
+            <div class="shortcut-row"><dt><kbd>Ctrl</kbd> + <kbd>Space</kbd></dt><dd>Sequent-aware code completion</dd></div>
+            <div class="shortcut-row"><dt><kbd>F2</kbd></dt><dd>Rename hypothesis or workspace theorem</dd></div>
             <div class="shortcut-row"><dt><kbd>F12</kbd> / <kbd data-mod-kbd="mod-click">⌘+Click</kbd></dt><dd>Go to theorem definition or imported file</dd></div>
             <div class="shortcut-row"><dt><kbd>Tab</kbd> / <kbd data-mod-kbd="shift-tab">⇧Tab</kbd></dt><dd>Indent / outdent lines (<kbd>Esc</kbd> unlocks focus Tab)</dd></div>
           </dl>

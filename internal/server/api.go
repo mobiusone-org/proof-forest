@@ -128,6 +128,7 @@ func (s *Server) RegisterRoutes(mux *http.ServeMux, webFS fs.FS) {
 	api("PATCH /api/workspaces/{ws}", s.handleUpdateWorkspace)
 	api("DELETE /api/workspaces/{ws}", s.handleDeleteWorkspace)
 	api("PUT /api/workspaces/{ws}/file", s.handleSaveWorkspaceFile)
+	api("PUT /api/workspaces/{ws}/files", s.handleSaveWorkspaceFiles)
 	api("POST /api/workspaces/{ws}/rename", s.handleRenameWorkspaceEntry)
 	api("DELETE /api/workspaces/{ws}/file", s.handleDeleteWorkspaceEntry)
 	api("GET /api/workspaces/{ws}/export-zip", s.handleExportWorkspaceZip)
@@ -539,6 +540,50 @@ func (s *Server) handleSaveWorkspaceFile(w http.ResponseWriter, r *http.Request)
 		"savedPath": normPath,
 		"workspace": snap,
 		"forest":    forest,
+	})
+}
+
+func (s *Server) handleSaveWorkspaceFiles(w http.ResponseWriter, r *http.Request) {
+	wsID := r.PathValue("ws")
+	var req struct {
+		Files      []BatchFileUpdate `json:"files"`
+		ActiveFile string            `json:"activeFile,omitempty"`
+		Elaborate  bool              `json:"elaborate"`
+		SetActive  bool              `json:"setActive"`
+	}
+	if !decodeJSONBody(w, r, &req, "invalid batch files payload") {
+		return
+	}
+	snap, savedPaths, err := s.store.SaveFiles(wsID, req.Files, req.ActiveFile, req.SetActive)
+	if err != nil {
+		writeStoreError(w, err)
+		return
+	}
+
+	var forest *lean.ProofForest
+	if req.Elaborate && len(snap.Files) > 0 {
+		targetPath := snap.ActiveFile
+		if strings.TrimSpace(req.ActiveFile) != "" {
+			if normTarget, nErr := lean.NormalizeSourceWorkspacePath(req.ActiveFile); nErr == nil && containsFilePath(snap.Files, normTarget) {
+				targetPath = normTarget
+			}
+		}
+		var targetSource string
+		for i := range snap.Files {
+			if snap.Files[i].Path == targetPath {
+				targetSource = snap.Files[i].Source
+				break
+			}
+		}
+		wsMap := SourceMapFromEntries(snap.Files)
+		drv := lean.DriverForFilename(targetPath)
+		forest = drv.Elaborate(targetPath, targetSource, wsMap)
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"savedPaths": savedPaths,
+		"workspace":  snap,
+		"forest":     forest,
 	})
 }
 

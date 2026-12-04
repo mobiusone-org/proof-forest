@@ -293,7 +293,10 @@ func attachDiagnosticsToNodes(forest *ProofForest) {
 			inTree := false
 			if tr.Range != nil && (d.StartByte > 0 || d.EndByte > 0) {
 				inTree = diagOverlapsRange(d, tr.Range)
-				if !inTree && d.StartByte >= tr.Range.StartByte {
+				// Only attach trailing inter-declaration errors (after `tr.Range.EndByte`) when the kernel
+				// itself marked `tr` as errored (e.g. an unclosed tactic at declaration tail), so skipped
+				// non-theorem commands (`#eval`, rejected declarations) between theorems never taint `tr`.
+				if !inTree && (tr.Verdict == "error" || tr.Verdict == "") && d.StartByte >= tr.Range.StartByte {
 					upperByte := len(forest.Source) + 1
 					if tIdx+1 < len(forest.Trees) && forest.Trees[tIdx+1].Range != nil {
 						upperByte = forest.Trees[tIdx+1].Range.StartByte
@@ -303,9 +306,12 @@ func attachDiagnosticsToNodes(forest *ProofForest) {
 					}
 				}
 			} else {
-				upperLine := tr.EndLine + 1
-				if tIdx+1 < len(forest.Trees) && forest.Trees[tIdx+1].StartLine > 0 {
-					upperLine = forest.Trees[tIdx+1].StartLine - 1
+				upperLine := tr.EndLine
+				if tr.Verdict == "error" || tr.Verdict == "" {
+					upperLine = tr.EndLine + 1
+					if tIdx+1 < len(forest.Trees) && forest.Trees[tIdx+1].StartLine > 0 {
+						upperLine = forest.Trees[tIdx+1].StartLine - 1
+					}
 				}
 				inTree = d.Line >= tr.StartLine && d.Line <= upperLine
 			}

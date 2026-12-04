@@ -19,6 +19,8 @@
 
   --mint: #18e299;
   --mint-tint: rgba(24, 226, 153, 0.11);
+  --axiomatic: #c084fc;
+  --axiomatic-tint: rgba(192, 132, 252, 0.12);
   --amber: #eab308;
   --amber-tint: rgba(234, 179, 8, 0.13);
   --sky: #38bdf8;
@@ -71,6 +73,8 @@
 
   --mint: #047857;
   --mint-tint: rgba(4, 120, 87, 0.09);
+  --axiomatic: #7e22ce;
+  --axiomatic-tint: rgba(126, 34, 206, 0.10);
   --amber: #b45309;
   --amber-tint: rgba(180, 83, 9, 0.10);
   --sky: #0369a1;
@@ -1479,6 +1483,30 @@ summary:focus-visible,
   color: var(--mint);
 }
 
+.insp-k.tone-axiomatic {
+  color: var(--axiomatic);
+}
+
+.insp-axioms-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.insp-axiom-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px;
+  border-radius: 6px;
+  border: 1px solid color-mix(in oklab, var(--axiomatic) 38%, var(--border-subtle));
+  background: var(--axiomatic-tint);
+  color: var(--axiomatic);
+  font-family: var(--font-mono);
+  font-size: var(--fs-xs);
+  line-height: 1.4;
+}
+
 .insp-stale-banner {
   display: flex;
   align-items: center;
@@ -2081,6 +2109,10 @@ hr.popover-sep {
   background: var(--mint);
 }
 
+.outline-status-dot[data-tone="axiomatic"] {
+  background: var(--axiomatic);
+}
+
 .outline-status-dot[data-tone="open"] {
   background: var(--amber);
 }
@@ -2246,6 +2278,10 @@ hr.popover-sep {
   background: var(--mint);
 }
 
+.gutter-line.in-focused-span[data-span-tone="axiomatic"]::before {
+  background: var(--axiomatic);
+}
+
 .gutter-line.in-focused-span[data-span-tone="open"]::before {
   background: var(--amber);
 }
@@ -2336,6 +2372,11 @@ hr.popover-sep {
   inset-inline: 0;
   background: color-mix(in oklab, var(--mint-tint) 48%, transparent);
   border-block: 1px solid color-mix(in oklab, var(--mint) 18%, transparent);
+}
+
+.editor-thm-band[data-tone="axiomatic"] {
+  background: color-mix(in oklab, var(--axiomatic-tint) 52%, transparent);
+  border-block-color: color-mix(in oklab, var(--axiomatic) 22%, transparent);
 }
 
 .editor-thm-band[data-tone="open"] {

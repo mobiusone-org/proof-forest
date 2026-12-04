@@ -1967,9 +1967,12 @@ function syncBoardStaleState() {
 
 function syncEngineBadge({ engineMode = '', leanVersion = '', language = '' } = {}) {
   if (!engineBadge) return;
-  if (engineMode === 'lean4-kernel') {
-    engineBadge.textContent = `${formatShortLeanVersion(leanVersion)} · KERNEL`;
-    engineBadge.title = leanVersion || '';
+  if (engineMode === 'lean4-proof-only') {
+    engineBadge.textContent = `${formatShortLeanVersion(leanVersion)} · PROOF ONLY`;
+    engineBadge.title = `${leanVersion || 'Lean 4'} (Proof-only kernel mode)`;
+  } else if (engineMode === 'lean4-kernel') {
+    engineBadge.textContent = `${formatShortLeanVersion(leanVersion)} · FULL KERNEL`;
+    engineBadge.title = `${leanVersion || 'Lean 4'} (Full kernel mode)`;
   } else if (language && language !== 'lean4') {
     const prof = resolveLanguageProfile({ language });
     engineBadge.textContent = `${prof.displayName.toUpperCase()} · SOURCE ONLY`;
@@ -3289,6 +3292,15 @@ function renderInspector(node) {
       }).join('')}</div>`
     : '';
 
+  const axiomsGroupHtml = (node.treeVerdict === 'axiomatic' && Array.isArray(node.treeUsedAxioms) && node.treeUsedAxioms.length > 0)
+    ? `<div class="insp-group">
+         <span class="insp-k tone-axiomatic">Assumed Axioms (${node.treeUsedAxioms.length})</span>
+         <div class="insp-axioms-list">${node.treeUsedAxioms.map((ax) =>
+           `<span class="insp-axiom-chip"><span aria-hidden="true">◆</span><span>${escapeHTML(ax)}</span></span>`
+         ).join('')}</div>
+       </div>`
+    : '';
+
   inspectorBody.innerHTML = `
     ${staleBannerHtml}
     <div class="insp-group">
@@ -3300,6 +3312,7 @@ function renderInspector(node) {
       ${lemmaRefsHtml}
       ${actionsRow}
     </div>
+    ${axiomsGroupHtml}
     ${errorBoxHtml}
     ${editSectionHtml}
     <div class="insp-group">

@@ -1,8 +1,36 @@
 package lean
 
-import "strings"
+import (
+	"fmt"
+	"strings"
+)
 
-const DefaultLeanFilename = "Scratchpad.lean"
+const (
+	DefaultLeanFilename = "Scratchpad.lean"
+	LeanModeProofOnly   = "proof-only"
+	LeanModeFull        = "full"
+)
+
+// NormalizeLeanMode validates and normalizes a Lean worker execution mode ("proof-only" | "full").
+func NormalizeLeanMode(raw string) (string, error) {
+	trimmed := strings.ToLower(strings.TrimSpace(raw))
+	switch trimmed {
+	case "", LeanModeProofOnly:
+		return LeanModeProofOnly, nil
+	case LeanModeFull:
+		return LeanModeFull, nil
+	default:
+		return "", fmt.Errorf("invalid Lean mode %q (expected %q or %q)", raw, LeanModeProofOnly, LeanModeFull)
+	}
+}
+
+// EngineModeForLeanMode returns the ProofForest.EngineMode label corresponding to a validated Lean mode.
+func EngineModeForLeanMode(mode string) string {
+	if mode == LeanModeFull {
+		return "lean4-kernel"
+	}
+	return "lean4-proof-only"
+}
 
 // ProofForest represents the kernel-verified derivation forest and diagnostics for a source file.
 // Spatial layout (offsets, folds, notes) lives exclusively in SidecarLayout and never inside ProofForest.
@@ -113,7 +141,8 @@ type DerivationTree struct {
 	OriginFile   string            `json:"originFile,omitempty"`
 	DeclKind     string            `json:"declKind"` // theorem | lemma | example | def
 	Statement    string            `json:"statement"`
-	Verdict      string            `json:"verdict"` // verified | incomplete | error | unchecked
+	Verdict      string            `json:"verdict"` // verified | axiomatic | incomplete | error | unchecked
+	UsedAxioms   []string          `json:"usedAxioms,omitempty"`
 	Range        *SyntaxRange      `json:"range,omitempty"`
 	StartLine    int               `json:"startLine"`
 	EndLine      int               `json:"endLine"`

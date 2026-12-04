@@ -32,13 +32,14 @@ An interactive proof-engineering environment that renders **`bussproofs.sty`-sty
 ## Getting Started
 
 ### A. Isolated Two-Container Stack (Recommended: Docker / Colima)
-Starts the lightweight web/API server (`proof-forest`) alongside the sandboxed Lean 4 kernel container (`lean-worker`). Workspace files persist under `./workspaces/`.
+Starts the lightweight web/API server (`proof-forest`) alongside the sandboxed Lean 4 kernel container (`lean-worker`, built by default from the lightweight `worker-slim` proof-only target). Workspace files persist under `./workspaces/`.
 
 ```bash
 docker compose up -d --build
 ```
 * Open `http://127.0.0.1:8420` in your browser.
-* To expose the server on a local LAN or behind a local reverse proxy, specify the allowed `Host` values explicitly via `PROOF_FOREST_BIND_ADDR=0.0.0.0 PROOF_FOREST_ALLOWED_HOSTS="192.168.1.10,.local"` (or `-allowed-hosts` when running the standalone binary).
+* By default, the backend runs in **`proof-only` mode** (disallowing metaprogramming/IO execution while tracking user `axiom` dependencies). For single-user loopback use requiring full Lean 4 metaprogramming, start with `LEAN_WORKER_TARGET=worker-full PROOF_FOREST_LEAN_MODE=full docker compose up -d --build` (or `-lean-mode full` on the standalone binary).
+* To expose the proof-only server on a local LAN or behind a local reverse proxy, specify the allowed `Host` values explicitly via `PROOF_FOREST_BIND_ADDR=0.0.0.0 PROOF_FOREST_ALLOWED_HOSTS="192.168.1.10,.local"` (or `-allowed-hosts` when running the standalone binary).
 * Run `docker compose down` to stop the stack.
 
 ### B. Standalone Host Binary

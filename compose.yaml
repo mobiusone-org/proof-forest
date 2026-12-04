@@ -10,8 +10,12 @@ services:
       - "${PROOF_FOREST_BIND_ADDR:-127.0.0.1}:8420:8420"
     environment:
       - LEAN_WORKER_URL=http://lean-worker:8421
+      - PROOF_FOREST_LEAN_MODE=${PROOF_FOREST_LEAN_MODE:-proof-only}
       - PROOF_FOREST_WORKSPACES_DIR=/app/workspaces
       - PROOF_FOREST_ALLOWED_HOSTS=${PROOF_FOREST_ALLOWED_HOSTS:-}
+    cap_drop:
+      - ALL
+    pids_limit: 256
     security_opt:
       - no-new-privileges:true
     volumes:
@@ -24,21 +28,28 @@ services:
       - lean-sandbox
     restart: unless-stopped
 
-  # 2. Isolated Lean 4 InfoTree Kernel Worker (no host ports, no internet access, read-only rootfs)
+  # 2. Isolated Lean 4 InfoTree Kernel Worker (default `worker-slim` proof-only image, no internet, read-only rootfs)
   lean-worker:
     build:
       context: .
       dockerfile: Dockerfile.lean
+      target: ${LEAN_WORKER_TARGET:-worker-slim}
       args:
         LEAN_VERSION: "4.36.0"
+    environment:
+      - PROOF_FOREST_LEAN_MODE=${PROOF_FOREST_LEAN_MODE:-proof-only}
     read_only: true
     tmpfs:
       - /tmp:size=512m,mode=1777
+    cap_drop:
+      - ALL
+    pids_limit: 128
+    cpus: "2.0"
     security_opt:
       - no-new-privileges:true
     mem_limit: 4g
     healthcheck:
-      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8421/healthz"]
+      test: ["CMD", "/usr/local/bin/lean-worker", "-healthcheck"]
       interval: 5s
       timeout: 3s
       retries: 10

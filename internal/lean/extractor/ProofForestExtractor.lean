@@ -85,16 +85,17 @@ structure NodeOut where
   deriving ToJson
 
 structure TreeOut where
-  id        : String
-  name      : String
-  declKind  : String
-  statement : String
-  verdict   : String
-  range     : Option SyntaxRangeOut := none
-  startLine : Nat
-  endLine   : Nat
-  rootId    : String
-  nodes     : List NodeOut
+  id         : String
+  name       : String
+  declKind   : String
+  statement  : String
+  verdict    : String
+  usedAxioms : List String := []
+  range      : Option SyntaxRangeOut := none
+  startLine  : Nat
+  endLine    : Nat
+  rootId     : String
+  nodes      : List NodeOut
   deriving ToJson
 
 structure ForestStatsOut where
@@ -111,7 +112,7 @@ structure ForestOut where
   fileExt     : String := ".lean"
   filename    : String
   source      : String
-  engineMode  : String := "lean4-kernel"
+  engineMode  : String := "lean4-proof-only"
   leanVersion : String
   parseTimeUs : Nat
   trees       : List TreeOut
@@ -120,6 +121,19 @@ structure ForestOut where
   diagnostics : List DiagnosticOut
   stats       : ForestStatsOut
   deriving ToJson
+
+inductive WorkerMode where
+  | proofOnly
+  | full
+  deriving BEq, Inhabited
+
+def WorkerMode.modeStr : WorkerMode → String
+  | .proofOnly => "proof-only"
+  | .full      => "full"
+
+def WorkerMode.engineModeStr : WorkerMode → String
+  | .proofOnly => "lean4-proof-only"
+  | .full      => "lean4-kernel"
 
 structure RespOut where
   id     : Nat
@@ -567,7 +581,7 @@ partial def findRootByGoal (ctxOpt : Option ContextInfo) (tree : InfoTree) : Opt
   | .node info children =>
     match info, ctxOpt with
     | .ofTacticInfo ti, some ctx =>
-      if ti.stx.getKind.toString.endsWith "byTactic" then
+      if ti.stx.getKind.toString.endsWith "byTactic" && (ti.stx.getPos? true).isSome then
         match ti.goalsBefore.head? with
         | some g => some (g, ctx, ti.mctxBefore, ti.mctxAfter)
         | none => none
@@ -576,15 +590,35 @@ partial def findRootByGoal (ctxOpt : Option ContextInfo) (tree : InfoTree) : Opt
     | _, _ =>
       children.toList.findSome? (findRootByGoal ctxOpt)
 
+partial def collectDeclCommandTrees (tree : InfoTree) : List (Syntax × InfoTree) :=
+  match tree with
+  | .context pctx child =>
+    (collectDeclCommandTrees child).map fun (stx, sub) => (stx, .context pctx sub)
+  | .node (.ofCommandInfo ci) children =>
+    if ci.stx.getKind == `Lean.Parser.Command.declaration then
+      [(ci.stx, tree)]
+    else
+      children.toList.flatMap collectDeclCommandTrees
+  | .node _ children =>
+    children.toList.flatMap collectDeclCommandTrees
+  | .hole _ => []
+
 def extractDeclHeader (stx : Syntax) : Option (String × String) := do
   if stx.getKind != `Lean.Parser.Command.declaration then none
   let decl := stx[1]
-  let k := decl.getKind.toString
-  let declKind :=
-    if k.endsWith "theorem" then "theorem"
-    else if k.endsWith "example" then "example"
-    else if k.endsWith "abbrev" || k.endsWith "definition" then "def"
-    else "theorem"
+  let dk := decl.getKind
+  let declKindOpt : Option String :=
+    if dk == `Lean.Parser.Command.theorem then
+      some "theorem"
+    else if dk == `Lean.Parser.Command.example then
+      some "example"
+    else if dk == `Lean.Parser.Command.definition || dk == `Lean.Parser.Command.abbrev then
+      let hasByBody := decl.getArgs.any fun a =>
+        a.getKind == `Lean.Parser.Command.declValSimple && a[1].getKind == `Lean.Parser.Term.byTactic
+      if hasByBody then some "def" else none
+    else
+      none
+  let declKind ← declKindOpt
   if declKind == "example" then
     some ("example", "example")
   else
@@ -627,13 +661,646 @@ unsafe def initWarmEnv : IO Environment := do
   let (we, _) ← processHeader whdr {} wmsgs warmCtx
   return we
 
-def mkEarlyErrorResponse (t0 : Nat) (req : ReqMsg) (diags : List DiagnosticOut) : IO Json := do
+-- ─── Proof-Only Mode: Closed Syntax Allowlist, `autoParam` Guard & Axiom Tracking ───
+
+def mkDiagnosticAtSyntax (fileMap : FileMap) (stx : Syntax) (severity : String) (msg : String) : DiagnosticOut :=
+  match syntaxRangeOf fileMap stx false with
+  | some r => {
+      startByte := r.startByte
+      endByte   := r.endByte
+      line      := r.startLine
+      column    := r.startCol
+      endLine   := r.endLine
+      endColumn := r.endCol
+      severity  := severity
+      message   := msg
+    }
+  | none => {
+      line     := 1
+      column   := 1
+      severity := severity
+      message  := msg
+    }
+
+def allowedTopCommandKinds : List Name := [
+  `Lean.Parser.Command.declaration,
+  `Lean.Parser.Command.namespace,
+  `Lean.Parser.Command.section,
+  `Lean.Parser.Command.end,
+  `Lean.Parser.Command.variable,
+  `Lean.Parser.Command.universe,
+  `Lean.Parser.Command.open,
+  `Lean.Parser.Command.include,
+  `Lean.Parser.Command.omit,
+  `Lean.Parser.Command.mutual,
+  `Lean.Parser.Command.in,
+  `Lean.Parser.Command.set_option,
+  `Lean.Parser.Command.attribute,
+  `Lean.Parser.Command.deriving,
+  `Lean.Parser.Command.moduleDoc,
+  `Lean.Parser.Command.check,
+  `Lean.Parser.Command.print,
+  `Lean.Parser.Command.printAxioms,
+  `Lean.Parser.Command.printEqns,
+  `Lean.Parser.Command.printSig,
+  `Lean.Parser.Command.eoi
+]
+
+def allowedDeclSubKinds : List Name := [
+  `Lean.Parser.Command.theorem,
+  `Lean.Parser.Command.definition,
+  `Lean.Parser.Command.abbrev,
+  `Lean.Parser.Command.example,
+  `Lean.Parser.Command.inductive,
+  `Lean.Parser.Command.classInductive,
+  `Lean.Parser.Command.structure,
+  `Lean.Parser.Command.instance,
+  `Lean.Parser.Command.axiom
+]
+
+def allowedSimpleAttrs : List Name := [
+  `reducible, `semireducible, `irreducible, `implicit_reducible, `instance_reducible,
+  `inline, `noinline, `always_inline, `inline_if_reduce, `macro_inline,
+  `elab_as_elim, `match_pattern, `refl, `symm, `congr, `deprecated
+]
+
+def allowedDerivingClasses : List Name := [
+  `DecidableEq, `BEq, `Repr, `Inhabited, `Nonempty, `Ord, `Hashable, `LawfulBEq, `ReflBEq, `ToString
+]
+
+def allowedSetOptions : List Name := [
+  `pp.all, `pp.universes, `pp.notation, `pp.explicit, `pp.coercions,
+  `pp.numeralTypes, `pp.natLit, `pp.beta, `pp.fullNames, `pp.privateNames,
+  `pp.funBinderTypes, `pp.letVarTypes, `pp.piBinderTypes, `pp.parens,
+  `pp.proofs, `pp.instances, `pp.instanceTypes, `pp.deepTerms, `pp.maxSteps,
+  `pp.width, `pp.structureInstances, `pp.fieldNotation,
+  `linter.unusedVariables, `linter.deprecated, `linter.unusedTactic,
+  `linter.unreachableTactic, `linter.unusedSimpArgs,
+  `autoImplicit, `relaxedAutoImplicit, `hygiene
+]
+
+def simpAllowedConfigNames : List Name := [
+  `arith, `decide, `zeta, `zetaDelta, `beta, `eta, `iota, `proj,
+  `contextual, `singlePass, `failIfUnchanged, `ground, `onlyContextual,
+  `autoUnfold, `implicitDefEqProofs, `letToHave, `maxSteps, `maxDischargeDepth
+]
+
+def allowedTacticConfigs : List (Name × List Name) := [
+  (`Lean.Parser.Tactic.decide, [`revert, `kernel, `zetaReduce]),
+  (`Lean.Parser.Tactic.simp, simpAllowedConfigNames),
+  (`Lean.Parser.Tactic.simpAll, simpAllowedConfigNames),
+  (`Lean.Parser.Tactic.simpa, simpAllowedConfigNames),
+  (`Lean.Parser.Tactic.simpaArgsRest, simpAllowedConfigNames),
+  (`Lean.Parser.Tactic.dsimp, simpAllowedConfigNames),
+  (`Lean.Parser.Tactic.omega, [`splitNatSub, `splitNatAbs]),
+  (`Lean.Parser.Tactic.lia, [`splitNatSub, `splitNatAbs]),
+  (`Lean.Parser.Tactic.rwSeq, [`occs]),
+  (`Lean.Parser.Tactic.rewriteSeq, [`occs]),
+  (`Lean.Parser.Tactic.apply, [`newGoals, `synthAssignedInstances, `allowSynthFailures])
+]
+
+-- Closed set of every SyntaxNodeKind permitted anywhere inside a command in `proof-only` mode.
+def allowedSyntaxKindsList : List Name := [
+  -- Structural, primitive literals, binders & tokens
+  `null, `ident, `str, `num, `rawNatLit, `hexnum, `scientific, `char, `name,
+  `fieldIdx, `group, `choice, `hygieneInfo, `patternIgnore, `interpolatedStrKind,
+  `Lean.binderIdent, `Lean.explicitBinders, `Lean.bracketedExplicitBinders,
+  `Lean.unbracketedExplicitBinders, `Lean.cdot, `Lean.cdotTk,
+  `precArg, `precLead, `precMax, `precMin, `precMin1,
+  `prioDefault, `prioHigh, `prioLow, `prioMid, `«prec(_)», `«prio(_)»,
+  `token.all, `token.true, `token.false, `token.« <-», `token.« ←», `token.«*»,
+  `token.«->», `token.«.», `token.«<-», `token.«<=», `token.«=>», `token.«·»,
+  `token.«←», `token.«→», `token.«⇐», `token.«⇒», `token.«⊢»,
+
+  -- Universe levels
+  `Lean.Parser.Level.addLit, `Lean.Parser.Level.hole, `Lean.Parser.Level.imax,
+  `Lean.Parser.Level.max, `Lean.Parser.Level.paren,
+
+  -- Commands, declarations & benign modifiers (`unsafe`, `partial`, `meta`, `public`, `opaque` excluded)
+  `Lean.Parser.Command.declaration, `Lean.Parser.Command.theorem, `Lean.Parser.Command.definition,
+  `Lean.Parser.Command.abbrev, `Lean.Parser.Command.example, `Lean.Parser.Command.inductive,
+  `Lean.Parser.Command.classInductive, `Lean.Parser.Command.structure, `Lean.Parser.Command.structureTk,
+  `Lean.Parser.Command.classTk, `Lean.Parser.Command.instance, `Lean.Parser.Command.axiom,
+  `Lean.Parser.Command.ctor, `Lean.Parser.Command.declId, `Lean.Parser.Command.declModifiers,
+  `Lean.Parser.Command.declSig, `Lean.Parser.Command.optDeclSig, `Lean.Parser.Command.declValSimple,
+  `Lean.Parser.Command.declValEqns, `Lean.Parser.Command.whereStructInst, `Lean.Parser.Command.structCtor,
+  `Lean.Parser.Command.structFields, `Lean.Parser.Command.structExplicitBinder,
+  `Lean.Parser.Command.structImplicitBinder, `Lean.Parser.Command.structInstBinder,
+  `Lean.Parser.Command.structSimpleBinder, `Lean.Parser.Command.structParent,
+  `Lean.Parser.Command.extends, `Lean.Parser.Command.optDeriving, `Lean.Parser.Command.deriving,
+  `Lean.Parser.Command.derivingClass, `Lean.Parser.Command.computedField, `Lean.Parser.Command.computedFields,
+  `Lean.Parser.Command.namespace, `Lean.Parser.Command.section, `Lean.Parser.Command.sectionHeader,
+  `Lean.Parser.Command.end, `Lean.Parser.Command.variable, `Lean.Parser.Command.universe,
+  `Lean.Parser.Command.open, `Lean.Parser.Command.openSimple, `Lean.Parser.Command.openOnly,
+  `Lean.Parser.Command.openHiding, `Lean.Parser.Command.openRenaming, `Lean.Parser.Command.openRenamingItem,
+  `Lean.Parser.Command.openScoped, `Lean.Parser.Command.include, `Lean.Parser.Command.omit,
+  `Lean.Parser.Command.mutual, `Lean.Parser.Command.in, `Lean.Parser.Command.set_option,
+  `Lean.Parser.Command.attribute, `Lean.Parser.Command.eraseAttr, `Lean.Parser.Command.moduleDoc,
+  `Lean.Parser.Command.docComment, `Lean.Parser.Command.commentBody,
+  `Lean.Parser.Command.private, `Lean.Parser.Command.protected,
+  `Lean.Parser.Command.noncomputable, `Lean.Parser.Command.nonrec, `Lean.Parser.Command.namedPrio,
+  `Lean.Parser.Command.check, `Lean.Parser.Command.print, `Lean.Parser.Command.printAxioms,
+  `Lean.Parser.Command.printEqns, `Lean.Parser.Command.printSig, `Lean.Parser.Command.eoi,
+
+  -- Safe attribute nodes (`extern`, `export`, `macro`, `simproc*`, `cbv_eval` excluded)
+  `Lean.Parser.Term.attributes, `Lean.Parser.Term.attrInstance, `Lean.Parser.Term.attrKind,
+  `Lean.Parser.Term.local, `Lean.Parser.Term.scoped,
+  `Lean.Parser.Attr.simple, `Lean.Parser.Attr.simp, `Lean.Parser.Attr.instance,
+  `Lean.Parser.Attr.class, `Lean.Parser.Attr.default_instance, `Lean.Parser.Attr.ext, `Lean.Attr.coe,
+
+  -- Termination clauses (`partialFixpoint`, `inductiveFixpoint`, `coinductiveFixpoint` excluded)
+  `Lean.Parser.Termination.suffix, `Lean.Parser.Termination.terminationBy,
+  `Lean.Parser.Termination.terminationBy?, `Lean.Parser.Termination.decreasingBy,
+
+  -- Terms, binders, pattern matching & `calc` (`unsafe`, `byElab`, `includeStr`, `binderTactic`, `do`, `quot` excluded)
+  `Lean.Parser.Term.anonymousCtor, `Lean.Parser.Term.app, `Lean.Parser.Term.arrow,
+  `Lean.Parser.Term.basicFun, `Lean.Parser.Term.binderDefault, `Lean.Parser.Term.binop,
+  `Lean.Parser.Term.binop_lazy, `Lean.Parser.Term.binrel, `Lean.Parser.Term.binrel_no_prop,
+  `Lean.Parser.Term.byTactic, `Lean.Parser.Term.byTactic', `Lean.Parser.Term.cdot,
+  `Lean.Parser.Term.depArrow, `Lean.Parser.Term.dotIdent, `Lean.Parser.Term.ellipsis,
+  `Lean.Parser.Term.optEllipsis, `Lean.Parser.Term.explicit, `Lean.Parser.Term.explicitBinder,
+  `Lean.Parser.Term.explicitUniv, `Lean.Parser.Term.forall, `Lean.Parser.Term.fromTerm,
+  `Lean.Parser.Term.fun, `Lean.Parser.Term.generalizingParam, `Lean.Parser.Term.have,
+  `Lean.Parser.Term.haveI, `Lean.Parser.Term.hole, `Lean.Parser.Term.hygienicLParen,
+  `Lean.Parser.Term.implicitBinder, `Lean.Parser.Term.inaccessible, `Lean.Parser.Term.inferInstanceAs,
+  `Lean.Parser.Term.instBinder, `Lean.Parser.Term.leftact, `Lean.Parser.Term.rightact,
+  `Lean.Parser.Term.let, `Lean.Parser.Term.letConfig, `Lean.Parser.Term.letDecl,
+  `Lean.Parser.Term.letEqnsDecl, `Lean.Parser.Term.letI, `Lean.Parser.Term.letId,
+  `Lean.Parser.Term.letIdDecl, `Lean.Parser.Term.letIdDeclNoBinders, `Lean.Parser.Term.letNegOpt,
+  `Lean.Parser.Term.letOptEq, `Lean.Parser.Term.letOptGeneralize, `Lean.Parser.Term.letOptNondep,
+  `Lean.Parser.Term.letOptUsedOnly, `Lean.Parser.Term.letOptZeta, `Lean.Parser.Term.letOpts,
+  `Lean.Parser.Term.letPatDecl, `Lean.Parser.Term.letPosOpt, `Lean.Parser.Term.letRecDecl,
+  `Lean.Parser.Term.letRecDecls, `Lean.Parser.Term.let_delayed, `Lean.Parser.Term.let_fun,
+  `Lean.Parser.Term.letrec, `Lean.Parser.Term.match, `Lean.Parser.Term.matchAlt,
+  `Lean.Parser.Term.matchAlts, `Lean.Parser.Term.matchAltsWhereDecls, `Lean.Parser.Term.matchDiscr,
+  `Lean.Parser.Term.motive, `Lean.Parser.Term.namedArgument, `Lean.Parser.Term.namedPattern,
+  `Lean.Parser.Term.noImplicitLambda, `Lean.Parser.Term.nofun, `Lean.Parser.Term.noindex,
+  `Lean.Parser.Term.nomatch, `Lean.Parser.Term.open, `Lean.Parser.Term.paren,
+  `Lean.Parser.Term.pipeProj, `Lean.Parser.Term.proj, `Lean.Parser.Term.prop,
+  `Lean.Parser.Term.set_option, `Lean.Parser.Term.show, `Lean.Parser.Term.sorry,
+  `Lean.Parser.Term.sort, `Lean.Parser.Term.strictImplicitBinder, `Lean.Parser.Term.structInst,
+  `Lean.Parser.Term.structInstArrayRef, `Lean.Parser.Term.structInstDefault,
+  `Lean.Parser.Term.structInstField, `Lean.Parser.Term.structInstFieldDef,
+  `Lean.Parser.Term.structInstFieldEqns, `Lean.Parser.Term.structInstFields,
+  `Lean.Parser.Term.structInstLVal, `Lean.Parser.Term.subst, `Lean.Parser.Term.suffices,
+  `Lean.Parser.Term.sufficesDecl, `Lean.Parser.Term.syntheticHole, `Lean.Parser.Term.tuple,
+  `Lean.Parser.Term.type, `Lean.Parser.Term.typeAscription, `Lean.Parser.Term.typeOf,
+  `Lean.Parser.Term.typeSpec, `Lean.Parser.Term.unop, `Lean.Parser.Term.valueOf,
+  `Lean.Parser.Term.whereDecls,
+  `termIfThenElse, `termDepIfThenElse, `termIfLet, `boolIfThenElse,
+  `coeNotation, `coeFunNotation, `coeSortNotation, `termS!_,
+  `Lean.calc, `Lean.calcFirstStep, `Lean.calcStep, `Lean.calcSteps, `Lean.calcTactic,
+  `Lean.«binderPred<_», `Lean.«binderPred>_», `Lean.«binderPred∈_», `Lean.«binderPred∉_»,
+  `Lean.«binderPred≠_», `Lean.«binderPred≤_», `Lean.«binderPred≥_», `Lean.«binderPred⊂_»,
+  `Lean.«binderPred⊃_», `Lean.«binderPred⊆_», `Lean.«binderPred⊇_»,
+  `Lean.«termSatisfies_binder_pred%__», `Lean.«term_Matches_|»,
+  `Lean.«term∀__,_», `Lean.«term∃__,_»,
+
+  -- Standard `Init` & `Std` mathematical, logical, and collection operator notations
+  `«term#[_,]», `«term%[_|_]», `«term-_», `«termExists_,_», `«term[_]»,
+  `«term_!=_», `«term_$__», `«term_%_», `«term_&&&_», `«term_&&_», `«term_*>_»,
+  `«term_*_», `«term_++_», `«term_+_», `«term_-_», `«term_/_», `«term_::_»,
+  `«term_<$>_», `«term_<&&>_», `«term_<&>_», `«term_<*>_», `«term_<*_», `«term_<->_»,
+  `«term_<<<_», `«term_<=<_», `«term_<=_», `«term_<_», `«term_<|>_», `«term_<|_»,
+  `«term_<||>_», `«term_=<<_», `«term_==_», `«term_=_», `«term_>=>_», `«term_>=_»,
+  `«term_>>=_», `«term_>>>_», `«term_>>_», `«term_>_», `«term_\_», `«term_^^^_»,
+  `«term_^_», `«term__[_]'_», `«term__[_]_!», `«term__[_]_?», `«term__[_]»,
+  `«term_|>_», `«term_||_», `«term_|||_», `«term_×'__1», `«term_×'_»,
+  `«term_×__1», `«term_×_», `«term_•_», `«term_⁻¹», `«term_↔_», `«term_∈_»,
+  `«term_∉_», `«term_∘_», `«term_∣_», `«term_∧_», `«term_∨_», `«term_∩_»,
+  `«term_∪_», `«term_≈_», `«term_≍_», `«term_≠_», `«term_≤_», `«term_≥_»,
+  `«term_⊂_», `«term_⊃_», `«term_⊆_», `«term_⊇_», `«term_⊕'_», `«term_⊕_»,
+  `«term{_:_//_}», `«term{_}», `«term{}», `«term~~~_», `«term¬_»,
+  `«termΣ'_,_», `«termΣ_,_», `«term‹_›», `«term∃_,_», `«term∅», `«term∎»,
+  `Array.«term__[:_]», `Array.«term__[_:]», `Array.«term__[_:_]», `Array.«term_~_»,
+  `BitVec.«term__#'__», `BitVec.«term__#__», `Bool.«term_^^_», `Int.«term-[_+1]»,
+  `List.«term_<+:_», `List.«term_<+_», `List.«term_<:+:_», `List.«term_<:+_», `List.«term_~_»,
+  `Rat.«term_/._», `Vector.«term#v[_,]», `Vector.«term_~_»,
+  `Lean.Order.«term_⇨_», `Lean.Order.«term_⊑_», `Lean.Order.«term_⊓_», `Lean.Order.«term_⊔_»,
+  `Lean.Order.«term⊤», `Lean.Order.«term⊥», `Lean.Order.«term⨅_,_», `Lean.Order.«term⨆_,_»,
+  `Std.«term*...*», `Std.«term*...<_», `Std.«term*...=_», `Std.«term*..._»,
+  `Std.«term_...*», `Std.«term_...<_», `Std.«term_...=_», `Std.«term_..._»,
+  `Std.«term_<...*», `Std.«term_<...<_», `Std.«term_<...=_», `Std.«term_<..._»,
+  `Std.Legacy.Range.«term[:_:_]», `Std.Legacy.Range.«term[:_]»,
+  `Std.Legacy.Range.«term[_:_:_]», `Std.Legacy.Range.«term[_:_]»,
+  `Std.HashMap.«term_~m_», `Std.HashMap.Raw.«term_~m_», `Std.HashSet.«term_~m_», `Std.HashSet.Raw.«term_~m_»,
+  `Std.DHashMap.«term_~m_», `Std.DHashMap.Raw.«term_~m_»,
+  `Std.TreeMap.«term_~m_», `Std.TreeMap.Raw.«term_~m_», `Std.TreeSet.«term_~m_», `Std.TreeSet.Raw.«term_~m_»,
+  `Std.DTreeMap.«term_~m_», `Std.DTreeMap.Raw.«term_~m_»,
+
+  -- Standard proof tactics (`nativeDecide`, `decide_cbv`, `cbv`, `runTac`, `bv*`, `sleep`, `dbgTrace` excluded)
+  `Lean.Parser.Tactic.acNf0, `Lean.Parser.Tactic.acRfl, `Lean.Parser.Tactic.allGoals,
+  `Lean.Parser.Tactic.anyGoals, `Lean.Parser.Tactic.apply, `Lean.Parser.Tactic.applyAssumption,
+  `Lean.Parser.Tactic.applyRfl, `Lean.Parser.Tactic.applyRules, `Lean.Parser.Tactic.assumption,
+  `Lean.Parser.Tactic.case, `Lean.Parser.Tactic.case', `Lean.Parser.Tactic.caseArg,
+  `Lean.Parser.Tactic.cases, `Lean.Parser.Tactic.change, `Lean.Parser.Tactic.classical,
+  `Lean.Parser.Tactic.clear, `Lean.Parser.Tactic.clearValue, `Lean.Parser.Tactic.clearValueArg,
+  `Lean.Parser.Tactic.clearValueHyp, `Lean.Parser.Tactic.clearValueStar,
+  `Lean.Parser.Tactic.configItem, `Lean.Parser.Tactic.posConfigItem,
+  `Lean.Parser.Tactic.negConfigItem, `Lean.Parser.Tactic.valConfigItem,
+  `Lean.Parser.Tactic.optConfig, `Lean.Parser.Tactic.congr, `Lean.Parser.Tactic.constructor,
+  `Lean.Parser.Tactic.contradiction, `Lean.Parser.Tactic.decide, `Lean.Parser.Tactic.delta,
+  `Lean.Parser.Tactic.done, `Lean.Parser.Tactic.dsimp, `Lean.Parser.Tactic.dsimpArgs,
+  `Lean.Parser.Tactic.dsimpAutoUnfold, `Lean.Parser.Tactic.dsimpKind,
+  `Lean.Parser.Tactic.elimTarget, `Lean.Parser.Tactic.eqRefl, `Lean.Parser.Tactic.exact,
+  `Lean.Parser.Tactic.exposeNames, `Lean.Parser.Tactic.extractLets, `Lean.Parser.Tactic.fail,
+  `Lean.Parser.Tactic.failIfSuccess, `Lean.Parser.Tactic.falseOrByContra,
+  `Lean.Parser.Tactic.first, `Lean.Parser.Tactic.focus, `Lean.Parser.Tactic.funCases,
+  `Lean.Parser.Tactic.funInduction, `Lean.Parser.Tactic.generalize, `Lean.Parser.Tactic.generalizeArg,
+  `Lean.Parser.Tactic.induction, `Lean.Parser.Tactic.inductionAlt, `Lean.Parser.Tactic.inductionAltLHS,
+  `Lean.Parser.Tactic.inductionAlts, `Lean.Parser.Tactic.injection, `Lean.Parser.Tactic.injections,
+  `Lean.Parser.Tactic.intro, `Lean.Parser.Tactic.introMatch, `Lean.Parser.Tactic.intros,
+  `Lean.Parser.Tactic.left, `Lean.Parser.Tactic.letToHave, `Lean.Parser.Tactic.letrec,
+  `Lean.Parser.Tactic.lia, `Lean.Parser.Tactic.liftLets, `Lean.Parser.Tactic.location,
+  `Lean.Parser.Tactic.locationHyp, `Lean.Parser.Tactic.locationType, `Lean.Parser.Tactic.locationWildcard,
+  `Lean.Parser.Tactic.match, `Lean.Parser.Tactic.normCast0, `Lean.Parser.Tactic.obtain,
+  `Lean.Parser.Tactic.omega, `Lean.Parser.Tactic.open, `Lean.Parser.Tactic.paren,
+  `Lean.Parser.Tactic.pushCast, `Lean.Parser.Tactic.rcases, `Lean.Parser.Tactic.rcasesPat.clear,
+  `Lean.Parser.Tactic.rcasesPat.explicit, `Lean.Parser.Tactic.rcasesPat.ignore,
+  `Lean.Parser.Tactic.rcasesPat.one, `Lean.Parser.Tactic.rcasesPat.paren,
+  `Lean.Parser.Tactic.rcasesPat.tuple, `Lean.Parser.Tactic.rcasesPatLo, `Lean.Parser.Tactic.rcasesPatMed,
+  `Lean.Parser.Tactic.refine, `Lean.Parser.Tactic.refine', `Lean.Parser.Tactic.rename,
+  `Lean.Parser.Tactic.renameI, `Lean.Parser.Tactic.repeat', `Lean.Parser.Tactic.repeat1',
+  `Lean.Parser.Tactic.replace, `Lean.Parser.Tactic.revert, `Lean.Parser.Tactic.rewriteSeq,
+  `Lean.Parser.Tactic.right, `Lean.Parser.Tactic.rintro, `Lean.Parser.Tactic.rintroPat.binder,
+  `Lean.Parser.Tactic.rintroPat.one, `Lean.Parser.Tactic.rotateLeft, `Lean.Parser.Tactic.rotateRight,
+  `Lean.Parser.Tactic.rwRule, `Lean.Parser.Tactic.rwRuleSeq, `Lean.Parser.Tactic.rwSeq,
+  `Lean.Parser.Tactic.rwa, `Lean.Parser.Tactic.rwaAt, `Lean.Parser.Tactic.seq1,
+  `Lean.Parser.Tactic.set_option, `Lean.Parser.Tactic.show, `Lean.Parser.Tactic.simp,
+  `Lean.Parser.Tactic.simpAll, `Lean.Parser.Tactic.simpAllArith, `Lean.Parser.Tactic.simpAllArithBang,
+  `Lean.Parser.Tactic.simpAllAutoUnfold, `Lean.Parser.Tactic.simpAllKind,
+  `Lean.Parser.Tactic.simpArgs, `Lean.Parser.Tactic.simpArith, `Lean.Parser.Tactic.simpArithBang,
+  `Lean.Parser.Tactic.simpAutoUnfold, `Lean.Parser.Tactic.simpErase, `Lean.Parser.Tactic.simpLemma,
+  `Lean.Parser.Tactic.simpPost, `Lean.Parser.Tactic.simpPre, `Lean.Parser.Tactic.simpStar,
+  `Lean.Parser.Tactic.simpa, `Lean.Parser.Tactic.simpaArgsRest, `Lean.Parser.Tactic.simpaUsingBang,
+  `Lean.Parser.Tactic.simpaUsingBangArgsRest, `Lean.Parser.Tactic.skip,
+  `Lean.Parser.Tactic.solveByElim, `Lean.Parser.Tactic.SolveByElim.arg,
+  `Lean.Parser.Tactic.SolveByElim.args, `Lean.Parser.Tactic.SolveByElim.erase,
+  `Lean.Parser.Tactic.SolveByElim.star, `Lean.Parser.Tactic.SolveByElim.using_,
+  `Lean.Parser.Tactic.specialize, `Lean.Parser.Tactic.split, `Lean.Parser.Tactic.subst,
+  `Lean.Parser.Tactic.substEqs, `Lean.Parser.Tactic.substVars, `Lean.Parser.Tactic.symm,
+  `Lean.Parser.Tactic.symmSaturate, `Lean.Parser.Tactic.tacDepIfThenElse,
+  `Lean.Parser.Tactic.tacIfThenElse, `Lean.Parser.Tactic.tacticAc_nf_,
+  `Lean.Parser.Tactic.tacticAdmit, `Lean.Parser.Tactic.tacticAnd_intros,
+  `Lean.Parser.Tactic.tacticApply_mod_cast_, `Lean.Parser.Tactic.tacticAssumption_mod_cast_,
+  `Lean.Parser.Tactic.tacticErw___, `Lean.Parser.Tactic.tacticExact_mod_cast_,
+  `Lean.Parser.Tactic.tacticExfalso, `Lean.Parser.Tactic.tacticHave',
+  `Lean.Parser.Tactic.tacticHaveI__, `Lean.Parser.Tactic.tacticHave__,
+  `Lean.Parser.Tactic.tacticInfer_instance, `Lean.Parser.Tactic.tacticIterate____,
+  `Lean.Parser.Tactic.tacticLet'__, `Lean.Parser.Tactic.tacticLetI__, `Lean.Parser.Tactic.tacticLet__,
+  `Lean.Parser.Tactic.tacticNofun, `Lean.Parser.Tactic.tacticNorm_cast__,
+  `Lean.Parser.Tactic.tacticRepeat_, `Lean.Parser.Tactic.tacticRfl, `Lean.Parser.Tactic.tacticRfl',
+  `Lean.Parser.Tactic.tacticRw_mod_cast___, `Lean.Parser.Tactic.tacticSeq,
+  `Lean.Parser.Tactic.tacticSeq1Indented, `Lean.Parser.Tactic.tacticSeqBracketed,
+  `Lean.Parser.Tactic.tacticSimpa!_, `Lean.Parser.Tactic.tacticSimpa!__1,
+  `Lean.Parser.Tactic.tacticSorry, `Lean.Parser.Tactic.tacticStop_,
+  `Lean.Parser.Tactic.tacticSuffices_, `Lean.Parser.Tactic.tacticTrivial,
+  `Lean.Parser.Tactic.tacticTry_, `Lean.Parser.Tactic.unfold, `Lean.Parser.Tactic.unknown,
+  `Lean.Parser.Tactic.withAnnotateState, `Lean.Parser.Tactic.withImplicit,
+  `Lean.Parser.Tactic.withReducible, `Lean.Parser.Tactic.withReducibleAndInstances,
+  `Lean.Parser.Tactic.withUnfoldingAll, `Lean.Parser.Tactic.withUnfoldingNone,
+  `Lean.Parser.Tactic.«tacticExists_,,», `Lean.Parser.Tactic.«tacticNext_=>_»,
+  `Lean.Parser.Tactic.«tacticNomatch_,,», `Lean.Parser.Tactic.«tactic_<;>_»,
+  `«tacticBy_cases_:_», `«tactic∎», `tacticFunext___,
+  `Lean.Elab.Tactic.Ext.applyExtTheorem, `Lean.Elab.Tactic.Ext.ext, `Lean.Elab.Tactic.Ext.tacticExt1___,
+  `tacticClean_wf, `tacticDecreasing_tactic, `tacticDecreasing_trivial,
+  `tacticDecreasing_trivial_pre_omega, `tacticDecreasing_with_, `tacticSimp_wf,
+  `tacticGet_elem_tactic, `tacticGet_elem_tactic_trivial,
+  `Array.tacticArray_get_dec, `Array.tacticArray_mem_dec,
+  `List.tacticSizeOf_list_dec, `String.Internal.tacticOrder
+]
+
+def allowedSyntaxKinds : NameSet :=
+  allowedSyntaxKindsList.foldl (fun acc k => acc.insert k) {}
+
+def isAllowedImportModule (wsDepMods : List Name) (modName : Name) : Bool :=
+  wsDepMods.contains modName ||
+  modName == `Init || (`Init).isPrefixOf modName ||
+  modName == `Std || (`Std).isPrefixOf modName
+
+def validateHeaderProofOnly
+    (fileMap : FileMap)
+    (header : TSyntax ``Parser.Module.header)
+    (wsDepMods : List Name)
+    : List DiagnosticOut := Id.run do
+  let mut diags : List DiagnosticOut := []
+  let raw := header.raw
+  if !raw[0].isNone then
+    diags := diags ++ [mkDiagnosticAtSyntax fileMap raw[0] "error"
+      "proof-only mode: 'module' header modifier is not permitted"]
+  if !raw[1].isNone then
+    diags := diags ++ [mkDiagnosticAtSyntax fileMap raw[1] "error"
+      "proof-only mode: 'prelude' header modifier is not permitted"]
+  for impStx in raw[2].getArgs do
+    -- `Module.import`: #[optPublic, optMeta, "import", optAll, modIdent, ...]
+    if !impStx[0].isNone || !impStx[1].isNone || !impStx[3].isNone then
+      diags := diags ++ [mkDiagnosticAtSyntax fileMap impStx "error"
+        "proof-only mode: import modifiers ('public', 'meta', 'all') are not permitted"]
+    else
+      let modId := impStx[4].getId
+      if !isAllowedImportModule wsDepMods modId then
+        diags := diags ++ [mkDiagnosticAtSyntax fileMap impStx "error"
+          s!"proof-only mode: import '{modId}' is not permitted (only intra-workspace modules, Init, and Std are allowed)"]
+  return diags
+
+def isSafeLiteralOptionVal (stx : Syntax) (maxNum : Nat) : Bool :=
+  match stx with
+  | .atom _ "true"  => true
+  | .atom _ "false" => true
+  | .ident _ _ `true _  => true
+  | .ident _ _ `false _ => true
+  | .node _ `num _ =>
+    match stx.isNatLit? with
+    | some n => n <= maxNum
+    | none   => false
+  | .node _ `str _ => stx.isStrLit?.isSome
+  | _ => false
+
+def validateTacticOptConfig (parentKind : Name) (optCfg : Syntax) : Option (Syntax × String) := Id.run do
+  let items := optCfg[0].getArgs
+  if items.isEmpty then
+    return none
+  let allowedNames := match allowedTacticConfigs.find? (fun (k, _) => k == parentKind) with
+    | some (_, ns) => ns
+    | none => []
+  for cfgItem in items do
+    let inner := cfgItem[0]
+    let ik := inner.getKind
+    if ik == `Lean.Parser.Tactic.posConfigItem || ik == `Lean.Parser.Tactic.negConfigItem then
+      let optNm := inner[1].getId.eraseMacroScopes
+      if !allowedNames.contains optNm then
+        return some (inner, s!"proof-only mode: tactic configuration flag '{optNm}' is not permitted on '{parentKind}'")
+    else if ik == `Lean.Parser.Tactic.valConfigItem then
+      let optNm := inner[1].getId.eraseMacroScopes
+      let valStx := inner[3]
+      if !allowedNames.contains optNm then
+        return some (inner, s!"proof-only mode: tactic configuration option '{optNm}' is not permitted on '{parentKind}'")
+      if !isSafeLiteralOptionVal valStx 2000 then
+        return some (valStx, s!"proof-only mode: tactic configuration '{optNm}' must be a bounded literal value")
+    else
+      return some (cfgItem, s!"proof-only mode: unsupported tactic configuration syntax '{ik}'")
+  return none
+
+partial def validateAllNodesProofOnly (stx : Syntax) : Option (Syntax × String) := do
+  match stx with
+  | .missing => none
+  | .atom _ _ => none
+  | .ident _ _ val _ =>
+    let clean := val.eraseMacroScopes
+    let isAutoParam :=
+      clean == `autoParam ||
+      match clean with
+      | .str _ "autoParam" => true
+      | _ => false
+    if isAutoParam then
+      some (stx, "proof-only mode: identifier 'autoParam' is not permitted")
+    else
+      none
+  | .node _ kind args =>
+    if !allowedSyntaxKinds.contains kind then
+      if kind == `Lean.Parser.Command.partial then
+        some (stx, "proof-only mode: 'partial def' cannot be unfolded in proofs; use terminating 'def' (with optional 'termination_by') or an 'inductive' relation")
+      else if kind == `Lean.Parser.Command.unsafe || kind == `Lean.Parser.Term.unsafe then
+        some (stx, "proof-only mode: 'unsafe' is not permitted")
+      else if kind == `Lean.Parser.Term.binderTactic then
+        some (stx, "proof-only mode: tactic auto-parameter binders '(h : P := by ...)' are not permitted")
+      else
+        some (stx, s!"proof-only mode: syntax '{kind}' is not permitted")
+    else
+      -- Context-sensitive node checks
+      if kind == `Lean.Parser.Attr.simple then
+        let attrNm := args[0]!.getId.eraseMacroScopes
+        let hasExtraArg := args.size > 1 && !args[1]!.isNone && args[1]![0]!.isNatLit?.isNone
+        if !allowedSimpleAttrs.contains attrNm then
+          some (stx, s!"proof-only mode: attribute '@[{attrNm}]' is not permitted")
+        else if hasExtraArg then
+          some (stx, s!"proof-only mode: attribute arguments on '@[{attrNm}]' are not permitted")
+        else
+          args.findSome? validateAllNodesProofOnly
+      else if kind == `Lean.Parser.Command.derivingClass then
+        let idents := args.filter (·.isIdent)
+        let hasExtra := args.any (fun a => !a.isIdent && !a.isNone)
+        if hasExtra || idents.size != 1 then
+          some (stx, "proof-only mode: deriving modifiers or custom configurations are not permitted")
+        else
+          let clsNm := idents[0]!.getId.eraseMacroScopes
+          if !allowedDerivingClasses.contains clsNm then
+            some (stx, s!"proof-only mode: deriving '{clsNm}' is not permitted")
+          else
+            args.findSome? validateAllNodesProofOnly
+      else if kind == `Lean.Parser.Command.set_option ||
+              kind == `Lean.Parser.Term.set_option ||
+              kind == `Lean.Parser.Tactic.set_option then
+        let optNm := args[1]!.getId.eraseMacroScopes
+        let valStx := args[3]!
+        if !allowedSetOptions.contains optNm then
+          some (stx, s!"proof-only mode: set_option '{optNm}' is not permitted")
+        else if !isSafeLiteralOptionVal valStx 1000 then
+          some (valStx, s!"proof-only mode: set_option '{optNm}' requires a bounded literal value")
+        else
+          args.findSome? validateAllNodesProofOnly
+      else
+        -- If any direct child is `Lean.Parser.Tactic.optConfig`, validate its flags against `kind`
+        let cfgErr := args.findSome? fun ch =>
+          if ch.getKind == `Lean.Parser.Tactic.optConfig then
+            validateTacticOptConfig kind ch
+          else
+            none
+        match cfgErr with
+        | some e => some e
+        | none   => args.findSome? validateAllNodesProofOnly
+
+partial def validateTopCommandProofOnly (cmd : Syntax) : Option (Syntax × String) :=
+  let k := cmd.getKind
+  if !allowedTopCommandKinds.contains k then
+    some (cmd, s!"proof-only mode: top-level command '{k}' is not permitted")
+  else if k == `Lean.Parser.Command.declaration then
+    let decl := cmd[1]
+    let dk := decl.getKind
+    -- Check `partial` / `unsafe` / `meta` modifiers explicitly first for clear diagnostics
+    let mods := cmd[0]
+    if mods.getKind == `Lean.Parser.Command.declModifiers && !mods[6].isNone && mods[6][0].getKind == `Lean.Parser.Command.partial then
+      some (mods[6][0], "proof-only mode: 'partial def' cannot be unfolded in proofs; use terminating 'def' (with optional 'termination_by') or an 'inductive' relation")
+    else if mods.getKind == `Lean.Parser.Command.declModifiers && !mods[5].isNone then
+      some (mods[5], "proof-only mode: 'unsafe' declarations are not permitted")
+    else if !allowedDeclSubKinds.contains dk then
+      some (decl, s!"proof-only mode: declaration kind '{dk}' is not permitted")
+    else
+      validateAllNodesProofOnly cmd
+  else if k == `Lean.Parser.Command.mutual then
+    let innerErr := cmd[1].getArgs.findSome? validateTopCommandProofOnly
+    match innerErr with
+    | some e => some e
+    | none   => validateAllNodesProofOnly cmd
+  else if k == `Lean.Parser.Command.in then
+    match validateTopCommandProofOnly cmd[0] with
+    | some e => some e
+    | none =>
+      match validateTopCommandProofOnly cmd[2] with
+      | some e => some e
+      | none   => validateAllNodesProofOnly cmd
+  else
+    validateAllNodesProofOnly cmd
+
+-- Injects `noncomputable` onto computable declarations (`def`, `abbrev`, `instance`) using
+-- `SourceInfo.none` so compiler code generation is suppressed without shifting byte offsets.
+partial def injectNoncomputableCmd (cmd : Syntax) : Syntax :=
+  let k := cmd.getKind
+  if k == `Lean.Parser.Command.declaration then
+    let mods := cmd[0]
+    let decl := cmd[1]
+    let dk := decl.getKind
+    let isComputableDecl :=
+      dk == `Lean.Parser.Command.definition ||
+      dk == `Lean.Parser.Command.abbrev ||
+      dk == `Lean.Parser.Command.instance
+    if !isComputableDecl || mods.getKind != `Lean.Parser.Command.declModifiers || !mods[4].isNone then
+      cmd
+    else
+      let ncAtom := Syntax.atom .none "noncomputable"
+      let ncNode := Syntax.node .none `Lean.Parser.Command.noncomputable #[ncAtom]
+      let optNode := Syntax.node .none nullKind #[ncNode]
+      cmd.setArg 0 (mods.setArg 4 optNode)
+  else if k == `Lean.Parser.Command.mutual then
+    let elems' := cmd[1].getArgs.map injectNoncomputableCmd
+    cmd.setArg 1 (cmd[1].setArgs elems')
+  else if k == `Lean.Parser.Command.in then
+    let rhs' := injectNoncomputableCmd cmd[2]
+    cmd.setArg 2 rhs'
+  else
+    cmd
+
+-- Collects newly added constants in `envAfter` relative to `envBefore` and detects any constant
+-- whose type or value references `Lean.Syntax` (blocking `autoParam` / `evalSyntaxConstant`).
+def inspectNewConstants (envBefore envAfter : Environment) : (List Name × Option Name) := Id.run do
+  let privBefore := envBefore.setExporting false
+  let privAfter := envAfter.setExporting false
+  let (added, badStx) := privAfter.checked.get.constants.foldStage2 (fun (accNames, badOpt) name cinfo =>
+    if privBefore.contains (skipRealize := false) name then
+      (accNames, badOpt)
+    else
+      let nextBad := match badOpt with
+        | some b => some b
+        | none =>
+          let inType := cinfo.type.getUsedConstants.contains ``Lean.Syntax
+          let inVal := match cinfo.value? (allowOpaque := true) with
+            | some v => v.getUsedConstants.contains ``Lean.Syntax
+            | none   => false
+          if inType || inVal then some name else none
+      (name :: accNames, nextBad)
+  ) ([], none)
+  return (added, badStx)
+
+abbrev EnvReaderM := ReaderM Environment
+
+instance : MonadEnv EnvReaderM where
+  getEnv := read
+  modifyEnv _ := pure ()
+
+def collectAxiomsPure (env : Environment) (c : Name) : Array Name :=
+  ReaderT.run (collectAxioms (m := EnvReaderM) c) env
+
+def isStandardAxiom (ax : Name) : Bool :=
+  ax == ``propext || ax == ``Quot.sound || ax == ``Classical.choice
+
+structure CmdBundle where
+  trees       : List InfoTree
+  messages    : List Message
+  addedConsts : List Name
+  envAfter    : Environment
+
+def proofOnlyBaseOptions : Options :=
+  Options.empty
+    |>.set `maxHeartbeats (200000 : Nat)
+    |>.set `Elab.async false
+    |>.set `doc.verso false
+
+def fullModeBaseOptions : Options :=
+  Options.empty.set `Elab.async false
+
+def runModuleCommandsStepwise
+    (mode : WorkerMode)
+    (inputCtx : Parser.InputContext)
+    (initParserState : Parser.ModuleParserState)
+    (baseEnv : Environment)
+    : IO (Environment × List CmdBundle × List DiagnosticOut) := do
+  let baseOpts : Options := match mode with
+    | .proofOnly => proofOnlyBaseOptions
+    | .full      => fullModeBaseOptions
+  let mut cmdState : Command.State := {
+    Command.mkState baseEnv {} baseOpts with
+    infoState := { enabled := true }
+  }
+  let mut pstate := initParserState
+  let mut bundles : List CmdBundle := []
+  let mut extraDiags : List DiagnosticOut := []
+
+  repeat do
+    let cmdPos := pstate.pos
+    let scope := cmdState.scopes.head!
+    let pmctx : Parser.ParserModuleContext := {
+      env           := cmdState.env
+      options       := scope.opts
+      currNamespace := scope.currNamespace
+      openDecls     := scope.openDecls
+    }
+    let (cmd, ps, parseMsgs) := Parser.parseCommand inputCtx pmctx pstate {}
+    pstate := ps
+    if Parser.isTerminalCommand cmd then
+      for pm in parseMsgs.toList do
+        extraDiags := extraDiags ++ [← messageToDiagnostic inputCtx.fileMap pm]
+      break
+
+    -- In `proof-only` mode, validate syntax BEFORE elaboration; on violation, skip only this command.
+    if mode == .proofOnly then
+      if let some (badStx, reason) := validateTopCommandProofOnly cmd then
+        for pm in parseMsgs.toList do
+          extraDiags := extraDiags ++ [← messageToDiagnostic inputCtx.fileMap pm]
+        extraDiags := extraDiags ++ [mkDiagnosticAtSyntax inputCtx.fileMap badStx "error" reason]
+        continue
+
+    let savedState := cmdState
+    let cmdToElab := if mode == .proofOnly then injectNoncomputableCmd cmd else cmd
+    let cmdCtx : Command.Context := {
+      cmdPos    := cmdPos
+      fileName  := inputCtx.fileName
+      fileMap   := inputCtx.fileMap
+      snap?     := none
+      cancelTk? := none
+    }
+    match (← EIO.toIO' <| (Command.elabCommandTopLevel cmdToElab cmdCtx).run savedState) with
+    | .error e =>
+      let txt ← e.toMessageData.toString
+      extraDiags := extraDiags ++ [mkDiagnosticAtSyntax inputCtx.fileMap cmd "error" txt.trimAscii.toString]
+      cmdState := savedState
+    | .ok (_, sNew) =>
+      let (addedConsts, badSyntaxConst?) := inspectNewConstants savedState.env sNew.env
+      if mode == .proofOnly && badSyntaxConst?.isSome then
+        -- Roll back pre-command state completely if elaboration synthesized any `Lean.Syntax` constant
+        let badNm := badSyntaxConst?.getD .anonymous
+        extraDiags := extraDiags ++ [mkDiagnosticAtSyntax inputCtx.fileMap cmd "error"
+          s!"proof-only mode: definition producing 'Lean.Syntax' constant '{badNm}' is not permitted"]
+        cmdState := savedState
+      else
+        cmdState := sNew
+        let combinedMsgs := parseMsgs.toList ++ sNew.messages.toList
+        bundles := bundles ++ [{
+          trees       := sNew.infoState.trees.toList
+          messages    := combinedMsgs
+          addedConsts := addedConsts
+          envAfter    := sNew.env
+        }]
+
+  return (cmdState.env, bundles, extraDiags)
+
+def mkEarlyErrorResponse (mode : WorkerMode) (t0 : Nat) (req : ReqMsg) (diags : List DiagnosticOut) : IO Json := do
   let elapsedUs := ((← IO.monoNanosNow) - t0) / 1000
   let resp : RespOut := {
     id := req.id
     forest := {
       filename    := req.filename
       source      := req.source
+      engineMode  := mode.engineModeStr
       leanVersion := s!"Lean {Lean.versionString}"
       parseTimeUs := elapsedUs
       trees       := []
@@ -653,6 +1320,7 @@ def mkEarlyErrorResponse (t0 : Nat) (req : ReqMsg) (diags : List DiagnosticOut) 
   return toJson resp
 
 unsafe def elaborateToJson
+    (mode : WorkerMode)
     (cacheRef : IO.Ref EnvCache)
     (req : ReqMsg)
     : IO Json := do
@@ -665,7 +1333,13 @@ unsafe def elaborateToJson
     let mut hdrDiags : List DiagnosticOut := []
     for msg in hdrParseMsgs.toList do
       hdrDiags := hdrDiags ++ [← messageToDiagnostic inputCtx.fileMap msg]
-    return ← mkEarlyErrorResponse t0 req hdrDiags
+    return ← mkEarlyErrorResponse mode t0 req hdrDiags
+
+  let wsDepNames : List Name := req.deps.map (fun d => strToLeanName d.module)
+  if mode == .proofOnly then
+    let hdrPolicyDiags := validateHeaderProofOnly inputCtx.fileMap header wsDepNames
+    if !hdrPolicyDiags.isEmpty then
+      return ← mkEarlyErrorResponse mode t0 req hdrPolicyDiags
 
   let mut preDiags : List DiagnosticOut := []
   let mut curEnv : Environment ← match (← cacheRef.get).initEnv with
@@ -675,11 +1349,12 @@ unsafe def elaborateToJson
       insertEnvCache cacheRef "" we
       pure we
 
-  let mut initCmdMsgs : MessageLog := hdrParseMsgs
+  let modePfx := mode.modeStr
 
   if req.deps.isEmpty then
     -- Single-file path: process the file's own header directly
-    let headerKey := (header.raw.reprint.getD "").trimAscii.toString
+    let rawHdrKey := (header.raw.reprint.getD "").trimAscii.toString
+    let headerKey := if rawHdrKey.isEmpty then "" else s!"{modePfx}:hdr:{rawHdrKey}"
     match (← lookupEnvCache cacheRef headerKey) with
     | some cachedEnv =>
       curEnv := cachedEnv
@@ -687,25 +1362,38 @@ unsafe def elaborateToJson
       enableInitializersExecution
       let (e, m) ← processHeader header {} hdrParseMsgs inputCtx
       curEnv := e
-      initCmdMsgs := m
+      for msg in m.toList do
+        preDiags := preDiags ++ [← messageToDiagnostic inputCtx.fileMap msg]
       let hasHdrErr := m.toList.any (fun msg => msg.severity == .error)
       if hasHdrErr then
-        let mut hdrDiags : List DiagnosticOut := []
-        for msg in m.toList do
-          hdrDiags := hdrDiags ++ [← messageToDiagnostic inputCtx.fileMap msg]
-        return ← mkEarlyErrorResponse t0 req hdrDiags
+        return ← mkEarlyErrorResponse mode t0 req preDiags
       else
         insertEnvCache cacheRef headerKey e
   else
     -- Multi-file workspace path:
     -- 1. Load external/stdlib imports first
-    let mut chainKey := "init"
+    if mode == .proofOnly then
+      for si in req.stdlibImports do
+        let cleanMod := si.module.trimAscii.toString
+        let hasBadChar := cleanMod.isEmpty || cleanMod.toList.any (fun c => c.isWhitespace || c.val < 0x20)
+        let siMod := strToLeanName cleanMod
+        if hasBadChar || !isAllowedImportModule [] siMod then
+          preDiags := preDiags ++ [{
+            line     := si.line
+            column   := 1
+            severity := "error"
+            message  := s!"proof-only mode: import '{si.module}' is not permitted (only intra-workspace modules, Init, and Std are allowed)"
+          }]
+      if !preDiags.isEmpty then
+        return ← mkEarlyErrorResponse mode t0 req preDiags
+
+    let mut chainKey := s!"{modePfx}:init"
     if !req.stdlibImports.isEmpty then
       let stdHeaderSrc := req.stdlibImports.foldl (fun acc si =>
-        let line := s!"import {si.module}"
+        let line := s!"import {si.module.trimAscii.toString}"
         if acc.isEmpty then line else acc ++ "\n" ++ line
       ) ""
-      let stdCacheKey := s!"std:{stdHeaderSrc}"
+      let stdCacheKey := s!"{modePfx}:std:{stdHeaderSrc}"
       chainKey := stdCacheKey
       match (← lookupEnvCache cacheRef stdCacheKey) with
       | some cachedStdEnv =>
@@ -713,7 +1401,14 @@ unsafe def elaborateToJson
       | none =>
         enableInitializersExecution
         let stdCtx := Parser.mkInputContext (stdHeaderSrc ++ "\n") req.filename
-        let (stdHdr, _, stdParseMsgs) ← Parser.parseHeader stdCtx
+        let (stdHdr, stdAfterHdr, stdParseMsgs) ← Parser.parseHeader stdCtx
+        if mode == .proofOnly then
+          let stdPolicyErrs := validateHeaderProofOnly stdCtx.fileMap stdHdr []
+          if !stdPolicyErrs.isEmpty || !stdCtx.atEnd stdAfterHdr.pos then
+            return ← mkEarlyErrorResponse mode t0 req (if stdPolicyErrs.isEmpty then [{
+              line := 1, column := 1, severity := "error",
+              message := "proof-only mode: invalid stdlib import header"
+            }] else stdPolicyErrs)
         let (stdEnv, stdMsgs) ← processHeader stdHdr {} stdParseMsgs stdCtx
         curEnv := stdEnv
         let hasStdErr := stdMsgs.toList.any (fun msg => msg.severity == .error)
@@ -733,11 +1428,11 @@ unsafe def elaborateToJson
               severity := sev
               message  := txt.trimAscii.toString
             }]
-          return ← mkEarlyErrorResponse t0 req preDiags
+          return ← mkEarlyErrorResponse mode t0 req preDiags
         else
           insertEnvCache cacheRef stdCacheKey stdEnv
 
-    -- 2. Layer workspace dependencies in topological order with prefix LRU caching
+    -- 2. Layer workspace dependencies in topological order with prefix LRU caching & identical policy checks
     let mut chainHasErr := !preDiags.isEmpty
     for dep in req.deps do
       chainKey := s!"{chainKey}|dep:{dep.module}:{dep.hash}"
@@ -747,66 +1442,65 @@ unsafe def elaborateToJson
         curEnv := cachedDepEnv
       | none =>
         let depCtx := Parser.mkInputContext dep.source dep.filename
-        let (_, depParserState, depHdrMsgs) ← Parser.parseHeader depCtx
-        let depEnvIn := curEnv.setMainModule (strToLeanName dep.module)
-        let depCmdState : Command.State := Command.mkState depEnvIn depHdrMsgs {}
-        let depAfter ← IO.processCommands depCtx depParserState depCmdState
-        curEnv := depAfter.commandState.env
-        let depHasErr := depAfter.commandState.messages.toList.any (fun m => m.severity == .error)
-        if depHasErr then
+        let (depHdr, depParserState, depHdrMsgs) ← Parser.parseHeader depCtx
+        if depHdrMsgs.toList.any (·.severity == .error) then
           chainHasErr := true
-          for dmsg in depAfter.commandState.messages.toList do
-            if dmsg.severity == .error then
-              let dtxt ← dmsg.data.toString
+          for hm in depHdrMsgs.toList do
+            if hm.severity == .error then
+              let htxt ← hm.data.toString
               preDiags := preDiags ++ [{
                 line     := 1
                 column   := 1
                 severity := "error"
-                message  := s!"In imported {dep.filename}:{dmsg.pos.line}: {dtxt.trimAscii.toString}"
+                message  := s!"In imported {dep.filename}:{hm.pos.line}: {htxt.trimAscii.toString}"
               }]
-        else if !chainHasErr then
-          insertEnvCache cacheRef chainKey curEnv
+        else
+          let depHdrPolicy := if mode == .proofOnly then validateHeaderProofOnly depCtx.fileMap depHdr wsDepNames else []
+          if !depHdrPolicy.isEmpty then
+            chainHasErr := true
+            for pd in depHdrPolicy do
+              preDiags := preDiags ++ [{
+                line     := 1
+                column   := 1
+                severity := "error"
+                message  := s!"In imported {dep.filename}:{pd.line}: {pd.message}"
+              }]
+          else
+            let depEnvIn := curEnv.setMainModule (strToLeanName dep.module)
+            let (depEnvOut, depBundles, depExtraDiags) ← runModuleCommandsStepwise mode depCtx depParserState depEnvIn
+            curEnv := depEnvOut
+            let mut depErrTexts : List (Nat × String) := []
+            for ed in depExtraDiags do
+              if ed.severity == "error" then
+                depErrTexts := depErrTexts ++ [(ed.line, ed.message)]
+            for db in depBundles do
+              for dm in db.messages do
+                if dm.severity == .error then
+                  let dtxt ← dm.data.toString
+                  depErrTexts := depErrTexts ++ [(dm.pos.line, dtxt.trimAscii.toString)]
+            if !depErrTexts.isEmpty then
+              chainHasErr := true
+              for (ln, msgTxt) in depErrTexts do
+                preDiags := preDiags ++ [{
+                  line     := 1
+                  column   := 1
+                  severity := "error"
+                  message  := s!"In imported {dep.filename}:{ln}: {msgTxt}"
+                }]
+            else if !chainHasErr then
+              insertEnvCache cacheRef chainKey curEnv
 
     if chainHasErr then
-      return ← mkEarlyErrorResponse t0 req preDiags
+      return ← mkEarlyErrorResponse mode t0 req preDiags
 
   let mainEnv := curEnv.setMainModule (strToLeanName req.module)
-  let initMsgCount := initCmdMsgs.toList.length
-  let initCmdState : Command.State := { Command.mkState mainEnv initCmdMsgs {} with infoState := { enabled := true } }
-  let s ← IO.processCommands inputCtx parserState initCmdState
+  let (_, cmdBundles, bodyExtraDiags) ← runModuleCommandsStepwise mode inputCtx parserState mainEnv
 
-  -- Collect Lean compiler diagnostics emitted in body commands
-  let bodyMsgs := s.commandState.messages.toList.drop initMsgCount
-  let mut diags : List DiagnosticOut := preDiags
-  for msg in bodyMsgs do
-    diags := diags ++ [← messageToDiagnostic inputCtx.fileMap msg]
-
-  -- Pair each top-level command InfoTree with diagnostics in `[cmdStartByte, nextCmdStartByte)`
-  -- so trailing/EOF syntax errors after `endLine` attach to their declaration without leaking.
-  let infoTrees := s.commandState.infoState.trees.toList
-  let cmdStarts : List (Option Nat) := infoTrees.map fun t =>
-    let stxOpt : Option Syntax := match t with
-      | .context _ (.node (.ofCommandInfo ci) _) => some ci.stx
-      | .node (.ofCommandInfo ci) _ => some ci.stx
-      | _ => none
-    stxOpt.bind fun stx => (syntaxRangeOf inputCtx.fileMap stx false).map (·.startByte)
-  let mut cmdBundles : List (List InfoTree × List Message) := []
-  let mut cmdIdx := 0
-  for t in infoTrees do
-    let curStartOpt : Option Nat := match cmdStarts[cmdIdx]? with
-      | some x => x
-      | none => none
-    let nextStartOpt : Option Nat := (cmdStarts.drop (cmdIdx + 1)).findSome? id
-    let msgsForCmd := match curStartOpt with
-      | some sb =>
-        bodyMsgs.filter fun m =>
-          let mb := (inputCtx.fileMap.ofPosition m.pos).byteIdx
-          mb >= sb && match nextStartOpt with
-            | some nb => mb < nb
-            | none => true
-      | none => []
-    cmdBundles := cmdBundles ++ [([t], msgsForCmd)]
-    cmdIdx := cmdIdx + 1
+  -- Collect diagnostics across all elaborated and skipped commands
+  let mut diags : List DiagnosticOut := preDiags ++ bodyExtraDiags
+  for b in cmdBundles do
+    for msg in b.messages do
+      diags := diags ++ [← messageToDiagnostic inputCtx.fileMap msg]
 
   let mut treesOut : List TreeOut := []
   let mut metaLinksOut : List MetaLinkOut := []
@@ -820,15 +1514,13 @@ unsafe def elaborateToJson
   let mut coupledPairs := 0
   let mut treeIdx := 0
 
-  for (bundleTrees, msgsInDecl) in cmdBundles do
-    for infoTree in bundleTrees do
-      let topCmdOpt : Option Syntax := match infoTree with
-        | .context _ (.node (.ofCommandInfo ci) _) => some ci.stx
-        | .node (.ofCommandInfo ci) _ => some ci.stx
-        | _ => none
-
-      if let some cmdStx := topCmdOpt then
-        if let some (declKind, rawName) := extractDeclHeader cmdStx then
+  for bundle in cmdBundles do
+    let msgsInBundle := bundle.messages
+    let envAtCmd := bundle.envAfter
+    let declTrees := bundle.trees.flatMap collectDeclCommandTrees
+    let multiDeclInBundle := declTrees.length > 1
+    for (cmdStx, infoTree) in declTrees do
+      if let some (declKind, rawName) := extractDeclHeader cmdStx then
           if let some (rootMVar, rootCtx, rootMCtx, finalMCtx) := findRootByGoal none infoTree then
             treeIdx := treeIdx + 1
             let declName := if rawName == "example" then s!"example_{treeIdx}" else rawName
@@ -1011,28 +1703,73 @@ unsafe def elaborateToJson
                     reason   := s!"Shared metavariable {mv} in MetavarContext"
                   }]
 
-            -- Kernel-truthful declaration verdict (`verified` | `incomplete` | `error`):
+            -- Transitive axiom & indirect-sorry inspection via `Lean.collectAxioms`
+            let mut usedAxSet : NameSet := {}
+            if declKind != "example" then
+              let matchedConsts := bundle.addedConsts.filter fun c =>
+                let cs := c.eraseMacroScopes.toString
+                cs == rawName || cs.endsWith ("." ++ rawName)
+              let targetConsts := if matchedConsts.isEmpty then bundle.addedConsts else matchedConsts
+              for c in targetConsts do
+                for ax in collectAxiomsPure envAtCmd c do
+                  usedAxSet := usedAxSet.insert ax
+            else
+              -- `example` rolls back environment additions, so inspect constants in its root proof & goal
+              let ctxFinal := { rootCtx with mctx := finalMCtx }
+              let exprConsts ← match finalMCtx.findDecl? rootMVar with
+                | some d =>
+                  ctxFinal.runMetaM d.lctx do
+                    let tgt ← instantiateMVars d.type
+                    let mut cs := tgt.getUsedConstants
+                    if let some assigned := finalMCtx.eAssignment.find? rootMVar then
+                      let prf ← instantiateMVars assigned
+                      cs := cs ++ prf.getUsedConstants
+                    pure cs
+                | none => pure #[]
+              for uc in exprConsts do
+                if (envAtCmd.setExporting false).find? uc matches some (.axiomInfo _) then
+                  usedAxSet := usedAxSet.insert uc
+                for ax in collectAxiomsPure envAtCmd uc do
+                  usedAxSet := usedAxSet.insert ax
+
+            let hasTransitiveSorry := usedAxSet.contains ``sorryAx
+            let userAxioms : List String :=
+              (usedAxSet.toList.filter fun a => a != ``sorryAx && !isStandardAxiom a)
+                |>.map Name.toString
+                |>.mergeSort (· < ·)
+
+            -- Kernel-truthful declaration verdict (`verified` | `axiomatic` | `incomplete` | `error`):
             -- `error` iff a written command/term/tactic in this command bundle was rejected;
-            -- `incomplete` iff all written steps succeeded and only open proof obligations remain.
+            -- `incomplete` iff open proof obligations or direct/indirect `sorryAx` remain;
+            -- `axiomatic` iff closed cleanly using one or more user-declared `axiom`s;
+            -- `verified` iff closed cleanly using only standard Lean axioms (`propext`, `Quot.sound`, `Classical.choice`).
+            let msgsInDecl :=
+              if !multiDeclInBundle then msgsInBundle
+              else match declRange with
+                | some r => msgsInBundle.filter fun m => m.pos.line >= r.startLine && m.pos.line <= r.endLine
+                | none   => msgsInBundle
             let declHasErr := msgsInDecl.any fun m =>
               m.severity == .error && !isOpenObligationMsg inputCtx.fileMap m
-            let declHasOpenObligation := treeHasOpen || msgsInDecl.any (isOpenObligationMsg inputCtx.fileMap)
+            let declHasOpenObligation :=
+              treeHasOpen || hasTransitiveSorry || msgsInDecl.any (isOpenObligationMsg inputCtx.fileMap)
             let verdict :=
               if declHasErr then "error"
               else if declHasOpenObligation then "incomplete"
+              else if !userAxioms.isEmpty then "axiomatic"
               else "verified"
 
             treesOut := treesOut ++ [{
-              id        := treeId
-              name      := declName
-              declKind  := declKind
-              statement := rootGoalStr
-              verdict   := verdict
-              range     := declRange
-              startLine := startLine
-              endLine   := endLine
-              rootId    := rootNodeId
-              nodes     := builtNodes
+              id         := treeId
+              name       := declName
+              declKind   := declKind
+              statement  := rootGoalStr
+              verdict    := verdict
+              usedAxioms := userAxioms
+              range      := declRange
+              startLine  := startLine
+              endLine    := endLine
+              rootId     := rootNodeId
+              nodes      := builtNodes
             }]
 
   let lemmaLinksOut ← lemmaLinksRef.get
@@ -1042,6 +1779,7 @@ unsafe def elaborateToJson
     forest := {
       filename    := req.filename
       source      := req.source
+      engineMode  := mode.engineModeStr
       leanVersion := s!"Lean {Lean.versionString}"
       parseTimeUs := elapsedUs
       trees       := treesOut
@@ -1060,7 +1798,68 @@ unsafe def elaborateToJson
   }
   return toJson resp
 
-unsafe def workerLoop : IO Unit := do
+unsafe def dumpSyntaxRegistryJson : IO Unit := do
+  enableInitializersExecution
+  initSearchPath (← findSysroot)
+  let ctx := Parser.mkInputContext "import Std\n" "<registry-dump>"
+  let (hdr, _, msgs) ← Parser.parseHeader ctx
+  let (stdEnv, hdrMsgs) ← processHeader hdr {} msgs ctx
+  for m in hdrMsgs.toList do
+    if m.severity == .error then
+      throw <| IO.userError (← m.data.toString)
+  let updEnv ← updateEnvAttributesImpl stdEnv
+  let pState := Parser.parserExtension.getState updEnv
+  let mut catFields : List (String × Json) := []
+  let sortedCats := pState.categories.toList.mergeSort (fun a b => a.1.toString < b.1.toString)
+  for (catName, cat) in sortedCats do
+    let ks := cat.kinds.toList.map (·.1.toString) |>.mergeSort (· < ·)
+    catFields := catFields ++ [(catName.toString, toJson ks)]
+  let allKinds := pState.kinds.toList.map (·.1.toString) |>.mergeSort (· < ·)
+  let attrs := (getAttributeNames updEnv).map Name.toString |>.mergeSort (· < ·)
+  let allowedCmds := allowedTopCommandKinds.map Name.toString |>.mergeSort (· < ·)
+  let allowedAttrs := allowedSimpleAttrs.map Name.toString |>.mergeSort (· < ·)
+  let out := Json.mkObj [
+    ("leanVersion", Json.str Lean.versionString),
+    ("allKindsCount", toJson allKinds.length),
+    ("attributesCount", toJson attrs.length),
+    ("allowedTopCommandKinds", toJson allowedCmds),
+    ("allowedSimpleAttrs", toJson allowedAttrs),
+    ("categories", Json.mkObj catFields),
+    ("allKinds", toJson allKinds),
+    ("attributes", toJson attrs)
+  ]
+  let stdout ← IO.getStdout
+  stdout.putStrLn out.compress
+  stdout.flush
+
+def resolveWorkerMode (args : List String) : IO (Bool × WorkerMode) := do
+  let mut dumpReg := false
+  let mut rawModeOpt : Option String := none
+  for a in args do
+    if a == "--dump-syntax-registry" then
+      dumpReg := true
+    else if a.startsWith "--mode=" then
+      rawModeOpt := some ((a.drop 7).trimAscii.toString)
+  if rawModeOpt.isNone then
+    if let some envMode ← IO.getEnv "PROOF_FOREST_LEAN_MODE" then
+      let trimmed := envMode.trimAscii.toString
+      if !trimmed.isEmpty then
+        rawModeOpt := some trimmed
+  let mode ← match rawModeOpt with
+    | none | some "proof-only" => pure WorkerMode.proofOnly
+    | some "full" => pure WorkerMode.full
+    | some other => throw <| IO.userError s!"unsupported Proof Forest Lean mode '{other}' (expected 'proof-only' or 'full')"
+  if mode == .full then
+    if (← IO.getEnv "PROOF_FOREST_WORKER_SLIM") == some "1" then
+      throw <| IO.userError "slim proof-only worker binary cannot be started in '--mode=full'"
+  return (dumpReg, mode)
+
+unsafe def workerLoop (args : List String) : IO Unit := do
+  let (dumpReg, mode) ← resolveWorkerMode args
+  if dumpReg then
+    dumpSyntaxRegistryJson
+    return
+
   enableInitializersExecution
   initSearchPath (← findSysroot)
   let cacheRef ← IO.mkRef ({} : EnvCache)
@@ -1071,7 +1870,7 @@ unsafe def workerLoop : IO Unit := do
   let env ← initWarmEnv
   cacheRef.set { initEnv := some env, entries := [] }
 
-  stdout.putStrLn "{\"ready\":true}"
+  stdout.putStrLn s!"\{\"ready\":true,\"mode\":\"{mode.modeStr}\",\"leanVersion\":\"Lean {Lean.versionString}\"}"
   stdout.flush
 
   repeat do
@@ -1082,7 +1881,7 @@ unsafe def workerLoop : IO Unit := do
       let respJson ← match Json.parse trimmed >>= fromJson? with
         | .ok (req : ReqMsg) =>
           try
-            elaborateToJson cacheRef req
+            elaborateToJson mode cacheRef req
           catch e =>
             pure <| Json.mkObj [
               ("id", toJson req.id),
@@ -1095,4 +1894,4 @@ unsafe def workerLoop : IO Unit := do
 
 end ProofForest
 
-def main : IO Unit := unsafe ProofForest.workerLoop
+def main (args : List String) : IO Unit := unsafe ProofForest.workerLoop args

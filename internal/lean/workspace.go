@@ -338,6 +338,35 @@ func ResolveWorkspaceImports(filename, cleanSource string, workspaceFiles map[st
 	return res
 }
 
+// RecomputeWorkspaceDepHashes recomputes topological SHA-256 content hashes for each dependency
+// from its clean source and imported sibling hashes so `lean-worker` never relies on caller-supplied hashes.
+func RecomputeWorkspaceDepHashes(deps []WorkspaceDep) []WorkspaceDep {
+	if len(deps) == 0 {
+		return nil
+	}
+	out := make([]WorkspaceDep, len(deps))
+	hashByMod := make(map[string]string, len(deps))
+	for i, d := range deps {
+		cleanSrc := StripEmbeddedLayout(d.Source)
+		var childHashes []string
+		for _, imp := range ParseLeanImportHeader(cleanSrc) {
+			if h, ok := hashByMod[imp.Module]; ok {
+				childHashes = append(childHashes, imp.Module+"="+h)
+			}
+		}
+		sum := sha256.Sum256([]byte(d.Module + "\x00" + cleanSrc + "\x00" + strings.Join(childHashes, ",")))
+		shortHash := hex.EncodeToString(sum[:12])
+		hashByMod[d.Module] = shortHash
+		out[i] = WorkspaceDep{
+			Module:   d.Module,
+			Filename: d.Filename,
+			Source:   cleanSrc,
+			Hash:     shortHash,
+		}
+	}
+	return out
+}
+
 func dedupStdlibImports(in []StdlibImport) []StdlibImport {
 	if len(in) == 0 {
 		return nil

@@ -1011,7 +1011,9 @@ export class SourceStudio {
             ? 'error'
             : (t.verdict === 'incomplete' || t.verdict === 'unchecked')
               ? 'open'
-              : 'proven',
+              : t.verdict === 'axiomatic'
+                ? 'axiomatic'
+                : 'proven',
         };
       });
     } else {

@@ -15,6 +15,8 @@ import (
 	"path"
 	"path/filepath"
 	"strings"
+	"sync"
+	"time"
 
 	"proof-forest/internal/lean"
 )
@@ -22,6 +24,7 @@ import (
 const (
 	maxJSONRequestBytes   = 8 << 20                  // 8 MiB
 	maxImportRequestBytes = maxZipTotalBytes + 1<<20 // 33 MiB
+	defaultWebCSP         = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'"
 )
 
 type Server struct {
@@ -111,6 +114,46 @@ func splitNormalizedHostPort(raw string) (host, port string) {
 	return strings.ToLower(strings.Trim(h, "[]")), port
 }
 
+func isLoopbackHost(h string) bool {
+	switch strings.ToLower(strings.Trim(h, "[]")) {
+	case "127.0.0.1", "localhost", "::1":
+		return true
+	default:
+		return false
+	}
+}
+
+// ValidateServerModeConfig enforces that `--lean-mode=full` is restricted to single-user loopback
+// bindings and never combined with non-loopback `allowedHosts` or non-loopback local `-addr`.
+func ValidateServerModeConfig(rawMode, listenAddr, allowedHostsCSV, remoteWorkerURL string) (string, error) {
+	mode, err := lean.NormalizeLeanMode(rawMode)
+	if err != nil {
+		return "", err
+	}
+	if mode != lean.LeanModeFull {
+		return mode, nil
+	}
+
+	for _, item := range strings.Split(allowedHostsCSV, ",") {
+		if strings.TrimSpace(item) == "" {
+			continue
+		}
+		entry := normalizeAllowedHostEntry(item)
+		if entry == "" || strings.HasPrefix(entry, ".") || !isLoopbackHost(entry) {
+			return "", fmt.Errorf("full Lean mode is single-user only and cannot be combined with non-loopback allowed host %q", strings.TrimSpace(item))
+		}
+	}
+
+	if strings.TrimSpace(remoteWorkerURL) == "" {
+		bindHost, _ := splitNormalizedHostPort(listenAddr)
+		if !isLoopbackHost(bindHost) {
+			return "", fmt.Errorf("full Lean mode on local host requires a loopback -addr (got %q); use proof-only mode for shared bindings", listenAddr)
+		}
+	}
+
+	return mode, nil
+}
+
 func (s *Server) RegisterRoutes(mux *http.ServeMux, webFS fs.FS) {
 	api := func(pattern string, h http.HandlerFunc) {
 		mux.HandleFunc(pattern, s.guardAPI(h))
@@ -137,6 +180,9 @@ func (s *Server) RegisterRoutes(mux *http.ServeMux, webFS fs.FS) {
 	fileSrv := http.FileServer(http.FS(webFS))
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("X-Frame-Options", "DENY")
+		w.Header().Set("Referrer-Policy", "strict-origin-when-cross-origin")
+		w.Header().Set("Content-Security-Policy", defaultWebCSP)
 		w.Header().Set("Cache-Control", "no-cache")
 		if (r.Method == http.MethodGet || r.Method == http.MethodHead) && !strings.HasSuffix(r.URL.Path, "/index.html") {
 			lookupPath := strings.TrimPrefix(path.Clean("/"+r.URL.Path), "/")
@@ -176,6 +222,12 @@ func computeStaticAssetETags(webFS fs.FS) map[string]string {
 func (s *Server) guardAPI(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("Vary", "Sec-Fetch-Site, Origin")
+
+		if isRemoteWorkerPeerAddr(r.RemoteAddr) {
+			writeError(w, http.StatusForbidden, "API access from worker sandbox network is forbidden")
+			return
+		}
 
 		if !s.isAllowedRequestHost(r.Host) {
 			writeError(w, http.StatusForbidden, "forbidden Host header")
@@ -231,6 +283,66 @@ func (s *Server) guardAPI(next http.HandlerFunc) http.HandlerFunc {
 
 		next(w, r)
 	}
+}
+
+var (
+	workerPeerCacheMu   sync.Mutex
+	workerPeerCacheHost string
+	workerPeerCacheIPs  []net.IP
+	workerPeerCacheExp  time.Time
+)
+
+func resolveWorkerPeerIPs(host string) []net.IP {
+	if ip := net.ParseIP(host); ip != nil {
+		return []net.IP{ip}
+	}
+	now := time.Now()
+	workerPeerCacheMu.Lock()
+	if host == workerPeerCacheHost && now.Before(workerPeerCacheExp) {
+		ips := workerPeerCacheIPs
+		workerPeerCacheMu.Unlock()
+		return ips
+	}
+	workerPeerCacheMu.Unlock()
+
+	ips, err := net.LookupIP(host)
+	if err != nil {
+		return nil
+	}
+	workerPeerCacheMu.Lock()
+	workerPeerCacheHost = host
+	workerPeerCacheIPs = ips
+	workerPeerCacheExp = now.Add(15 * time.Second)
+	workerPeerCacheMu.Unlock()
+	return ips
+}
+
+func isRemoteWorkerPeerAddr(remoteAddr string) bool {
+	if strings.TrimSpace(remoteAddr) == "" {
+		return false
+	}
+	peerHost, _ := splitNormalizedHostPort(remoteAddr)
+	if peerHost == "" || isLoopbackHost(peerHost) {
+		return false
+	}
+	peerIP := net.ParseIP(peerHost)
+	if peerIP == nil {
+		return false
+	}
+	workerURL := lean.GetRemoteWorkerURL()
+	if workerURL == "" {
+		return false
+	}
+	u, err := url.Parse(workerURL)
+	if err != nil || u.Hostname() == "" || isLoopbackHost(u.Hostname()) {
+		return false
+	}
+	for _, cand := range resolveWorkerPeerIPs(u.Hostname()) {
+		if peerIP.Equal(cand) {
+			return true
+		}
+	}
+	return false
 }
 
 func sameOriginHost(u *url.URL, rawReqHost string) bool {

@@ -22,13 +22,39 @@ var embeddedAssets embed.FS
 
 func main() {
 	addr := flag.String("addr", "127.0.0.1:8420", "HTTP listen address")
+	leanModeFlag := flag.String("lean-mode", "", "Lean backend mode: proof-only (default) | full (single-user loopback only)")
 	allowedHosts := flag.String("allowed-hosts", "", "Comma-separated allowed Host headers or .domain suffixes (or set PROOF_FOREST_ALLOWED_HOSTS)")
 	workerURL := flag.String("lean-worker", "", "Optional URL of isolated lean-worker container (or set LEAN_WORKER_URL)")
+	extractorBin := flag.String("extractor-bin", "", "Optional path to precompiled proof-forest-extractor binary (or set PROOF_FOREST_EXTRACTOR_BIN)")
 	workspacesFlag := flag.String("workspaces", "", "Persistent server workspaces root directory (or set PROOF_FOREST_WORKSPACES_DIR)")
 	flag.Parse()
 
+	rawWorkerURL := strings.TrimSpace(*workerURL)
+	if rawWorkerURL == "" {
+		rawWorkerURL = strings.TrimSpace(os.Getenv("LEAN_WORKER_URL"))
+	}
 	if *workerURL != "" {
 		lean.SetRemoteWorkerURL(*workerURL)
+	}
+	if *extractorBin != "" {
+		lean.SetExtractorBinaryPath(*extractorBin)
+	}
+
+	rawMode := strings.TrimSpace(*leanModeFlag)
+	if rawMode == "" {
+		rawMode = os.Getenv("PROOF_FOREST_LEAN_MODE")
+	}
+	rawAllowedHosts := strings.TrimSpace(*allowedHosts)
+	if rawAllowedHosts == "" {
+		rawAllowedHosts = os.Getenv("PROOF_FOREST_ALLOWED_HOSTS")
+	}
+
+	validatedMode, mErr := server.ValidateServerModeConfig(rawMode, *addr, rawAllowedHosts, rawWorkerURL)
+	if mErr != nil {
+		log.Fatalf("invalid server mode configuration: %v", mErr)
+	}
+	if err := lean.SetLeanMode(validatedMode); err != nil {
+		log.Fatalf("failed to configure Lean mode: %v", err)
 	}
 
 	wsRoot := *workspacesFlag
@@ -47,17 +73,16 @@ func main() {
 	}
 
 	st := lean.DetectLeanToolchain("")
+	if rawWorkerURL != "" && st.LeanDetected && st.LeanMode != "" && st.LeanMode != validatedMode {
+		log.Fatalf("remote lean-worker mode %q does not match server mode %q", st.LeanMode, validatedMode)
+	}
 	lean.WarmupWorker()
 	srv, err := server.NewWithWorkspaces(embeddedAssets, wsRoot)
 	if err != nil {
 		log.Fatalf("failed to initialize workspaces directory %q: %v", wsRoot, err)
 	}
 	srv.SetAllowedHost(*addr)
-	if rawHosts := strings.TrimSpace(*allowedHosts); rawHosts != "" {
-		srv.AddAllowedHosts(rawHosts)
-	} else {
-		srv.AddAllowedHosts(os.Getenv("PROOF_FOREST_ALLOWED_HOSTS"))
-	}
+	srv.AddAllowedHosts(rawAllowedHosts)
 	mux := http.NewServeMux()
 	srv.RegisterRoutes(mux, webSub)
 

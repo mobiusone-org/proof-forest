@@ -32,13 +32,14 @@
 ## 起動方法
 
 ### A. 分離コンテナ構成で起動する場合（推奨：Docker / Colima）
-軽量な Web/API コンテナ（`proof-forest`）と、サンドボックス隔離された Lean 4 カーネルコンテナ（`lean-worker`）の 2 コンテナ構成で起動します。Workspace データは `./workspaces/` に永続化されます。
+軽量な Web/API コンテナ（`proof-forest`）と、サンドボックス隔離された軽量 Lean 4 カーネルコンテナ（`lean-worker`：既定は `worker-slim` 証明専用イメージ）の 2 コンテナ構成で起動します。Workspace データは `./workspaces/` に永続化されます。
 
 ```bash
 docker compose up -d --build
 ```
 * ブラウザで `http://127.0.0.1:8420` を開くと利用できます。
-* 同一 LAN 内やローカルリバースプロキシ経由で公開する場合は、`PROOF_FOREST_BIND_ADDR=0.0.0.0 PROOF_FOREST_ALLOWED_HOSTS="192.168.1.10,.local"`（単一バイナリ起動時は `-allowed-hosts`）で許可する `Host` を指定できます。
+* 既定では任意コード実行・メタ拡張を遮断した **`proof-only`（証明専用）モード**で動作します（利用者定義 `axiom` への依存も自動検出し区別表示します）。手元のループバック単独利用でフル Lean 機能を使う場合は `LEAN_WORKER_TARGET=worker-full PROOF_FOREST_LEAN_MODE=full docker compose up -d --build`（単一バイナリ起動時は `-lean-mode full`）を指定してください。
+* 証明専用モードで同一 LAN 内やローカルリバースプロキシ経由で公開する場合は、`PROOF_FOREST_BIND_ADDR=0.0.0.0 PROOF_FOREST_ALLOWED_HOSTS="192.168.1.10,.local"`（単一バイナリ起動時は `-allowed-hosts`）で許可する `Host` を指定できます。
 * 停止する場合は `docker compose down` を実行してください。
 
 ### B. ホスト単一バイナリで直接起動する場合

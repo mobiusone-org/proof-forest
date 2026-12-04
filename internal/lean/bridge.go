@@ -3,6 +3,7 @@ package lean
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"crypto/sha256"
 	_ "embed"
 	"encoding/hex"
@@ -24,14 +25,18 @@ import (
 //go:embed extractor/ProofForestExtractor.lean
 var embeddedExtractorLean []byte
 
-const workerRequestTimeout = 25 * time.Second
+const (
+	proofOnlyWorkerTimeout = 10 * time.Second
+	fullModeWorkerTimeout  = 25 * time.Second
+)
 
-// ErrWorkerTimeout indicates a single Lean elaboration exceeded workerRequestTimeout
+// ErrWorkerTimeout indicates a single Lean elaboration exceeded the active worker timeout
 // and the persistent subprocess was terminated so the next call starts clean.
 var ErrWorkerTimeout = errors.New("Lean 4 elaboration timed out")
 
 type RuntimeStatus struct {
 	EngineMode   string `json:"engineMode"`
+	LeanMode     string `json:"leanMode,omitempty"`
 	LeanDetected bool   `json:"leanDetected"`
 	WorkerActive bool   `json:"workerActive"`
 	WorkerURL    string `json:"workerUrl,omitempty"`
@@ -41,8 +46,10 @@ type RuntimeStatus struct {
 }
 
 var (
-	configMu          sync.RWMutex
-	configuredWorkURL string
+	configMu               sync.RWMutex
+	configuredWorkURL      string
+	configuredLeanMode     string
+	configuredExtractorBin string
 
 	detectOnce   sync.Once
 	cachedLocal  RuntimeStatus
@@ -64,7 +71,8 @@ func SetRemoteWorkerURL(rawURL string) {
 	configuredWorkURL = strings.TrimRight(strings.TrimSpace(rawURL), "/")
 }
 
-func getRemoteWorkerURL() string {
+// GetRemoteWorkerURL returns the configured remote `lean-worker` URL, or "" if using local execution.
+func GetRemoteWorkerURL() string {
 	configMu.RLock()
 	u := configuredWorkURL
 	configMu.RUnlock()
@@ -74,6 +82,64 @@ func getRemoteWorkerURL() string {
 	return strings.TrimRight(strings.TrimSpace(os.Getenv("LEAN_WORKER_URL")), "/")
 }
 
+// SetLeanMode configures the process-wide Lean worker mode ("proof-only" | "full").
+func SetLeanMode(rawMode string) error {
+	norm, err := NormalizeLeanMode(rawMode)
+	if err != nil {
+		return err
+	}
+	configMu.Lock()
+	configuredLeanMode = norm
+	configMu.Unlock()
+	return nil
+}
+
+// GetLeanMode returns the active Lean worker mode, defaulting to "proof-only".
+func GetLeanMode() string {
+	configMu.RLock()
+	m := configuredLeanMode
+	configMu.RUnlock()
+	if m != "" {
+		return m
+	}
+	if envMode, err := NormalizeLeanMode(os.Getenv("PROOF_FOREST_LEAN_MODE")); err == nil {
+		return envMode
+	}
+	return LeanModeProofOnly
+}
+
+// SetExtractorBinaryPath configures a precompiled `proof-forest-extractor` binary path
+// so the worker starts directly from a read-only native executable without `lean --run` or `/tmp` scripts.
+func SetExtractorBinaryPath(binPath string) {
+	configMu.Lock()
+	configuredExtractorBin = strings.TrimSpace(binPath)
+	configMu.Unlock()
+}
+
+func getExtractorBinaryPath() string {
+	configMu.RLock()
+	p := configuredExtractorBin
+	configMu.RUnlock()
+	if p != "" {
+		return p
+	}
+	return strings.TrimSpace(os.Getenv("PROOF_FOREST_EXTRACTOR_BIN"))
+}
+
+// GetWorkerRequestTimeout returns the per-request elaboration timeout for the active mode,
+// honoring optional `LEAN_WORKER_TIMEOUT` overrides.
+func GetWorkerRequestTimeout() time.Duration {
+	if raw := strings.TrimSpace(os.Getenv("LEAN_WORKER_TIMEOUT")); raw != "" {
+		if d, err := time.ParseDuration(raw); err == nil && d > 0 {
+			return d
+		}
+	}
+	if GetLeanMode() == LeanModeFull {
+		return fullModeWorkerTimeout
+	}
+	return proofOnlyWorkerTimeout
+}
+
 // DetectLeanToolchain returns the active backend status, prioritizing a configured
 // remote `lean-worker` container before checking host-local Lean binaries.
 func DetectLeanToolchain(goArch string) RuntimeStatus {
@@ -81,9 +147,11 @@ func DetectLeanToolchain(goArch string) RuntimeStatus {
 		goArch = runtime.GOOS + "/" + runtime.GOARCH
 	}
 
-	if workerURL := getRemoteWorkerURL(); workerURL != "" {
+	if workerURL := GetRemoteWorkerURL(); workerURL != "" {
+		mode := GetLeanMode()
 		st := RuntimeStatus{
-			EngineMode: "lean4-kernel",
+			EngineMode: EngineModeForLeanMode(mode),
+			LeanMode:   mode,
 			WorkerURL:  workerURL,
 			GoArch:     goArch,
 		}
@@ -94,11 +162,21 @@ func DetectLeanToolchain(goArch string) RuntimeStatus {
 				OK           bool   `json:"ok"`
 				WorkerActive bool   `json:"workerActive"`
 				LeanVersion  string `json:"leanVersion"`
+				LeanMode     string `json:"leanMode"`
+				EngineMode   string `json:"engineMode"`
 			}
 			if json.NewDecoder(resp.Body).Decode(&body) == nil && body.OK {
 				st.LeanDetected = true
 				st.WorkerActive = body.WorkerActive
 				st.LeanVersion = body.LeanVersion
+				if body.LeanMode != "" {
+					st.LeanMode = body.LeanMode
+				}
+				if body.EngineMode != "" {
+					st.EngineMode = body.EngineMode
+				} else {
+					st.EngineMode = EngineModeForLeanMode(st.LeanMode)
+				}
 				return st
 			}
 		}
@@ -109,12 +187,39 @@ func DetectLeanToolchain(goArch string) RuntimeStatus {
 	return DetectLocalLeanToolchain(goArch)
 }
 
-// DetectLocalLeanToolchain checks local PATH, Homebrew, and ~/.elan/bin for native Lean 4 binaries.
+// DetectLocalLeanToolchain checks for a configured precompiled extractor binary first,
+// then falls back to checking local PATH, Homebrew, and ~/.elan/bin for native Lean 4 binaries.
 func DetectLocalLeanToolchain(goArch string) RuntimeStatus {
-	detectOnce.Do(func() {
-		if goArch == "" {
-			goArch = runtime.GOOS + "/" + runtime.GOARCH
+	if goArch == "" {
+		goArch = runtime.GOOS + "/" + runtime.GOARCH
+	}
+	mode := GetLeanMode()
+
+	if extBin := getExtractorBinaryPath(); extBin != "" {
+		st := RuntimeStatus{
+			EngineMode: "no-kernel",
+			LeanMode:   mode,
+			GoArch:     goArch,
 		}
+		if info, err := os.Stat(extBin); err == nil && !info.IsDir() {
+			ver := globalWorker.getHandshakeVersion()
+			if ver == "" {
+				if envVer := strings.TrimSpace(os.Getenv("LEAN_VERSION")); envVer != "" {
+					ver = "Lean " + envVer
+				} else {
+					ver = "Lean 4"
+				}
+			}
+			st.LeanDetected = true
+			st.LeanPath = extBin
+			st.LeanVersion = ver
+			st.EngineMode = EngineModeForLeanMode(mode)
+			st.WorkerActive = globalWorker.isAlive()
+		}
+		return st
+	}
+
+	detectOnce.Do(func() {
 		cachedLocal = RuntimeStatus{
 			EngineMode: "no-kernel",
 			GoArch:     goArch,
@@ -143,20 +248,25 @@ func DetectLocalLeanToolchain(goArch string) RuntimeStatus {
 				cachedLocal.LeanDetected = true
 				cachedLocal.LeanPath = leanBin
 				cachedLocal.LeanVersion = line
-				cachedLocal.EngineMode = "lean4-kernel"
+				cachedLocal.EngineMode = "lean4-proof-only"
 				break
 			}
 		}
 	})
 
 	st := cachedLocal
+	st.GoArch = goArch
+	st.LeanMode = mode
+	if st.LeanDetected {
+		st.EngineMode = EngineModeForLeanMode(mode)
+	}
 	st.WorkerActive = globalWorker.isAlive()
 	return st
 }
 
 // WarmupWorker warms up a local Lean worker only when no remote container worker is configured.
 func WarmupWorker() {
-	if getRemoteWorkerURL() != "" {
+	if GetRemoteWorkerURL() != "" {
 		return
 	}
 	st := DetectLocalLeanToolchain("")
@@ -172,7 +282,7 @@ func WarmupWorker() {
 func WarmupLocalWorkerSync() error {
 	st := DetectLocalLeanToolchain("")
 	if !st.LeanDetected || st.LeanPath == "" {
-		return errors.New("local lean binary not found")
+		return errors.New("local lean binary or precompiled extractor not found")
 	}
 	return globalWorker.ensureStarted(st.LeanPath)
 }
@@ -181,7 +291,7 @@ func WarmupLocalWorkerSync() error {
 func ElaborateWithLocalWorkerDeps(filename, cleanSource string, res WorkspaceResolution) (*ProofForest, error) {
 	st := DetectLocalLeanToolchain("")
 	if !st.LeanDetected || st.LeanPath == "" {
-		return nil, errors.New("local lean binary not available")
+		return nil, errors.New("local lean binary or precompiled extractor not available")
 	}
 	return globalWorker.elaborateWithDeps(st.LeanPath, filename, cleanSource, res)
 }
@@ -218,8 +328,87 @@ func ElaborateViaRemoteWorkerWithDeps(workerURL, filename, cleanSource string, r
 	if env.Forest == nil {
 		return nil, errors.New("empty forest from remote lean-worker")
 	}
-	env.Forest.EngineMode = "lean4-kernel"
+	expectedEngine := EngineModeForLeanMode(GetLeanMode())
+	if env.Forest.EngineMode == "" {
+		env.Forest.EngineMode = expectedEngine
+	} else if env.Forest.EngineMode != expectedEngine {
+		return nil, fmt.Errorf("remote lean-worker engineMode %q does not match configured mode %q", env.Forest.EngineMode, expectedEngine)
+	}
 	return env.Forest, nil
+}
+
+// DumpSyntaxRegistry invokes the Lean extractor with `--dump-syntax-registry` and returns the
+// JSON snapshot of all syntax categories, node kinds, and attributes after `import Std`.
+func DumpSyntaxRegistry() ([]byte, error) {
+	st := DetectLocalLeanToolchain("")
+	if !st.LeanDetected || st.LeanPath == "" {
+		return nil, errors.New("local Lean toolchain not available for syntax registry dump")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 35*time.Second)
+	defer cancel()
+
+	var cmd *exec.Cmd
+	if extBin := getExtractorBinaryPath(); extBin != "" {
+		cmd = exec.CommandContext(ctx, extBin, "--dump-syntax-registry")
+	} else {
+		scriptPath, err := ensureVerifiedExtractorScript()
+		if err != nil {
+			return nil, err
+		}
+		cmd = exec.CommandContext(ctx, st.LeanPath, "--run", scriptPath, "--dump-syntax-registry")
+	}
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	out, err := cmd.Output()
+	if err != nil {
+		if s := strings.TrimSpace(stderr.String()); s != "" {
+			return nil, fmt.Errorf("%w (stderr: %s)", err, s)
+		}
+		return nil, err
+	}
+	return bytes.TrimSpace(out), nil
+}
+
+// ensureVerifiedExtractorScript guarantees the embedded extractor `.lean` file in `os.TempDir()`
+// is a regular non-symlink file whose contents match `sha256(embeddedExtractorLean)` byte-for-byte,
+// atomically replacing it whenever missing, modified, or symlinked.
+func ensureVerifiedExtractorScript() (string, error) {
+	expectedSum := sha256.Sum256(embeddedExtractorLean)
+	shortHash := hex.EncodeToString(expectedSum[:6])
+	tmpDir := os.TempDir()
+	scriptPath := filepath.Join(tmpDir, fmt.Sprintf("proof-forest-extractor-%s.lean", shortHash))
+
+	if info, err := os.Lstat(scriptPath); err == nil {
+		if info.Mode().IsRegular() && info.Size() == int64(len(embeddedExtractorLean)) {
+			if existing, rErr := os.ReadFile(scriptPath); rErr == nil {
+				if sha256.Sum256(existing) == expectedSum {
+					return scriptPath, nil
+				}
+			}
+		}
+		_ = os.Remove(scriptPath)
+	}
+
+	tmpFile, err := os.CreateTemp(tmpDir, ".proof-forest-extractor-tmp-*.lean")
+	if err != nil {
+		return "", err
+	}
+	tmpName := tmpFile.Name()
+	if _, wErr := tmpFile.Write(embeddedExtractorLean); wErr != nil {
+		_ = tmpFile.Close()
+		_ = os.Remove(tmpName)
+		return "", wErr
+	}
+	if cErr := tmpFile.Close(); cErr != nil {
+		_ = os.Remove(tmpName)
+		return "", cErr
+	}
+	_ = os.Chmod(tmpName, 0o444)
+	if rErr := os.Rename(tmpName, scriptPath); rErr != nil {
+		_ = os.Remove(tmpName)
+		return "", rErr
+	}
+	return scriptPath, nil
 }
 
 // ringTailBuffer retains up to maxBytes of the most recent process stderr output.
@@ -249,19 +438,28 @@ func (r *ringTailBuffer) String() string {
 }
 
 type leanWorker struct {
-	mu         sync.Mutex
-	cmd        *exec.Cmd
-	stdin      io.WriteCloser
-	stdout     *bufio.Reader
-	stderrTail *ringTailBuffer
-	reqSeq     int
-	scriptPath string
-	alive      atomic.Bool
+	mu          sync.Mutex
+	cmd         *exec.Cmd
+	stdin       io.WriteCloser
+	stdout      *bufio.Reader
+	stderrTail  *ringTailBuffer
+	reqSeq      int
+	scriptPath  string
+	activeMode  string
+	handshakeV  atomic.Value
+	alive       atomic.Bool
 }
 
 // isAlive is lock-free so /api/status and /healthz never stall behind a long elaboration.
 func (w *leanWorker) isAlive() bool {
 	return w.alive.Load()
+}
+
+func (w *leanWorker) getHandshakeVersion() string {
+	if v, ok := w.handshakeV.Load().(string); ok {
+		return v
+	}
+	return ""
 }
 
 func (w *leanWorker) ensureStarted(leanBin string) error {
@@ -271,25 +469,34 @@ func (w *leanWorker) ensureStarted(leanBin string) error {
 }
 
 func (w *leanWorker) ensureStartedLocked(leanBin string) error {
+	targetMode := GetLeanMode()
 	if w.alive.Load() && w.cmd != nil && w.stdin != nil && w.stdout != nil {
-		return nil
+		if w.activeMode == targetMode {
+			return nil
+		}
+		w.shutdownLocked()
 	}
-	if leanBin == "" {
+
+	extBin := getExtractorBinaryPath()
+	if extBin == "" && leanBin == "" {
 		return errors.New("lean binary not available")
 	}
 
-	sum := sha256.Sum256(embeddedExtractorLean)
-	shortHash := hex.EncodeToString(sum[:6])
-	scriptPath := filepath.Join(os.TempDir(), fmt.Sprintf("proof-forest-extractor-%s.lean", shortHash))
-	if _, err := os.Stat(scriptPath); err != nil {
-		if writeErr := os.WriteFile(scriptPath, embeddedExtractorLean, 0o644); writeErr != nil {
-			return writeErr
-		}
-	}
-	w.scriptPath = scriptPath
-
 	stderrTail := &ringTailBuffer{maxBytes: 4096}
-	cmd := exec.Command(leanBin, "--run", scriptPath)
+	var cmd *exec.Cmd
+	if extBin != "" {
+		cmd = exec.Command(extBin, "--mode="+targetMode)
+		w.scriptPath = ""
+	} else {
+		scriptPath, sErr := ensureVerifiedExtractorScript()
+		if sErr != nil {
+			return sErr
+		}
+		w.scriptPath = scriptPath
+		cmd = exec.Command(leanBin, "--run", scriptPath, "--mode="+targetMode)
+	}
+	cmd.Env = append(os.Environ(), "PROOF_FOREST_LEAN_MODE="+targetMode)
+
 	stdinPipe, err := cmd.StdinPipe()
 	if err != nil {
 		return err
@@ -306,26 +513,42 @@ func (w *leanWorker) ensureStartedLocked(leanBin string) error {
 
 	reader := bufio.NewReaderSize(stdoutPipe, 8*1024*1024)
 
-	readyCh := make(chan error, 1)
+	type handshakeResult struct {
+		leanVersion string
+		err         error
+	}
+	readyCh := make(chan handshakeResult, 1)
 	go func() {
 		line, readErr := reader.ReadString('\n')
 		if readErr != nil {
-			readyCh <- readErr
+			readyCh <- handshakeResult{err: readErr}
 			return
 		}
-		if !strings.Contains(line, `"ready":true`) {
-			readyCh <- fmt.Errorf("unexpected worker handshake: %s", strings.TrimSpace(line))
+		var hs struct {
+			Ready       bool   `json:"ready"`
+			Mode        string `json:"mode"`
+			LeanVersion string `json:"leanVersion"`
+		}
+		if jErr := json.Unmarshal([]byte(strings.TrimSpace(line)), &hs); jErr != nil || !hs.Ready {
+			readyCh <- handshakeResult{err: fmt.Errorf("unexpected worker handshake: %s", strings.TrimSpace(line))}
 			return
 		}
-		readyCh <- nil
+		if hs.Mode != "" && hs.Mode != targetMode {
+			readyCh <- handshakeResult{err: fmt.Errorf("worker started in mode %q, expected %q", hs.Mode, targetMode)}
+			return
+		}
+		readyCh <- handshakeResult{leanVersion: hs.LeanVersion}
 	}()
 
 	select {
-	case err := <-readyCh:
-		if err != nil {
+	case res := <-readyCh:
+		if res.err != nil {
 			_ = cmd.Process.Kill()
 			_ = cmd.Wait()
-			return w.wrapWithStderr(err, stderrTail)
+			return w.wrapWithStderr(res.err, stderrTail)
+		}
+		if res.leanVersion != "" {
+			w.handshakeV.Store(res.leanVersion)
 		}
 	case <-time.After(25 * time.Second):
 		_ = cmd.Process.Kill()
@@ -337,6 +560,7 @@ func (w *leanWorker) ensureStartedLocked(leanBin string) error {
 	w.stdin = stdinPipe
 	w.stdout = reader
 	w.stderrTail = stderrTail
+	w.activeMode = targetMode
 	w.alive.Store(true)
 	return nil
 }
@@ -403,6 +627,7 @@ func (w *leanWorker) elaborateOnceLocked(leanBin, filename, cleanSource string, 
 		readCh <- readResult{line: line, err: rErr}
 	}()
 
+	reqTimeout := GetWorkerRequestTimeout()
 	var line []byte
 	select {
 	case out := <-readCh:
@@ -411,12 +636,12 @@ func (w *leanWorker) elaborateOnceLocked(leanBin, filename, cleanSource string, 
 			return nil, w.wrapWithStderr(out.err, stderrSnap), true
 		}
 		line = out.line
-	case <-time.After(workerRequestTimeout):
+	case <-time.After(reqTimeout):
 		// Kill the runaway worker process; this closes stdout so the reader goroutine exits immediately,
 		// and the next elaboration call cleanly spawns a fresh warm worker.
 		w.shutdownLocked()
 		<-readCh
-		return nil, fmt.Errorf("%w (exceeded %s); worker restarted", ErrWorkerTimeout, workerRequestTimeout), false
+		return nil, fmt.Errorf("%w (exceeded %s); worker restarted", ErrWorkerTimeout, reqTimeout), false
 	}
 
 	var env struct {
@@ -465,4 +690,5 @@ func (w *leanWorker) shutdownLocked() {
 	w.stdin = nil
 	w.stdout = nil
 	w.stderrTail = nil
+	w.activeMode = ""
 }

@@ -166,6 +166,7 @@ export function computeForestLayout(forest, layout = null, options = {}) {
         treeId: tree.id,
         treeName: tree.name,
         treeVerdict: tree.verdict || 'verified',
+        treeUsedAxioms: Array.isArray(tree.usedAxioms) ? tree.usedAxioms : [],
         declKind: tree.declKind,
         sequentText: seqParts.fullText,
         localCx: conclCx,
@@ -293,7 +294,9 @@ export function computeForestLayout(forest, layout = null, options = {}) {
     propagatePins(builtRoot.root, 0, 0);
 
     // Ensure caption width below root (+ link port when reusable) is respected in horizontal bounds!
-    const captionText = `${tree.declKind} ${tree.name}`;
+    const captionText = tree.verdict === 'axiomatic'
+      ? `${tree.declKind} ${tree.name} · axiom`
+      : `${tree.declKind} ${tree.name}`;
     const canConnect = tree.declKind !== 'example' && Boolean(tree.name);
     const captionW = measureRulePx(captionText) + (canConnect ? 48 : 34);
     const finalMinX = Math.min(builtRoot.minX, -captionW * 0.5);

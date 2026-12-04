@@ -234,6 +234,8 @@ export function verdictBadgeMeta(verdict) {
       return { label: 'INCOMPLETE', tone: 'open' };
     case 'unchecked':
       return { label: 'UNCHECKED', tone: 'open' };
+    case 'axiomatic':
+      return { label: 'AXIOMATIC', tone: 'axiomatic' };
     default:
       return { label: 'VERIFIED', tone: 'proven' };
   }

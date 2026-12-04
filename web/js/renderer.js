@@ -28,6 +28,7 @@ const PALETTES = {
     captionBorder: '#222831',
     captionText: '#9ca3af',
     mint: '#18e299',
+    axiomatic: '#c084fc',
     amber: '#eab308',
     sky: '#38bdf8',
     error: '#f87171',
@@ -55,6 +56,7 @@ const PALETTES = {
     captionBorder: '#e2e8f0',
     captionText: '#475569',
     mint: '#047857',
+    axiomatic: '#7e22ce',
     amber: '#b45309',
     sky: '#0369a1',
     error: '#b91c1c',
@@ -448,18 +450,28 @@ export class ForestRenderer {
     ctx.lineWidth = 1 / Math.min(1.2, Math.max(0.5, z));
     ctx.stroke();
 
-    // Declaration verdict indicator dot (`verified` | `incomplete` | `error` | `unchecked`)
+    // Declaration verdict indicator (`verified` | `axiomatic` | `incomplete` | `error` | `unchecked`)
     const dotX = cap.x + 11;
     const dotY = cap.cy;
     ctx.beginPath();
-    ctx.arc(dotX, dotY, 3, 0, Math.PI * 2);
-    ctx.fillStyle = cap.verdict === 'error'
-      ? pal.error
-      : cap.verdict === 'incomplete'
-        ? pal.amber
-        : cap.verdict === 'unchecked'
-          ? pal.rule
-          : pal.mint;
+    if (cap.verdict === 'axiomatic') {
+      const r = 3.6;
+      ctx.moveTo(dotX, dotY - r);
+      ctx.lineTo(dotX + r, dotY);
+      ctx.lineTo(dotX, dotY + r);
+      ctx.lineTo(dotX - r, dotY);
+      ctx.closePath();
+      ctx.fillStyle = pal.axiomatic;
+    } else {
+      ctx.arc(dotX, dotY, 3, 0, Math.PI * 2);
+      ctx.fillStyle = cap.verdict === 'error'
+        ? pal.error
+        : cap.verdict === 'incomplete'
+          ? pal.amber
+          : cap.verdict === 'unchecked'
+            ? pal.rule
+            : pal.mint;
+    }
     ctx.fill();
 
     // Right-side Link Output Port (drag onto another tree's `sorry` goal to apply this theorem)

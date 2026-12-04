@@ -131,10 +131,11 @@ func ElaborateLeanSourceWithWorkspace(filename, source string, workspaceFiles ma
 	sourceHash := ComputeSourceHash(clean)
 	res := ResolveWorkspaceImports(filename, clean, workspaceFiles)
 
-	workerURL := getRemoteWorkerURL()
-	backendTag := "local"
+	workerURL := GetRemoteWorkerURL()
+	activeMode := GetLeanMode()
+	backendTag := "local:" + activeMode
 	if workerURL != "" {
-		backendTag = "remote:" + workerURL
+		backendTag = "remote:" + workerURL + ":" + activeMode
 	}
 	cacheKey := buildForestCacheKey(backendTag, filename, clean, res)
 	if cached := globalForestLRU.get(cacheKey); cached != nil {
@@ -181,12 +182,14 @@ func ElaborateLeanSourceWithWorkspace(filename, source string, workspaceFiles ma
 	}
 
 	// If workspace import graph itself has a cycle, report immediately without invoking Lean on cyclic deps.
+	activeEngineMode := EngineModeForLeanMode(activeMode)
 	if len(res.CycleDiagnostics) > 0 {
-		engineMode := "lean4-kernel"
+		engineMode := activeEngineMode
 		leanVer := ""
 		if workerURL == "" {
 			if rt := DetectLocalLeanToolchain(""); rt.LeanDetected {
 				leanVer = rt.LeanVersion
+				engineMode = rt.EngineMode
 			} else {
 				engineMode = "no-kernel"
 			}
@@ -200,7 +203,7 @@ func ElaborateLeanSourceWithWorkspace(filename, source string, workspaceFiles ma
 	if workerURL != "" {
 		forest, err := ElaborateViaRemoteWorkerWithDeps(workerURL, filename, clean, res)
 		if err != nil {
-			return mkErrorForest("lean4-kernel", "", "Lean worker error: "+err.Error())
+			return mkErrorForest(activeEngineMode, "", "Lean worker error: "+err.Error())
 		}
 		return finalize(forest, true)
 	}
@@ -209,7 +212,7 @@ func ElaborateLeanSourceWithWorkspace(filename, source string, workspaceFiles ma
 	if rt.LeanDetected && rt.LeanPath != "" {
 		forest, err := globalWorker.elaborateWithDeps(rt.LeanPath, filename, clean, res)
 		if err != nil {
-			return mkErrorForest("lean4-kernel", rt.LeanVersion, "Lean kernel error: "+err.Error())
+			return mkErrorForest(rt.EngineMode, rt.LeanVersion, "Lean kernel error: "+err.Error())
 		}
 		return finalize(forest, true)
 	}

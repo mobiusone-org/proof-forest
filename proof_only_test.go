@@ -531,3 +531,282 @@ func TestProofOnlySyntaxRegistrySnapshot(t *testing.T) {
 	diffNewEntries("tactic", baseline.Tactics, current.Tactics)
 	diffNewEntries("attribute", baseline.Attributes, current.Attributes)
 }
+
+func TestProofOnlyUserDefinedNotationsAndSecurityBoundaries(t *testing.T) {
+	t.Cleanup(func() { _ = lean.SetLeanMode(lean.LeanModeProofOnly) })
+	if err := lean.SetLeanMode(lean.LeanModeProofOnly); err != nil {
+		t.Fatalf("SetLeanMode(proof-only): %v", err)
+	}
+
+	// 1. Safe mixfix (`prefix`, `postfix`, `infix`, `infixl`, `infixr`) and multi-part `notation`
+	//    (including `scoped` + `open scoped`, `local`, Unexpander goal formatting, and Lemma chip suggestion)
+	singleFileSrc := `inductive Ty where
+  | nat
+  | fn (a b : Ty)
+
+inductive Tm where
+  | zero
+  | app (f x : Tm)
+
+inductive HasType : List Ty → Tm → Ty → Prop where
+  | t_zero {Γ} : HasType Γ Tm.zero Ty.nat
+  | t_app {Γ f x α β} : HasType Γ f (Ty.fn α β) → HasType Γ x α → HasType Γ (Tm.app f x) β
+
+notation:50 (name := typingJudgement) Γ:51 " ⊢ₜ " e:51 " : " τ:51 => HasType Γ e τ
+infixr:60 " ⇒ₜ " => Ty.fn
+infixl:65 " ∙ " => Tm.app
+infix:50 " ≡ₜ " => Eq
+
+namespace ScopedNot
+scoped prefix:75 "♯" => id
+end ScopedNot
+
+open scoped ScopedNot
+
+section LocalNot
+local postfix:80 "⁺" => id
+
+theorem zero_typed (Γ : List Ty) : Γ ⊢ₜ (♯ Tm.zero⁺) : Ty.nat := by
+  exact HasType.t_zero
+
+end LocalNot
+
+theorem app_typed_open (Δ : List Ty) : Δ ⊢ₜ Tm.zero : Ty.nat := by
+  sorry
+`
+	fSingle := lean.ElaborateLeanSource("NotationSingle.lean", singleFileSrc)
+	for _, d := range fSingle.Diagnostics {
+		if d.Severity == "error" {
+			t.Fatalf("unexpected error diagnostic in NotationSingle.lean: %+v", d)
+		}
+	}
+	if len(fSingle.Trees) != 2 {
+		t.Fatalf("expected 2 theorem trees in NotationSingle.lean, got %d (%+v)", len(fSingle.Trees), fSingle.Trees)
+	}
+	if fSingle.Trees[0].Name != "zero_typed" || fSingle.Trees[0].Verdict != "verified" {
+		t.Fatalf("expected zero_typed verified, got %+v", fSingle.Trees[0])
+	}
+	if !strings.Contains(fSingle.Trees[0].Statement, "⊢ₜ") {
+		t.Fatalf("expected pretty-printed Statement to unexpand custom notation '⊢ₜ', got %q", fSingle.Trees[0].Statement)
+	}
+
+	// Verify `conclusionCompatible` offers `Lem (zero_typed)` on open custom-notation goal `Δ ⊢ₜ Tm.zero : Ty.nat`
+	_, openRoot := fSingle.FindNode(fSingle.Trees[1].RootID)
+	if openRoot == nil {
+		t.Fatalf("missing open root node on app_typed_open")
+	}
+	offeredZeroTyped := false
+	for _, act := range openRoot.Actions {
+		if act.ID == "lemma_zero_typed" {
+			offeredZeroTyped = true
+			break
+		}
+	}
+	if !offeredZeroTyped {
+		t.Fatalf("expected Lem(zero_typed) offered on custom-notation goal %q, got actions=%+v", openRoot.Goal, openRoot.Actions)
+	}
+
+	// 2. Cross-file workspace `import` of user notations (both cold run and `EnvCache` hit!) + isolation
+	wsFiles := map[string]string{
+		"Lang/Syntax.lean": `inductive Ty where
+  | nat
+  | fn (a b : Ty)
+
+inductive Tm where
+  | zero
+
+inductive HasType : List Ty → Tm → Ty → Prop where
+  | t_zero {Γ} : HasType Γ Tm.zero Ty.nat
+
+infixr:60 " ⇒ₜ " => Ty.fn
+notation:50 Γ:51 " ⊢ₜ " e:51 " : " τ:51 => HasType Γ e τ
+
+namespace LangScope
+scoped prefix:75 "♯" => id
+end LangScope
+`,
+		"Lang/Typing.lean": `import Lang.Syntax
+
+open scoped LangScope
+
+theorem cross_file_zero (Γ : List Ty) : Γ ⊢ₜ (♯ Tm.zero) : Ty.nat := by
+  exact HasType.t_zero
+`,
+		"Lang/SecondConsumer.lean": `import Lang.Syntax
+
+theorem second_cached_consumer (Δ : List Ty) (h : Δ ⊢ₜ Tm.zero : (Ty.nat ⇒ₜ Ty.nat)) :
+    Δ ⊢ₜ Tm.zero : (Ty.nat ⇒ₜ Ty.nat) := by
+  exact h
+`,
+	}
+
+	for _, targetFile := range []string{"Lang/Typing.lean", "Lang/SecondConsumer.lean"} {
+		resF := lean.ElaborateLeanSourceWithWorkspace(targetFile, wsFiles[targetFile], wsFiles)
+		for _, d := range resF.Diagnostics {
+			if d.Severity == "error" {
+				t.Fatalf("unexpected error in %s: %+v", targetFile, d)
+			}
+		}
+		if len(resF.Trees) != 1 || resF.Trees[0].Verdict != "verified" {
+			t.Fatalf("expected 1 verified tree in %s, got %+v", targetFile, resF.Trees)
+		}
+		if !strings.Contains(resF.Trees[0].Statement, "⊢ₜ") {
+			t.Fatalf("expected cross-file custom notation unexpanded in %s, got %q", targetFile, resF.Trees[0].Statement)
+		}
+	}
+
+	// Unrelated standalone file MUST NOT inherit `Lang/Syntax.lean`'s custom notations from warm worker
+	unrelated := lean.ElaborateLeanSource("Unrelated.lean", "theorem leak_check (x y z : Nat) : x ⊢ₜ y : z := by sorry\n")
+	leakRejected := false
+	for _, d := range unrelated.Diagnostics {
+		if d.Severity == "error" {
+			leakRejected = true
+			break
+		}
+	}
+	if !leakRejected {
+		t.Fatalf("expected custom notation from another file NOT to leak into Unrelated.lean, got %+v", unrelated)
+	}
+
+	// 3. Rejection of unsafe / exponential / smuggling notation patterns in `proof-only` mode
+	rejectCases := []struct {
+		name   string
+		source string
+	}{
+		{
+			name:   "non_affine_duplication_bomb",
+			source: "notation \"DUP(\" x \")\" => Nat.add x x\n",
+		},
+		{
+			name:   "chained_user_notation_dag",
+			source: "notation \"E0\" => (0 : Nat)\nnotation \"E1\" => Nat.add E0 1\n",
+		},
+		{
+			name:   "smuggled_native_decide_in_rhs",
+			source: "notation \"SNEAK\" => (by native_decide : 1 = 1)\n",
+		},
+		{
+			name:   "smuggled_set_option_in_rhs",
+			source: "notation \"UNBOUNDED(\" x \")\" => set_option maxHeartbeats 0 in x\n",
+		},
+		{
+			name:   "smuggled_unsafe_in_rhs",
+			source: "notation \"UNSAFE_ZERO\" => unsafe (0 : Nat)\n",
+		},
+		{
+			name:   "attribute_on_notation",
+			source: "@[simp] infixl:65 \" +++ \" => Nat.add\n",
+		},
+		{
+			name:   "excessive_precedence_literal",
+			source: "infixl:9999 \" +++ \" => Nat.add\n",
+		},
+		{
+			name:   "empty_whitespace_operator_token",
+			source: "infixl:65 \"   \" => Nat.add\n",
+		},
+		{
+			name:   "macro_rules_still_forbidden",
+			source: "macro_rules | `(1) => `(1)\n",
+		},
+	}
+
+	for _, rc := range rejectCases {
+		t.Run(rc.name, func(t *testing.T) {
+			rf := lean.ElaborateLeanSource("RejectNotation.lean", rc.source)
+			hasPolicyErr := false
+			for _, d := range rf.Diagnostics {
+				if d.Severity == "error" && strings.Contains(d.Message, "proof-only mode") {
+					hasPolicyErr = true
+					break
+				}
+			}
+			if !hasPolicyErr {
+				t.Fatalf("case %s MUST emit a proof-only mode error diagnostic, got diags=%+v trees=%+v",
+					rc.name, rf.Diagnostics, rf.Trees)
+			}
+		})
+	}
+
+	// 4. Failed notation elaboration (`LOOP => LOOP` quotation precheck) rolls back cleanly without breaking following theorems
+	rollbackSrc := `notation "LOOP" => LOOP
+
+theorem survives_after_bad_notation (P : Prop) (hp : P) : P := by
+  exact hp
+`
+	rbForest := lean.ElaborateLeanSource("RollbackNotation.lean", rollbackSrc)
+	if len(rbForest.Trees) != 1 || rbForest.Trees[0].Name != "survives_after_bad_notation" || rbForest.Trees[0].Verdict != "verified" {
+		t.Fatalf("expected survives_after_bad_notation to remain verified after rolled-back bad notation, got trees=%+v diags=%+v",
+			rbForest.Trees, rbForest.Diagnostics)
+	}
+	hasPrecheckErr := false
+	for _, d := range rbForest.Diagnostics {
+		if d.Severity == "error" && d.Line == 1 {
+			hasPrecheckErr = true
+		}
+	}
+	if !hasPrecheckErr {
+		t.Fatalf("expected error diagnostic on line 1 for recursive notation, got %+v", rbForest.Diagnostics)
+	}
+
+	// 5. `Lean.collectAxioms` still detects user `axiom` (`axiomatic`) and `sorry` (`incomplete`) hidden behind notations
+	hiddenAxiomNotationSrc := `axiom secret_postulate : True
+notation "POSTULATED_TRUE" => secret_postulate
+
+theorem sorry_backing : True := by
+  sorry
+notation "SORRY_TRUE" => sorry_backing
+
+theorem uses_axiom_notation : True := by
+  exact POSTULATED_TRUE
+
+theorem uses_sorry_notation : True := by
+  exact SORRY_TRUE
+`
+	axNotForest := lean.ElaborateLeanSource("AxiomViaNotation.lean", hiddenAxiomNotationSrc)
+	if len(axNotForest.Trees) != 3 {
+		t.Fatalf("expected 3 trees in AxiomViaNotation.lean, got %d (%+v)", len(axNotForest.Trees), axNotForest.Trees)
+	}
+	if axNotForest.Trees[1].Name != "uses_axiom_notation" || axNotForest.Trees[1].Verdict != "axiomatic" ||
+		!reflect.DeepEqual(axNotForest.Trees[1].UsedAxioms, []string{"secret_postulate"}) {
+		t.Fatalf("expected uses_axiom_notation to be 'axiomatic' with ['secret_postulate'], got %+v", axNotForest.Trees[1])
+	}
+	if axNotForest.Trees[2].Name != "uses_sorry_notation" || axNotForest.Trees[2].Verdict != "incomplete" {
+		t.Fatalf("expected uses_sorry_notation to be 'incomplete', got %+v", axNotForest.Trees[2])
+	}
+
+	// 6. `connect_lemma` hoisting around top-level `notation:50` preserves notation placement cleanly
+	hoistNotationSrc := `inductive Box : Nat → Prop where
+  | mk (n : Nat) : Box n
+
+notation:50 "⟪" n "⟫" => Box n
+
+theorem consumer_not : ⟪0⟫ := by
+  sorry
+
+infixl:65 " ⊕₀ " => Nat.add
+
+theorem helper_not : ⟪0⟫ := by
+  exact Box.mk 0
+`
+	fBeforeHoist := lean.ElaborateLeanSource("HoistNotation.lean", hoistNotationSrc)
+	mutHoist, err := lean.MutateLeanProof(lean.MutateRequest{
+		Filename:   "HoistNotation.lean",
+		Source:     fBeforeHoist.Source,
+		SourceHash: fBeforeHoist.SourceHash,
+		Operation:  "connect_lemma",
+		DeclName:   "helper_not",
+		NodeID:     "tree_consumer_not_r",
+	}, nil)
+	if err != nil {
+		t.Fatalf("connect_lemma with surrounding notations failed: %v", err)
+	}
+	for _, d := range mutHoist.Forest.Diagnostics {
+		if d.Severity == "error" {
+			t.Fatalf("unexpected error after connect_lemma with notations: %+v\nsource:\n%s", d, mutHoist.Forest.Source)
+		}
+	}
+	if mutHoist.Forest.Stats.OpenGoals != 0 {
+		t.Fatalf("expected 0 open goals after connect_lemma, got %d\nsource:\n%s", mutHoist.Forest.Stats.OpenGoals, mutHoist.Forest.Source)
+	}
+}

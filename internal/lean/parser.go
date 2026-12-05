@@ -288,18 +288,20 @@ func isNonTheoremTopCommand(s string) bool {
 		return true
 	}
 	for _, kw := range []string{
-		"import ", "open ", "variable ", "namespace ", "section ", "end",
-		"universe ", "set_option ", "mutual", "def ", "abbrev ", "structure ",
-		"inductive ", "class ", "instance ", "axiom ", "opaque ", "syntax ", "macro ", "elab ",
+		"import", "open", "variable", "namespace", "section", "end",
+		"universe", "set_option", "mutual", "def", "abbrev", "structure",
+		"inductive", "class", "instance", "axiom", "opaque", "syntax", "macro", "elab",
+		"notation", "prefix", "postfix", "infixl", "infixr", "infix",
+		"deriving", "attribute", "include", "omit",
 	} {
-		if s == kw || strings.HasPrefix(s, kw) {
-			if kw == "end" && len(s) > 3 && s[3] != ' ' && s[3] != '\t' {
-				continue
+		if len(s) >= len(kw) && s[:len(kw)] == kw {
+			if len(s) == len(kw) {
+				return true
 			}
-			if kw == "mutual" && len(s) > 6 && s[6] != ' ' && s[6] != '\t' {
-				continue
+			next := s[len(kw)]
+			if next == ' ' || next == '\t' || (next == ':' && (kw == "notation" || kw == "prefix" || kw == "postfix" || kw == "infixl" || kw == "infixr" || kw == "infix")) {
+				return true
 			}
-			return true
 		}
 	}
 	return false

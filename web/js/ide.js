@@ -336,6 +336,8 @@ function findTopLevelColon(s) {
 const LEAN4_TOP_STOP_WORDS = new Set([
   'import', 'open', 'variable', 'variables', 'namespace', 'section', 'end',
   'universe', 'universes', 'export', 'mutual',
+  'notation', 'prefix', 'postfix', 'infix', 'infixl', 'infixr',
+  'set_option', 'deriving', 'attribute', 'include', 'omit',
 ]);
 
 const MODIFIER_WORDS = new Set([
@@ -537,7 +539,8 @@ export function extractFileSymbols(source, filePath = 'Main.lean', profile = nul
       }
     }
 
-    if (atTopOrNsIndent && (trimmed.startsWith('#') || LEAN4_TOP_STOP_WORDS.has(trimmed.split(/\s+/)[0]))) {
+    const stopHead = trimmed.replace(/^(?:(?:scoped|local)\s+)+/, '').split(/[\s:]/)[0];
+    if (atTopOrNsIndent && (trimmed.startsWith('#') || LEAN4_TOP_STOP_WORDS.has(stopHead))) {
       finalizeCurrent(line1);
       pendingAttrLine = 0;
       continue;

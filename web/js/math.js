@@ -45,11 +45,13 @@ const KEYWORDS_SET = new Set([
 ]);
 const QUANTIFIERS_SET = new Set(['∀', '∃', '∑']);
 const OPERATORS_SET = new Set([
-  '→', '⇒', '↔', '∧', '∨', '¬', '⊢', '≤', '≥', '≠', '=', '∈', '⊆', '∩', '∪',
+  '→', '⇒', '⟶', '⟹', '↝', '⇓', '↓', '↑', '↔', '∧', '∨', '¬',
+  '⊢', '⊨', '⊬', '≤', '≥', '≠', '=', '≡', '∼', '≈',
+  '∈', '∉', '⊆', '⊂', '∩', '∪', '⊕', '⊗', '∙', '∘', '×',
   '+', '-', '*', '%', '^', '|', ';'
 ]);
 
-const TOKEN_RE = /(\?[A-Za-z0-9_₀-₉']+|[A-Za-zα-ωΑ-Ωℕℤℚℝ][A-Za-z0-9_₀-₉α-ωΑ-Ω']*|[∀∃∑¬]|[→⇒↔∧∨⊢≤≥≠=∈⊆∩∪+\-*%^|;]|[()⟨⟩\[\],:]|\d+|\s+|.)/g;
+const TOKEN_RE = /(\?[A-Za-z0-9_₀-₉']+|[A-Za-zα-ωΑ-Ωℕℤℚℝ][A-Za-z0-9_₀-₉α-ωΑ-Ω']*|[∀∃∑¬]|[→⇒⟶⟹↝⇓↓↑↔∧∨⊢⊨⊬≤≥≠=≡∼≈∈∉⊆⊂∩∪⊕⊗∙∘×+\-*%^|;]|[()⟨⟩⦃⦄⟦⟧\[\],:]|\d+|\s+|.)/g;
 
 let measureCtx = null;
 function getMeasureCtx() {
@@ -147,7 +149,7 @@ export function formatFormulaHTML(expr, highlightedSymbol = '') {
     } else if (tok === 'ℕ' || tok === 'ℤ' || tok === 'ℚ' || tok === 'ℝ' || tok === 'Γ' || KEYWORDS_SET.has(tok)) {
       const active = highlightedSymbol === tok ? ' is-linked' : '';
       html += `<span class="m-kw subexpr${active}" data-subexpr="${safe}">${safe}</span>`;
-    } else if (/^[()⟨⟩\[\],:]$/.test(tok)) {
+    } else if (/^[()⟨⟩⦃⦄⟦⟧\[\],:]$/.test(tok)) {
       html += `<span class="m-delim">${safe}</span>`;
     } else if (/^\d+$/.test(tok)) {
       html += `<span class="m-num">${safe}</span>`;

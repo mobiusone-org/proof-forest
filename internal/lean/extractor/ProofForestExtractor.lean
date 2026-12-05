@@ -628,31 +628,32 @@ def extractDeclHeader (stx : Syntax) : Option (String × String) := do
     if nm.isEmpty || nm == "[anonymous]" then none else some (declKind, nm)
 
 structure CacheEntry where
-  key : String
-  env : Environment
+  key          : String
+  env          : Environment
+  userNotKinds : NameSet := {}
 
 structure EnvCache where
   initEnv : Option Environment := none
   entries : List CacheEntry := []
 
-def lookupEnvCache (cacheRef : IO.Ref EnvCache) (key : String) : IO (Option Environment) := do
+def lookupEnvCache (cacheRef : IO.Ref EnvCache) (key : String) : IO (Option (Environment × NameSet)) := do
   let cur ← cacheRef.get
   if key.isEmpty then
-    return cur.initEnv
+    return cur.initEnv.map (fun e => (e, {}))
   match cur.entries.find? (fun e => e.key == key) with
   | none => return none
   | some hit =>
     let rest := cur.entries.filter (fun e => e.key != key)
     cacheRef.set { cur with entries := hit :: rest }
-    return some hit.env
+    return some (hit.env, hit.userNotKinds)
 
-def insertEnvCache (cacheRef : IO.Ref EnvCache) (key : String) (env : Environment) : IO Unit := do
+def insertEnvCache (cacheRef : IO.Ref EnvCache) (key : String) (env : Environment) (userNotKinds : NameSet := {}) : IO Unit := do
   let cur ← cacheRef.get
   if key.isEmpty then
     cacheRef.set { cur with initEnv := some env }
   else
     let rest := cur.entries.filter (fun e => e.key != key)
-    cacheRef.set { cur with entries := ({ key := key, env := env } :: rest).take 24 }
+    cacheRef.set { cur with entries := ({ key := key, env := env, userNotKinds := userNotKinds } :: rest).take 24 }
 
 unsafe def initWarmEnv : IO Environment := do
   enableInitializersExecution
@@ -697,6 +698,8 @@ def allowedTopCommandKinds : List Name := [
   `Lean.Parser.Command.set_option,
   `Lean.Parser.Command.attribute,
   `Lean.Parser.Command.deriving,
+  `Lean.Parser.Command.notation,
+  `Lean.Parser.Command.mixfix,
   `Lean.Parser.Command.moduleDoc,
   `Lean.Parser.Command.check,
   `Lean.Parser.Command.print,
@@ -768,6 +771,7 @@ def allowedSyntaxKindsList : List Name := [
   `Lean.unbracketedExplicitBinders, `Lean.cdot, `Lean.cdotTk,
   `precArg, `precLead, `precMax, `precMin, `precMin1,
   `prioDefault, `prioHigh, `prioLow, `prioMid, `«prec(_)», `«prio(_)»,
+  `Lean.Parser.precedence, `Lean.Parser.Syntax.addPrec, `Lean.Parser.Syntax.subPrec, `Lean.Parser.Syntax.numPrec,
   `token.all, `token.true, `token.false, `token.« <-», `token.« ←», `token.«*»,
   `token.«->», `token.«.», `token.«<-», `token.«<=», `token.«=>», `token.«·»,
   `token.«←», `token.«→», `token.«⇐», `token.«⇒», `token.«⊢»,
@@ -798,7 +802,11 @@ def allowedSyntaxKindsList : List Name := [
   `Lean.Parser.Command.attribute, `Lean.Parser.Command.eraseAttr, `Lean.Parser.Command.moduleDoc,
   `Lean.Parser.Command.docComment, `Lean.Parser.Command.commentBody,
   `Lean.Parser.Command.private, `Lean.Parser.Command.protected,
-  `Lean.Parser.Command.noncomputable, `Lean.Parser.Command.nonrec, `Lean.Parser.Command.namedPrio,
+  `Lean.Parser.Command.noncomputable, `Lean.Parser.Command.nonrec,
+  `Lean.Parser.Command.namedName, `Lean.Parser.Command.namedPrio,
+  `Lean.Parser.Command.identPrec,
+  `Lean.Parser.Command.prefix, `Lean.Parser.Command.postfix,
+  `Lean.Parser.Command.infix, `Lean.Parser.Command.infixl, `Lean.Parser.Command.infixr,
   `Lean.Parser.Command.check, `Lean.Parser.Command.print, `Lean.Parser.Command.printAxioms,
   `Lean.Parser.Command.printEqns, `Lean.Parser.Command.printSig, `Lean.Parser.Command.eoi,
 
@@ -1041,7 +1049,47 @@ def validateTacticOptConfig (parentKind : Name) (optCfg : Syntax) : Option (Synt
       return some (cfgItem, s!"proof-only mode: unsupported tactic configuration syntax '{ik}'")
   return none
 
-partial def validateAllNodesProofOnly (stx : Syntax) : Option (Syntax × String) := do
+partial def syntaxNodeCount (stx : Syntax) : Nat :=
+  match stx with
+  | .node _ _ args => args.foldl (fun acc a => acc + syntaxNodeCount a) 1
+  | _ => 1
+
+partial def countIdentOccurrences (target : Name) (stx : Syntax) : Nat :=
+  match stx with
+  | .ident _ _ val _ => if val.eraseMacroScopes == target then 1 else 0
+  | .node _ _ args => args.foldl (fun acc a => acc + countIdentOccurrences target a) 0
+  | _ => 0
+
+partial def validateBoundedPrecedenceNums (maxVal : Nat) (stx : Syntax) : Option (Syntax × String) :=
+  match stx with
+  | .node _ `num _ =>
+    match stx.isNatLit? with
+    | some n =>
+      if n <= maxVal then none
+      else some (stx, s!"proof-only mode: notation precedence/priority literal {n} exceeds maximum {maxVal}")
+    | none => some (stx, "proof-only mode: invalid numeric literal in notation precedence/priority")
+  | .node _ _ args => args.findSome? (validateBoundedPrecedenceNums maxVal)
+  | _ => none
+
+def validateNotationOperatorStr (stx : Syntax) : Option (Syntax × String) :=
+  if stx.getKind != `str then
+    some (stx, "proof-only mode: notation operator token must be a string literal")
+  else
+    match stx.isStrLit? with
+    | none => some (stx, "proof-only mode: invalid notation operator string literal")
+    | some s =>
+      let trimmed := s.trimAscii.toString
+      if trimmed.isEmpty then
+        some (stx, "proof-only mode: notation operator token cannot be empty or whitespace-only")
+      else if s.length > 64 then
+        some (stx, "proof-only mode: notation operator token exceeds 64 characters")
+      else if s.toList.any (fun c => c == '\n' || c == '\r' || c.val < 0x20) then
+        some (stx, "proof-only mode: control characters are not permitted in notation tokens")
+      else
+        none
+
+mutual
+partial def validateAllNodesProofOnly (userNotKinds : NameSet) (stx : Syntax) : Option (Syntax × String) := do
   match stx with
   | .missing => none
   | .atom _ _ => none
@@ -1057,7 +1105,9 @@ partial def validateAllNodesProofOnly (stx : Syntax) : Option (Syntax × String)
     else
       none
   | .node _ kind args =>
-    if !allowedSyntaxKinds.contains kind then
+    if kind == `Lean.Parser.Command.notation || kind == `Lean.Parser.Command.mixfix then
+      validateNotationOrMixfixProofOnly stx
+    else if !allowedSyntaxKinds.contains kind && !userNotKinds.contains kind then
       if kind == `Lean.Parser.Command.partial then
         some (stx, "proof-only mode: 'partial def' cannot be unfolded in proofs; use terminating 'def' (with optional 'termination_by') or an 'inductive' relation")
       else if kind == `Lean.Parser.Command.unsafe || kind == `Lean.Parser.Term.unsafe then
@@ -1076,7 +1126,7 @@ partial def validateAllNodesProofOnly (stx : Syntax) : Option (Syntax × String)
         else if hasExtraArg then
           some (stx, s!"proof-only mode: attribute arguments on '@[{attrNm}]' are not permitted")
         else
-          args.findSome? validateAllNodesProofOnly
+          args.findSome? (validateAllNodesProofOnly userNotKinds)
       else if kind == `Lean.Parser.Command.derivingClass then
         let idents := args.filter (·.isIdent)
         let hasExtra := args.any (fun a => !a.isIdent && !a.isNone)
@@ -1087,7 +1137,7 @@ partial def validateAllNodesProofOnly (stx : Syntax) : Option (Syntax × String)
           if !allowedDerivingClasses.contains clsNm then
             some (stx, s!"proof-only mode: deriving '{clsNm}' is not permitted")
           else
-            args.findSome? validateAllNodesProofOnly
+            args.findSome? (validateAllNodesProofOnly userNotKinds)
       else if kind == `Lean.Parser.Command.set_option ||
               kind == `Lean.Parser.Term.set_option ||
               kind == `Lean.Parser.Tactic.set_option then
@@ -1098,7 +1148,7 @@ partial def validateAllNodesProofOnly (stx : Syntax) : Option (Syntax × String)
         else if !isSafeLiteralOptionVal valStx 1000 then
           some (valStx, s!"proof-only mode: set_option '{optNm}' requires a bounded literal value")
         else
-          args.findSome? validateAllNodesProofOnly
+          args.findSome? (validateAllNodesProofOnly userNotKinds)
       else
         -- If any direct child is `Lean.Parser.Tactic.optConfig`, validate its flags against `kind`
         let cfgErr := args.findSome? fun ch =>
@@ -1108,12 +1158,78 @@ partial def validateAllNodesProofOnly (stx : Syntax) : Option (Syntax × String)
             none
         match cfgErr with
         | some e => some e
-        | none   => args.findSome? validateAllNodesProofOnly
+        | none   => args.findSome? (validateAllNodesProofOnly userNotKinds)
 
-partial def validateTopCommandProofOnly (cmd : Syntax) : Option (Syntax × String) :=
+partial def validateNotationOrMixfixProofOnly (cmd : Syntax) : Option (Syntax × String) := Id.run do
+  let k := cmd.getKind
+  if cmd.getArgs.size < 10 then
+    return some (cmd, "proof-only mode: malformed notation command")
+  if !cmd[1].isNone then
+    return some (cmd[1], "proof-only mode: attributes on notation declarations are not permitted")
+  if let some err := validateBoundedPrecedenceNums 2048 cmd[4] then
+    return some err
+  if let some err := validateBoundedPrecedenceNums 2048 cmd[6] then
+    return some err
+
+  let rhs := cmd[9]
+  if syntaxNodeCount rhs > 64 then
+    return some (rhs, "proof-only mode: notation right-hand side is too large; define an 'abbrev' or 'def' helper and point the notation to it")
+
+  if k == `Lean.Parser.Command.mixfix then
+    if let some err := validateNotationOperatorStr cmd[7] then
+      return some err
+  else
+    let items := cmd[7].getArgs
+    if items.isEmpty || items.size > 16 then
+      return some (cmd[7], "proof-only mode: notation pattern must have between 1 and 16 items")
+    let mut lhsVars : List Name := []
+    let mut strCount := 0
+    for it in items do
+      if it.getKind == `str then
+        if let some err := validateNotationOperatorStr it then
+          return some err
+        strCount := strCount + 1
+      else if it.getKind == `Lean.Parser.Command.identPrec then
+        let idStx := it[0]
+        if !idStx.isIdent then
+          return some (it, "proof-only mode: invalid variable binder in notation pattern")
+        let v := idStx.getId.eraseMacroScopes
+        if v.isAnonymous then
+          return some (it, "proof-only mode: anonymous variable binder is not permitted in notation")
+        if lhsVars.contains v then
+          return some (idStx, s!"proof-only mode: duplicate notation variable '{v}'")
+        if let some err := validateBoundedPrecedenceNums 2048 it[1] then
+          return some err
+        lhsVars := lhsVars ++ [v]
+      else
+        return some (it, s!"proof-only mode: unsupported notation item '{it.getKind}'; only string tokens and variable binders are permitted")
+    if strCount == 0 then
+      return some (cmd[7], "proof-only mode: notation must include at least one symbol string token")
+    for v in lhsVars do
+      if countIdentOccurrences v rhs > 1 then
+        return some (rhs, s!"proof-only mode: notation variable '{v}' may appear at most once on the right-hand side; define an 'abbrev' or 'def' helper and point the notation to it")
+
+  -- Validate all children of the notation command (including RHS) strictly against STATIC `allowedSyntaxKinds`
+  -- (`userNotKinds = {}`), guaranteeing user notations cannot chain into DAG expansion bombs.
+  return cmd.getArgs.findSome? (validateAllNodesProofOnly {})
+end
+
+partial def unwrapCommandIn (cmd : Syntax) : Syntax :=
+  if cmd.getKind == `Lean.Parser.Command.in then
+    unwrapCommandIn cmd[2]
+  else
+    cmd
+
+def isNotationOrMixfixCmd (cmd : Syntax) : Bool :=
+  let ik := (unwrapCommandIn cmd).getKind
+  ik == `Lean.Parser.Command.notation || ik == `Lean.Parser.Command.mixfix
+
+partial def validateTopCommandProofOnly (userNotKinds : NameSet) (cmd : Syntax) : Option (Syntax × String) :=
   let k := cmd.getKind
   if !allowedTopCommandKinds.contains k then
     some (cmd, s!"proof-only mode: top-level command '{k}' is not permitted")
+  else if k == `Lean.Parser.Command.notation || k == `Lean.Parser.Command.mixfix then
+    validateNotationOrMixfixProofOnly cmd
   else if k == `Lean.Parser.Command.declaration then
     let decl := cmd[1]
     let dk := decl.getKind
@@ -1126,21 +1242,28 @@ partial def validateTopCommandProofOnly (cmd : Syntax) : Option (Syntax × Strin
     else if !allowedDeclSubKinds.contains dk then
       some (decl, s!"proof-only mode: declaration kind '{dk}' is not permitted")
     else
-      validateAllNodesProofOnly cmd
+      validateAllNodesProofOnly userNotKinds cmd
   else if k == `Lean.Parser.Command.mutual then
-    let innerErr := cmd[1].getArgs.findSome? validateTopCommandProofOnly
-    match innerErr with
+    let mutBlockErr := cmd[1].getArgs.findSome? fun elem =>
+      if isNotationOrMixfixCmd elem then
+        some (elem, "proof-only mode: notation declarations are not permitted inside 'mutual' blocks")
+      else
+        validateTopCommandProofOnly userNotKinds elem
+    match mutBlockErr with
     | some e => some e
-    | none   => validateAllNodesProofOnly cmd
+    | none   => validateAllNodesProofOnly userNotKinds cmd
   else if k == `Lean.Parser.Command.in then
-    match validateTopCommandProofOnly cmd[0] with
-    | some e => some e
-    | none =>
-      match validateTopCommandProofOnly cmd[2] with
+    if isNotationOrMixfixCmd cmd[0] then
+      some (cmd[0], "proof-only mode: notation declarations cannot appear on the left-hand side of 'in'")
+    else
+      match validateTopCommandProofOnly userNotKinds cmd[0] with
       | some e => some e
-      | none   => validateAllNodesProofOnly cmd
+      | none =>
+        match validateTopCommandProofOnly userNotKinds cmd[2] with
+        | some e => some e
+        | none   => validateAllNodesProofOnly userNotKinds cmd
   else
-    validateAllNodesProofOnly cmd
+    validateAllNodesProofOnly userNotKinds cmd
 
 -- Injects `noncomputable` onto computable declarations (`def`, `abbrev`, `instance`) using
 -- `SourceInfo.none` so compiler code generation is suppressed without shifting byte offsets.
@@ -1170,9 +1293,20 @@ partial def injectNoncomputableCmd (cmd : Syntax) : Syntax :=
   else
     cmd
 
--- Collects newly added constants in `envAfter` relative to `envBefore` and detects any constant
--- whose type or value references `Lean.Syntax` (blocking `autoParam` / `evalSyntaxConstant`).
-def inspectNewConstants (envBefore envAfter : Environment) : (List Name × Option Name) := Id.run do
+def isAllowedNotationAuxConstType (tp : Expr) : Bool :=
+  match tp with
+  | .const nm _ =>
+    nm == `Lean.ParserDescr ||
+    nm == `Lean.TrailingParserDescr ||
+    nm == `Lean.Macro ||
+    nm == `Lean.PrettyPrinter.Unexpander
+  | _ => false
+
+-- Collects newly added constants in `envAfter` relative to `envBefore`.
+-- For non-notation commands, blocks any constant whose type or value references `Lean.Syntax` (`autoParam` defense).
+-- For validated `notation` / `mixfix` commands, requires every added constant to be a standard
+-- parser/macro/unexpander descriptor (`ParserDescr` | `TrailingParserDescr` | `Macro` | `Unexpander`).
+def inspectNewConstants (isNotationCmd : Bool) (envBefore envAfter : Environment) : (List Name × Option Name) := Id.run do
   let privBefore := envBefore.setExporting false
   let privAfter := envAfter.setExporting false
   let (added, badStx) := privAfter.checked.get.constants.foldStage2 (fun (accNames, badOpt) name cinfo =>
@@ -1182,11 +1316,14 @@ def inspectNewConstants (envBefore envAfter : Environment) : (List Name × Optio
       let nextBad := match badOpt with
         | some b => some b
         | none =>
-          let inType := cinfo.type.getUsedConstants.contains ``Lean.Syntax
-          let inVal := match cinfo.value? (allowOpaque := true) with
-            | some v => v.getUsedConstants.contains ``Lean.Syntax
-            | none   => false
-          if inType || inVal then some name else none
+          if isNotationCmd then
+            if isAllowedNotationAuxConstType cinfo.type then none else some name
+          else
+            let inType := cinfo.type.getUsedConstants.contains ``Lean.Syntax
+            let inVal := match cinfo.value? (allowOpaque := true) with
+              | some v => v.getUsedConstants.contains ``Lean.Syntax
+              | none   => false
+            if inType || inVal then some name else none
       (name :: accNames, nextBad)
   ) ([], none)
   return (added, badStx)
@@ -1218,12 +1355,26 @@ def proofOnlyBaseOptions : Options :=
 def fullModeBaseOptions : Options :=
   Options.empty.set `Elab.async false
 
+def collectNewTermSyntaxKinds (envBefore envAfter : Environment) : List Name := Id.run do
+  let beforeSet : NameSet := match (Parser.parserExtension.getState envBefore).categories.find? `term with
+    | some cat => cat.kinds.toList.foldl (fun acc (k, _) => acc.insert k) {}
+    | none => {}
+  match (Parser.parserExtension.getState envAfter).categories.find? `term with
+  | none => return []
+  | some afterCat =>
+    let mut added : List Name := []
+    for (k, _) in afterCat.kinds.toList do
+      if !beforeSet.contains k then
+        added := k :: added
+    return added
+
 def runModuleCommandsStepwise
     (mode : WorkerMode)
     (inputCtx : Parser.InputContext)
     (initParserState : Parser.ModuleParserState)
     (baseEnv : Environment)
-    : IO (Environment × List CmdBundle × List DiagnosticOut) := do
+    (initUserNotKinds : NameSet := {})
+    : IO (Environment × NameSet × List CmdBundle × List DiagnosticOut) := do
   let baseOpts : Options := match mode with
     | .proofOnly => proofOnlyBaseOptions
     | .full      => fullModeBaseOptions
@@ -1232,6 +1383,7 @@ def runModuleCommandsStepwise
     infoState := { enabled := true }
   }
   let mut pstate := initParserState
+  let mut userNotKinds := initUserNotKinds
   let mut bundles : List CmdBundle := []
   let mut extraDiags : List DiagnosticOut := []
 
@@ -1253,12 +1405,13 @@ def runModuleCommandsStepwise
 
     -- In `proof-only` mode, validate syntax BEFORE elaboration; on violation, skip only this command.
     if mode == .proofOnly then
-      if let some (badStx, reason) := validateTopCommandProofOnly cmd then
+      if let some (badStx, reason) := validateTopCommandProofOnly userNotKinds cmd then
         for pm in parseMsgs.toList do
           extraDiags := extraDiags ++ [← messageToDiagnostic inputCtx.fileMap pm]
         extraDiags := extraDiags ++ [mkDiagnosticAtSyntax inputCtx.fileMap badStx "error" reason]
         continue
 
+    let isNotCmd := isNotationOrMixfixCmd cmd
     let savedState := cmdState
     let cmdToElab := if mode == .proofOnly then injectNoncomputableCmd cmd else cmd
     let cmdCtx : Command.Context := {
@@ -1274,24 +1427,36 @@ def runModuleCommandsStepwise
       extraDiags := extraDiags ++ [mkDiagnosticAtSyntax inputCtx.fileMap cmd "error" txt.trimAscii.toString]
       cmdState := savedState
     | .ok (_, sNew) =>
-      let (addedConsts, badSyntaxConst?) := inspectNewConstants savedState.env sNew.env
-      if mode == .proofOnly && badSyntaxConst?.isSome then
-        -- Roll back pre-command state completely if elaboration synthesized any `Lean.Syntax` constant
-        let badNm := badSyntaxConst?.getD .anonymous
-        extraDiags := extraDiags ++ [mkDiagnosticAtSyntax inputCtx.fileMap cmd "error"
-          s!"proof-only mode: definition producing 'Lean.Syntax' constant '{badNm}' is not permitted"]
+      let combinedMsgs := parseMsgs.toList ++ sNew.messages.toList
+      let notHasElabErr := isNotCmd && combinedMsgs.any (·.severity == .error)
+      if mode == .proofOnly && notHasElabErr then
+        -- Roll back failed notation commands so half-registered parser entries cannot pollute subsequent commands
+        for pm in combinedMsgs do
+          extraDiags := extraDiags ++ [← messageToDiagnostic inputCtx.fileMap pm]
         cmdState := savedState
       else
-        cmdState := sNew
-        let combinedMsgs := parseMsgs.toList ++ sNew.messages.toList
-        bundles := bundles ++ [{
-          trees       := sNew.infoState.trees.toList
-          messages    := combinedMsgs
-          addedConsts := addedConsts
-          envAfter    := sNew.env
-        }]
+        let (addedConsts, badSyntaxConst?) := inspectNewConstants isNotCmd savedState.env sNew.env
+        if mode == .proofOnly && badSyntaxConst?.isSome then
+          -- Roll back pre-command state completely if elaboration synthesized any unexpected/Syntax constant
+          let badNm := badSyntaxConst?.getD .anonymous
+          let msg := if isNotCmd
+            then s!"proof-only mode: notation command synthesized unexpected constant '{badNm}'"
+            else s!"proof-only mode: definition producing 'Lean.Syntax' constant '{badNm}' is not permitted"
+          extraDiags := extraDiags ++ [mkDiagnosticAtSyntax inputCtx.fileMap cmd "error" msg]
+          cmdState := savedState
+        else
+          if mode == .proofOnly && isNotCmd then
+            for nk in collectNewTermSyntaxKinds savedState.env sNew.env do
+              userNotKinds := userNotKinds.insert nk
+          cmdState := sNew
+          bundles := bundles ++ [{
+            trees       := sNew.infoState.trees.toList
+            messages    := combinedMsgs
+            addedConsts := addedConsts
+            envAfter    := sNew.env
+          }]
 
-  return (cmdState.env, bundles, extraDiags)
+  return (cmdState.env, userNotKinds, bundles, extraDiags)
 
 def mkEarlyErrorResponse (mode : WorkerMode) (t0 : Nat) (req : ReqMsg) (diags : List DiagnosticOut) : IO Json := do
   let elapsedUs := ((← IO.monoNanosNow) - t0) / 1000
@@ -1342,6 +1507,7 @@ unsafe def elaborateToJson
       return ← mkEarlyErrorResponse mode t0 req hdrPolicyDiags
 
   let mut preDiags : List DiagnosticOut := []
+  let mut curUserNotKinds : NameSet := {}
   let mut curEnv : Environment ← match (← cacheRef.get).initEnv with
     | some e => pure e
     | none =>
@@ -1356,8 +1522,9 @@ unsafe def elaborateToJson
     let rawHdrKey := (header.raw.reprint.getD "").trimAscii.toString
     let headerKey := if rawHdrKey.isEmpty then "" else s!"{modePfx}:hdr:{rawHdrKey}"
     match (← lookupEnvCache cacheRef headerKey) with
-    | some cachedEnv =>
+    | some (cachedEnv, cachedNotKinds) =>
       curEnv := cachedEnv
+      curUserNotKinds := cachedNotKinds
     | none =>
       enableInitializersExecution
       let (e, m) ← processHeader header {} hdrParseMsgs inputCtx
@@ -1368,7 +1535,7 @@ unsafe def elaborateToJson
       if hasHdrErr then
         return ← mkEarlyErrorResponse mode t0 req preDiags
       else
-        insertEnvCache cacheRef headerKey e
+        insertEnvCache cacheRef headerKey e {}
   else
     -- Multi-file workspace path:
     -- 1. Load external/stdlib imports first
@@ -1396,8 +1563,9 @@ unsafe def elaborateToJson
       let stdCacheKey := s!"{modePfx}:std:{stdHeaderSrc}"
       chainKey := stdCacheKey
       match (← lookupEnvCache cacheRef stdCacheKey) with
-      | some cachedStdEnv =>
+      | some (cachedStdEnv, cachedStdNotKinds) =>
         curEnv := cachedStdEnv
+        curUserNotKinds := cachedStdNotKinds
       | none =>
         enableInitializersExecution
         let stdCtx := Parser.mkInputContext (stdHeaderSrc ++ "\n") req.filename
@@ -1430,7 +1598,7 @@ unsafe def elaborateToJson
             }]
           return ← mkEarlyErrorResponse mode t0 req preDiags
         else
-          insertEnvCache cacheRef stdCacheKey stdEnv
+          insertEnvCache cacheRef stdCacheKey stdEnv {}
 
     -- 2. Layer workspace dependencies in topological order with prefix LRU caching & identical policy checks
     let mut chainHasErr := !preDiags.isEmpty
@@ -1438,8 +1606,9 @@ unsafe def elaborateToJson
       chainKey := s!"{chainKey}|dep:{dep.module}:{dep.hash}"
       let cachedDepOpt ← if !chainHasErr then lookupEnvCache cacheRef chainKey else pure none
       match cachedDepOpt with
-      | some cachedDepEnv =>
+      | some (cachedDepEnv, cachedDepNotKinds) =>
         curEnv := cachedDepEnv
+        curUserNotKinds := cachedDepNotKinds
       | none =>
         let depCtx := Parser.mkInputContext dep.source dep.filename
         let (depHdr, depParserState, depHdrMsgs) ← Parser.parseHeader depCtx
@@ -1467,8 +1636,10 @@ unsafe def elaborateToJson
               }]
           else
             let depEnvIn := curEnv.setMainModule (strToLeanName dep.module)
-            let (depEnvOut, depBundles, depExtraDiags) ← runModuleCommandsStepwise mode depCtx depParserState depEnvIn
+            let (depEnvOut, depNotKindsOut, depBundles, depExtraDiags) ←
+              runModuleCommandsStepwise mode depCtx depParserState depEnvIn curUserNotKinds
             curEnv := depEnvOut
+            curUserNotKinds := depNotKindsOut
             let mut depErrTexts : List (Nat × String) := []
             for ed in depExtraDiags do
               if ed.severity == "error" then
@@ -1488,13 +1659,14 @@ unsafe def elaborateToJson
                   message  := s!"In imported {dep.filename}:{ln}: {msgTxt}"
                 }]
             else if !chainHasErr then
-              insertEnvCache cacheRef chainKey curEnv
+              insertEnvCache cacheRef chainKey curEnv curUserNotKinds
 
     if chainHasErr then
       return ← mkEarlyErrorResponse mode t0 req preDiags
 
   let mainEnv := curEnv.setMainModule (strToLeanName req.module)
-  let (_, cmdBundles, bodyExtraDiags) ← runModuleCommandsStepwise mode inputCtx parserState mainEnv
+  let (_, _, cmdBundles, bodyExtraDiags) ←
+    runModuleCommandsStepwise mode inputCtx parserState mainEnv curUserNotKinds
 
   -- Collect diagnostics across all elaborated and skipped commands
   let mut diags : List DiagnosticOut := preDiags ++ bodyExtraDiags

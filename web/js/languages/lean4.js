@@ -13,6 +13,7 @@ const LEAN4_KEYWORDS = new Set([
   'namespace', 'section', 'end', 'open', 'import', 'prelude', 'public', 'meta',
   'variable', 'variables', 'universe', 'universes', 'export', 'mutual',
   'private', 'protected', 'noncomputable', 'unsafe', 'partial', 'scoped', 'local',
+  'notation', 'prefix', 'postfix', 'infix', 'infixl', 'infixr', 'deriving', 'termination_by', 'decreasing_by',
   'by', 'where', 'have', 'let', 'show', 'suffices', 'calc', 'from',
   'match', 'with', 'if', 'then', 'else', 'fun', 'do', 'in', 'return', 'at',
 ]);
@@ -67,12 +68,16 @@ export const LEAN4_ABBREVIATIONS = Object.freeze({
   forall: '∀', all: '∀',
   exists: '∃', ex: '∃',
   entails: '⊢', turnstile: '⊢', vdash: '⊢',
+  models: '⊨', nvdash: '⊬',
+  Downarrow: '⇓', downarrow: '↓', uparrow: '↑', Rightarrow: '⇒',
+  longrightarrow: '⟶', Longrightarrow: '⟹', leadsto: '↝',
   top: '⊤', bot: '⊥', false: '⊥',
-  ne: '≠', le: '≤', ge: '≥',
+  ne: '≠', le: '≤', ge: '≥', equiv: '≡', sim: '∼', approx: '≈',
   in: '∈', notin: '∉', sub: '⊆', cup: '∪', cap: '∩',
-  times: '×', comp: '∘',
+  times: '×', comp: '∘', oplus: '⊕', otimes: '⊗', bullet: '∙',
   '.': '·', cdot: '·',
   '<': '⟨', '>': '⟩', langle: '⟨', rangle: '⟩',
+  '{{': '⦃', '}}': '⦄', llbracket: '⟦', rrbracket: '⟧', llb: '⟦', rrb: '⟧',
   alpha: 'α', beta: 'β', gamma: 'γ', delta: 'δ', eps: 'ε', zeta: 'ζ',
   eta: 'η', theta: 'θ', iota: 'ι', kappa: 'κ', lam: 'λ', lambda: 'λ',
   mu: 'μ', nu: 'ν', xi: 'ξ', pi: 'π', rho: 'ρ', sigma: 'σ', tau: 'τ',
@@ -89,8 +94,10 @@ export const tokenizeLean4 = createProverTokenizer({
   hashCommands: true,
   asciiOperators: ['<->', ':=', '->', '=>', '<-', '/\\', '\\/'],
   unicodeOperators: new Set([
-    '∀', '∃', '→', '↔', '←', '↦', '⇒', '∧', '∨', '¬', '⊢', '⊤', '⊥',
-    '≠', '≤', '≥', '≈', '≡', '∈', '∉', '⊆', '⊂', '∪', '∩', '×', '∘', '·', '⟨', '⟩',
+    '∀', '∃', '→', '↔', '←', '↦', '⇒', '⟶', '⟹', '↝', '⇓', '↓', '↑',
+    '∧', '∨', '¬', '⊢', '⊨', '⊬', '⊤', '⊥',
+    '≠', '≤', '≥', '≈', '≡', '∼', '∈', '∉', '⊆', '⊂', '∪', '∩',
+    '×', '∘', '⊕', '⊗', '∙', '·', '⟨', '⟩', '⦃', '⦄', '⟦', '⟧',
   ]),
   declStarters: LEAN4_DECL_STARTERS,
   anonDeclStarter: 'example',
@@ -179,7 +186,7 @@ export function scanLean4FallbackDeclarations(source) {
         endLine: idx + 1,
         verdict: 'unchecked',
       };
-    } else if (current && raw.search(/\S/) === 0 && /^(namespace|section|end|def|abbrev|axiom|structure|inductive|#check|#eval)\b/.test(trimmed)) {
+    } else if (current && raw.search(/\S/) === 0 && /^(?:(?:scoped|local)\s+)*(namespace|section|end|def|abbrev|axiom|structure|inductive|notation|prefix|postfix|infix|infixl|infixr|deriving|set_option|attribute|#check|#eval|#print)\b/.test(trimmed)) {
       flush(lastCodeLineBefore(idx));
     }
     if (current && /\b(sorry|admit)\b/.test(raw.replace(/--.*$/, ''))) {

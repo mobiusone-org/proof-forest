@@ -830,6 +830,63 @@ func conclusionCompatible(concl, goal string) bool {
 			return true
 		}
 	}
+	return hasSharedCustomNotationSymbol(c, g)
+}
+
+func isBuiltInFormulaPunctOrOp(r rune) bool {
+	switch r {
+	case '=', '≠', '<', '>', '≤', '≥', '+', '-', '*', '/', '%', '^',
+		'∧', '∨', '→', '←', '↔', '¬', '∀', '∃', '⊤', '⊥',
+		':', ',', ';', '.', '(', ')', '[', ']', '{', '}', '⟨', '⟩',
+		'_', '\'', '?', '!', '·', 'ℕ', 'ℤ', 'ℚ', 'ℝ':
+		return true
+	}
+	if (r >= '0' && r <= '9') || (r >= '₀' && r <= '₉') ||
+		(r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') ||
+		(r >= 'α' && r <= 'ω') || (r >= 'Α' && r <= 'Ω') ||
+		(r >= 'ₐ' && r <= 'ₜ') {
+		return true
+	}
+	return false
+}
+
+func extractCustomSymbolTokens(s string) []string {
+	var out []string
+	var cur strings.Builder
+	flush := func() {
+		if cur.Len() > 0 {
+			tok := cur.String()
+			out = appendUnique(out, tok)
+			cur.Reset()
+		}
+	}
+	for _, r := range s {
+		if r <= ' ' || isBuiltInFormulaPunctOrOp(r) {
+			flush()
+			continue
+		}
+		cur.WriteRune(r)
+	}
+	flush()
+	return out
+}
+
+func hasSharedCustomNotationSymbol(c, g string) bool {
+	cSyms := extractCustomSymbolTokens(c)
+	if len(cSyms) == 0 {
+		return false
+	}
+	gSyms := extractCustomSymbolTokens(g)
+	if len(gSyms) == 0 {
+		return false
+	}
+	for _, cs := range cSyms {
+		for _, gs := range gSyms {
+			if cs == gs {
+				return true
+			}
+		}
+	}
 	return false
 }
 

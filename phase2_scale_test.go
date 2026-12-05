@@ -838,7 +838,7 @@ func TestPerWorkspaceLockingAndInMemoryMetadataIndexConcurrency(t *testing.T) {
 				}
 			}
 
-			updSnap, uErr := store.UpdateWorkspaceMeta(wsID, fmt.Sprintf("Renamed Lab %d", id), "Mod4/PartA.lean")
+			updSnap, uErr := store.UpdateWorkspaceMeta(wsID, fmt.Sprintf("Renamed Lab %d", id), "Mod4/PartA.lean", "")
 			if uErr != nil {
 				errCh <- fmt.Errorf("worker %d UpdateWorkspaceMeta: %w", id, uErr)
 				return

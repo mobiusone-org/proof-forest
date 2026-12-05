@@ -130,8 +130,20 @@ const minimapDetails = document.getElementById('minimap-details');
 const minimapCanvas = document.getElementById('minimap-canvas');
 
 const btnWorkspaceMenu = document.getElementById('btn-workspace-menu');
+const btnForkWorkspace = document.getElementById('btn-fork-workspace');
 const workspacePopover = document.getElementById('workspace-popover');
 const topbarWsTitle = document.getElementById('topbar-ws-title');
+const wsAccessPanel = document.getElementById('ws-access-panel');
+const wsReadonlyBanner = document.getElementById('ws-readonly-banner');
+const wsReadonlyText = document.getElementById('ws-readonly-text');
+const btnWsPopFork = document.getElementById('btn-ws-pop-fork');
+const wsOwnerShareBox = document.getElementById('ws-owner-share-box');
+const wsUnlistedSwitch = document.getElementById('ws-unlisted-switch');
+const wsShareLinkRow = document.getElementById('ws-share-link-row');
+const wsShareUrlInput = document.getElementById('ws-share-url-input');
+const wsTemplateSection = document.getElementById('ws-template-section');
+const wsImportKicker = document.getElementById('ws-import-kicker');
+const btnWsNewBlank = document.getElementById('btn-ws-new-blank');
 const workspaceListEl = document.getElementById('workspace-list');
 const templateListEl = document.getElementById('template-list');
 const wsRenameForm = document.getElementById('ws-rename-form');
@@ -139,6 +151,8 @@ const wsRenameInput = document.getElementById('ws-rename-input');
 const topbarSyncState = document.getElementById('topbar-sync-state');
 const btnSaveCloud = document.getElementById('btn-save-cloud');
 
+const btnExplorerNewFile = document.getElementById('btn-explorer-new-file');
+const btnExplorerImport = document.getElementById('btn-explorer-import');
 const explorerInlineForm = document.getElementById('explorer-inline-form');
 const explorerInlineLabel = document.getElementById('explorer-inline-label');
 const explorerInlineInput = document.getElementById('explorer-inline-input');
@@ -148,6 +162,7 @@ const fileTreeNav = document.getElementById('file-tree-nav');
 const explorerFileCount = document.getElementById('explorer-file-count');
 
 const engineBadge = document.getElementById('engine-badge');
+const authUserBadge = document.getElementById('auth-user-badge');
 const btnFontSize = document.getElementById('btn-font-size');
 const fontSizePopover = document.getElementById('font-size-popover');
 const fontBtnLabel = document.getElementById('font-btn-label');
@@ -309,11 +324,18 @@ const ws = new WorkspaceController({
     }
 
     try {
-      if (ws.current.id) localStorage.setItem(STORAGE_KEYS.lastWorkspaceId, ws.current.id);
+      if (ws.current.id && ws.workspaces.some((w) => w.id === ws.current.id)) {
+        localStorage.setItem(STORAGE_KEYS.lastWorkspaceId, ws.current.id);
+      }
     } catch {}
+    syncBrowserWorkspaceQueryParam();
 
     applyForest(rec.forest, fitAfter, rec.selectedNodeId);
     syncCloudTopbarUI();
+  },
+
+  onUrlWorkspaceRejected(rejectedId, err) {
+    announceStatus(`Shared workspace "${rejectedId}" could not be opened: ${err.message}`);
   },
 
   readLiveEditorAndBoardState() {
@@ -512,7 +534,7 @@ async function init() {
   });
 
   window.addEventListener('beforeunload', (e) => {
-    if (ws.hasAnyUnsaved()) {
+    if (ws.canWriteCurrent && ws.hasAnyUnsaved()) {
       e.preventDefault();
     }
   });
@@ -521,6 +543,7 @@ async function init() {
   syncPlatformShortcutLabels();
   wireSplitResizers();
   wireFileExplorerAndCloudMenu();
+  wireCopyLinkCommands();
   wireMinimapDisclosure();
   wireCanvasInteractions();
   wireToolbarAndShortcuts();
@@ -531,11 +554,19 @@ async function init() {
   try {
     let savedWsId = '';
     try { savedWsId = localStorage.getItem(STORAGE_KEYS.lastWorkspaceId) || ''; } catch {}
+    const urlWsId = new URLSearchParams(window.location.search).get('ws') || '';
 
     const statusRes = await api.fetchStatus();
+    ws.setSessionStatus(statusRes);
+    syncAuthSessionUI(statusRes);
     syncEngineBadge(statusRes);
 
-    await ws.bootstrap(savedWsId);
+    if (!statusRes.canExecute) {
+      engineBadge.textContent = 'AUTH REQUIRED';
+      announceStatus('Authentication required — access this server through your configured sign-in proxy.');
+    } else {
+      await ws.bootstrap(savedWsId, { urlWsId });
+    }
   } catch (err) {
     engineBadge.textContent = 'OFFLINE';
     announceStatus(err.message || 'Server offline');
@@ -1550,6 +1581,58 @@ function syncPaneLayoutControls() {
   }
 }
 
+function buildWorkspaceShareURL(wsId = ws.current.id) {
+  if (!wsId) return '';
+  const u = new URL(window.location.href);
+  u.search = '';
+  u.hash = '';
+  u.searchParams.set('ws', wsId);
+  return u.toString();
+}
+
+function syncBrowserWorkspaceQueryParam() {
+  try {
+    const u = new URL(window.location.href);
+    const curParam = u.searchParams.get('ws') || '';
+    const isUnlistedNonSystem =
+      ws.isSharedAuthMode &&
+      Boolean(ws.current.id) &&
+      ws.current.ownerId !== 'system' &&
+      ws.current.visibility === 'unlisted';
+
+    if (isUnlistedNonSystem) {
+      if (curParam !== ws.current.id) {
+        u.searchParams.set('ws', ws.current.id);
+        window.history.replaceState(null, '', u.toString());
+      }
+    } else if (curParam && curParam !== ws.current.id) {
+      u.searchParams.delete('ws');
+      window.history.replaceState(null, '', u.toString());
+    }
+  } catch {}
+}
+
+function syncAuthSessionUI(statusRes = ws.session) {
+  if (!authUserBadge) return;
+  const mode = statusRes?.authMode || 'none';
+  if (mode === 'public') {
+    authUserBadge.textContent = 'PLAYGROUND';
+    authUserBadge.title = 'Public stateless playground — edits run in browser memory without server disk writes';
+    authUserBadge.hidden = false;
+  } else if (mode === 'proxy' && statusRes?.authenticated && statusRes?.userId) {
+    authUserBadge.textContent = statusRes.userId;
+    authUserBadge.title = `Signed in as ${statusRes.userId}`;
+    authUserBadge.hidden = false;
+  } else if (mode === 'proxy' && !statusRes?.authenticated && statusRes?.canExecute) {
+    authUserBadge.textContent = 'GUEST';
+    authUserBadge.title = 'Guest playground session — sign in to save or fork workspaces';
+    authUserBadge.hidden = false;
+  } else {
+    authUserBadge.hidden = true;
+    authUserBadge.textContent = '';
+  }
+}
+
 function syncCloudTopbarUI() {
   const wsTitle = ws.current.title || ws.current.id || 'Workspace';
   if (topbarWsTitle) topbarWsTitle.textContent = wsTitle;
@@ -1561,18 +1644,96 @@ function syncCloudTopbarUI() {
     explorerFileCount.textContent = String(count);
   }
 
+  const canWrite = ws.canWriteCurrent;
+  const canPersist = Boolean(ws.session.canPersist);
+  const canForkCurrent = Boolean(canPersist && !canWrite && ws.current.id);
+
+  if (btnForkWorkspace) {
+    btnForkWorkspace.hidden = !canForkCurrent;
+  }
+  if (btnWsNewBlank) {
+    btnWsNewBlank.hidden = !canPersist;
+  }
+  if (wsTemplateSection) {
+    wsTemplateSection.hidden = !canPersist;
+  }
+  if (wsImportKicker) {
+    wsImportKicker.textContent = canPersist ? 'Import New Workspace' : 'Open Local File in Playground';
+  }
+  if (btnExplorerNewFile) {
+    btnExplorerNewFile.hidden = !canWrite;
+  }
+  if (btnExplorerImport) {
+    btnExplorerImport.hidden = !canWrite;
+  }
+
+  if (wsAccessPanel) {
+    const showReadonly = ws.isSharedAuthMode && !canWrite && Boolean(ws.current.id || ws.current.files.size > 0);
+    const showOwnerShare = ws.isSharedAuthMode && canWrite && Boolean(ws.current.id);
+    wsAccessPanel.hidden = !(showReadonly || showOwnerShare);
+
+    if (wsReadonlyBanner) {
+      wsReadonlyBanner.hidden = !showReadonly;
+      if (showReadonly && wsReadonlyText) {
+        if (!ws.current.id) {
+          wsReadonlyText.textContent = 'Local scratch buffer · export .lean to save';
+        } else if (ws.current.ownerId === 'system') {
+          wsReadonlyText.textContent = canPersist
+            ? 'Built-in sample · fork to save your changes'
+            : 'Built-in sample · edits stay in browser';
+        } else {
+          wsReadonlyText.textContent = canPersist
+            ? 'Shared read-only link · fork to save your own copy'
+            : 'Shared read-only link · edits stay in browser';
+        }
+      }
+      if (btnWsPopFork) {
+        btnWsPopFork.hidden = !canForkCurrent;
+      }
+    }
+
+    if (wsOwnerShareBox) {
+      wsOwnerShareBox.hidden = !showOwnerShare;
+      if (showOwnerShare) {
+        const isUnlisted = ws.current.visibility === 'unlisted';
+        if (wsUnlistedSwitch) {
+          wsUnlistedSwitch.checked = isUnlisted;
+        }
+        if (wsShareLinkRow) {
+          wsShareLinkRow.hidden = !isUnlisted;
+        }
+        if (isUnlisted && wsShareUrlInput) {
+          wsShareUrlInput.value = buildWorkspaceShareURL(ws.current.id);
+        }
+      }
+    }
+  }
+
   const active = ws.activeFile;
   const btnElaborate = document.getElementById('btn-elaborate');
   if (topbarSyncState) {
-    if (active?.saving) {
+    if (!canWrite) {
+      if (canForkCurrent) {
+        topbarSyncState.textContent = active?.dirty ? `● Fork & Save ${SHORTCUTS.mod}S` : 'Read-only · Fork';
+        topbarSyncState.className = active?.dirty ? 'sync-state is-dirty' : 'sync-state is-playground';
+        if (btnSaveCloud) btnSaveCloud.title = `Fork a writable copy into your workspaces (${SHORTCUTS.mod}S)`;
+      } else {
+        topbarSyncState.textContent = active?.dirty ? '● Playground (unsaved)' : 'Playground';
+        topbarSyncState.className = active?.dirty ? 'sync-state is-dirty' : 'sync-state is-playground';
+        if (btnSaveCloud) btnSaveCloud.title = 'Stateless playground mode — click to Export .lean';
+      }
+    } else if (active?.saving) {
       topbarSyncState.textContent = 'Saving…';
       topbarSyncState.className = 'sync-state';
+      if (btnSaveCloud) btnSaveCloud.title = `Save file to cloud workspace (${SHORTCUTS.mod}S)`;
     } else if (active?.dirty) {
       topbarSyncState.textContent = `● Save ${SHORTCUTS.mod}S`;
       topbarSyncState.className = 'sync-state is-dirty';
+      if (btnSaveCloud) btnSaveCloud.title = `Save file to cloud workspace (${SHORTCUTS.mod}S)`;
     } else {
       topbarSyncState.textContent = 'Saved';
       topbarSyncState.className = 'sync-state is-saved';
+      if (btnSaveCloud) btnSaveCloud.title = `Save file to cloud workspace (${SHORTCUTS.mod}S)`;
     }
   }
   btnElaborate?.classList.toggle('is-dirty', Boolean(active?.dirty));
@@ -1597,12 +1758,19 @@ function syncExplorerDirtyIndicators() {
 
 function renderWorkspacePopoverLists() {
   if (workspaceListEl) {
+    const ownedCount = ws.workspaces.filter((w) => w.canWrite).length;
     workspaceListEl.innerHTML = ws.workspaces.map((item) => {
       const isCurrent = item.id === ws.current.id;
-      const canDelete = ws.workspaces.length > 1;
-      const renBtn = `<button type="button" class="ws-pop-icon-btn" data-ws-rename="${escapeHTML(item.id)}" data-ws-title="${escapeHTML(item.title)}" aria-label="Rename workspace ${escapeHTML(item.title)}" title="Rename workspace">
-           <svg class="ui-icon" width="11" height="11" aria-hidden="true"><use href="#ico-edit"></use></svg>
-         </button>`;
+      const itemWritable = Boolean(item.canWrite && ws.session.canPersist);
+      const canDelete = itemWritable && (ws.isSharedAuthMode ? ownedCount >= 1 : ws.workspaces.length > 1);
+      const kindTag = item.ownerId === 'system'
+        ? 'sample'
+        : (ws.isSharedAuthMode && item.visibility === 'unlisted' ? 'shared' : `${item.fileCount} ${item.fileCount === 1 ? 'file' : 'files'}`);
+      const renBtn = itemWritable
+        ? `<button type="button" class="ws-pop-icon-btn" data-ws-rename="${escapeHTML(item.id)}" data-ws-title="${escapeHTML(item.title)}" aria-label="Rename workspace ${escapeHTML(item.title)}" title="Rename workspace">
+             <svg class="ui-icon" width="11" height="11" aria-hidden="true"><use href="#ico-edit"></use></svg>
+           </button>`
+        : '';
       const delBtn = canDelete
         ? `<button type="button" class="ws-pop-icon-btn is-danger" data-ws-del="${escapeHTML(item.id)}" data-ws-title="${escapeHTML(item.title)}" aria-label="Delete workspace ${escapeHTML(item.title)}" title="Delete workspace">
              <svg class="ui-icon" width="12" height="12" aria-hidden="true"><use href="#ico-trash"></use></svg>
@@ -1612,7 +1780,7 @@ function renderWorkspacePopoverLists() {
         <li class="ws-pop-row">
           <button type="button" class="ws-pop-select" data-ws-open="${escapeHTML(item.id)}" aria-current="${isCurrent ? 'true' : 'false'}">
             <span class="ws-pop-name">${escapeHTML(item.title)}</span>
-            <span class="ws-pop-badge">${item.fileCount} ${item.fileCount === 1 ? 'file' : 'files'}</span>
+            <span class="ws-pop-badge">${escapeHTML(kindTag)}</span>
           </button>
           ${renBtn}
           ${delBtn}
@@ -1660,6 +1828,16 @@ function renderFileExplorerTree() {
         const isCurrent = rec.path === ws.current.activePath;
         const modName = rec.path.replace(/\.[^./]+$/, '').replace(/\//g, '.');
         const dirtyDot = rec.dirty ? `<span class="file-dirty-dot" aria-label="Unsaved changes"></span>` : '';
+        const rowActions = ws.canWriteCurrent
+          ? `<span class="file-row-actions">
+              <button type="button" class="file-row-btn" data-file-rename="${escapeHTML(rec.path)}" aria-label="Rename ${escapeHTML(rec.path)}" title="Rename">
+                <svg class="ui-icon" width="11" height="11" aria-hidden="true"><use href="#ico-edit"></use></svg>
+              </button>
+              <button type="button" class="file-row-btn is-danger" data-file-delete="${escapeHTML(rec.path)}" aria-label="Delete ${escapeHTML(rec.path)}" title="Delete">
+                <svg class="ui-icon" width="11" height="11" aria-hidden="true"><use href="#ico-trash"></use></svg>
+              </button>
+            </span>`
+          : '';
         html += `
           <li class="file-tree-row">
             <button
@@ -1673,14 +1851,7 @@ function renderFileExplorerTree() {
               <span class="file-tree-name">${escapeHTML(baseName)}</span>
               ${dirtyDot}
             </button>
-            <span class="file-row-actions">
-              <button type="button" class="file-row-btn" data-file-rename="${escapeHTML(rec.path)}" aria-label="Rename ${escapeHTML(rec.path)}" title="Rename">
-                <svg class="ui-icon" width="11" height="11" aria-hidden="true"><use href="#ico-edit"></use></svg>
-              </button>
-              <button type="button" class="file-row-btn is-danger" data-file-delete="${escapeHTML(rec.path)}" aria-label="Delete ${escapeHTML(rec.path)}" title="Delete">
-                <svg class="ui-icon" width="11" height="11" aria-hidden="true"><use href="#ico-trash"></use></svg>
-              </button>
-            </span>
+            ${rowActions}
           </li>
         `;
       }
@@ -1818,6 +1989,35 @@ function wireFileExplorerAndCloudMenu() {
     if (snap) {
       announceStatus(`Created blank workspace ${snap.title}`);
       openWorkspaceRenameForm(snap.id, snap.title);
+    }
+  });
+
+  const handleForkCurrent = async () => {
+    hidePopoverSafe(workspacePopover);
+    try {
+      const forked = await ws.forkCurrentWorkspace();
+      syncBrowserWorkspaceQueryParam();
+      announceStatus(`Forked workspace "${forked.title}"`);
+    } catch (err) {
+      announceStatus(`Fork failed: ${err.message}`);
+    }
+  };
+  btnForkWorkspace?.addEventListener('click', handleForkCurrent);
+  btnWsPopFork?.addEventListener('click', handleForkCurrent);
+
+  wsUnlistedSwitch?.addEventListener('change', async () => {
+    const nextVis = wsUnlistedSwitch.checked ? 'unlisted' : 'private';
+    try {
+      await ws.setVisibility(nextVis);
+      syncBrowserWorkspaceQueryParam();
+      announceStatus(
+        nextVis === 'unlisted'
+          ? 'Link sharing enabled — anyone with the link can view in read-only mode'
+          : 'Link sharing disabled — workspace is private',
+      );
+    } catch (err) {
+      wsUnlistedSwitch.checked = ws.current.visibility === 'unlisted';
+      announceStatus(`Visibility update failed: ${err.message}`);
     }
   });
 
@@ -3778,7 +3978,9 @@ function wireEditorAndExport() {
   btnOpenExport.addEventListener('click', async () => {
     exportFeedback.textContent = '';
     await ws.flushPendingSave();
-    const defaultScope = ws.current.files.size > 1 ? 'workspace' : 'file';
+    const canExportZip = Boolean(ws.current.id) && (ws.canWriteCurrent || !ws.hasAnyUnsaved());
+    scopeWorkspace.disabled = !ws.current.id;
+    const defaultScope = canExportZip && ws.current.files.size > 1 ? 'workspace' : 'file';
     state.exportScope = defaultScope;
     scopeWorkspace.setAttribute('aria-pressed', String(defaultScope === 'workspace'));
     scopeFile.setAttribute('aria-pressed', String(defaultScope === 'file'));
@@ -3885,14 +4087,113 @@ let liveElabAbort = null;
 let restoreElabAbort = null;
 let inFlightRestoreSnap = null;
 
+const copyFeedbackTimers = new WeakMap();
+let lastCopyAnnouncement = '';
+
+function legacyClipboardCopy(text) {
+  const previousFocus = document.activeElement;
+  const field = Object.assign(document.createElement('textarea'), { value: text });
+  field.setAttribute('readonly', '');
+  field.style.cssText = 'position:fixed;inset-block-start:0;opacity:0';
+  document.body.append(field);
+  field.select();
+  try {
+    return document.execCommand('copy');
+  } finally {
+    field.remove();
+    previousFocus?.focus({ preventScroll: true });
+  }
+}
+
+function reportCopyButtonOutcome(button, ok) {
+  const tip = button.nextElementSibling;
+  clearTimeout(copyFeedbackTimers.get(button));
+  button.removeAttribute('data-copied');
+  button.removeAttribute('data-failed');
+  let message = ok ? 'Copied' : 'Copy failed';
+  if (message === lastCopyAnnouncement) {
+    message += '\u00A0';
+  }
+  lastCopyAnnouncement = message;
+  if (tip) tip.textContent = '';
+  void button.offsetWidth;
+  button.setAttribute(ok ? 'data-copied' : 'data-failed', '');
+  if (tip) {
+    requestAnimationFrame(() => {
+      tip.textContent = message;
+    });
+  }
+  copyFeedbackTimers.set(
+    button,
+    setTimeout(() => {
+      button.removeAttribute('data-copied');
+      button.removeAttribute('data-failed');
+      if (tip) tip.textContent = '';
+    }, 2000),
+  );
+}
+
+async function copyFromTargetElement(button, target) {
+  if (!button || !target) return;
+  const text = target.matches('input, textarea') ? target.value : target.innerText.trim();
+  if (!text) return;
+  try {
+    await navigator.clipboard.writeText(text);
+    reportCopyButtonOutcome(button, true);
+  } catch {
+    const ok = legacyClipboardCopy(text);
+    reportCopyButtonOutcome(button, Boolean(ok));
+  }
+}
+
+function wireCopyLinkCommands() {
+  if ('CommandEvent' in window) {
+    document.addEventListener(
+      'command',
+      (event) => {
+        if (event.command === '--copy-ws-link') {
+          copyFromTargetElement(event.source, event.target);
+        }
+      },
+      true,
+    );
+  } else {
+    document.addEventListener('click', (event) => {
+      if (event.defaultPrevented) return;
+      const button = event.target.closest('button[command="--copy-ws-link"]');
+      if (!button) return;
+      const target = document.getElementById(button.getAttribute('commandfor'));
+      if (target) copyFromTargetElement(button, target);
+    });
+  }
+}
+
 async function saveAndElaborateCloud() {
+  if (!ws.canWriteCurrent) {
+    if (ws.session.canPersist && ws.current.id) {
+      try {
+        const forked = await ws.forkCurrentWorkspace();
+        syncBrowserWorkspaceQueryParam();
+        announceStatus(`Forked & saved as "${forked.title}"`);
+      } catch (err) {
+        announceStatus(`Fork failed: ${err.message}`);
+      }
+      return;
+    }
+    if (state.ui.boardStale) {
+      await elaborateEditorSource(false);
+    } else {
+      document.getElementById('btn-open-export')?.click();
+    }
+    return;
+  }
   await elaborateEditorSource(true);
 }
 
 async function elaborateEditorSource(announceSaved = false) {
   const active = ws.activeFile;
   const targetWsId = ws.current.id;
-  if (!state.forest || !active || !targetWsId) return;
+  if (!state.forest || !active) return;
   if (liveElabAbort) {
     liveElabAbort.abort();
     liveElabAbort = null;
@@ -3914,6 +4215,7 @@ async function elaborateEditorSource(announceSaved = false) {
       const forest = await api.elaborate(
         {
           workspaceId: targetWsId,
+          workspaceFiles: ws.getPlaygroundOverlayFiles(targetPath),
           filename: targetPath,
           source: active.source,
         },
@@ -3936,10 +4238,13 @@ async function elaborateEditorSource(announceSaved = false) {
     if (prevSnap) commitUndoSnapshot(prevSnap);
     if (data?.forest) {
       applyForest(data.forest, false);
+      const wasPersisted = data.persisted !== false && ws.canWriteCurrent;
       announceStatus(
-        announceSaved
-          ? `Saved ${active.path} (${data.forest.stats?.totalNodes || 0} nodes)`
-          : `Elaborated & saved ${data.forest.stats?.totalNodes || 0} nodes in ${data.forest.parseTimeUs} µs`
+        !wasPersisted
+          ? `Elaborated ${data.forest.stats?.totalNodes || 0} nodes in ${data.forest.parseTimeUs} µs (playground)`
+          : announceSaved
+            ? `Saved ${active.path} (${data.forest.stats?.totalNodes || 0} nodes)`
+            : `Elaborated & saved ${data.forest.stats?.totalNodes || 0} nodes in ${data.forest.parseTimeUs} µs`,
       );
     }
   } catch (err) {
@@ -4053,6 +4358,7 @@ async function restoreSnapshot(snap) {
     res = await api.elaborate(
       {
         workspaceId: targetWsId || undefined,
+        workspaceFiles: ws.getPlaygroundOverlayFiles(targetFilename),
         filename: targetFilename,
         source: snap.source,
       },
@@ -4231,6 +4537,7 @@ async function mutateProof(payload) {
     const { position: _omitPos, ...serverPayload } = payload;
     const data = await api.mutate({
       workspaceId: ws.current.id || undefined,
+      workspaceFiles: ws.getPlaygroundOverlayFiles(curFile),
       filename: curFile,
       source: leanEditor.value,
       sourceHash: state.forest.sourceHash || '',
@@ -4269,7 +4576,7 @@ async function mutateProof(payload) {
     state.ui.lastFailedTactic = null;
 
     applyForest(data.forest, false, data.selectedNodeId);
-    ws.recordServerMutatedResult(data.forest, state.layout);
+    ws.recordServerMutatedResult(data.forest, state.layout, { persisted: Boolean(data.persisted) });
 
     const focusedNode = state.scene?.nodesById.get(state.ui.selectedNodeId);
     if (focusedNode?.hasError && focusedNode.errors?.length) {

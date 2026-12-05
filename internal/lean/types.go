@@ -282,24 +282,26 @@ type StdlibImport struct {
 
 // MutateRequest describes an interactive GUI proof mutation sent from the whiteboard.
 type MutateRequest struct {
-	WorkspaceID string `json:"workspaceId,omitempty"`
-	Filename    string `json:"filename"`
-	Source      string `json:"source"`
-	SourceHash  string `json:"sourceHash,omitempty"`
-	Operation   string `json:"operation"` // apply_tactic | connect_lemma | prune_node | add_theorem | extract_lemma
-	NodeID      string `json:"nodeId,omitempty"`
-	ActionID    string `json:"actionId,omitempty"`
-	Tactic      string `json:"tactic,omitempty"`
-	UserInput   string `json:"userInput,omitempty"`
-	DeclKind    string `json:"declKind,omitempty"` // theorem | example
-	DeclName    string `json:"declName,omitempty"`
-	Binders     string `json:"binders,omitempty"`
-	Goal        string `json:"goal,omitempty"`
+	WorkspaceID    string            `json:"workspaceId,omitempty"`
+	WorkspaceFiles map[string]string `json:"workspaceFiles,omitempty"`
+	Filename       string            `json:"filename"`
+	Source         string            `json:"source"`
+	SourceHash     string            `json:"sourceHash,omitempty"`
+	Operation      string            `json:"operation"` // apply_tactic | connect_lemma | prune_node | add_theorem | extract_lemma
+	NodeID         string            `json:"nodeId,omitempty"`
+	ActionID       string            `json:"actionId,omitempty"`
+	Tactic         string            `json:"tactic,omitempty"`
+	UserInput      string            `json:"userInput,omitempty"`
+	DeclKind       string            `json:"declKind,omitempty"` // theorem | example
+	DeclName       string            `json:"declName,omitempty"`
+	Binders        string            `json:"binders,omitempty"`
+	Goal           string            `json:"goal,omitempty"`
 }
 
 type MutateResponse struct {
 	Forest         *ProofForest `json:"forest"`
 	Summary        string       `json:"summary"`
+	Persisted      bool         `json:"persisted"`
 	SelectedNodeID string       `json:"selectedNodeId,omitempty"`
 	CreatedTreeID  string       `json:"createdTreeId,omitempty"`
 }

@@ -50,7 +50,12 @@ const state = {
   forest: null,
   layout: createEmptyLayout('gentzen'),
   scene: null,
-  orientation: 'gentzen', // 'gentzen' | 'topdown'
+  get orientation() {
+    return this.layout.orientation === 'topdown' ? 'topdown' : 'gentzen';
+  },
+  set orientation(v) {
+    this.layout.orientation = v === 'topdown' ? 'topdown' : 'gentzen';
+  },
   toolMode: 'select',     // 'select' | 'pan'
   deepFolded: false,
   exportScope: 'workspace', // 'workspace' | 'file'
@@ -285,10 +290,7 @@ const ws = new WorkspaceController({
     syncHistoryButtons();
 
     state.layout = normalizeLayout(rec.layout);
-    const fileOrient = state.layout.orientation === 'topdown' ? 'topdown' : 'gentzen';
-    state.orientation = fileOrient;
-    state.layout.orientation = fileOrient;
-    syncOrientationButtons(fileOrient);
+    syncOrientationButtons(state.orientation);
 
     if (rec.camera && !fitAfter) {
       state.camera.x = state.camera.targetX = rec.camera.x;
@@ -307,7 +309,6 @@ const ws = new WorkspaceController({
 
   readLiveEditorAndBoardState() {
     if (!state.forest) return null;
-    state.layout.orientation = state.orientation;
     return {
       source: leanEditor.value,
       layout: normalizeLayout(state.layout, state.orientation),
@@ -2089,7 +2090,6 @@ function syncToolbarState() {
 function rebuildScene() {
   if (!state.forest) return;
   sceneEpoch++;
-  state.layout.orientation = state.orientation;
   state.scene = computeForestLayout(state.forest, state.layout, {
     orientation: state.orientation,
     compactGamma: state.ui.compactGamma,
@@ -2673,7 +2673,7 @@ function wireCanvasInteractions() {
       } else if (state.drag.kind === 'tree') {
         materializeAllAutoTreeOffsets();
         const curOff = getTreeOffset(state.layout, state.drag.treeRef) || { x: 0, y: 0 };
-        setTreeOffset(state.layout, state.drag.treeRef, { ...curOff }, state.forest?.trees);
+        setTreeOffset(state.layout, state.drag.treeRef, { ...curOff });
         state.drag.origX = curOff.x;
         state.drag.origY = curOff.y;
       } else if (state.drag.kind === 'branch') {
@@ -2694,15 +2694,10 @@ function wireCanvasInteractions() {
       state.camera.x = state.drag.origX - dxWorld;
       state.camera.y = state.drag.origY - dyWorld;
     } else if (state.drag.kind === 'tree') {
-      setTreeOffset(
-        state.layout,
-        state.drag.treeRef,
-        {
-          x: Math.round(state.drag.origX + dxWorld),
-          y: Math.round(state.drag.origY + dyWorld),
-        },
-        state.forest?.trees,
-      );
+      setTreeOffset(state.layout, state.drag.treeRef, {
+        x: Math.round(state.drag.origX + dxWorld),
+        y: Math.round(state.drag.origY + dyWorld),
+      });
       rebuildScene();
     } else if (state.drag.kind === 'branch') {
       const nid = state.drag.nodeRef.id;
@@ -2929,15 +2924,10 @@ function materializeAllAutoTreeOffsets() {
     if (!getTreeOffset(state.layout, t)) {
       const placed = state.scene.treesById.get(t.id);
       if (placed && (t.name || t.id)) {
-        setTreeOffset(
-          state.layout,
-          t,
-          {
-            x: Math.round(placed.baseX),
-            y: Math.round(placed.baseY),
-          },
-          state.forest.trees,
-        );
+        setTreeOffset(state.layout, t, {
+          x: Math.round(placed.baseX),
+          y: Math.round(placed.baseY),
+        });
       }
     }
   }
@@ -3429,7 +3419,6 @@ function wireToolbarAndShortcuts() {
     if (state.orientation === orient) return;
     pushCurrentStateToUndo('Change tree orientation');
     state.orientation = orient;
-    state.layout.orientation = orient;
     syncOrientationButtons(orient);
     state.layout.treeOffsets = {};
     rebuildScene();
@@ -3889,42 +3878,29 @@ async function saveAndElaborateCloud() {
 }
 
 async function elaborateEditorSource(announceSaved = false) {
-  if (!state.forest) return;
+  const active = ws.activeFile;
+  const targetWsId = ws.current.id;
+  if (!state.forest || !active || !targetWsId) return;
   const reqId = ++elabReqSeq;
   const prevSnap = normalizeSourceForHashCheck(leanEditor.value) !== normalizeSourceForHashCheck(state.forest.source)
     ? captureSnapshot('Edit source')
     : null;
-  state.layout.orientation = state.orientation;
-  const active = ws.activeFile;
-  const targetWsId = ws.current.id;
-  const targetPath = active?.path || '';
+  const targetPath = active.path;
 
   try {
-    if (active && targetWsId) {
-      active.source = leanEditor.value;
-      active.layout = normalizeLayout(state.layout, state.orientation);
-      const data = await ws.persistFileRecord(active, { elaborate: true, setActive: true });
-      if (reqId !== elabReqSeq || ws.current.id !== targetWsId || ws.current.activePath !== targetPath) return;
-      if (prevSnap) commitUndoSnapshot(prevSnap);
-      if (data?.forest) {
-        applyForest(data.forest, false);
-        announceStatus(
-          announceSaved
-            ? `Saved ${active.path} (${data.forest.stats?.totalNodes || 0} nodes)`
-            : `Elaborated & saved ${data.forest.stats?.totalNodes || 0} nodes in ${data.forest.parseTimeUs} µs`
-        );
-      }
-      return;
-    }
-
-    const res = await api.elaborate({
-      filename: state.forest.filename || 'Scratchpad.lean',
-      source: leanEditor.value,
-    });
-    if (reqId !== elabReqSeq) return;
+    active.source = leanEditor.value;
+    active.layout = normalizeLayout(state.layout, state.orientation);
+    const data = await ws.persistFileRecord(active, { elaborate: true, setActive: true });
+    if (reqId !== elabReqSeq || ws.current.id !== targetWsId || ws.current.activePath !== targetPath) return;
     if (prevSnap) commitUndoSnapshot(prevSnap);
-    applyForest(res, false);
-    announceStatus(`Elaborated ${res.stats?.totalNodes || 0} nodes in ${res.parseTimeUs} µs`);
+    if (data?.forest) {
+      applyForest(data.forest, false);
+      announceStatus(
+        announceSaved
+          ? `Saved ${active.path} (${data.forest.stats?.totalNodes || 0} nodes)`
+          : `Elaborated & saved ${data.forest.stats?.totalNodes || 0} nodes in ${data.forest.parseTimeUs} µs`
+      );
+    }
   } catch (err) {
     if (reqId !== elabReqSeq) return;
     announceStatus(`Elaborate/save failed: ${err.message}`);
@@ -3937,8 +3913,7 @@ async function elaborateEditorSource(announceSaved = false) {
 
 function captureSnapshot(label = 'Proof edit', { sourceOverride = undefined, extraFilePaths = null } = {}) {
   if (!state.forest) return null;
-  state.layout.orientation = state.orientation;
-  const activePath = ws.current.activePath || state.forest.filename || 'Scratchpad.lean';
+  const activePath = ws.current.activePath || state.forest.filename || 'Main.lean';
   let extraFiles = null;
   if (Array.isArray(extraFilePaths) && extraFilePaths.length > 0) {
     extraFiles = [];
@@ -3983,7 +3958,6 @@ function syncHistoryButtons() {
 async function restoreSnapshot(snap) {
   if (!snap) return;
   state.layout = normalizeLayout(snap.layout);
-  state.orientation = state.layout.orientation;
   syncOrientationButtons(state.orientation);
 
   const targetFilename = ws.current.activePath || snap.filename;
@@ -4036,12 +4010,11 @@ async function executeWorkspaceSymbolRename(edits) {
   if (!edits || !Array.isArray(edits.fileEdits) || edits.fileEdits.length === 0 || state.mutating) return;
   state.mutating = true;
 
-  const activePath = ws.current.activePath || state.forest?.filename || 'Scratchpad.lean';
+  const activePath = ws.current.activePath || state.forest?.filename || 'Main.lean';
   const activeEdit = edits.fileEdits.find((f) => f.path === activePath) || null;
   const siblingEdits = edits.fileEdits.filter((f) => f.path !== activePath);
 
   // Capture pre-rename snapshot (including pre-rename active source, layout, and any sibling files)
-  state.layout.orientation = state.orientation;
   const preExtraFiles = siblingEdits.map((se) => {
     const sibRec = ws.current.files.get(se.path);
     return {
@@ -4176,7 +4149,7 @@ async function mutateProof(payload) {
   const preSnap = captureSnapshot(payload.operation);
 
   try {
-    const curFile = ws.current.activePath || state.forest.filename || 'Scratchpad.lean';
+    const curFile = ws.current.activePath || state.forest.filename || 'Main.lean';
     const { position: _omitPos, ...serverPayload } = payload;
     const data = await api.mutate({
       workspaceId: ws.current.id || undefined,
@@ -4202,15 +4175,10 @@ async function mutateProof(payload) {
           : null
       );
       if (targetTree) {
-        setTreeOffset(
-          state.layout,
-          targetTree,
-          {
-            x: Math.round(desiredPosition.x),
-            y: Math.round(desiredPosition.y),
-          },
-          data.forest.trees,
-        );
+        setTreeOffset(state.layout, targetTree, {
+          x: Math.round(desiredPosition.x),
+          y: Math.round(desiredPosition.y),
+        });
       }
     }
 
@@ -5066,7 +5034,6 @@ function installValidationAriaSync() {
 async function refreshExportPreview() {
   if (!state.forest) return null;
   const activePath = ws.current.activePath || state.forest.filename || 'ExportedProof.lean';
-  state.layout.orientation = state.orientation;
   const layout = normalizeLayout(state.layout, state.orientation);
   const data = await api.exportFile({
     filename: activePath,

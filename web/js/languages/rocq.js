@@ -1,7 +1,7 @@
 // Proof Forest — Rocq LanguageProfile (`rocq` / `.v`)
 // Compact declarative profile sharing `createProverTokenizer` for Gallina / Vernacular / Ltac.
 
-import { createProverTokenizer, createIdentMatcher, stripHeaderCommentsOnLine } from './index.js';
+import { createProverTokenizer, createIdentMatcher, stripHeaderCommentsOnLine } from './core.js';
 
 const ROCQ_DECL_STARTERS = new Set([
   'Theorem', 'Lemma', 'Fact', 'Remark', 'Corollary', 'Proposition', 'Property',

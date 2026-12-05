@@ -1,19 +1,26 @@
 // Proof Forest — Lean 4 LanguageProfile (`lean4` / `.lean`)
 // Declarative Lean 4 profile built on the shared prover tokenizer core.
 
-import { createProverTokenizer, createIdentMatcher, stripHeaderCommentsOnLine } from './index.js';
+import { createProverTokenizer, createIdentMatcher, stripHeaderCommentsOnLine } from './core.js';
 
 const LEAN4_DECL_STARTERS = new Set([
   'theorem', 'lemma', 'example', 'def', 'abbrev', 'axiom', 'opaque',
   'structure', 'inductive', 'class', 'instance',
 ]);
 
+const LEAN4_TOP_STOP_WORDS = new Set([
+  'import', 'open', 'variable', 'variables', 'namespace', 'section', 'end',
+  'universe', 'universes', 'export', 'mutual',
+  'notation', 'prefix', 'postfix', 'infix', 'infixl', 'infixr',
+  'set_option', 'deriving', 'attribute', 'include', 'omit',
+]);
+
 const LEAN4_KEYWORDS = new Set([
   ...LEAN4_DECL_STARTERS,
-  'namespace', 'section', 'end', 'open', 'import', 'prelude', 'public', 'meta',
-  'variable', 'variables', 'universe', 'universes', 'export', 'mutual',
+  ...LEAN4_TOP_STOP_WORDS,
+  'prelude', 'public', 'meta',
   'private', 'protected', 'noncomputable', 'unsafe', 'partial', 'scoped', 'local',
-  'notation', 'prefix', 'postfix', 'infix', 'infixl', 'infixr', 'deriving', 'termination_by', 'decreasing_by',
+  'termination_by', 'decreasing_by',
   'by', 'where', 'have', 'let', 'show', 'suffices', 'calc', 'from',
   'match', 'with', 'if', 'then', 'else', 'fun', 'do', 'in', 'return', 'at',
 ]);
@@ -186,8 +193,11 @@ export function scanLean4FallbackDeclarations(source) {
         endLine: idx + 1,
         verdict: 'unchecked',
       };
-    } else if (current && raw.search(/\S/) === 0 && /^(?:(?:scoped|local)\s+)*(namespace|section|end|def|abbrev|axiom|structure|inductive|notation|prefix|postfix|infix|infixl|infixr|deriving|set_option|attribute|#check|#eval|#print)\b/.test(trimmed)) {
-      flush(lastCodeLineBefore(idx));
+    } else if (current && raw.search(/\S/) === 0) {
+      const stopHead = trimmed.replace(/^(?:(?:scoped|local|private|protected|noncomputable|partial|unsafe)\s+)+/, '').split(/[\s:]/)[0];
+      if (trimmed.startsWith('#') || LEAN4_TOP_STOP_WORDS.has(stopHead) || (LEAN4_DECL_STARTERS.has(stopHead) && stopHead !== 'theorem' && stopHead !== 'lemma' && stopHead !== 'example')) {
+        flush(lastCodeLineBefore(idx));
+      }
     }
     if (current && /\b(sorry|admit)\b/.test(raw.replace(/--.*$/, ''))) {
       current.verdict = 'incomplete';
@@ -208,6 +218,7 @@ export const lean4Profile = Object.freeze({
   abbreviations: LEAN4_ABBREVIATIONS,
   vocabulary: Object.freeze({
     declStarters: LEAN4_DECL_STARTERS,
+    topStopWords: LEAN4_TOP_STOP_WORDS,
     keywords: LEAN4_KEYWORDS,
     tactics: LEAN4_TACTICS,
     types: LEAN4_TYPES,

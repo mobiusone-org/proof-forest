@@ -33,12 +33,13 @@ func main() {
 	if rawWorkerURL == "" {
 		rawWorkerURL = strings.TrimSpace(os.Getenv("LEAN_WORKER_URL"))
 	}
-	if *workerURL != "" {
-		lean.SetRemoteWorkerURL(*workerURL)
+	lean.SetRemoteWorkerURL(rawWorkerURL)
+
+	rawExtractorBin := strings.TrimSpace(*extractorBin)
+	if rawExtractorBin == "" {
+		rawExtractorBin = strings.TrimSpace(os.Getenv("PROOF_FOREST_EXTRACTOR_BIN"))
 	}
-	if *extractorBin != "" {
-		lean.SetExtractorBinaryPath(*extractorBin)
-	}
+	lean.SetExtractorBinaryPath(rawExtractorBin)
 
 	rawMode := strings.TrimSpace(*leanModeFlag)
 	if rawMode == "" {
@@ -72,7 +73,7 @@ func main() {
 		log.Fatalf("failed to mount embedded web assets: %v", err)
 	}
 
-	st := lean.DetectLeanToolchain("")
+	st := lean.DetectLeanToolchain()
 	if rawWorkerURL != "" && st.LeanDetected && st.LeanMode != "" && st.LeanMode != validatedMode {
 		log.Fatalf("remote lean-worker mode %q does not match server mode %q", st.LeanMode, validatedMode)
 	}
@@ -81,7 +82,7 @@ func main() {
 	if err != nil {
 		log.Fatalf("failed to initialize workspaces directory %q: %v", wsRoot, err)
 	}
-	srv.SetAllowedHost(*addr)
+	srv.AddAllowedHosts(*addr)
 	srv.AddAllowedHosts(rawAllowedHosts)
 	mux := http.NewServeMux()
 	srv.RegisterRoutes(mux, webSub)

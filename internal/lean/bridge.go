@@ -142,10 +142,8 @@ func GetWorkerRequestTimeout() time.Duration {
 
 // DetectLeanToolchain returns the active backend status, prioritizing a configured
 // remote `lean-worker` container before checking host-local Lean binaries.
-func DetectLeanToolchain(goArch string) RuntimeStatus {
-	if goArch == "" {
-		goArch = runtime.GOOS + "/" + runtime.GOARCH
-	}
+func DetectLeanToolchain() RuntimeStatus {
+	goArch := runtime.GOOS + "/" + runtime.GOARCH
 
 	if workerURL := GetRemoteWorkerURL(); workerURL != "" {
 		mode := GetLeanMode()
@@ -184,15 +182,13 @@ func DetectLeanToolchain(goArch string) RuntimeStatus {
 		return st
 	}
 
-	return DetectLocalLeanToolchain(goArch)
+	return DetectLocalLeanToolchain()
 }
 
 // DetectLocalLeanToolchain checks for a configured precompiled extractor binary first,
 // then falls back to checking local PATH, Homebrew, and ~/.elan/bin for native Lean 4 binaries.
-func DetectLocalLeanToolchain(goArch string) RuntimeStatus {
-	if goArch == "" {
-		goArch = runtime.GOOS + "/" + runtime.GOARCH
-	}
+func DetectLocalLeanToolchain() RuntimeStatus {
+	goArch := runtime.GOOS + "/" + runtime.GOARCH
 	mode := GetLeanMode()
 
 	if extBin := getExtractorBinaryPath(); extBin != "" {
@@ -248,7 +244,6 @@ func DetectLocalLeanToolchain(goArch string) RuntimeStatus {
 				cachedLocal.LeanDetected = true
 				cachedLocal.LeanPath = leanBin
 				cachedLocal.LeanVersion = line
-				cachedLocal.EngineMode = "lean4-proof-only"
 				break
 			}
 		}
@@ -269,7 +264,7 @@ func WarmupWorker() {
 	if GetRemoteWorkerURL() != "" {
 		return
 	}
-	st := DetectLocalLeanToolchain("")
+	st := DetectLocalLeanToolchain()
 	if !st.LeanDetected {
 		return
 	}
@@ -280,7 +275,7 @@ func WarmupWorker() {
 
 // WarmupLocalWorkerSync synchronously boots the local Lean 4 InfoTree worker (used by cmd/lean-worker).
 func WarmupLocalWorkerSync() error {
-	st := DetectLocalLeanToolchain("")
+	st := DetectLocalLeanToolchain()
 	if !st.LeanDetected || st.LeanPath == "" {
 		return errors.New("local lean binary or precompiled extractor not found")
 	}
@@ -289,7 +284,7 @@ func WarmupLocalWorkerSync() error {
 
 // ElaborateWithLocalWorkerDeps runs elaboration with pre-resolved workspace dependencies.
 func ElaborateWithLocalWorkerDeps(filename, cleanSource string, res WorkspaceResolution) (*ProofForest, error) {
-	st := DetectLocalLeanToolchain("")
+	st := DetectLocalLeanToolchain()
 	if !st.LeanDetected || st.LeanPath == "" {
 		return nil, errors.New("local lean binary or precompiled extractor not available")
 	}
@@ -340,7 +335,7 @@ func ElaborateViaRemoteWorkerWithDeps(workerURL, filename, cleanSource string, r
 // DumpSyntaxRegistry invokes the Lean extractor with `--dump-syntax-registry` and returns the
 // JSON snapshot of all syntax categories, node kinds, and attributes after `import Std`.
 func DumpSyntaxRegistry() ([]byte, error) {
-	st := DetectLocalLeanToolchain("")
+	st := DetectLocalLeanToolchain()
 	if !st.LeanDetected || st.LeanPath == "" {
 		return nil, errors.New("local Lean toolchain not available for syntax registry dump")
 	}
@@ -438,16 +433,15 @@ func (r *ringTailBuffer) String() string {
 }
 
 type leanWorker struct {
-	mu          sync.Mutex
-	cmd         *exec.Cmd
-	stdin       io.WriteCloser
-	stdout      *bufio.Reader
-	stderrTail  *ringTailBuffer
-	reqSeq      int
-	scriptPath  string
-	activeMode  string
-	handshakeV  atomic.Value
-	alive       atomic.Bool
+	mu         sync.Mutex
+	cmd        *exec.Cmd
+	stdin      io.WriteCloser
+	stdout     *bufio.Reader
+	stderrTail *ringTailBuffer
+	reqSeq     int
+	activeMode string
+	handshakeV atomic.Value
+	alive      atomic.Bool
 }
 
 // isAlive is lock-free so /api/status and /healthz never stall behind a long elaboration.
@@ -486,13 +480,11 @@ func (w *leanWorker) ensureStartedLocked(leanBin string) error {
 	var cmd *exec.Cmd
 	if extBin != "" {
 		cmd = exec.Command(extBin, "--mode="+targetMode)
-		w.scriptPath = ""
 	} else {
 		scriptPath, sErr := ensureVerifiedExtractorScript()
 		if sErr != nil {
 			return sErr
 		}
-		w.scriptPath = scriptPath
 		cmd = exec.Command(leanBin, "--run", scriptPath, "--mode="+targetMode)
 	}
 	cmd.Env = append(os.Environ(), "PROOF_FOREST_LEAN_MODE="+targetMode)

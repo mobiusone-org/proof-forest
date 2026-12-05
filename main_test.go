@@ -3,6 +3,7 @@ package main
 import (
 	"archive/zip"
 	"bytes"
+	"context"
 	"encoding/json"
 	"io"
 	"io/fs"
@@ -154,17 +155,17 @@ func TestStaticAssetsTemplatesAndKernelHonesty(t *testing.T) {
 	}
 
 	// 4. Verify `0-1` (`import Std` works repeatedly + `import NoSuchModule` reports 1 clean header error)
-	stdForest := lean.ElaborateLeanSource("StdCheck.lean", "import Std\n\ntheorem std_ok (n : Nat) : n = n := by\n  rfl\n")
+	stdForest := lean.ElaborateLeanSourceWithWorkspace("StdCheck.lean", "import Std\n\ntheorem std_ok (n : Nat) : n = n := by\n  rfl\n", nil)
 	if len(stdForest.Trees) != 1 || stdForest.Trees[0].Verdict != "verified" {
 		t.Fatalf("expected `import Std` theorem to elaborate verified, got trees=%+v diags=%+v", stdForest.Trees, stdForest.Diagnostics)
 	}
-	badImp := lean.ElaborateLeanSource("BadImport.lean", "import NoSuchModuleXYZ\n\ntheorem t : True := by\n  trivial\n")
+	badImp := lean.ElaborateLeanSourceWithWorkspace("BadImport.lean", "import NoSuchModuleXYZ\n\ntheorem t : True := by\n  trivial\n", nil)
 	if len(badImp.Diagnostics) != 1 || badImp.Diagnostics[0].Line != 1 || badImp.Diagnostics[0].Severity != "error" {
 		t.Fatalf("expected single line-1 header error for unknown import, got %+v", badImp.Diagnostics)
 	}
 
 	// 5. Verify `1-1` (`exact ⟨by sorry, hq⟩` is marked `incomplete`, never `verified`!)
-	hiddenSorry := lean.ElaborateLeanSource("HiddenSorry.lean", "theorem sneaky (P Q : Prop) (hq : Q) : P ∧ Q := by\n  exact ⟨by sorry, hq⟩\n")
+	hiddenSorry := lean.ElaborateLeanSourceWithWorkspace("HiddenSorry.lean", "theorem sneaky (P Q : Prop) (hq : Q) : P ∧ Q := by\n  exact ⟨by sorry, hq⟩\n", nil)
 	if len(hiddenSorry.Trees) != 1 || hiddenSorry.Trees[0].Verdict != "incomplete" {
 		t.Fatalf("expected `exact ⟨by sorry, hq⟩` verdict to be 'incomplete', got %+v", hiddenSorry.Trees)
 	}
@@ -219,7 +220,7 @@ func TestSecurityGuardAndErrorSurfacing(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	lanSrv.SetAllowedHost("0.0.0.0:8420")
+	lanSrv.AddAllowedHosts("0.0.0.0:8420")
 	lanSrv.AddAllowedHosts("192.168.1.10, [fd00::1]:8420, .local, 0.0.0.0, ::, *")
 	lanMux := http.NewServeMux()
 	lanSrv.RegisterRoutes(lanMux, webSub)
@@ -300,7 +301,7 @@ func TestSpanBasedPatcherAndStaleGuard(t *testing.T) {
 
 	// 1. Symptom 1 (`2-2`): `constructor` leaving 2 unsolved goals without `sorry` -> applying rule to 2nd goal hits 2nd goal!
 	unsolvedSrc := "theorem pair_unsolved (P Q : Prop) (hp : P) (hq : Q) : P ∧ Q := by\n  constructor\n"
-	f0 := lean.ElaborateLeanSource("Pair.lean", unsolvedSrc)
+	f0 := lean.ElaborateLeanSourceWithWorkspace("Pair.lean", unsolvedSrc, nil)
 	_, secondGoal := f0.FindNode("tree_pair_unsolved_r_1")
 	if secondGoal == nil || !secondGoal.CanEdit || secondGoal.Hole == nil || secondGoal.Hole.GoalIndex != 1 {
 		t.Fatalf("expected 2nd unsolved goal with GoalIndex=1, got %+v", secondGoal)
@@ -326,7 +327,7 @@ func TestSpanBasedPatcherAndStaleGuard(t *testing.T) {
 
 	// 2. Symptom 2 (`2-2`): `by intro h; exact h` -> resetting `exact h` keeps `intro h` intact!
 	inlineSeq := "theorem id_inline (P : Prop) : P → P := by intro h; exact h\n"
-	fInline := lean.ElaborateLeanSource("Inline.lean", inlineSeq)
+	fInline := lean.ElaborateLeanSourceWithWorkspace("Inline.lean", inlineSeq, nil)
 	afterResetLeaf := postMutate(lean.MutateRequest{
 		Filename:   "Inline.lean",
 		Source:     fInline.Source,
@@ -531,7 +532,7 @@ func TestBottomUpConnectHoistingAndRangeDiagnostics(t *testing.T) {
 	}
 
 	// Byte-range diagnostic overlap onto errored node (`2-1`)
-	errForest := lean.ElaborateLeanSource("Err.lean", "theorem err_demo (P : Prop) : P := by\n  exact nonexistent_hyp\n")
+	errForest := lean.ElaborateLeanSourceWithWorkspace("Err.lean", "theorem err_demo (P : Prop) : P := by\n  exact nonexistent_hyp\n", nil)
 	if len(errForest.Trees) != 1 || errForest.Trees[0].Verdict != "error" {
 		t.Fatalf("expected tree verdict 'error', got %+v", errForest.Trees)
 	}
@@ -542,7 +543,7 @@ func TestBottomUpConnectHoistingAndRangeDiagnostics(t *testing.T) {
 
 	// Open Proof Obligation vs Rejected Step criterion:
 	// 1. Valid partial derivation with `Tactic.unsolvedGoals` + `sorry` stays `incomplete` (never `error`)
-	partialForest := lean.ElaborateLeanSource("Partial.lean", "theorem partial_demo (P Q : Prop) : P ∧ Q := by\n  constructor\n  · sorry\n")
+	partialForest := lean.ElaborateLeanSourceWithWorkspace("Partial.lean", "theorem partial_demo (P Q : Prop) : P ∧ Q := by\n  constructor\n  · sorry\n", nil)
 	if len(partialForest.Trees) != 1 || partialForest.Trees[0].Verdict != "incomplete" {
 		t.Fatalf("expected valid partial derivation verdict 'incomplete', got %+v", partialForest.Trees)
 	}
@@ -558,14 +559,14 @@ func TestBottomUpConnectHoistingAndRangeDiagnostics(t *testing.T) {
 	}
 
 	// 2. Explicit `done` assertion failure IS a rejected tactic step (`error`)
-	doneForest := lean.ElaborateLeanSource("DoneFail.lean", "theorem done_demo (P : Prop) : P := by\n  done\n")
+	doneForest := lean.ElaborateLeanSourceWithWorkspace("DoneFail.lean", "theorem done_demo (P : Prop) : P := by\n  done\n", nil)
 	if len(doneForest.Trees) != 1 || doneForest.Trees[0].Verdict != "error" {
 		t.Fatalf("expected failed explicit `done` assertion to yield verdict 'error', got %+v", doneForest.Trees)
 	}
 
 	// 3. Rejected tactic in one branch marks only the attempted tactic as `error`, leaving sibling `sorry` as `open`
 	mixedBranchSrc := "theorem mixed_branch (P Q R : Prop) (h : P ∨ Q) : R := by\n  cases h with\n  | inl hp =>\n    exact hp\n  | inr hq =>\n    sorry\n"
-	mixedForest := lean.ElaborateLeanSource("Mixed.lean", mixedBranchSrc)
+	mixedForest := lean.ElaborateLeanSourceWithWorkspace("Mixed.lean", mixedBranchSrc, nil)
 	if len(mixedForest.Trees) != 1 || mixedForest.Trees[0].Verdict != "error" {
 		t.Fatalf("expected mixed branch with type mismatch to have tree verdict 'error', got %+v", mixedForest.Trees)
 	}
@@ -580,7 +581,7 @@ func TestBottomUpConnectHoistingAndRangeDiagnostics(t *testing.T) {
 
 	// 4. Trailing incomplete tactic before next theorem or EOF is classified as `error` without tainting the next theorem
 	trailingSrc := "theorem broken_tail : True := by\n  trivial\n  exact\n\ntheorem clean_after : True := by\n  trivial\n"
-	trailingForest := lean.ElaborateLeanSource("Trailing.lean", trailingSrc)
+	trailingForest := lean.ElaborateLeanSourceWithWorkspace("Trailing.lean", trailingSrc, nil)
 	if len(trailingForest.Trees) != 2 {
 		t.Fatalf("expected 2 trees in Trailing.lean, got %+v", trailingForest.Trees)
 	}
@@ -593,7 +594,7 @@ func TestBottomUpConnectHoistingAndRangeDiagnostics(t *testing.T) {
 
 	// 5. Hygienic (`_@._hyg`) and shadowed binders are marked inaccessible (`✝`) and never leak raw macro scopes
 	shadowSrc := "theorem shadow_hyg (P Q : Prop) (h : P) : Q → (∃ _ : P, Q) → Q := by\n  intro h hex\n  cases hex with\n  | intro _ hq =>\n    sorry\n"
-	shadowForest := lean.ElaborateLeanSource("Shadow.lean", shadowSrc)
+	shadowForest := lean.ElaborateLeanSourceWithWorkspace("Shadow.lean", shadowSrc, nil)
 	_, shadowOpen := shadowForest.FindNode("tree_shadow_hyg_r_0_0")
 	if shadowOpen == nil {
 		t.Fatalf("missing shadow_hyg open leaf")
@@ -941,5 +942,137 @@ func TestBatchSaveFilesCrossFileRenameAndSidecarPreservation(t *testing.T) {
 	progScBytes, err := os.ReadFile(filepath.Join(wsDir, "04-type-safety", "TypeSafety", "Progress.proof-forest.json"))
 	if err != nil || !strings.Contains(string(progScBytes), "progress_verified") {
 		t.Fatalf("expected Progress.proof-forest.json to store migrated offset 'progress_verified', got %s (err=%v)", string(progScBytes), err)
+	}
+}
+
+func TestScopeAwareHoistingUnicodeTreeIDsAndCanceledMutateSafety(t *testing.T) {
+	// 1. Transitive `def` + `inductive` hoisting when connecting a downstream lemma in the same scope
+	defDepSrc := `theorem main_goal : 2 = 2 := by
+  sorry
+
+inductive Tag where
+  | zero
+
+def magicVal (t : Tag) : Nat :=
+  match t with
+  | Tag.zero => 2
+
+theorem step₁ : magicVal Tag.zero = 2 := by
+  rfl
+`
+	fDef := lean.ElaborateLeanSourceWithWorkspace("DefHoist.lean", defDepSrc, nil)
+	if len(fDef.Trees) != 2 || fDef.Trees[1].ID != "tree_step₁" {
+		t.Fatalf("expected Unicode tree ID 'tree_step₁', got trees=%+v", fDef.Trees)
+	}
+	hoistedRes, err := lean.MutateLeanProof(lean.MutateRequest{
+		Filename:   "DefHoist.lean",
+		Source:     fDef.Source,
+		SourceHash: fDef.SourceHash,
+		Operation:  "connect_lemma",
+		DeclName:   "step₁",
+		NodeID:     "tree_main_goal_r",
+	}, nil)
+	if err != nil {
+		t.Fatalf("expected transitive def+inductive hoisting to succeed, got error: %v", err)
+	}
+	for _, d := range hoistedRes.Forest.Diagnostics {
+		if d.Severity == "error" {
+			t.Fatalf("unexpected error after hoisting def+inductive+lemma: %+v\nsource:\n%s", d, hoistedRes.Forest.Source)
+		}
+	}
+	if hoistedRes.Forest.Stats.OpenGoals != 0 {
+		t.Fatalf("expected 0 open goals after connecting step₁, got %d\nsource:\n%s", hoistedRes.Forest.Stats.OpenGoals, hoistedRes.Forest.Source)
+	}
+	if len(hoistedRes.Forest.LemmaLinks) != 1 || hoistedRes.Forest.LemmaLinks[0].FromTreeID != "tree_step₁" {
+		t.Fatalf("expected LemmaLink from tree_step₁ -> tree_main_goal, got %+v", hoistedRes.Forest.LemmaLinks)
+	}
+
+	// 2. Cross-namespace hoisting is rejected cleanly rather than ripping lines out of `namespace Inner`
+	crossNsSrc := `theorem outer_goal : True := by
+  sorry
+
+namespace Inner
+theorem inner_lem : True := by
+  trivial
+end Inner
+`
+	fNs := lean.ElaborateLeanSourceWithWorkspace("CrossNs.lean", crossNsSrc, nil)
+	_, nsErr := lean.MutateLeanProof(lean.MutateRequest{
+		Filename:   "CrossNs.lean",
+		Source:     fNs.Source,
+		SourceHash: fNs.SourceHash,
+		Operation:  "apply_tactic",
+		NodeID:     "tree_outer_goal_r",
+		Tactic:     "exact Inner.inner_lem",
+	}, nil)
+	if nsErr == nil || !strings.Contains(nsErr.Error(), "namespace/section boundary") {
+		t.Fatalf("expected cross-namespace hoist rejection, got err=%v", nsErr)
+	}
+
+	// 2b. Same short lemma name in a later namespace (`B.lem`) must never shadow `A.lem` already above `A.goal`
+	shadowNsSrc := `namespace A
+theorem lem : True := by
+  trivial
+
+theorem goal : True := by
+  sorry
+end A
+
+namespace B
+theorem lem : True := by
+  trivial
+end B
+`
+	fShadowNs := lean.ElaborateLeanSourceWithWorkspace("ShadowNs.lean", shadowNsSrc, nil)
+	shadowRes, sErr := lean.MutateLeanProof(lean.MutateRequest{
+		Filename:   "ShadowNs.lean",
+		Source:     fShadowNs.Source,
+		SourceHash: fShadowNs.SourceHash,
+		Operation:  "apply_tactic",
+		NodeID:     "tree_goal_r",
+		Tactic:     "exact lem",
+	}, nil)
+	if sErr != nil {
+		t.Fatalf("expected `exact lem` inside namespace A to resolve A.lem without cross-namespace collision, got: %v", sErr)
+	}
+	if shadowRes.Forest.Stats.OpenGoals != 0 {
+		t.Fatalf("expected 0 open goals in ShadowNs.lean, got %d\nsource:\n%s", shadowRes.Forest.Stats.OpenGoals, shadowRes.Forest.Source)
+	}
+
+	// 3. Canceled request context on POST /api/mutate must never persist mutated source onto disk
+	wsDir := t.TempDir()
+	mux := newTestServer(t, wsDir)
+	origSrc := "theorem keep_open : True := by\n  sorry\n"
+	recSave := httptest.NewRecorder()
+	mux.ServeHTTP(recSave, newJSONReq(t, http.MethodPut, "/api/workspaces/01-logic/file", map[string]any{
+		"path":      "CancelCheck.lean",
+		"source":    origSrc,
+		"elaborate": true,
+		"setActive": true,
+	}))
+	if recSave.Code != http.StatusOK {
+		t.Fatalf("save CancelCheck.lean failed: %d %s", recSave.Code, recSave.Body.String())
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel() // Simulate client timeout / disconnect before server persistence
+	mutReq := newJSONReq(t, http.MethodPost, "/api/mutate", lean.MutateRequest{
+		WorkspaceID: "01-logic",
+		Filename:    "CancelCheck.lean",
+		Source:      origSrc,
+		SourceHash:  lean.ComputeSourceHash(origSrc),
+		Operation:   "apply_tactic",
+		NodeID:      "tree_keep_open_r",
+		Tactic:      "trivial",
+	}).WithContext(ctx)
+	recCanceled := httptest.NewRecorder()
+	mux.ServeHTTP(recCanceled, mutReq)
+
+	onDisk, rErr := os.ReadFile(filepath.Join(wsDir, "01-logic", "CancelCheck.lean"))
+	if rErr != nil {
+		t.Fatalf("read CancelCheck.lean: %v", rErr)
+	}
+	if !strings.Contains(string(onDisk), "sorry") {
+		t.Fatalf("expected canceled mutate request not to overwrite CancelCheck.lean on disk, got:\n%s", string(onDisk))
 	}
 }

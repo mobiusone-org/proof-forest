@@ -52,9 +52,11 @@ func main() {
 		os.Exit(runHealthcheckProbe(*addr))
 	}
 
-	if *extractorBin != "" {
-		lean.SetExtractorBinaryPath(*extractorBin)
+	rawExtractorBin := strings.TrimSpace(*extractorBin)
+	if rawExtractorBin == "" {
+		rawExtractorBin = strings.TrimSpace(os.Getenv("PROOF_FOREST_EXTRACTOR_BIN"))
 	}
+	lean.SetExtractorBinaryPath(rawExtractorBin)
 
 	rawMode := strings.TrimSpace(*leanModeFlag)
 	if rawMode == "" {
@@ -71,7 +73,7 @@ func main() {
 		log.Fatalf("lean-worker failed to set mode: %v", err)
 	}
 
-	st := lean.DetectLocalLeanToolchain("")
+	st := lean.DetectLocalLeanToolchain()
 	if !st.LeanDetected || st.LeanPath == "" {
 		log.Fatalf("lean-worker requires a precompiled extractor or native Lean 4 binary, none found")
 	}
@@ -80,13 +82,13 @@ func main() {
 	if err := lean.WarmupLocalWorkerSync(); err != nil {
 		log.Fatalf("lean-worker warmup failed: %v", err)
 	}
-	st = lean.DetectLocalLeanToolchain("")
+	st = lean.DetectLocalLeanToolchain()
 	log.Printf("Lean 4 InfoTree worker ready [%s] (%s)", st.EngineMode, st.LeanVersion)
 
 	mux := http.NewServeMux()
 
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
-		cur := lean.DetectLocalLeanToolchain("")
+		cur := lean.DetectLocalLeanToolchain()
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
 		if !cur.LeanDetected {
 			w.WriteHeader(http.StatusServiceUnavailable)

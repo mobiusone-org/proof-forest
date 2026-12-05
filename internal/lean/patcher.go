@@ -191,12 +191,12 @@ func applyTacticMutationWithForest(filename, cleanSource string, req MutateReque
 	if tree == nil || node == nil {
 		return nil, fmt.Errorf("target node %q not found in proof forest", req.NodeID)
 	}
-	if node.RuleKind != "open" && node.Status != "open" && !node.HasError {
+	if node.Status != "open" && node.Status != "error" {
 		return nil, errors.New("selected sequent is already closed; reset it to `sorry` first to replace its proof")
 	}
 
 	// If replacing an errored tactic step, first replace its subtree span with `sorry`
-	if node.HasError && node.RuleKind != "open" {
+	if node.Status == "error" {
 		subRange, ok := ComputeSubtreeRange(tree, node)
 		if !ok || subRange == nil {
 			return nil, errors.New("cannot replace errored tactic without a distinct syntax span")
@@ -218,14 +218,18 @@ func applyTacticMutationWithForest(filename, cleanSource string, req MutateReque
 		return nil, err
 	}
 
-	// Automatically hoist any referenced theorem that currently sits below `tree.Name` in `.lean`
-	reorderedSource, reordered, hErr := ensureReferencedTheoremsPrecede(cleanSource, tree.Name, tacticText)
+	// Automatically hoist any referenced theorem that currently sits below `tree` in `.lean`
+	reorderedSource, reordered, hErr := ensureReferencedTheoremsPrecede(cleanSource, tree.Name, tree.StartLine, tacticText)
 	if hErr != nil {
 		return nil, hErr
 	}
 	if reordered {
+		reorderedForest := ElaborateLeanSourceWithWorkspace(filename, reorderedSource, workspaceFiles)
+		if countForestErrorDiagnostics(reorderedForest) > countForestErrorDiagnostics(curForest) {
+			return nil, errors.New("cannot automatically reorder declarations without introducing scope or dependency errors; reorder declarations manually")
+		}
 		cleanSource = reorderedSource
-		curForest = ElaborateLeanSourceWithWorkspace(filename, cleanSource, workspaceFiles)
+		curForest = reorderedForest
 		tree, node = curForest.FindNode(req.NodeID)
 		if tree == nil || node == nil {
 			return nil, fmt.Errorf("target node %q lost after declaration reorder", req.NodeID)
@@ -314,6 +318,19 @@ func scaffoldUnsolvedDescendants(cleanSource string, forest *ProofForest, ancest
 	return cur, changed
 }
 
+func countForestErrorDiagnostics(forest *ProofForest) int {
+	if forest == nil {
+		return 0
+	}
+	n := 0
+	for _, d := range forest.Diagnostics {
+		if d.Severity == "error" {
+			n++
+		}
+	}
+	return n
+}
+
 func treeHasError(forest *ProofForest, treeName string) bool {
 	if forest == nil {
 		return false
@@ -374,9 +391,9 @@ func addTheoremMutation(filename, cleanSource string, req MutateRequest, workspa
 		if !isValidLeanIdent(name) {
 			return nil, fmt.Errorf("invalid Lean 4 identifier %q", name)
 		}
-		for _, existing := range scanDeclarationsWithOptions(cleanSource, true) {
-			if existing.name == name {
-				return nil, fmt.Errorf("a theorem named %q already exists in this file", name)
+		for _, existing := range scanScopedDeclarations(cleanSource, true, true) {
+			if existing.nsPrefix == "" && existing.name == name {
+				return nil, fmt.Errorf("a declaration named %q already exists in this file", name)
 			}
 		}
 	}
@@ -433,7 +450,7 @@ func extractLemmaMutation(filename, cleanSource string, req MutateRequest, works
 	if tree == nil || node == nil {
 		return nil, fmt.Errorf("target node %q not found", req.NodeID)
 	}
-	if node.RuleKind != "open" && node.Status != "open" {
+	if node.Status != "open" {
 		return nil, errors.New("only open subgoals can be extracted as a standalone lemma")
 	}
 
@@ -505,7 +522,7 @@ func extractLemmaMutation(filename, cleanSource string, req MutateRequest, works
 	finalSource := strings.TrimRight(stepSource[:insertByte]+lemmaDecl.String()+stepSource[insertByte:], " \t\n") + "\n"
 
 	nextForest := ElaborateLeanSourceWithWorkspace(filename, finalSource, workspaceFiles)
-	createdTreeID := "tree_" + sanitizeID(lemmaName)
+	createdTreeID := "tree_" + sanitizeTreeID(lemmaName)
 	selectedID := createdTreeID + "_r"
 	for _, t := range nextForest.Trees {
 		if t.Name == lemmaName {
@@ -569,8 +586,8 @@ func pickNextFocusNode(forest *ProofForest, treeName, editedNodeID string) strin
 	if forest == nil {
 		return ""
 	}
-	isErr := func(n *DerivationNode) bool { return n.HasError }
-	isOpen := func(n *DerivationNode) bool { return n.RuleKind == "open" || n.Status == "open" }
+	isErr := func(n *DerivationNode) bool { return n.Status == "error" }
+	isOpen := func(n *DerivationNode) bool { return n.Status == "open" }
 
 	for i := range forest.Trees {
 		t := &forest.Trees[i]
@@ -590,7 +607,7 @@ func pickNextFocusNode(forest *ProofForest, treeName, editedNodeID string) strin
 			}
 		}
 		for _, n := range t.Nodes {
-			if n.HasError {
+			if n.Status == "error" {
 				return n.ID
 			}
 		}
@@ -624,30 +641,37 @@ func findFirstInSubtree(cur *DerivationNode, byID map[string]*DerivationNode, pr
 	return ""
 }
 
-func ensureReferencedTheoremsPrecede(cleanSource, targetThmName, tacticSnippet string) (string, bool, error) {
-	decls := scanDeclarationsWithOptions(cleanSource, true)
+func ensureReferencedTheoremsPrecede(cleanSource, targetThmName string, targetStartLine int, tacticSnippet string) (string, bool, error) {
+	decls := scanScopedDeclarations(cleanSource, true, true)
 	if len(decls) <= 1 {
 		return cleanSource, false, nil
 	}
 
 	srcLines := strings.Split(cleanSource, "\n")
-	declIdxByName := map[string]int{}
+	targetIdx := -1
 	for i, d := range decls {
-		if d.name != "" && !strings.HasPrefix(d.name, "example_") {
-			declIdxByName[d.name] = i
+		if d.kind != "theorem" && d.kind != "lemma" && d.kind != "example" {
+			continue
+		}
+		if targetStartLine > 0 && targetStartLine >= d.startLine && targetStartLine <= d.endLine &&
+			(d.name == targetThmName || d.qualName() == targetThmName || strings.HasPrefix(d.name, "example_")) {
+			targetIdx = i
+			break
+		}
+		if targetIdx < 0 && (d.name == targetThmName || d.qualName() == targetThmName) {
+			targetIdx = i
 		}
 	}
-
-	targetIdx, ok := declIdxByName[targetThmName]
-	if !ok {
+	if targetIdx < 0 {
 		return cleanSource, false, nil
 	}
 
-	deps := map[string][]string{}
-	for _, d := range decls {
-		if d.name == "" {
-			continue
-		}
+	targetDecl := decls[targetIdx]
+	targetScope := targetDecl.scopeKey
+	targetNs := targetDecl.nsPrefix
+	targetQual := targetDecl.qualName()
+
+	declSliceText := func(d declBlock) string {
 		s := d.startLine - 1
 		e := d.endLine
 		if s < 0 {
@@ -656,57 +680,140 @@ func ensureReferencedTheoremsPrecede(cleanSource, targetThmName, tacticSnippet s
 		if e > len(srcLines) {
 			e = len(srcLines)
 		}
-		bodyText := strings.Join(srcLines[s:e], "\n")
-		for candName := range declIdxByName {
-			if candName != d.name && containsIdentifier(bodyText, candName) {
-				deps[d.name] = appendUnique(deps[d.name], candName)
+		return strings.Join(srcLines[s:e], "\n")
+	}
+
+	// Symbols owned by each declaration index, scoped cleanly by namespace
+	declSymbols := func(d declBlock) (qualSyms, localSyms []string) {
+		q := d.qualName()
+		if q != "" {
+			qualSyms = append(qualSyms, q)
+		}
+		if d.name != "" {
+			localSyms = append(localSyms, d.name)
+			if short := shortDeclName(d.name); short != "" && short != d.name {
+				localSyms = append(localSyms, short)
+			}
+		}
+		for _, ctor := range d.ctorNames {
+			localSyms = append(localSyms, ctor)
+			if d.nsPrefix != "" {
+				qualSyms = append(qualSyms, d.nsPrefix+"."+ctor)
+			}
+		}
+		return qualSyms, localSyms
+	}
+
+	depsByIdx := map[int][]int{}
+	depsByQual := map[string][]string{}
+	for i, d := range decls {
+		if d.name == "" || strings.HasPrefix(d.name, "example_") {
+			continue
+		}
+		bodyText := declSliceText(d)
+		seenDep := map[int]bool{}
+		for j, other := range decls {
+			if j == i || other.name == "" || strings.HasPrefix(other.name, "example_") {
+				continue
+			}
+			qualSyms, localSyms := declSymbols(other)
+			matched := false
+			for _, qs := range qualSyms {
+				if containsIdentifier(bodyText, qs) {
+					matched = true
+					break
+				}
+			}
+			if !matched && (other.nsPrefix == d.nsPrefix || other.nsPrefix == "") {
+				for _, ls := range localSyms {
+					if containsIdentifier(bodyText, ls) {
+						matched = true
+						break
+					}
+				}
+			}
+			if matched {
+				if !seenDep[j] {
+					seenDep[j] = true
+					depsByIdx[i] = append(depsByIdx[i], j)
+				}
+				if oq := other.qualName(); oq != "" && oq != d.qualName() {
+					depsByQual[d.qualName()] = appendUnique(depsByQual[d.qualName()], oq)
+				}
+			}
+		}
+		sort.Ints(depsByIdx[i])
+	}
+
+	// Short names already declared above `targetIdx` in `targetNs` (or root) resolve upward without hoisting
+	definedAboveInScope := map[string]bool{}
+	for k := 0; k < targetIdx; k++ {
+		if decls[k].nsPrefix == targetNs || decls[k].nsPrefix == "" {
+			if decls[k].name != "" {
+				definedAboveInScope[decls[k].name] = true
 			}
 		}
 	}
 
-	directRefs := []string{}
-	for candName := range declIdxByName {
-		if candName == targetThmName {
-			if containsIdentifier(tacticSnippet, candName) {
-				return "", false, fmt.Errorf("cannot apply %q recursively inside its own proof", candName)
+	var directRefIdxs []int
+	for i, d := range decls {
+		if d.name == "" || strings.HasPrefix(d.name, "example_") {
+			continue
+		}
+		candQual := d.qualName()
+		if i == targetIdx {
+			if containsIdentifier(tacticSnippet, candQual) || containsIdentifier(tacticSnippet, d.name) || containsIdentifier(tacticSnippet, shortDeclName(d.name)) {
+				return "", false, fmt.Errorf("cannot apply %q recursively inside its own proof", d.name)
 			}
 			continue
 		}
-		if containsIdentifier(tacticSnippet, candName) {
-			if treeTransitivelyCalls(candName, targetThmName, deps) {
-				return "", false, fmt.Errorf("cannot connect %q → %q: circular dependency (%s already depends on %s)", candName, targetThmName, candName, targetThmName)
+
+		matchedByQual := candQual != "" && containsIdentifier(tacticSnippet, candQual)
+		matchedByLocal := !matchedByQual &&
+			(d.nsPrefix == targetNs || d.nsPrefix == "") &&
+			!(i > targetIdx && definedAboveInScope[d.name]) &&
+			(containsIdentifier(tacticSnippet, d.name) || containsIdentifier(tacticSnippet, shortDeclName(d.name)))
+
+		if matchedByQual || matchedByLocal {
+			if treeTransitivelyCalls(candQual, targetQual, depsByQual) {
+				return "", false, fmt.Errorf("cannot connect %q → %q: circular dependency (%s already depends on %s)", candQual, targetQual, candQual, targetQual)
 			}
-			directRefs = append(directRefs, candName)
+			directRefIdxs = append(directRefIdxs, i)
 		}
 	}
+	sort.Ints(directRefIdxs)
 
-	if len(directRefs) == 0 {
+	if len(directRefIdxs) == 0 {
 		return cleanSource, false, nil
 	}
 
-	needHoist := map[string]bool{}
+	needHoist := map[int]bool{}
 	var orderedHoist []int
-	visited := map[string]bool{}
-	var collectDFS func(name string)
-	collectDFS = func(name string) {
-		if visited[name] {
-			return
+	visited := map[int]bool{}
+	var collectDFS func(idx int) error
+	collectDFS = func(idx int) error {
+		if visited[idx] || idx <= targetIdx {
+			return nil
 		}
-		visited[name] = true
-		idx, exists := declIdxByName[name]
-		if !exists || idx <= targetIdx {
-			return
+		visited[idx] = true
+		if decls[idx].scopeKey != targetScope {
+			return fmt.Errorf("cannot automatically hoist %q across namespace/section boundary to precede %q; reorder declarations manually", decls[idx].qualName(), targetThmName)
 		}
-		for _, dep := range deps[name] {
-			collectDFS(dep)
+		for _, depIdx := range depsByIdx[idx] {
+			if err := collectDFS(depIdx); err != nil {
+				return err
+			}
 		}
-		if !needHoist[name] {
-			needHoist[name] = true
+		if !needHoist[idx] {
+			needHoist[idx] = true
 			orderedHoist = append(orderedHoist, idx)
 		}
+		return nil
 	}
-	for _, ref := range directRefs {
-		collectDFS(ref)
+	for _, refIdx := range directRefIdxs {
+		if err := collectDFS(refIdx); err != nil {
+			return "", false, err
+		}
 	}
 
 	if len(orderedHoist) == 0 {
@@ -766,7 +873,7 @@ func suggestExtractedLemmaName(forest *ProofForest, baseTheorem string) string {
 	for _, t := range forest.Trees {
 		existing[t.Name] = true
 	}
-	base := sanitizeID(baseTheorem) + "_lem"
+	base := sanitizeLeanIdentFragment(baseTheorem) + "_lem"
 	if !existing[base] {
 		return base
 	}

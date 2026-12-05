@@ -2,6 +2,7 @@
 // Centralizes `fetch()`, `resp.ok` inspection, structured error causes, and declarative deadlines.
 
 const DEFAULT_TIMEOUT_MS = 30_000;
+const ELABORATE_TIMEOUT_MS = 65_000;
 
 export class ApiError extends Error {
   constructor(message, status = 0, options = undefined) {
@@ -85,6 +86,7 @@ export const api = {
   elaborate: ({ workspaceId, filename, source }) =>
     requestJSON('/api/elaborate', {
       method: 'POST',
+      timeoutMs: ELABORATE_TIMEOUT_MS,
       body: {
         workspaceId: workspaceId || undefined,
         filename,
@@ -94,6 +96,7 @@ export const api = {
   mutate: (payload) =>
     requestJSON('/api/mutate', {
       method: 'POST',
+      timeoutMs: ELABORATE_TIMEOUT_MS,
       body: payload,
     }),
   exportFile: (payload) =>
@@ -104,11 +107,14 @@ export const api = {
   listWorkspaces: () => requestJSON('/api/workspaces'),
   openWorkspace: (wsId, preferredFile = '') => {
     const qs = preferredFile ? `?file=${encodeURIComponent(preferredFile)}` : '';
-    return requestJSON(`/api/workspaces/${encodeURIComponent(wsId)}${qs}`);
+    return requestJSON(`/api/workspaces/${encodeURIComponent(wsId)}${qs}`, {
+      timeoutMs: ELABORATE_TIMEOUT_MS,
+    });
   },
   createWorkspace: ({ title = '', templateId = '' } = {}) =>
     requestJSON('/api/workspaces', {
       method: 'POST',
+      timeoutMs: ELABORATE_TIMEOUT_MS,
       body: { title, templateId },
     }),
   updateWorkspace: (wsId, payload) =>
@@ -120,19 +126,16 @@ export const api = {
     requestJSON(`/api/workspaces/${encodeURIComponent(wsId)}`, {
       method: 'DELETE',
     }),
-  saveWorkspaceFile: (wsId, payload) =>
-    requestJSON(`/api/workspaces/${encodeURIComponent(wsId)}/file`, {
-      method: 'PUT',
-      body: payload,
-    }),
   saveWorkspaceFiles: (wsId, payload) =>
     requestJSON(`/api/workspaces/${encodeURIComponent(wsId)}/files`, {
       method: 'PUT',
+      timeoutMs: payload?.elaborate ? ELABORATE_TIMEOUT_MS : DEFAULT_TIMEOUT_MS,
       body: payload,
     }),
   renameWorkspaceEntry: (wsId, { oldPath, newPath }) =>
     requestJSON(`/api/workspaces/${encodeURIComponent(wsId)}/rename`, {
       method: 'POST',
+      timeoutMs: ELABORATE_TIMEOUT_MS,
       body: { oldPath, newPath },
     }),
   deleteWorkspaceEntry: (wsId, targetPath) =>

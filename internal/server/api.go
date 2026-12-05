@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"crypto/sha256"
 	"embed"
 	"encoding/hex"
@@ -14,6 +15,7 @@ import (
 	"net/url"
 	"path"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -27,22 +29,107 @@ const (
 	defaultWebCSP         = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'"
 )
 
+// ServerOption customizes internal Server dependencies (`Store`, `ActorResolver`, `WorkerDispatcher`, or `QueueConfig`).
+type ServerOption func(*serverBuildOptions)
+
+type serverBuildOptions struct {
+	store      Store
+	actors     ActorResolver
+	dispatcher lean.WorkerDispatcher
+	queueCfg   *QueueConfig
+}
+
+// WithStore overrides the backing workspace `Store` implementation.
+func WithStore(store Store) ServerOption {
+	return func(o *serverBuildOptions) { o.store = store }
+}
+
+// WithActorResolver overrides request actor resolution (used by tests and Phase 3 `Authenticator`).
+func WithActorResolver(actors ActorResolver) ServerOption {
+	return func(o *serverBuildOptions) { o.actors = actors }
+}
+
+// WithWorkerDispatcher overrides the `lean.WorkerDispatcher` directly.
+func WithWorkerDispatcher(dispatcher lean.WorkerDispatcher) ServerOption {
+	return func(o *serverBuildOptions) { o.dispatcher = dispatcher }
+}
+
+// WithQueueConfig customizes the API server's centralized `FairQueueDispatcher`.
+func WithQueueConfig(cfg QueueConfig) ServerOption {
+	return func(o *serverBuildOptions) { o.queueCfg = &cfg }
+}
+
 type Server struct {
-	store        *WorkspaceStore
+	store        Store
+	actors       ActorResolver
+	dispatcher   lean.WorkerDispatcher
+	leanDriver   lean.ProverDriver
 	allowedHosts []string
 }
 
-// NewWithWorkspaces initializes a Server backed by workspacesDir.
+// NewWithWorkspaces initializes a Server backed by workspacesDir (unless overridden via `WithStore`).
 // If workspacesDir is explicitly configured and cannot be created or written,
 // it returns an error immediately instead of silently falling back to an ephemeral temp directory.
-func NewWithWorkspaces(examplesFS embed.FS, workspacesDir string) (*Server, error) {
-	store, err := NewWorkspaceStore(examplesFS, workspacesDir)
-	if err != nil {
-		return nil, err
+func NewWithWorkspaces(examplesFS embed.FS, workspacesDir string, opts ...ServerOption) (*Server, error) {
+	var cfg serverBuildOptions
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&cfg)
+		}
 	}
+
+	store := cfg.store
+	if store == nil {
+		wsStore, err := NewWorkspaceStore(examplesFS, workspacesDir)
+		if err != nil {
+			return nil, err
+		}
+		store = wsStore
+	}
+
+	actors := cfg.actors
+	if actors == nil {
+		actors = ipActorResolver{}
+	}
+
+	dispatcher := cfg.dispatcher
+	if dispatcher == nil {
+		qCfg := QueueConfig{}
+		if cfg.queueCfg != nil {
+			qCfg = *cfg.queueCfg
+		}
+		dispatcher = NewFairQueueDispatcher(qCfg, lean.DefaultWorkerDispatcher())
+	} else if cfg.queueCfg != nil {
+		dispatcher = NewFairQueueDispatcher(*cfg.queueCfg, dispatcher)
+	}
+
 	return &Server{
-		store: store,
+		store:      store,
+		actors:     actors,
+		dispatcher: dispatcher,
+		leanDriver: &lean.LeanDriver{Dispatcher: dispatcher},
 	}, nil
+}
+
+func (s *Server) driverForFilename(filename string) lean.ProverDriver {
+	drv := lean.DriverForFilename(filename)
+	if _, isLean := drv.(*lean.LeanDriver); isLean && s.leanDriver != nil {
+		return s.leanDriver
+	}
+	return drv
+}
+
+func (s *Server) dispatchContext(r *http.Request, workspaceID string) lean.DispatchContext {
+	actorKey := "ip:loopback"
+	if s.actors != nil {
+		if a := strings.TrimSpace(s.actors.ResolveActor(r).Key); a != "" {
+			actorKey = a
+		}
+	}
+	return lean.DispatchContext{
+		ActorKey:    actorKey,
+		WorkspaceID: strings.TrimSpace(workspaceID),
+	}
 }
 
 // AddAllowedHosts registers comma-separated exact hosts/IPs (e.g. "192.168.1.10,macbook.local")
@@ -279,11 +366,14 @@ func (s *Server) guardAPI(next http.HandlerFunc) http.HandlerFunc {
 	}
 }
 
+type peerCacheEntry struct {
+	ips []net.IP
+	exp time.Time
+}
+
 var (
-	workerPeerCacheMu   sync.Mutex
-	workerPeerCacheHost string
-	workerPeerCacheIPs  []net.IP
-	workerPeerCacheExp  time.Time
+	workerPeerCacheMu sync.Mutex
+	workerPeerCache   = map[string]peerCacheEntry{}
 )
 
 func resolveWorkerPeerIPs(host string) []net.IP {
@@ -292,8 +382,8 @@ func resolveWorkerPeerIPs(host string) []net.IP {
 	}
 	now := time.Now()
 	workerPeerCacheMu.Lock()
-	if host == workerPeerCacheHost && now.Before(workerPeerCacheExp) {
-		ips := workerPeerCacheIPs
+	if ent, ok := workerPeerCache[host]; ok && now.Before(ent.exp) {
+		ips := ent.ips
 		workerPeerCacheMu.Unlock()
 		return ips
 	}
@@ -304,9 +394,10 @@ func resolveWorkerPeerIPs(host string) []net.IP {
 		return nil
 	}
 	workerPeerCacheMu.Lock()
-	workerPeerCacheHost = host
-	workerPeerCacheIPs = ips
-	workerPeerCacheExp = now.Add(15 * time.Second)
+	workerPeerCache[host] = peerCacheEntry{
+		ips: ips,
+		exp: now.Add(15 * time.Second),
+	}
 	workerPeerCacheMu.Unlock()
 	return ips
 }
@@ -323,17 +414,19 @@ func isRemoteWorkerPeerAddr(remoteAddr string) bool {
 	if peerIP == nil {
 		return false
 	}
-	workerURL := lean.GetRemoteWorkerURL()
-	if workerURL == "" {
+	workerURLs := lean.GetRemoteWorkerURLs()
+	if len(workerURLs) == 0 {
 		return false
 	}
-	u, err := url.Parse(workerURL)
-	if err != nil || u.Hostname() == "" || isLoopbackHost(u.Hostname()) {
-		return false
-	}
-	for _, cand := range resolveWorkerPeerIPs(u.Hostname()) {
-		if peerIP.Equal(cand) {
-			return true
+	for _, workerURL := range workerURLs {
+		u, err := url.Parse(workerURL)
+		if err != nil || u.Hostname() == "" || isLoopbackHost(u.Hostname()) {
+			continue
+		}
+		for _, cand := range resolveWorkerPeerIPs(u.Hostname()) {
+			if peerIP.Equal(cand) {
+				return true
+			}
 		}
 	}
 	return false
@@ -419,6 +512,37 @@ func writeStoreError(w http.ResponseWriter, err error) {
 	writeError(w, http.StatusBadRequest, err.Error())
 }
 
+func writeDispatchOrMutateError(w http.ResponseWriter, r *http.Request, err error) {
+	if errors.Is(err, context.Canceled) && r.Context().Err() != nil {
+		return
+	}
+	var cdErr *CooldownError
+	if errors.As(err, &cdErr) {
+		w.Header().Set("Retry-After", strconv.Itoa(cdErr.RetryAfterSeconds()))
+		writeError(w, http.StatusTooManyRequests, cdErr.Error())
+		return
+	}
+	if errors.Is(err, ErrActorCooldown) || errors.Is(err, ErrActorQueueLimit) {
+		w.Header().Set("Retry-After", "1")
+		writeError(w, http.StatusTooManyRequests, err.Error())
+		return
+	}
+	if errors.Is(err, ErrQueueFull) {
+		w.Header().Set("Retry-After", "1")
+		writeError(w, http.StatusServiceUnavailable, err.Error())
+		return
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		writeError(w, http.StatusGatewayTimeout, err.Error())
+		return
+	}
+	if errors.Is(err, lean.ErrStaleSourceHash) {
+		writeError(w, http.StatusConflict, err.Error())
+		return
+	}
+	writeError(w, http.StatusBadRequest, err.Error())
+}
+
 func (s *Server) handleElaborate(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		WorkspaceID string `json:"workspaceId,omitempty"`
@@ -432,8 +556,15 @@ func (s *Server) handleElaborate(w http.ResponseWriter, r *http.Request) {
 		req.Filename = lean.DefaultLeanFilename
 	}
 	wsFiles := s.readDiskSources(req.WorkspaceID)
-	drv := lean.DriverForFilename(req.Filename)
-	forest := drv.Elaborate(req.Filename, req.Source, wsFiles)
+	drv := s.driverForFilename(req.Filename)
+	forest, err := drv.Elaborate(r.Context(), s.dispatchContext(r, req.WorkspaceID), req.Filename, req.Source, wsFiles)
+	if err != nil {
+		writeDispatchOrMutateError(w, r, err)
+		return
+	}
+	if r.Context().Err() != nil {
+		return
+	}
 	writeJSON(w, http.StatusOK, forest)
 }
 
@@ -455,14 +586,10 @@ func (s *Server) handleMutate(w http.ResponseWriter, r *http.Request) {
 	}
 	wsFiles := s.readDiskSources(req.WorkspaceID)
 
-	drv := lean.DriverForFilename(req.Filename)
-	res, err := drv.Mutate(req, wsFiles)
+	drv := s.driverForFilename(req.Filename)
+	res, err := drv.Mutate(r.Context(), s.dispatchContext(r, req.WorkspaceID), req, wsFiles)
 	if err != nil {
-		if errors.Is(err, lean.ErrStaleSourceHash) {
-			writeError(w, http.StatusConflict, err.Error())
-			return
-		}
-		writeError(w, http.StatusBadRequest, err.Error())
+		writeDispatchOrMutateError(w, r, err)
 		return
 	}
 
@@ -521,7 +648,7 @@ func (s *Server) handleExport(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func (s *Server) elaborateActiveSnapshot(snap *WorkspaceSnapshot) {
+func (s *Server) elaborateActiveSnapshot(r *http.Request, snap *WorkspaceSnapshot) {
 	if snap == nil || len(snap.Files) == 0 {
 		return
 	}
@@ -538,8 +665,13 @@ func (s *Server) elaborateActiveSnapshot(snap *WorkspaceSnapshot) {
 		activeEntry = &snap.Files[0]
 		snap.ActiveFile = activeEntry.Path
 	}
-	drv := lean.DriverForFilename(activeEntry.Path)
-	snap.Forest = drv.Elaborate(activeEntry.Path, activeEntry.Source, wsMap)
+	drv := s.driverForFilename(activeEntry.Path)
+	forest, err := drv.Elaborate(r.Context(), s.dispatchContext(r, snap.ID), activeEntry.Path, activeEntry.Source, wsMap)
+	if err != nil {
+		snap.Forest = lean.NewDiagnosticForest(activeEntry.Path, activeEntry.Source, err.Error())
+		return
+	}
+	snap.Forest = forest
 }
 
 func (s *Server) handleListWorkspaces(w http.ResponseWriter, r *http.Request) {
@@ -567,7 +699,7 @@ func (s *Server) handleCreateWorkspace(w http.ResponseWriter, r *http.Request) {
 		writeStoreError(w, err)
 		return
 	}
-	s.elaborateActiveSnapshot(snap)
+	s.elaborateActiveSnapshot(r, snap)
 	writeJSON(w, http.StatusCreated, snap)
 }
 
@@ -583,7 +715,10 @@ func (s *Server) handleGetWorkspace(w http.ResponseWriter, r *http.Request) {
 			snap.ActiveFile = target
 		}
 	}
-	s.elaborateActiveSnapshot(snap)
+	s.elaborateActiveSnapshot(r, snap)
+	if r.Context().Err() != nil {
+		return
+	}
 	writeJSON(w, http.StatusOK, snap)
 }
 
@@ -621,7 +756,7 @@ func (s *Server) handleDeleteWorkspace(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func (s *Server) saveBatchAndElaborate(wsID string, updates []BatchFileUpdate, activeFile string, setActive, elaborate bool) (*WorkspaceSnapshot, []string, *lean.ProofForest, error) {
+func (s *Server) saveBatchAndElaborate(r *http.Request, wsID string, updates []BatchFileUpdate, activeFile string, setActive, elaborate bool) (*WorkspaceSnapshot, []string, *lean.ProofForest, error) {
 	snap, savedPaths, err := s.store.SaveFiles(wsID, updates, activeFile, setActive)
 	if err != nil {
 		return nil, nil, nil, err
@@ -642,8 +777,13 @@ func (s *Server) saveBatchAndElaborate(wsID string, updates []BatchFileUpdate, a
 			}
 		}
 		wsMap := SourceMapFromEntries(snap.Files)
-		drv := lean.DriverForFilename(targetPath)
-		forest = drv.Elaborate(targetPath, targetSource, wsMap)
+		drv := s.driverForFilename(targetPath)
+		elabForest, elabErr := drv.Elaborate(r.Context(), s.dispatchContext(r, wsID), targetPath, targetSource, wsMap)
+		if elabErr != nil {
+			forest = lean.NewDiagnosticForest(targetPath, targetSource, elabErr.Error())
+		} else {
+			forest = elabForest
+		}
 	}
 	return snap, savedPaths, forest, nil
 }
@@ -660,7 +800,7 @@ func (s *Server) handleSaveWorkspaceFile(w http.ResponseWriter, r *http.Request)
 	if !decodeJSONBody(w, r, &req, "invalid file payload") {
 		return
 	}
-	snap, savedPaths, forest, err := s.saveBatchAndElaborate(wsID, []BatchFileUpdate{{
+	snap, savedPaths, forest, err := s.saveBatchAndElaborate(r, wsID, []BatchFileUpdate{{
 		Path:         req.Path,
 		Source:       req.Source,
 		Layout:       req.Layout,
@@ -688,7 +828,7 @@ func (s *Server) handleSaveWorkspaceFiles(w http.ResponseWriter, r *http.Request
 	if !decodeJSONBody(w, r, &req, "invalid batch files payload") {
 		return
 	}
-	snap, savedPaths, forest, err := s.saveBatchAndElaborate(wsID, req.Files, req.ActiveFile, req.SetActive, req.Elaborate)
+	snap, savedPaths, forest, err := s.saveBatchAndElaborate(r, wsID, req.Files, req.ActiveFile, req.SetActive, req.Elaborate)
 	if err != nil {
 		writeStoreError(w, err)
 		return
@@ -714,7 +854,7 @@ func (s *Server) handleRenameWorkspaceEntry(w http.ResponseWriter, r *http.Reque
 		writeStoreError(w, err)
 		return
 	}
-	s.elaborateActiveSnapshot(snap)
+	s.elaborateActiveSnapshot(r, snap)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"newPath":   newPath,
 		"workspace": snap,
@@ -733,7 +873,7 @@ func (s *Server) handleDeleteWorkspaceEntry(w http.ResponseWriter, r *http.Reque
 		writeStoreError(w, err)
 		return
 	}
-	s.elaborateActiveSnapshot(snap)
+	s.elaborateActiveSnapshot(r, snap)
 	writeJSON(w, http.StatusOK, snap)
 }
 
@@ -751,13 +891,13 @@ func readBoundedStream(w http.ResponseWriter, reader io.Reader, badMsg string) (
 	return data, true
 }
 
-func (s *Server) finalizeWorkspaceImport(w http.ResponseWriter, customTitle, targetWs string, entries []WorkspaceFileEntry) {
+func (s *Server) finalizeWorkspaceImport(w http.ResponseWriter, r *http.Request, customTitle, targetWs string, entries []WorkspaceFileEntry) {
 	snap, err := s.store.ImportEntries(customTitle, targetWs, entries)
 	if err != nil {
 		writeStoreError(w, err)
 		return
 	}
-	s.elaborateActiveSnapshot(snap)
+	s.elaborateActiveSnapshot(r, snap)
 	writeJSON(w, http.StatusCreated, snap)
 }
 
@@ -779,7 +919,7 @@ func (s *Server) handleImportWorkspace(w http.ResponseWriter, r *http.Request) {
 		if customTitle == "" {
 			customTitle = suggestedTitle
 		}
-		s.finalizeWorkspaceImport(w, customTitle, targetWs, entries)
+		s.finalizeWorkspaceImport(w, r, customTitle, targetWs, entries)
 		return
 	}
 
@@ -805,7 +945,7 @@ func (s *Server) handleImportWorkspace(w http.ResponseWriter, r *http.Request) {
 	if customTitle == "" {
 		customTitle = suggestedTitle
 	}
-	s.finalizeWorkspaceImport(w, customTitle, targetWs, entries)
+	s.finalizeWorkspaceImport(w, r, customTitle, targetWs, entries)
 }
 
 func (s *Server) handleExportWorkspaceZip(w http.ResponseWriter, r *http.Request) {

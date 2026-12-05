@@ -40,11 +40,13 @@ func runHealthcheckProbe(listenAddr string) int {
 
 // lean-worker is the isolated Lean 4 InfoTree elaboration microservice daemon.
 // It runs inside the sandboxed `lean-worker` container with no external network access,
-// keeping the precompiled `proof-forest-extractor` (or `lean --run`) warm in memory.
+// keeping a configurable pool of `proof-forest-extractor` subprocesses warm in memory
+// and returning HTTP 503 immediately when all slots are busy so queueing stays centralized in the API server.
 func main() {
 	addr := flag.String("addr", "0.0.0.0:8421", "HTTP listen address inside worker container")
 	leanModeFlag := flag.String("lean-mode", "", "Worker mode: proof-only (default) | full")
 	extractorBin := flag.String("extractor-bin", "", "Optional precompiled proof-forest-extractor binary path")
+	procsFlag := flag.Int("procs", 0, "Number of persistent Lean extractor subprocesses (or set LEAN_WORKER_PROCS)")
 	healthcheck := flag.Bool("healthcheck", false, "Probe local /healthz and exit 0 if healthy")
 	flag.Parse()
 
@@ -57,6 +59,10 @@ func main() {
 		rawExtractorBin = strings.TrimSpace(os.Getenv("PROOF_FOREST_EXTRACTOR_BIN"))
 	}
 	lean.SetExtractorBinaryPath(rawExtractorBin)
+
+	if *procsFlag > 0 {
+		lean.SetWorkerProcs(*procsFlag)
+	}
 
 	rawMode := strings.TrimSpace(*leanModeFlag)
 	if rawMode == "" {
@@ -78,12 +84,13 @@ func main() {
 		log.Fatalf("lean-worker requires a precompiled extractor or native Lean 4 binary, none found")
 	}
 
-	log.Printf("warming up persistent Lean 4 InfoTree worker [%s] using %s (%s)...", mode, st.LeanPath, st.LeanVersion)
+	procs := lean.GetWorkerProcs()
+	log.Printf("warming up %d persistent Lean 4 InfoTree worker slot(s) [%s] using %s (%s)...", procs, mode, st.LeanPath, st.LeanVersion)
 	if err := lean.WarmupLocalWorkerSync(); err != nil {
 		log.Fatalf("lean-worker warmup failed: %v", err)
 	}
 	st = lean.DetectLocalLeanToolchain()
-	log.Printf("Lean 4 InfoTree worker ready [%s] (%s)", st.EngineMode, st.LeanVersion)
+	log.Printf("Lean 4 InfoTree worker pool ready: %d slot(s) [%s] (%s)", st.WorkerSlots, st.EngineMode, st.LeanVersion)
 
 	mux := http.NewServeMux()
 
@@ -96,6 +103,8 @@ func main() {
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"ok":           cur.LeanDetected,
 			"workerActive": cur.WorkerActive,
+			"workerSlots":  cur.WorkerSlots,
+			"busySlots":    cur.BusySlots,
 			"leanVersion":  cur.LeanVersion,
 			"leanMode":     cur.LeanMode,
 			"engineMode":   cur.EngineMode,
@@ -132,10 +141,32 @@ func main() {
 			res.MainModule = lean.PathToModuleName(req.Filename)
 		}
 
-		forest, err := lean.ElaborateWithLocalWorkerDeps(req.Filename, clean, res)
+		forest, err := lean.TryElaborateWithLocalWorkerDeps(req.AffinityKey, req.Filename, clean, res)
 		if err != nil {
-			w.WriteHeader(http.StatusInternalServerError)
-			_ = json.NewEncoder(w).Encode(lean.WorkerElaborateResponse{Error: err.Error()})
+			switch {
+			case errors.Is(err, lean.ErrWorkerBusy):
+				w.Header().Set("Retry-After", "1")
+				w.WriteHeader(http.StatusServiceUnavailable)
+				_ = json.NewEncoder(w).Encode(lean.WorkerElaborateResponse{
+					Error: err.Error(),
+					Busy:  true,
+				})
+			case errors.Is(err, lean.ErrWorkerTimeout):
+				w.WriteHeader(http.StatusGatewayTimeout)
+				_ = json.NewEncoder(w).Encode(lean.WorkerElaborateResponse{
+					Error:    err.Error(),
+					TimedOut: true,
+				})
+			case errors.Is(err, lean.ErrWorkerMemoryLimit):
+				w.WriteHeader(http.StatusInternalServerError)
+				_ = json.NewEncoder(w).Encode(lean.WorkerElaborateResponse{
+					Error:       err.Error(),
+					MemoryLimit: true,
+				})
+			default:
+				w.WriteHeader(http.StatusInternalServerError)
+				_ = json.NewEncoder(w).Encode(lean.WorkerElaborateResponse{Error: err.Error()})
+			}
 			return
 		}
 		_ = json.NewEncoder(w).Encode(lean.WorkerElaborateResponse{Forest: forest})
@@ -145,7 +176,7 @@ func main() {
 	if err != nil {
 		log.Fatalf("failed to listen on %s: %v", *addr, err)
 	}
-	fmt.Printf("lean-worker listening on http://%s [%s] (%s)\n", ln.Addr().String(), st.EngineMode, st.LeanVersion)
+	fmt.Printf("lean-worker listening on http://%s (%d slots) [%s] (%s)\n", ln.Addr().String(), st.WorkerSlots, st.EngineMode, st.LeanVersion)
 	httpSrv := &http.Server{
 		Handler:           mux,
 		ReadHeaderTimeout: 10 * time.Second,

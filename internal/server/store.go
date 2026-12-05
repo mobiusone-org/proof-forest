@@ -79,11 +79,36 @@ type BatchFileUpdate struct {
 	UpdateLayout bool                `json:"updateLayout,omitempty"`
 }
 
+// Store abstracts workspace persistence so `Server` stays decoupled from concrete filesystem storage.
+type Store interface {
+	Templates() []WorkspaceTemplate
+	ListWorkspaces() ([]WorkspaceMeta, error)
+	CreateWorkspace(title, templateID string) (*WorkspaceSnapshot, error)
+	LoadWorkspace(wsID string) (*WorkspaceSnapshot, error)
+	UpdateWorkspaceMeta(wsID, newTitle, activeFile string) (*WorkspaceSnapshot, error)
+	DeleteWorkspace(wsID string) error
+	SaveSourceOnly(wsID, relPath, source string, setActive bool) (*WorkspaceSnapshot, string, error)
+	SaveFiles(wsID string, updates []BatchFileUpdate, activeFile string, setActive bool) (*WorkspaceSnapshot, []string, error)
+	RenameEntry(wsID, oldPath, newPath string) (*WorkspaceSnapshot, string, error)
+	DeleteEntry(wsID, targetPath string) (*WorkspaceSnapshot, error)
+	ReadSourceMap(wsID string) (map[string]string, error)
+	ImportEntries(title, targetWsID string, entries []WorkspaceFileEntry) (*WorkspaceSnapshot, error)
+}
+
+var _ Store = (*WorkspaceStore)(nil)
+
 type WorkspaceStore struct {
-	mu         sync.RWMutex
 	rootDir    string
 	examplesFS embed.FS
 	templates  []WorkspaceTemplate
+
+	// Lock hierarchy: per-workspace `wsLocks[wsID]` is ALWAYS outer; `indexMu` is ALWAYS a leaf lock
+	// protecting only in-memory `metaIndex`, `wsLocks`, and `reservedIDs` (never held across disk I/O
+	// after initial startup bootstrap).
+	indexMu     sync.RWMutex
+	metaIndex   map[string]WorkspaceMeta
+	wsLocks     map[string]*sync.RWMutex
+	reservedIDs map[string]bool
 }
 
 func defaultTemplates() []WorkspaceTemplate {
@@ -153,11 +178,14 @@ func NewWorkspaceStore(examplesFS embed.FS, rootDir string) (*WorkspaceStore, er
 	}
 
 	st := &WorkspaceStore{
-		rootDir:    absRoot,
-		examplesFS: examplesFS,
-		templates:  defaultTemplates(),
+		rootDir:     absRoot,
+		examplesFS:  examplesFS,
+		templates:   defaultTemplates(),
+		metaIndex:   make(map[string]WorkspaceMeta),
+		wsLocks:     make(map[string]*sync.RWMutex),
+		reservedIDs: make(map[string]bool),
 	}
-	if err := st.ensureSeeded(); err != nil {
+	if err := st.bootstrapIndex(); err != nil {
 		return nil, err
 	}
 	return st, nil
@@ -169,41 +197,143 @@ func (s *WorkspaceStore) Templates() []WorkspaceTemplate {
 	return out
 }
 
-func hasWorkspaceDirs(rootDir string) (bool, error) {
-	entries, err := os.ReadDir(rootDir)
-	if err != nil {
-		return false, err
+func (s *WorkspaceStore) setMetaIndex(wsID string, meta WorkspaceMeta) {
+	s.indexMu.Lock()
+	s.metaIndex[wsID] = meta
+	if _, ok := s.wsLocks[wsID]; !ok {
+		s.wsLocks[wsID] = &sync.RWMutex{}
 	}
-	for _, ent := range entries {
-		if ent.IsDir() && !strings.HasPrefix(ent.Name(), ".") {
-			return true, nil
-		}
-	}
-	return false, nil
+	s.indexMu.Unlock()
 }
 
-func (s *WorkspaceStore) ensureSeeded() error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+func (s *WorkspaceStore) acquireExistingWorkspaceLock(wsID string, write bool) (string, func(), error) {
+	wsDir, err := s.resolveWorkspaceDir(wsID)
+	if err != nil {
+		return "", nil, err
+	}
 
-	hasAny, err := hasWorkspaceDirs(s.rootDir)
+	s.indexMu.RLock()
+	_, exists := s.metaIndex[wsID]
+	lk := s.wsLocks[wsID]
+	s.indexMu.RUnlock()
+	if !exists || lk == nil {
+		return "", nil, fmt.Errorf("%w: %q", ErrWorkspaceNotFound, wsID)
+	}
+
+	var unlock func()
+	if write {
+		lk.Lock()
+		unlock = lk.Unlock
+	} else {
+		lk.RLock()
+		unlock = lk.RUnlock
+	}
+
+	s.indexMu.RLock()
+	_, stillExists := s.metaIndex[wsID]
+	s.indexMu.RUnlock()
+	if !stillExists {
+		unlock()
+		return "", nil, fmt.Errorf("%w: %q", ErrWorkspaceNotFound, wsID)
+	}
+
+	info, statErr := os.Stat(wsDir)
+	if statErr != nil || !info.IsDir() {
+		unlock()
+		return "", nil, fmt.Errorf("%w: %q", ErrWorkspaceNotFound, wsID)
+	}
+	return wsDir, unlock, nil
+}
+
+func (s *WorkspaceStore) reserveNewWorkspaceLock(preferred string) (string, string, func(WorkspaceMeta), func(), error) {
+	s.indexMu.Lock()
+	wsID := s.uniqueWorkspaceIDInIndexLocked(preferred)
+	wsDir, err := s.resolveWorkspaceDir(wsID)
+	if err != nil {
+		s.indexMu.Unlock()
+		return "", "", nil, nil, err
+	}
+	s.reservedIDs[wsID] = true
+	lk := &sync.RWMutex{}
+	s.wsLocks[wsID] = lk
+	s.indexMu.Unlock()
+
+	lk.Lock()
+
+	commit := func(meta WorkspaceMeta) {
+		s.indexMu.Lock()
+		delete(s.reservedIDs, wsID)
+		s.metaIndex[wsID] = meta
+		s.indexMu.Unlock()
+		lk.Unlock()
+	}
+	abort := func() {
+		_ = os.RemoveAll(wsDir)
+		s.indexMu.Lock()
+		delete(s.reservedIDs, wsID)
+		delete(s.wsLocks, wsID)
+		s.indexMu.Unlock()
+		lk.Unlock()
+	}
+	return wsID, wsDir, commit, abort, nil
+}
+
+func (s *WorkspaceStore) bootstrapIndex() error {
+	entries, err := os.ReadDir(s.rootDir)
 	if err != nil {
 		return err
 	}
-	if hasAny {
+	hasAnyDir := false
+	for _, ent := range entries {
+		if ent.IsDir() && !strings.HasPrefix(ent.Name(), ".") {
+			hasAnyDir = true
+			break
+		}
+	}
+
+	if !hasAnyDir {
+		for _, tmpl := range s.templates {
+			meta, mErr := s.materializeTemplateToDisk(tmpl.Slug, tmpl.Title, tmpl)
+			if mErr != nil {
+				return mErr
+			}
+			s.metaIndex[tmpl.Slug] = meta
+			s.wsLocks[tmpl.Slug] = &sync.RWMutex{}
+		}
 		return nil
 	}
 
-	for _, tmpl := range s.templates {
-		if _, err := s.materializeTemplateLocked(tmpl.Slug, tmpl.Title, tmpl); err != nil {
-			return err
+	for _, ent := range entries {
+		if !ent.IsDir() || strings.HasPrefix(ent.Name(), ".") {
+			continue
 		}
+		wsID := ent.Name()
+		wsDir, dErr := s.resolveWorkspaceDir(wsID)
+		if dErr != nil {
+			continue
+		}
+		paths, fErr := s.scanWorkspaceFilePaths(wsDir)
+		if fErr != nil || len(paths) == 0 {
+			continue
+		}
+		meta := readProjectMetaFile(wsDir, wsID)
+		meta.FileCount = len(paths)
+		if !containsDiscoveredPath(paths, meta.ActiveFile) {
+			meta.ActiveFile = paths[0].relPOSIX
+		}
+		if meta.UpdatedAt == "" {
+			if info, iErr := ent.Info(); iErr == nil {
+				meta.UpdatedAt = info.ModTime().UTC().Format(time.RFC3339)
+			}
+		}
+		s.metaIndex[wsID] = meta
+		s.wsLocks[wsID] = &sync.RWMutex{}
 	}
 	return nil
 }
 
-func (s *WorkspaceStore) materializeTemplateLocked(wsID, customTitle string, tmpl WorkspaceTemplate) (WorkspaceMeta, error) {
-	wsDir, err := s.resolveWorkspaceDirLocked(wsID)
+func (s *WorkspaceStore) materializeTemplateToDisk(wsID, customTitle string, tmpl WorkspaceTemplate) (WorkspaceMeta, error) {
+	wsDir, err := s.resolveWorkspaceDir(wsID)
 	if err != nil {
 		return WorkspaceMeta{}, err
 	}
@@ -216,7 +346,7 @@ func (s *WorkspaceStore) materializeTemplateLocked(wsID, customTitle string, tmp
 		if readErr != nil {
 			return WorkspaceMeta{}, fmt.Errorf("missing embedded template %s: %w", relPath, readErr)
 		}
-		if err := s.writeWorkspaceFileLocked(wsDir, relPath, string(rawBytes), nil, true); err != nil {
+		if err := s.writeWorkspaceFile(wsDir, relPath, string(rawBytes), nil, true); err != nil {
 			return WorkspaceMeta{}, err
 		}
 	}
@@ -277,20 +407,22 @@ func slugifyWorkspaceID(title string) string {
 	return s
 }
 
-func (s *WorkspaceStore) uniqueWorkspaceIDLocked(preferred string) string {
+func (s *WorkspaceStore) uniqueWorkspaceIDInIndexLocked(preferred string) string {
 	base := slugifyWorkspaceID(preferred)
 	cand := base
 	for i := 2; i < 500; i++ {
-		wsDir := filepath.Join(s.rootDir, cand)
-		if _, err := os.Stat(wsDir); os.IsNotExist(err) {
-			return cand
+		if _, inIdx := s.metaIndex[cand]; !inIdx && !s.reservedIDs[cand] {
+			wsDir := filepath.Join(s.rootDir, cand)
+			if _, err := os.Stat(wsDir); os.IsNotExist(err) {
+				return cand
+			}
 		}
 		cand = fmt.Sprintf("%s-%d", base, i)
 	}
-	return fmt.Sprintf("%s-%d", base, time.Now().Unix())
+	return fmt.Sprintf("%s-%d", base, time.Now().UnixNano())
 }
 
-func (s *WorkspaceStore) resolveWorkspaceDirLocked(wsID string) (string, error) {
+func (s *WorkspaceStore) resolveWorkspaceDir(wsID string) (string, error) {
 	if err := ValidateWorkspaceID(wsID); err != nil {
 		return "", err
 	}
@@ -336,7 +468,7 @@ func SourceMapFromEntries(files []WorkspaceFileEntry) map[string]string {
 	return out
 }
 
-func (s *WorkspaceStore) writeWorkspaceFileLocked(wsDir, rawSrcPath, source string, layout *lean.SidecarLayout, updateLayout bool) error {
+func (s *WorkspaceStore) writeWorkspaceFile(wsDir, rawSrcPath, source string, layout *lean.SidecarLayout, updateLayout bool) error {
 	normSrc, err := lean.NormalizeSourceWorkspacePath(rawSrcPath)
 	if err != nil {
 		return err
@@ -435,7 +567,7 @@ type discoveredWorkspaceFile struct {
 	fullPath string
 }
 
-func (s *WorkspaceStore) scanWorkspaceFilePathsLocked(wsDir string) ([]discoveredWorkspaceFile, error) {
+func (s *WorkspaceStore) scanWorkspaceFilePaths(wsDir string) ([]discoveredWorkspaceFile, error) {
 	var found []discoveredWorkspaceFile
 	err := filepath.WalkDir(wsDir, func(curPath string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
@@ -491,8 +623,8 @@ func (s *WorkspaceStore) scanWorkspaceFilePathsLocked(wsDir string) ([]discovere
 	return found, nil
 }
 
-func (s *WorkspaceStore) scanWorkspaceFilesLocked(wsDir string) ([]WorkspaceFileEntry, error) {
-	paths, err := s.scanWorkspaceFilePathsLocked(wsDir)
+func (s *WorkspaceStore) scanWorkspaceFiles(wsDir string) ([]WorkspaceFileEntry, error) {
+	paths, err := s.scanWorkspaceFilePaths(wsDir)
 	if err != nil {
 		return nil, err
 	}
@@ -528,40 +660,30 @@ func (s *WorkspaceStore) scanWorkspaceFilesLocked(wsDir string) ([]WorkspaceFile
 	return files, nil
 }
 
-func (s *WorkspaceStore) ListWorkspaces() ([]WorkspaceMeta, error) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-
-	entries, err := os.ReadDir(s.rootDir)
+func (s *WorkspaceStore) readWorkspaceSourcesOnly(wsDir string) (map[string]string, error) {
+	paths, err := s.scanWorkspaceFilePaths(wsDir)
 	if err != nil {
 		return nil, err
 	}
-	var out []WorkspaceMeta
-	for _, ent := range entries {
-		if !ent.IsDir() || strings.HasPrefix(ent.Name(), ".") {
+	out := make(map[string]string, len(paths))
+	for _, item := range paths {
+		rawBytes, readErr := os.ReadFile(item.fullPath)
+		if readErr != nil {
 			continue
 		}
-		wsID := ent.Name()
-		wsDir, dErr := s.resolveWorkspaceDirLocked(wsID)
-		if dErr != nil {
-			continue
-		}
-		paths, fErr := s.scanWorkspaceFilePathsLocked(wsDir)
-		if fErr != nil || len(paths) == 0 {
-			continue
-		}
-		meta := readProjectMetaFile(wsDir, wsID)
-		meta.FileCount = len(paths)
-		if !containsDiscoveredPath(paths, meta.ActiveFile) {
-			meta.ActiveFile = paths[0].relPOSIX
-		}
-		if meta.UpdatedAt == "" {
-			if info, iErr := ent.Info(); iErr == nil {
-				meta.UpdatedAt = info.ModTime().UTC().Format(time.RFC3339)
-			}
-		}
+		drv := lean.DriverForFilename(item.relPOSIX)
+		out[item.relPOSIX] = drv.StripEmbeddedLayout(string(rawBytes))
+	}
+	return out, nil
+}
+
+func (s *WorkspaceStore) ListWorkspaces() ([]WorkspaceMeta, error) {
+	s.indexMu.RLock()
+	out := make([]WorkspaceMeta, 0, len(s.metaIndex))
+	for _, meta := range s.metaIndex {
 		out = append(out, meta)
 	}
+	s.indexMu.RUnlock()
 
 	sort.Slice(out, func(i, j int) bool {
 		return out[i].ID < out[j].ID
@@ -570,9 +692,6 @@ func (s *WorkspaceStore) ListWorkspaces() ([]WorkspaceMeta, error) {
 }
 
 func (s *WorkspaceStore) CreateWorkspace(title, templateID string) (*WorkspaceSnapshot, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
 	cleanTitle := strings.TrimSpace(title)
 	if templateID != "" {
 		for _, tmpl := range s.templates {
@@ -580,11 +699,21 @@ func (s *WorkspaceStore) CreateWorkspace(title, templateID string) (*WorkspaceSn
 				if cleanTitle == "" {
 					cleanTitle = tmpl.Title
 				}
-				wsID := s.uniqueWorkspaceIDLocked(cleanTitle)
-				if _, err := s.materializeTemplateLocked(wsID, cleanTitle, tmpl); err != nil {
+				wsID, wsDir, commit, abort, err := s.reserveNewWorkspaceLock(cleanTitle)
+				if err != nil {
 					return nil, err
 				}
-				return s.loadWorkspaceLocked(wsID)
+				if _, mErr := s.materializeTemplateToDisk(wsID, cleanTitle, tmpl); mErr != nil {
+					abort()
+					return nil, mErr
+				}
+				snap, lErr := s.loadWorkspaceFromDir(wsID, wsDir)
+				if lErr != nil {
+					abort()
+					return nil, lErr
+				}
+				commit(snap.WorkspaceMeta)
+				return snap, nil
 			}
 		}
 		return nil, fmt.Errorf("unknown workspace template %q", templateID)
@@ -593,16 +722,16 @@ func (s *WorkspaceStore) CreateWorkspace(title, templateID string) (*WorkspaceSn
 	if cleanTitle == "" {
 		cleanTitle = "New Proof Workspace"
 	}
-	wsID := s.uniqueWorkspaceIDLocked(cleanTitle)
-	wsDir, err := s.resolveWorkspaceDirLocked(wsID)
+	wsID, wsDir, commit, abort, err := s.reserveNewWorkspaceLock(cleanTitle)
 	if err != nil {
 		return nil, err
 	}
 	if err := os.MkdirAll(wsDir, 0o755); err != nil {
+		abort()
 		return nil, err
 	}
-
-	if err := s.writeWorkspaceFileLocked(wsDir, "Main.lean", defaultStarterLeanSource, nil, true); err != nil {
+	if err := s.writeWorkspaceFile(wsDir, "Main.lean", defaultStarterLeanSource, nil, true); err != nil {
+		abort()
 		return nil, err
 	}
 
@@ -614,28 +743,29 @@ func (s *WorkspaceStore) CreateWorkspace(title, templateID string) (*WorkspaceSn
 		UpdatedAt:  time.Now().UTC().Format(time.RFC3339),
 	}
 	if err := writeProjectMetaFile(wsDir, meta); err != nil {
+		abort()
 		return nil, err
 	}
-	return s.loadWorkspaceLocked(wsID)
+	snap, lErr := s.loadWorkspaceFromDir(wsID, wsDir)
+	if lErr != nil {
+		abort()
+		return nil, lErr
+	}
+	commit(snap.WorkspaceMeta)
+	return snap, nil
 }
 
 func (s *WorkspaceStore) LoadWorkspace(wsID string) (*WorkspaceSnapshot, error) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	return s.loadWorkspaceLocked(wsID)
-}
-
-func (s *WorkspaceStore) loadWorkspaceLocked(wsID string) (*WorkspaceSnapshot, error) {
-	wsDir, err := s.resolveWorkspaceDirLocked(wsID)
+	wsDir, unlock, err := s.acquireExistingWorkspaceLock(wsID, false)
 	if err != nil {
 		return nil, err
 	}
-	info, err := os.Stat(wsDir)
-	if err != nil || !info.IsDir() {
-		return nil, fmt.Errorf("%w: %q", ErrWorkspaceNotFound, wsID)
-	}
+	defer unlock()
+	return s.loadWorkspaceFromDir(wsID, wsDir)
+}
 
-	files, err := s.scanWorkspaceFilesLocked(wsDir)
+func (s *WorkspaceStore) loadWorkspaceFromDir(wsID, wsDir string) (*WorkspaceSnapshot, error) {
+	files, err := s.scanWorkspaceFiles(wsDir)
 	if err != nil {
 		return nil, err
 	}
@@ -656,16 +786,11 @@ func (s *WorkspaceStore) loadWorkspaceLocked(wsID string) (*WorkspaceSnapshot, e
 }
 
 func (s *WorkspaceStore) UpdateWorkspaceMeta(wsID, newTitle, activeFile string) (*WorkspaceSnapshot, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	wsDir, err := s.resolveWorkspaceDirLocked(wsID)
+	wsDir, unlock, err := s.acquireExistingWorkspaceLock(wsID, true)
 	if err != nil {
 		return nil, err
 	}
-	if _, err := os.Stat(wsDir); err != nil {
-		return nil, fmt.Errorf("%w: %q", ErrWorkspaceNotFound, wsID)
-	}
+	defer unlock()
 
 	meta := readProjectMetaFile(wsDir, wsID)
 	if strings.TrimSpace(newTitle) != "" {
@@ -676,7 +801,7 @@ func (s *WorkspaceStore) UpdateWorkspaceMeta(wsID, newTitle, activeFile string) 
 		if nErr != nil {
 			return nil, nErr
 		}
-		paths, sErr := s.scanWorkspaceFilePathsLocked(wsDir)
+		paths, sErr := s.scanWorkspaceFilePaths(wsDir)
 		if sErr != nil {
 			return nil, sErr
 		}
@@ -689,27 +814,57 @@ func (s *WorkspaceStore) UpdateWorkspaceMeta(wsID, newTitle, activeFile string) 
 	if err := writeProjectMetaFile(wsDir, meta); err != nil {
 		return nil, err
 	}
-	return s.loadWorkspaceLocked(wsID)
+	snap, err := s.loadWorkspaceFromDir(wsID, wsDir)
+	if err != nil {
+		return nil, err
+	}
+	s.setMetaIndex(wsID, snap.WorkspaceMeta)
+	return snap, nil
 }
 
 func (s *WorkspaceStore) DeleteWorkspace(wsID string) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	wsDir, err := s.resolveWorkspaceDirLocked(wsID)
+	wsDir, unlock, err := s.acquireExistingWorkspaceLock(wsID, true)
 	if err != nil {
 		return err
 	}
-	if _, err := os.Stat(wsDir); err != nil {
-		return fmt.Errorf("%w: %q", ErrWorkspaceNotFound, wsID)
-	}
+
 	if err := os.RemoveAll(wsDir); err != nil {
+		unlock()
 		return err
 	}
 
-	hasRemaining, _ := hasWorkspaceDirs(s.rootDir)
-	if !hasRemaining && len(s.templates) > 0 {
-		_, _ = s.materializeTemplateLocked(s.templates[0].Slug, s.templates[0].Title, s.templates[0])
+	s.indexMu.Lock()
+	delete(s.metaIndex, wsID)
+	delete(s.wsLocks, wsID)
+	needReseed := len(s.metaIndex) == 0 && len(s.reservedIDs) == 0 && len(s.templates) > 0
+	s.indexMu.Unlock()
+	unlock()
+
+	if needReseed {
+		tmpl := s.templates[0]
+		s.indexMu.Lock()
+		if len(s.metaIndex) == 0 && len(s.reservedIDs) == 0 {
+			s.reservedIDs[tmpl.Slug] = true
+			lk := &sync.RWMutex{}
+			s.wsLocks[tmpl.Slug] = lk
+			s.indexMu.Unlock()
+
+			lk.Lock()
+			if meta, mErr := s.materializeTemplateToDisk(tmpl.Slug, tmpl.Title, tmpl); mErr == nil {
+				s.indexMu.Lock()
+				delete(s.reservedIDs, tmpl.Slug)
+				s.metaIndex[tmpl.Slug] = meta
+				s.indexMu.Unlock()
+			} else {
+				s.indexMu.Lock()
+				delete(s.reservedIDs, tmpl.Slug)
+				delete(s.wsLocks, tmpl.Slug)
+				s.indexMu.Unlock()
+			}
+			lk.Unlock()
+		} else {
+			s.indexMu.Unlock()
+		}
 	}
 	return nil
 }
@@ -727,23 +882,18 @@ func (s *WorkspaceStore) SaveSourceOnly(wsID, relPath, source string, setActive 
 	return snap, savedPaths[0], nil
 }
 
-// SaveFiles atomically validates and persists multiple workspace files under a single store lock.
+// SaveFiles atomically validates and persists multiple workspace files under that workspace's lock.
 // Files with `UpdateLayout == false && Layout == nil` preserve any existing `.proof-forest.json` sidecar untouched.
 func (s *WorkspaceStore) SaveFiles(wsID string, updates []BatchFileUpdate, activeFile string, setActive bool) (*WorkspaceSnapshot, []string, error) {
 	if len(updates) == 0 {
 		return nil, nil, errors.New("files batch cannot be empty")
 	}
 
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	wsDir, err := s.resolveWorkspaceDirLocked(wsID)
+	wsDir, unlock, err := s.acquireExistingWorkspaceLock(wsID, true)
 	if err != nil {
 		return nil, nil, err
 	}
-	if _, err := os.Stat(wsDir); err != nil {
-		return nil, nil, fmt.Errorf("%w: %q", ErrWorkspaceNotFound, wsID)
-	}
+	defer unlock()
 
 	type validatedItem struct {
 		normPath     string
@@ -790,7 +940,7 @@ func (s *WorkspaceStore) SaveFiles(wsID string, updates []BatchFileUpdate, activ
 
 	savedPaths := make([]string, 0, len(validated))
 	for _, item := range validated {
-		if err := s.writeWorkspaceFileLocked(wsDir, item.normPath, item.source, item.layout, item.updateLayout); err != nil {
+		if err := s.writeWorkspaceFile(wsDir, item.normPath, item.source, item.layout, item.updateLayout); err != nil {
 			return nil, nil, err
 		}
 		savedPaths = append(savedPaths, item.normPath)
@@ -809,18 +959,21 @@ func (s *WorkspaceStore) SaveFiles(wsID string, updates []BatchFileUpdate, activ
 		return nil, nil, err
 	}
 
-	snap, err := s.loadWorkspaceLocked(wsID)
-	return snap, savedPaths, err
+	snap, err := s.loadWorkspaceFromDir(wsID, wsDir)
+	if err != nil {
+		return nil, nil, err
+	}
+	s.setMetaIndex(wsID, snap.WorkspaceMeta)
+	return snap, savedPaths, nil
 }
 
 func (s *WorkspaceStore) RenameEntry(wsID, oldPath, newPath string) (*WorkspaceSnapshot, string, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	wsDir, err := s.resolveWorkspaceDirLocked(wsID)
+	wsDir, unlock, err := s.acquireExistingWorkspaceLock(wsID, true)
 	if err != nil {
 		return nil, "", err
 	}
+	defer unlock()
+
 	normOld, fullOld, err := resolveSafeFileInWorkspace(wsDir, oldPath)
 	if err != nil {
 		return nil, "", err
@@ -850,7 +1003,7 @@ func (s *WorkspaceStore) RenameEntry(wsID, oldPath, newPath string) (*WorkspaceS
 			return nil, "", dErr
 		}
 		if normNewDir == normOld {
-			snap, lErr := s.loadWorkspaceLocked(wsID)
+			snap, lErr := s.loadWorkspaceFromDir(wsID, wsDir)
 			return snap, normNewDir, lErr
 		}
 		if strings.HasPrefix(normNewDir, normOld+"/") {
@@ -880,7 +1033,7 @@ func (s *WorkspaceStore) RenameEntry(wsID, oldPath, newPath string) (*WorkspaceS
 			return nil, "", fErr
 		}
 		if normOld == normNewSrc {
-			snap, lErr := s.loadWorkspaceLocked(wsID)
+			snap, lErr := s.loadWorkspaceFromDir(wsID, wsDir)
 			return snap, normNewSrc, lErr
 		}
 		if _, existsErr := os.Stat(fullNewSrc); existsErr == nil {
@@ -914,18 +1067,21 @@ func (s *WorkspaceStore) RenameEntry(wsID, oldPath, newPath string) (*WorkspaceS
 	if err := writeProjectMetaFile(wsDir, meta); err != nil {
 		return nil, "", err
 	}
-	snap, err := s.loadWorkspaceLocked(wsID)
-	return snap, resultingPath, err
+	snap, err := s.loadWorkspaceFromDir(wsID, wsDir)
+	if err != nil {
+		return nil, "", err
+	}
+	s.setMetaIndex(wsID, snap.WorkspaceMeta)
+	return snap, resultingPath, nil
 }
 
 func (s *WorkspaceStore) DeleteEntry(wsID, targetPath string) (*WorkspaceSnapshot, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	wsDir, err := s.resolveWorkspaceDirLocked(wsID)
+	wsDir, unlock, err := s.acquireExistingWorkspaceLock(wsID, true)
 	if err != nil {
 		return nil, err
 	}
+	defer unlock()
+
 	normTarget, fullTarget, err := resolveSafeFileInWorkspace(wsDir, targetPath)
 	if err != nil {
 		return nil, err
@@ -952,33 +1108,36 @@ func (s *WorkspaceStore) DeleteEntry(wsID, targetPath string) (*WorkspaceSnapsho
 	}
 	cleanupEmptyParents(wsDir, filepath.Dir(fullTarget))
 
-	files, _ := s.scanWorkspaceFilesLocked(wsDir)
-	if len(files) == 0 {
-		_ = s.writeWorkspaceFileLocked(wsDir, "Main.lean", defaultStarterLeanSource, nil, true)
+	paths, _ := s.scanWorkspaceFilePaths(wsDir)
+	if len(paths) == 0 {
+		_ = s.writeWorkspaceFile(wsDir, "Main.lean", defaultStarterLeanSource, nil, true)
+		paths = []discoveredWorkspaceFile{{relPOSIX: "Main.lean", fullPath: filepath.Join(wsDir, "Main.lean")}}
 	}
 
 	meta := readProjectMetaFile(wsDir, wsID)
+	if !containsDiscoveredPath(paths, meta.ActiveFile) && len(paths) > 0 {
+		meta.ActiveFile = paths[0].relPOSIX
+	}
 	meta.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
 	if err := writeProjectMetaFile(wsDir, meta); err != nil {
 		return nil, err
 	}
 
-	return s.loadWorkspaceLocked(wsID)
+	snap, err := s.loadWorkspaceFromDir(wsID, wsDir)
+	if err != nil {
+		return nil, err
+	}
+	s.setMetaIndex(wsID, snap.WorkspaceMeta)
+	return snap, nil
 }
 
 func (s *WorkspaceStore) ReadSourceMap(wsID string) (map[string]string, error) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-
-	wsDir, err := s.resolveWorkspaceDirLocked(wsID)
+	wsDir, unlock, err := s.acquireExistingWorkspaceLock(wsID, false)
 	if err != nil {
 		return nil, err
 	}
-	files, err := s.scanWorkspaceFilesLocked(wsDir)
-	if err != nil {
-		return nil, err
-	}
-	return SourceMapFromEntries(files), nil
+	defer unlock()
+	return s.readWorkspaceSourcesOnly(wsDir)
 }
 
 // ImportEntries creates a new workspace (when `targetWsID == ""`) or merges files into an existing workspace.
@@ -987,67 +1146,89 @@ func (s *WorkspaceStore) ImportEntries(title, targetWsID string, entries []Works
 		return nil, errors.New("no valid proof source files found to import")
 	}
 
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
 	wsID := strings.TrimSpace(targetWsID)
-	var wsDir string
-	var err error
-	isNew := false
-
 	if wsID == "" {
-		isNew = true
 		cleanTitle := strings.TrimSpace(title)
 		if cleanTitle == "" {
 			base := path.Base(entries[0].Path)
 			cleanTitle = strings.TrimSuffix(base, path.Ext(base))
 		}
-		wsID = s.uniqueWorkspaceIDLocked(cleanTitle)
-		wsDir, err = s.resolveWorkspaceDirLocked(wsID)
+		newID, wsDir, commit, abort, err := s.reserveNewWorkspaceLock(cleanTitle)
 		if err != nil {
 			return nil, err
 		}
 		if err := os.MkdirAll(wsDir, 0o755); err != nil {
+			abort()
 			return nil, err
 		}
-	} else {
-		wsDir, err = s.resolveWorkspaceDirLocked(wsID)
-		if err != nil {
+		firstImportedPath, wErr := s.writeImportedEntriesToDir(wsDir, entries)
+		if wErr != nil {
+			abort()
+			return nil, wErr
+		}
+		meta := readProjectMetaFile(wsDir, newID)
+		if strings.TrimSpace(title) != "" {
+			meta.Title = strings.TrimSpace(title)
+		} else if strings.TrimSpace(cleanTitle) != "" {
+			meta.Title = cleanTitle
+		}
+		meta.ActiveFile = firstImportedPath
+		meta.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
+		if err := writeProjectMetaFile(wsDir, meta); err != nil {
+			abort()
 			return nil, err
 		}
-		if _, stErr := os.Stat(wsDir); stErr != nil {
-			return nil, fmt.Errorf("target workspace %q not found", wsID)
+		snap, lErr := s.loadWorkspaceFromDir(newID, wsDir)
+		if lErr != nil {
+			abort()
+			return nil, lErr
 		}
+		commit(snap.WorkspaceMeta)
+		return snap, nil
 	}
 
+	wsDir, unlock, err := s.acquireExistingWorkspaceLock(wsID, true)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
+
+	firstImportedPath, wErr := s.writeImportedEntriesToDir(wsDir, entries)
+	if wErr != nil {
+		return nil, wErr
+	}
+	meta := readProjectMetaFile(wsDir, wsID)
+	meta.ActiveFile = firstImportedPath
+	meta.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
+	if err := writeProjectMetaFile(wsDir, meta); err != nil {
+		return nil, err
+	}
+	snap, err := s.loadWorkspaceFromDir(wsID, wsDir)
+	if err != nil {
+		return nil, err
+	}
+	s.setMetaIndex(wsID, snap.WorkspaceMeta)
+	return snap, nil
+}
+
+func (s *WorkspaceStore) writeImportedEntriesToDir(wsDir string, entries []WorkspaceFileEntry) (string, error) {
 	var firstImportedPath string
 	for _, ent := range entries {
 		normSrc, nErr := lean.NormalizeSourceWorkspacePath(ent.Path)
 		if nErr != nil {
 			continue
 		}
-		if err := s.writeWorkspaceFileLocked(wsDir, normSrc, ent.Source, ent.Layout, true); err != nil {
-			return nil, err
+		if err := s.writeWorkspaceFile(wsDir, normSrc, ent.Source, ent.Layout, true); err != nil {
+			return "", err
 		}
 		if firstImportedPath == "" {
 			firstImportedPath = normSrc
 		}
 	}
 	if firstImportedPath == "" {
-		return nil, errors.New("no valid source paths in import payload")
+		return "", errors.New("no valid source paths in import payload")
 	}
-
-	meta := readProjectMetaFile(wsDir, wsID)
-	if isNew && strings.TrimSpace(title) != "" {
-		meta.Title = strings.TrimSpace(title)
-	}
-	meta.ActiveFile = firstImportedPath
-	meta.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
-	if err := writeProjectMetaFile(wsDir, meta); err != nil {
-		return nil, err
-	}
-
-	return s.loadWorkspaceLocked(wsID)
+	return firstImportedPath, nil
 }
 
 // PairRawUploadFiles pairs `<Stem>.<ext>` source files with `<Stem>.proof-forest.json` sidecar files

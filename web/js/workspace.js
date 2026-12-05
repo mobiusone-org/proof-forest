@@ -1,7 +1,7 @@
 // Proof Forest — Multi-File Workspace & File Tree Controller
 // Disk is the single source of truth for workspace files; layout lives strictly in SidecarLayout.
 
-import { api } from './api.js';
+import { api, isAbortError } from './api.js';
 import { normalizeLayout } from './history.js';
 import {
   resolveLanguageProfile,
@@ -105,6 +105,7 @@ export class WorkspaceController {
     };
     this._saveTimer = null;
     this._inFlightSaves = 0;
+    this._elabAbort = null;
   }
 
   get activeFile() {
@@ -190,6 +191,7 @@ export class WorkspaceController {
   }
 
   async _applySnapshot(snap, { fitAfter = true, clearFiles = false, refreshList = true } = {}) {
+    this._abortPendingElaboration();
     if (clearFiles) {
       this.current.files.clear();
     }
@@ -209,12 +211,14 @@ export class WorkspaceController {
   }
 
   async openWorkspace(wsId, preferredFile = '') {
+    this._abortPendingElaboration();
     await this.flushPendingSave();
     const snap = await api.openWorkspace(wsId, preferredFile);
     await this._applySnapshot(snap, { fitAfter: true, clearFiles: true, refreshList: true });
   }
 
   async createWorkspace({ title = '', templateId = '' } = {}) {
+    this._abortPendingElaboration();
     await this.flushPendingSave();
     const snap = await api.createWorkspace({ title, templateId });
     return this._applySnapshot(snap, { fitAfter: true, clearFiles: true, refreshList: true });
@@ -233,6 +237,7 @@ export class WorkspaceController {
   }
 
   async deleteWorkspace(wsId) {
+    this._abortPendingElaboration();
     if (this._saveTimer) {
       clearTimeout(this._saveTimer);
       this._saveTimer = null;
@@ -260,7 +265,7 @@ export class WorkspaceController {
   captureOutgoingState() {
     const cur = this.activeFile;
     if (!cur) return;
-    const live = this.cb.readLiveEditorAndBoardState();
+    const live = this.cb.readLiveEditorAndBoardState?.();
     if (!live) return;
 
     if (live.source !== cur.source) {
@@ -466,6 +471,7 @@ export class WorkspaceController {
   async switchFile(targetPath) {
     if (!this.current.files.has(targetPath)) return;
     if (targetPath === this.current.activePath && this.activeFile?.forest) return;
+    this._abortPendingElaboration();
 
     // Wait for any dirty outgoing file to persist on disk BEFORE elaborating the next file
     // so server-side import resolution always reads up-to-date sibling files from disk.
@@ -490,16 +496,42 @@ export class WorkspaceController {
     await this._elaborateAndActivate(next, { fitAfter: !next.camera });
   }
 
+  _abortPendingElaboration() {
+    if (this._elabAbort) {
+      this._elabAbort.abort();
+      this._elabAbort = null;
+    }
+  }
+
   async _elaborateAndActivate(rec, { fitAfter = false } = {}) {
-    const forest = await api.elaborate({
-      workspaceId: this.current.id,
-      filename: rec.path,
-      source: rec.source,
-    });
-    rec.forest = forest;
-    rec.elaboratedSource = forest.source || rec.source;
-    rec.elaboratedAtRev = this.current.sourceRev;
-    this.cb.onActivateFile(rec, { fitAfter });
+    this._abortPendingElaboration();
+    const targetWsId = this.current.id;
+    const ctl = new AbortController();
+    this._elabAbort = ctl;
+    try {
+      const forest = await api.elaborate(
+        {
+          workspaceId: targetWsId,
+          filename: rec.path,
+          source: rec.source,
+        },
+        { signal: ctl.signal },
+      );
+      if (this._elabAbort !== ctl || this.current.id !== targetWsId) return;
+      rec.forest = forest;
+      rec.elaboratedSource = forest.source || rec.source;
+      rec.elaboratedAtRev = this.current.sourceRev;
+      if (!this.current.activePath || this.current.activePath === rec.path) {
+        this.cb.onActivateFile(rec, { fitAfter });
+      }
+    } catch (err) {
+      if (isAbortError(err)) return;
+      throw err;
+    } finally {
+      if (this._elabAbort === ctl) {
+        this._elabAbort = null;
+      }
+    }
   }
 
   async createFile(rawRelPath) {
@@ -507,6 +539,7 @@ export class WorkspaceController {
     if (this.current.files.has(normPath)) {
       throw new Error(`File "${normPath}" already exists in this workspace.`);
     }
+    this._abortPendingElaboration();
     await this.flushPendingSave();
 
     const prof = resolveLanguageProfile({ filename: normPath });
@@ -562,6 +595,7 @@ export class WorkspaceController {
     const defaultExt = oldProf.extensions?.[0] || '.lean';
     const normNew = normalizeClientSourcePath(rawNewPath, defaultExt);
     if (normNew === oldPath) return oldPath;
+    this._abortPendingElaboration();
     await this.flushPendingSave();
 
     const oldRec = this.current.files.get(oldPath);
@@ -589,6 +623,7 @@ export class WorkspaceController {
   }
 
   async deleteEntry(targetPath) {
+    this._abortPendingElaboration();
     const deletingActive = targetPath === this.current.activePath || this.current.activePath.startsWith(`${targetPath}/`);
     if (deletingActive && this.activeFile) {
       this.activeFile.dirty = false;
@@ -605,6 +640,7 @@ export class WorkspaceController {
   async importBrowserFiles(fileList, { intoCurrent = false, customTitle = '' } = {}) {
     const arr = Array.from(fileList || []);
     if (arr.length === 0) return null;
+    this._abortPendingElaboration();
     await this.flushPendingSave();
 
     if (arr.length === 1 && arr[0].name.toLowerCase().endsWith('.zip')) {

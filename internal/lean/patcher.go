@@ -1,6 +1,7 @@
 package lean
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"sort"
@@ -11,9 +12,33 @@ import (
 // whose source no longer matches the un-elaborated editor text.
 var ErrStaleSourceHash = errors.New("proof board is out of sync with un-elaborated source edits; press Elaborate (⌘↵) first")
 
+type elaborateSourceFunc func(cleanSource string) (*ProofForest, error)
+
 // MutateLeanProof executes a span-based proof mutation against a Lean 4 file
-// using only two edit primitives (`replaceByteRange` and `scaffoldHole`) backed by kernel spans.
+// using the default worker dispatcher.
 func MutateLeanProof(req MutateRequest, workspaceFiles map[string]string) (*MutateResponse, error) {
+	return MutateLeanProofWithDispatcher(
+		context.Background(),
+		DispatchContext{WorkspaceID: strings.TrimSpace(req.WorkspaceID)},
+		DefaultWorkerDispatcher(),
+		req,
+		workspaceFiles,
+	)
+}
+
+// MutateLeanProofWithDispatcher executes a span-based proof mutation against a Lean 4 file
+// using `dispatcher` so queue fairness, waiting cancellation, and workspace soft affinity apply consistently.
+func MutateLeanProofWithDispatcher(ctx context.Context, meta DispatchContext, dispatcher WorkerDispatcher, req MutateRequest, workspaceFiles map[string]string) (*MutateResponse, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if dispatcher == nil {
+		dispatcher = DefaultWorkerDispatcher()
+	}
+	if meta.WorkspaceID == "" {
+		meta.WorkspaceID = strings.TrimSpace(req.WorkspaceID)
+	}
+
 	filename := strings.TrimSpace(req.Filename)
 	if filename == "" {
 		filename = DefaultLeanFilename
@@ -27,17 +52,21 @@ func MutateLeanProof(req MutateRequest, workspaceFiles map[string]string) (*Muta
 		}
 	}
 
+	elabFn := func(src string) (*ProofForest, error) {
+		return ElaborateLeanSourceWithDispatcher(ctx, meta, dispatcher, filename, src, workspaceFiles)
+	}
+
 	switch req.Operation {
 	case "apply_tactic":
-		return applyTacticMutation(filename, cleanSource, req, workspaceFiles)
+		return applyTacticMutation(elabFn, cleanSource, req)
 	case "connect_lemma":
-		return connectLemmaMutation(filename, cleanSource, req, workspaceFiles)
+		return connectLemmaMutation(elabFn, filename, cleanSource, req, workspaceFiles)
 	case "prune_node":
-		return pruneNodeMutation(filename, cleanSource, req, workspaceFiles)
+		return pruneNodeMutation(elabFn, cleanSource, req)
 	case "add_theorem":
-		return addTheoremMutation(filename, cleanSource, req, workspaceFiles)
+		return addTheoremMutation(elabFn, cleanSource, req)
 	case "extract_lemma":
-		return extractLemmaMutation(filename, cleanSource, req, workspaceFiles)
+		return extractLemmaMutation(elabFn, cleanSource, req)
 	default:
 		return nil, fmt.Errorf("unsupported proof mutation operation: %q", req.Operation)
 	}
@@ -137,12 +166,15 @@ func scaffoldHole(cleanSource string, hole *GoalHole) (string, sorrySpan, error)
 	return patched, chosen, nil
 }
 
-func connectLemmaMutation(filename, cleanSource string, req MutateRequest, workspaceFiles map[string]string) (*MutateResponse, error) {
+func connectLemmaMutation(elabFn elaborateSourceFunc, filename, cleanSource string, req MutateRequest, workspaceFiles map[string]string) (*MutateResponse, error) {
 	lemmaName := strings.TrimSpace(req.DeclName)
 	if lemmaName == "" {
 		return nil, errors.New("source theorem name is required for connect_lemma")
 	}
-	curForest := ElaborateLeanSourceWithWorkspace(filename, cleanSource, workspaceFiles)
+	curForest, err := elabFn(cleanSource)
+	if err != nil {
+		return nil, err
+	}
 	found := false
 	for i := range curForest.Trees {
 		if curForest.Trees[i].Name == lemmaName {
@@ -166,7 +198,7 @@ func connectLemmaMutation(filename, cleanSource string, req MutateRequest, works
 	req.Operation = "apply_tactic"
 	req.ActionID = "lemma_" + lemmaName
 	req.Tactic = "apply " + lemmaName
-	res, err := applyTacticMutationWithForest(filename, cleanSource, req, workspaceFiles, curForest)
+	res, err := applyTacticMutationWithForest(elabFn, cleanSource, req, curForest)
 	if err != nil {
 		return nil, err
 	}
@@ -174,14 +206,21 @@ func connectLemmaMutation(filename, cleanSource string, req MutateRequest, works
 	return res, nil
 }
 
-func applyTacticMutation(filename, cleanSource string, req MutateRequest, workspaceFiles map[string]string) (*MutateResponse, error) {
-	curForest := ElaborateLeanSourceWithWorkspace(filename, cleanSource, workspaceFiles)
-	return applyTacticMutationWithForest(filename, cleanSource, req, workspaceFiles, curForest)
+func applyTacticMutation(elabFn elaborateSourceFunc, cleanSource string, req MutateRequest) (*MutateResponse, error) {
+	curForest, err := elabFn(cleanSource)
+	if err != nil {
+		return nil, err
+	}
+	return applyTacticMutationWithForest(elabFn, cleanSource, req, curForest)
 }
 
-func applyTacticMutationWithForest(filename, cleanSource string, req MutateRequest, workspaceFiles map[string]string, curForest *ProofForest) (*MutateResponse, error) {
+func applyTacticMutationWithForest(elabFn elaborateSourceFunc, cleanSource string, req MutateRequest, curForest *ProofForest) (*MutateResponse, error) {
+	var err error
 	if curForest == nil {
-		curForest = ElaborateLeanSourceWithWorkspace(filename, cleanSource, workspaceFiles)
+		curForest, err = elabFn(cleanSource)
+		if err != nil {
+			return nil, err
+		}
 	}
 	if curForest.EngineMode == "no-kernel" {
 		return nil, errors.New("Lean 4 kernel is required for interactive proof editing")
@@ -195,27 +234,32 @@ func applyTacticMutationWithForest(filename, cleanSource string, req MutateReque
 		return nil, errors.New("selected sequent is already closed; reset it to `sorry` first to replace its proof")
 	}
 
-	// If replacing an errored tactic step, first replace its subtree span with `sorry`
-	if node.Status == "error" {
+	tacticText, summary, err := resolveTacticTemplate(node, req)
+	if err != nil {
+		return nil, err
+	}
+
+	var directSpan *sorrySpan
+	wasErrorNode := node.Status == "error"
+	if wasErrorNode {
 		subRange, ok := ComputeSubtreeRange(tree, node)
 		if !ok || subRange == nil {
 			return nil, errors.New("cannot replace errored tactic without a distinct syntax span")
 		}
-		resetSrc, rErr := replaceByteRange(cleanSource, subRange.StartByte, subRange.EndByte, subRange.StartCol-1, "sorry")
+		resetIndent := subRange.StartCol - 1
+		if resetIndent < 0 {
+			resetIndent = 0
+		}
+		resetSrc, rErr := replaceByteRange(cleanSource, subRange.StartByte, subRange.EndByte, resetIndent, "sorry")
 		if rErr != nil {
 			return nil, rErr
 		}
 		cleanSource = resetSrc
-		curForest = ElaborateLeanSourceWithWorkspace(filename, cleanSource, workspaceFiles)
-		tree, node = curForest.FindNode(req.NodeID)
-		if tree == nil || node == nil {
-			return nil, fmt.Errorf("target node %q not found after resetting errored tactic", req.NodeID)
+		directSpan = &sorrySpan{
+			startByte: subRange.StartByte,
+			endByte:   subRange.StartByte + len("sorry"),
+			indent:    resetIndent,
 		}
-	}
-
-	tacticText, summary, err := resolveTacticTemplate(node, req)
-	if err != nil {
-		return nil, err
 	}
 
 	// Automatically hoist any referenced theorem that currently sits below `tree` in `.lean`
@@ -224,35 +268,71 @@ func applyTacticMutationWithForest(filename, cleanSource string, req MutateReque
 		return nil, hErr
 	}
 	if reordered {
-		reorderedForest := ElaborateLeanSourceWithWorkspace(filename, reorderedSource, workspaceFiles)
+		if wasErrorNode {
+			curForest, err = elabFn(cleanSource)
+			if err != nil {
+				return nil, err
+			}
+		}
+		reorderedForest, rErr := elabFn(reorderedSource)
+		if rErr != nil {
+			return nil, rErr
+		}
 		if countForestErrorDiagnostics(reorderedForest) > countForestErrorDiagnostics(curForest) {
 			return nil, errors.New("cannot automatically reorder declarations without introducing scope or dependency errors; reorder declarations manually")
 		}
 		cleanSource = reorderedSource
 		curForest = reorderedForest
+		directSpan = nil
 		tree, node = curForest.FindNode(req.NodeID)
 		if tree == nil || node == nil {
 			return nil, fmt.Errorf("target node %q lost after declaration reorder", req.NodeID)
 		}
 	}
 
-	srcWithHole, span, err := scaffoldHole(cleanSource, node.Hole)
+	var srcWithHole string
+	var span sorrySpan
+	if directSpan != nil {
+		srcWithHole = cleanSource
+		span = *directSpan
+	} else {
+		srcWithHole, span, err = scaffoldHole(cleanSource, node.Hole)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	candidateTactic, usedPreScaffold := maybePreScaffoldSubgoals(srcWithHole, span, node, req, tacticText)
+	patched, err := replaceByteRange(srcWithHole, span.startByte, span.endByte, span.indent, candidateTactic)
 	if err != nil {
 		return nil, err
 	}
 
-	patched, err := replaceByteRange(srcWithHole, span.startByte, span.endByte, span.indent, tacticText)
+	nextForest, err := elabFn(patched)
 	if err != nil {
 		return nil, err
 	}
 
-	nextForest := ElaborateLeanSourceWithWorkspace(filename, patched, workspaceFiles)
+	if usedPreScaffold && treeHasError(nextForest, tree.Name) {
+		rawPatched, rErr := replaceByteRange(srcWithHole, span.startByte, span.endByte, span.indent, tacticText)
+		if rErr == nil {
+			fallbackForest, fErr := elabFn(rawPatched)
+			if fErr != nil {
+				return nil, fErr
+			}
+			patched = rawPatched
+			nextForest = fallbackForest
+		}
+	}
 
 	// If the tactic succeeded without errors and left unsolved goals (without `sorry` tokens),
 	// scaffold explicit `sorry` / `· sorry` placeholders at each enclosing block tail.
 	if !treeHasError(nextForest, tree.Name) {
 		if scaffolded, changed := scaffoldUnsolvedDescendants(patched, nextForest, node.ID); changed {
-			nextForest = ElaborateLeanSourceWithWorkspace(filename, scaffolded, workspaceFiles)
+			nextForest, err = elabFn(scaffolded)
+			if err != nil {
+				return nil, err
+			}
 		}
 	}
 
@@ -262,6 +342,61 @@ func applyTacticMutationWithForest(filename, cleanSource string, req MutateReque
 		Summary:        summary,
 		SelectedNodeID: selectedID,
 	}, nil
+}
+
+func isStandaloneSorryLine(src string, span sorrySpan) bool {
+	if span.startByte < 0 || span.endByte > len(src) || span.startByte > span.endByte {
+		return false
+	}
+	lineStart := strings.LastIndexByte(src[:span.startByte], '\n') + 1
+	lineEnd := len(src)
+	if nl := strings.IndexByte(src[span.endByte:], '\n'); nl >= 0 {
+		lineEnd = span.endByte + nl
+	}
+	prefix := strings.TrimSpace(src[lineStart:span.startByte])
+	if prefix != "" && prefix != "·" && prefix != "." {
+		return false
+	}
+	suffix := strings.TrimSpace(src[span.endByte:lineEnd])
+	return suffix == "" || strings.HasPrefix(suffix, "--")
+}
+
+// maybePreScaffoldSubgoals appends explicit `sorry` / `· sorry` placeholders before elaboration
+// for built-in rules whose remaining subgoal count is statically determined, avoiding a second
+// kernel round-trip on typical whiteboard clicks (`intro`, `left`, `right`, `constructor`).
+func maybePreScaffoldSubgoals(srcWithHole string, span sorrySpan, node *DerivationNode, req MutateRequest, tacticText string) (string, bool) {
+	if node == nil || strings.ContainsAny(tacticText, "\n;") || !isStandaloneSorryLine(srcWithHole, span) {
+		return tacticText, false
+	}
+	goalNorm := normalizeFormula(node.Goal)
+	actID := strings.TrimSpace(req.ActionID)
+
+	switch actID {
+	case "intro", "intro_forall", "intro_neg":
+		if strings.HasPrefix(tacticText, "intro ") &&
+			(strings.HasPrefix(goalNorm, "∀") || strings.HasPrefix(goalNorm, "¬") || len(splitTopLevelArrows(goalNorm)) >= 2) {
+			return tacticText + "\nsorry", true
+		}
+	case "left", "right":
+		if tacticText == "left" || tacticText == "right" {
+			if l, r := splitBinaryOp(goalNorm, "∨"); l != "" && r != "" {
+				return tacticText + "\nsorry", true
+			}
+		}
+	case "constructor_and":
+		if tacticText == "constructor" {
+			if l, r := splitBinaryOp(goalNorm, "∧"); l != "" && r != "" {
+				return "constructor\n· sorry\n· sorry", true
+			}
+		}
+	case "constructor_iff":
+		if tacticText == "constructor" {
+			if l, r := splitBinaryOp(goalNorm, "↔"); l != "" && r != "" {
+				return "constructor\n· sorry\n· sorry", true
+			}
+		}
+	}
+	return tacticText, false
 }
 
 func scaffoldUnsolvedDescendants(cleanSource string, forest *ProofForest, ancestorID string) (string, bool) {
@@ -343,8 +478,11 @@ func treeHasError(forest *ProofForest, treeName string) bool {
 	return false
 }
 
-func pruneNodeMutation(filename, cleanSource string, req MutateRequest, workspaceFiles map[string]string) (*MutateResponse, error) {
-	curForest := ElaborateLeanSourceWithWorkspace(filename, cleanSource, workspaceFiles)
+func pruneNodeMutation(elabFn elaborateSourceFunc, cleanSource string, req MutateRequest) (*MutateResponse, error) {
+	curForest, err := elabFn(cleanSource)
+	if err != nil {
+		return nil, err
+	}
 	if curForest.EngineMode == "no-kernel" {
 		return nil, errors.New("Lean 4 kernel is required for interactive proof editing")
 	}
@@ -364,7 +502,10 @@ func pruneNodeMutation(filename, cleanSource string, req MutateRequest, workspac
 		return nil, err
 	}
 
-	nextForest := ElaborateLeanSourceWithWorkspace(filename, patched, workspaceFiles)
+	nextForest, err := elabFn(patched)
+	if err != nil {
+		return nil, err
+	}
 	selectedID := node.ID
 	if _, found := nextForest.FindNode(selectedID); found == nil {
 		selectedID = pickNextFocusNode(nextForest, tree.Name, "")
@@ -377,7 +518,7 @@ func pruneNodeMutation(filename, cleanSource string, req MutateRequest, workspac
 	}, nil
 }
 
-func addTheoremMutation(filename, cleanSource string, req MutateRequest, workspaceFiles map[string]string) (*MutateResponse, error) {
+func addTheoremMutation(elabFn elaborateSourceFunc, cleanSource string, req MutateRequest) (*MutateResponse, error) {
 	kind := strings.TrimSpace(req.DeclKind)
 	if kind != "example" {
 		kind = "theorem"
@@ -420,7 +561,10 @@ func addTheoremMutation(filename, cleanSource string, req MutateRequest, workspa
 
 	patched := strings.TrimRight(cleanSource, " \t\n") + "\n\n" + decl.String()
 
-	nextForest := ElaborateLeanSourceWithWorkspace(filename, patched, workspaceFiles)
+	nextForest, err := elabFn(patched)
+	if err != nil {
+		return nil, err
+	}
 	var createdTreeID, selectedID string
 	if len(nextForest.Trees) > 0 {
 		last := nextForest.Trees[len(nextForest.Trees)-1]
@@ -440,8 +584,11 @@ func addTheoremMutation(filename, cleanSource string, req MutateRequest, workspa
 	}, nil
 }
 
-func extractLemmaMutation(filename, cleanSource string, req MutateRequest, workspaceFiles map[string]string) (*MutateResponse, error) {
-	curForest := ElaborateLeanSourceWithWorkspace(filename, cleanSource, workspaceFiles)
+func extractLemmaMutation(elabFn elaborateSourceFunc, cleanSource string, req MutateRequest) (*MutateResponse, error) {
+	curForest, err := elabFn(cleanSource)
+	if err != nil {
+		return nil, err
+	}
 	if curForest.EngineMode == "no-kernel" {
 		return nil, errors.New("Lean 4 kernel is required for interactive proof editing")
 	}
@@ -521,7 +668,10 @@ func extractLemmaMutation(filename, cleanSource string, req MutateRequest, works
 	}
 	finalSource := strings.TrimRight(stepSource[:insertByte]+lemmaDecl.String()+stepSource[insertByte:], " \t\n") + "\n"
 
-	nextForest := ElaborateLeanSourceWithWorkspace(filename, finalSource, workspaceFiles)
+	nextForest, err := elabFn(finalSource)
+	if err != nil {
+		return nil, err
+	}
 	createdTreeID := "tree_" + sanitizeTreeID(lemmaName)
 	selectedID := createdTreeID + "_r"
 	for _, t := range nextForest.Trees {

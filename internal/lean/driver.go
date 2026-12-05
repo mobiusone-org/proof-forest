@@ -1,6 +1,7 @@
 package lean
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"path/filepath"
@@ -12,14 +13,16 @@ import (
 // and embedded layout comments so the HTTP workspace layer and whiteboard stay prover-agnostic.
 type ProverDriver interface {
 	FileExtensions() []string
-	Elaborate(filename, source string, workspaceFiles map[string]string) *ProofForest
-	Mutate(req MutateRequest, workspaceFiles map[string]string) (*MutateResponse, error)
+	Elaborate(ctx context.Context, meta DispatchContext, filename, source string, workspaceFiles map[string]string) (*ProofForest, error)
+	Mutate(ctx context.Context, meta DispatchContext, req MutateRequest, workspaceFiles map[string]string) (*MutateResponse, error)
 	ExtractEmbeddedLayout(source string) *SidecarLayout
 	StripEmbeddedLayout(source string) string
 	EmbedLayoutComment(source string, layout *SidecarLayout) string
 }
 
-type LeanDriver struct{}
+type LeanDriver struct {
+	Dispatcher WorkerDispatcher
+}
 
 type layoutCommentCodec struct {
 	openComment  string
@@ -125,14 +128,21 @@ func DriverForFilename(filename string) ProverDriver {
 	return defaultLeanDriver
 }
 
-func (d *LeanDriver) FileExtensions() []string { return []string{".lean"} }
-
-func (d *LeanDriver) Elaborate(filename, source string, workspaceFiles map[string]string) *ProofForest {
-	return ElaborateLeanSourceWithWorkspace(filename, source, workspaceFiles)
+func (d *LeanDriver) dispatcherOrDefault() WorkerDispatcher {
+	if d != nil && d.Dispatcher != nil {
+		return d.Dispatcher
+	}
+	return DefaultWorkerDispatcher()
 }
 
-func (d *LeanDriver) Mutate(req MutateRequest, workspaceFiles map[string]string) (*MutateResponse, error) {
-	return MutateLeanProof(req, workspaceFiles)
+func (d *LeanDriver) FileExtensions() []string { return []string{".lean"} }
+
+func (d *LeanDriver) Elaborate(ctx context.Context, meta DispatchContext, filename, source string, workspaceFiles map[string]string) (*ProofForest, error) {
+	return ElaborateLeanSourceWithDispatcher(ctx, meta, d.dispatcherOrDefault(), filename, source, workspaceFiles)
+}
+
+func (d *LeanDriver) Mutate(ctx context.Context, meta DispatchContext, req MutateRequest, workspaceFiles map[string]string) (*MutateResponse, error) {
+	return MutateLeanProofWithDispatcher(ctx, meta, d.dispatcherOrDefault(), req, workspaceFiles)
 }
 
 func (d *LeanDriver) ExtractEmbeddedLayout(source string) *SidecarLayout {
@@ -149,7 +159,12 @@ func (d *LeanDriver) EmbedLayoutComment(source string, layout *SidecarLayout) st
 
 func (s *stubProverDriver) FileExtensions() []string { return s.exts }
 
-func (s *stubProverDriver) Elaborate(filename, source string, _ map[string]string) *ProofForest {
+func (s *stubProverDriver) Elaborate(ctx context.Context, _ DispatchContext, filename, source string, _ map[string]string) (*ProofForest, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+	}
 	clean := s.StripEmbeddedLayout(source)
 	return &ProofForest{
 		Language:   s.id,
@@ -167,10 +182,10 @@ func (s *stubProverDriver) Elaborate(filename, source string, _ map[string]strin
 			Severity: "info",
 			Message:  s.displayName + " kernel worker is not configured yet; Source Studio editing and workspace storage are active.",
 		}},
-	}
+	}, nil
 }
 
-func (s *stubProverDriver) Mutate(_ MutateRequest, _ map[string]string) (*MutateResponse, error) {
+func (s *stubProverDriver) Mutate(_ context.Context, _ DispatchContext, _ MutateRequest, _ map[string]string) (*MutateResponse, error) {
 	return nil, errors.New(s.displayName + " kernel worker is not configured for interactive whiteboard edits")
 }
 

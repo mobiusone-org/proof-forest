@@ -10,12 +10,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash/fnv"
 	"io"
 	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -28,32 +30,84 @@ var embeddedExtractorLean []byte
 const (
 	proofOnlyWorkerTimeout = 10 * time.Second
 	fullModeWorkerTimeout  = 25 * time.Second
+
+	maxAllowedWorkerProcs           = 16
+	defaultSubprocessMaxRSSBytes    = 1536 << 20 // 1.5 GiB hard kill limit during elaboration
+	defaultSubprocessRecycleRSSByte = 1024 << 20 // 1.0 GiB post-request soft recycle threshold
+	defaultSubprocessMaxRequests    = 250
+	rssPollInterval                 = 200 * time.Millisecond
 )
 
-// ErrWorkerTimeout indicates a single Lean elaboration exceeded the active worker timeout
-// and the persistent subprocess was terminated so the next call starts clean.
-var ErrWorkerTimeout = errors.New("Lean 4 elaboration timed out")
+var (
+	// ErrWorkerTimeout indicates a single Lean elaboration exceeded the active worker timeout
+	// and the persistent subprocess was terminated so the next call starts clean.
+	ErrWorkerTimeout = errors.New("Lean 4 elaboration timed out")
+
+	// ErrWorkerMemoryLimit indicates an extractor subprocess exceeded the configured per-process
+	// RSS limit and was terminated to protect sibling worker slots and the host/container.
+	ErrWorkerMemoryLimit = errors.New("Lean 4 elaboration exceeded subprocess memory limit")
+
+	// ErrWorkerBusy indicates all persistent worker slots on a `lean-worker` instance are occupied.
+	// `lean-worker` returns HTTP 503 immediately without hidden FIFO mutex queueing.
+	ErrWorkerBusy = errors.New("all Lean 4 worker slots are busy")
+)
 
 type RuntimeStatus struct {
 	EngineMode   string `json:"engineMode"`
 	LeanMode     string `json:"leanMode,omitempty"`
 	LeanDetected bool   `json:"leanDetected"`
 	WorkerActive bool   `json:"workerActive"`
+	WorkerSlots  int    `json:"workerSlots,omitempty"`
+	BusySlots    int    `json:"busySlots,omitempty"`
 	WorkerURL    string `json:"workerUrl,omitempty"`
 	LeanPath     string `json:"leanPath,omitempty"`
 	LeanVersion  string `json:"leanVersion,omitempty"`
 	GoArch       string `json:"goArch"`
 }
 
+// DispatchContext carries request-scoped scheduling metadata from the HTTP layer to the worker pool
+// without coupling `internal/lean` to `internal/server`.
+type DispatchContext struct {
+	ActorKey    string
+	WorkspaceID string
+}
+
+// WorkerDispatcher schedules and executes kernel elaborations with optional queueing, fairness,
+// context cancellation while waiting, and workspace soft affinity.
+type WorkerDispatcher interface {
+	Dispatch(ctx context.Context, meta DispatchContext, filename, cleanSource string, res WorkspaceResolution) (*ProofForest, error)
+}
+
+// DispatchRejection marks queue-admission or rate-limit errors that must propagate out of
+// `Elaborate` / `Mutate` as HTTP status errors rather than in-band kernel diagnostics.
+type DispatchRejection interface {
+	error
+	IsDispatchRejection() bool
+}
+
+type subprocessLimits struct {
+	maxRSSBytes     int64
+	recycleRSSBytes int64
+	maxRequests     int
+}
+
 var (
 	configMu               sync.RWMutex
 	configuredWorkURL      string
+	configuredWorkURLs     []string
 	configuredLeanMode     string
 	configuredExtractorBin string
+	configuredWorkerProcs  int
+	configuredSubprocLim   subprocessLimits
 
-	detectOnce   sync.Once
-	cachedLocal  RuntimeStatus
-	globalWorker = &leanWorker{}
+	lastDetectedRemoteSlots atomic.Int32
+	totalWorkerElaborations atomic.Int64
+
+	detectOnce       sync.Once
+	cachedLocal      RuntimeStatus
+	globalWorkerPool = newWorkerPool()
+
+	processRSSReader = defaultReadProcessRSSBytes
 
 	httpClient = &http.Client{
 		Timeout: 65 * time.Second,
@@ -63,15 +117,47 @@ var (
 	}
 )
 
-// SetRemoteWorkerURL configures Proof Forest to delegate Lean 4 elaboration to a separate
-// `lean-worker` container over HTTP (e.g., "http://lean-worker:8421").
-func SetRemoteWorkerURL(rawURL string) {
-	configMu.Lock()
-	defer configMu.Unlock()
-	configuredWorkURL = strings.TrimRight(strings.TrimSpace(rawURL), "/")
+func parseRemoteURLList(raw string) []string {
+	var out []string
+	seen := map[string]bool{}
+	for _, part := range strings.Split(raw, ",") {
+		u := strings.TrimRight(strings.TrimSpace(part), "/")
+		if u != "" && !seen[u] {
+			seen[u] = true
+			out = append(out, u)
+		}
+	}
+	return out
 }
 
-// GetRemoteWorkerURL returns the configured remote `lean-worker` URL, or "" if using local execution.
+// SetRemoteWorkerURL configures Proof Forest to delegate Lean 4 elaboration to one or more
+// `lean-worker` endpoints over HTTP (comma-separated, e.g. "http://lean-worker:8421").
+func SetRemoteWorkerURL(rawURL string) {
+	urls := parseRemoteURLList(rawURL)
+	joined := strings.Join(urls, ",")
+	configMu.Lock()
+	configuredWorkURL = joined
+	configuredWorkURLs = urls
+	configMu.Unlock()
+	if joined == "" {
+		lastDetectedRemoteSlots.Store(0)
+	}
+}
+
+// GetRemoteWorkerURLs returns all configured remote `lean-worker` base URLs, or nil for local execution.
+func GetRemoteWorkerURLs() []string {
+	configMu.RLock()
+	if len(configuredWorkURLs) > 0 {
+		out := make([]string, len(configuredWorkURLs))
+		copy(out, configuredWorkURLs)
+		configMu.RUnlock()
+		return out
+	}
+	configMu.RUnlock()
+	return parseRemoteURLList(os.Getenv("LEAN_WORKER_URL"))
+}
+
+// GetRemoteWorkerURL returns the configured remote `lean-worker` URL string, or "" if using local execution.
 func GetRemoteWorkerURL() string {
 	configMu.RLock()
 	u := configuredWorkURL
@@ -79,7 +165,58 @@ func GetRemoteWorkerURL() string {
 	if u != "" {
 		return u
 	}
-	return strings.TrimRight(strings.TrimSpace(os.Getenv("LEAN_WORKER_URL")), "/")
+	urls := parseRemoteURLList(os.Getenv("LEAN_WORKER_URL"))
+	if len(urls) == 0 {
+		return ""
+	}
+	return strings.Join(urls, ",")
+}
+
+// SetWorkerProcs configures the number of persistent Lean extractor subprocesses managed in-process.
+// Passing n <= 0 resets to reading `LEAN_WORKER_PROCS` (default 1).
+func SetWorkerProcs(n int) {
+	if n > maxAllowedWorkerProcs {
+		n = maxAllowedWorkerProcs
+	}
+	if n < 0 {
+		n = 0
+	}
+	configMu.Lock()
+	configuredWorkerProcs = n
+	configMu.Unlock()
+	globalWorkerPool.resize(GetWorkerProcs())
+}
+
+// GetWorkerProcs returns the active local subprocess pool size ([1..16]).
+func GetWorkerProcs() int {
+	configMu.RLock()
+	n := configuredWorkerProcs
+	configMu.RUnlock()
+	if n > 0 {
+		return n
+	}
+	if raw := strings.TrimSpace(os.Getenv("LEAN_WORKER_PROCS")); raw != "" {
+		if parsed, err := strconv.Atoi(raw); err == nil && parsed > 0 {
+			if parsed > maxAllowedWorkerProcs {
+				return maxAllowedWorkerProcs
+			}
+			return parsed
+		}
+	}
+	return 1
+}
+
+// EffectiveWorkerCapacity returns the expected number of concurrent worker slots across remote
+// `lean-worker` endpoints (if configured) or the local subprocess pool.
+func EffectiveWorkerCapacity() int {
+	urls := GetRemoteWorkerURLs()
+	if len(urls) == 0 {
+		return GetWorkerProcs()
+	}
+	if detected := int(lastDetectedRemoteSlots.Load()); detected > 0 {
+		return detected
+	}
+	return len(urls) * GetWorkerProcs()
 }
 
 // SetLeanMode configures the process-wide Lean worker mode ("proof-only" | "full").
@@ -140,33 +277,127 @@ func GetWorkerRequestTimeout() time.Duration {
 	return proofOnlyWorkerTimeout
 }
 
-// DetectLeanToolchain returns the active backend status, prioritizing a configured
-// remote `lean-worker` container before checking host-local Lean binaries.
+// SetSubprocessLimitsForTest overrides subprocess RSS and recycle thresholds in tests
+// and returns a restore function.
+func SetSubprocessLimitsForTest(maxRSSBytes, recycleRSSBytes int64, maxReqs int, rssFn func(pid int) (int64, bool)) func() {
+	configMu.Lock()
+	prevLim := configuredSubprocLim
+	prevRSS := processRSSReader
+	configuredSubprocLim = subprocessLimits{
+		maxRSSBytes:     maxRSSBytes,
+		recycleRSSBytes: recycleRSSBytes,
+		maxRequests:     maxReqs,
+	}
+	if rssFn != nil {
+		processRSSReader = rssFn
+	}
+	configMu.Unlock()
+	return func() {
+		configMu.Lock()
+		configuredSubprocLim = prevLim
+		processRSSReader = prevRSS
+		configMu.Unlock()
+	}
+}
+
+func getSubprocessLimits() subprocessLimits {
+	configMu.RLock()
+	lim := configuredSubprocLim
+	configMu.RUnlock()
+
+	if lim.maxRSSBytes <= 0 {
+		lim.maxRSSBytes = defaultSubprocessMaxRSSBytes
+		if raw := strings.TrimSpace(os.Getenv("LEAN_SUBPROCESS_MAX_RSS_MB")); raw != "" {
+			if mb, err := strconv.ParseInt(raw, 10, 64); err == nil && mb > 0 {
+				lim.maxRSSBytes = mb << 20
+			}
+		}
+	}
+	if lim.recycleRSSBytes <= 0 {
+		lim.recycleRSSBytes = defaultSubprocessRecycleRSSByte
+		if raw := strings.TrimSpace(os.Getenv("LEAN_SUBPROCESS_RECYCLE_RSS_MB")); raw != "" {
+			if mb, err := strconv.ParseInt(raw, 10, 64); err == nil && mb > 0 {
+				lim.recycleRSSBytes = mb << 20
+			}
+		}
+	}
+	if lim.maxRequests <= 0 {
+		lim.maxRequests = defaultSubprocessMaxRequests
+		if raw := strings.TrimSpace(os.Getenv("LEAN_SUBPROCESS_MAX_REQS")); raw != "" {
+			if n, err := strconv.Atoi(raw); err == nil && n > 0 {
+				lim.maxRequests = n
+			}
+		}
+	}
+	return lim
+}
+
+func defaultReadProcessRSSBytes(pid int) (int64, bool) {
+	if pid <= 0 || runtime.GOOS != "linux" {
+		return 0, false
+	}
+	data, err := os.ReadFile(fmt.Sprintf("/proc/%d/statm", pid))
+	if err != nil {
+		return 0, false
+	}
+	fields := strings.Fields(string(data))
+	if len(fields) < 2 {
+		return 0, false
+	}
+	residentPages, err := strconv.ParseInt(fields[1], 10, 64)
+	if err != nil || residentPages <= 0 {
+		return 0, false
+	}
+	return residentPages * int64(os.Getpagesize()), true
+}
+
+// DetectLeanToolchain returns the active backend status, prioritizing configured
+// remote `lean-worker` endpoints before checking host-local Lean binaries.
 func DetectLeanToolchain() RuntimeStatus {
 	goArch := runtime.GOOS + "/" + runtime.GOARCH
 
-	if workerURL := GetRemoteWorkerURL(); workerURL != "" {
+	if workerURLs := GetRemoteWorkerURLs(); len(workerURLs) > 0 {
 		mode := GetLeanMode()
 		st := RuntimeStatus{
 			EngineMode: EngineModeForLeanMode(mode),
 			LeanMode:   mode,
-			WorkerURL:  workerURL,
+			WorkerURL:  strings.Join(workerURLs, ","),
 			GoArch:     goArch,
 		}
-		resp, err := healthClient.Get(workerURL + "/healthz")
-		if err == nil {
-			defer resp.Body.Close()
+		totalSlots := 0
+		busySlots := 0
+		anyOK := false
+		for _, u := range workerURLs {
+			resp, err := healthClient.Get(u + "/healthz")
+			if err != nil {
+				continue
+			}
 			var body struct {
 				OK           bool   `json:"ok"`
 				WorkerActive bool   `json:"workerActive"`
+				WorkerSlots  int    `json:"workerSlots"`
+				BusySlots    int    `json:"busySlots"`
 				LeanVersion  string `json:"leanVersion"`
 				LeanMode     string `json:"leanMode"`
 				EngineMode   string `json:"engineMode"`
 			}
-			if json.NewDecoder(resp.Body).Decode(&body) == nil && body.OK {
+			decErr := json.NewDecoder(resp.Body).Decode(&body)
+			_ = resp.Body.Close()
+			if decErr == nil && body.OK {
+				anyOK = true
 				st.LeanDetected = true
-				st.WorkerActive = body.WorkerActive
-				st.LeanVersion = body.LeanVersion
+				if body.WorkerActive {
+					st.WorkerActive = true
+				}
+				slots := body.WorkerSlots
+				if slots <= 0 {
+					slots = 1
+				}
+				totalSlots += slots
+				busySlots += body.BusySlots
+				if st.LeanVersion == "" {
+					st.LeanVersion = body.LeanVersion
+				}
 				if body.LeanMode != "" {
 					st.LeanMode = body.LeanMode
 				}
@@ -175,8 +406,13 @@ func DetectLeanToolchain() RuntimeStatus {
 				} else {
 					st.EngineMode = EngineModeForLeanMode(st.LeanMode)
 				}
-				return st
 			}
+		}
+		if anyOK {
+			st.WorkerSlots = totalSlots
+			st.BusySlots = busySlots
+			lastDetectedRemoteSlots.Store(int32(totalSlots))
+			return st
 		}
 		st.EngineMode = "no-kernel"
 		return st
@@ -190,6 +426,8 @@ func DetectLeanToolchain() RuntimeStatus {
 func DetectLocalLeanToolchain() RuntimeStatus {
 	goArch := runtime.GOOS + "/" + runtime.GOARCH
 	mode := GetLeanMode()
+	globalWorkerPool.resize(GetWorkerProcs())
+	active, totalSlots, busySlots, hsVer := globalWorkerPool.statusSnapshot()
 
 	if extBin := getExtractorBinaryPath(); extBin != "" {
 		st := RuntimeStatus{
@@ -198,7 +436,7 @@ func DetectLocalLeanToolchain() RuntimeStatus {
 			GoArch:     goArch,
 		}
 		if info, err := os.Stat(extBin); err == nil && !info.IsDir() {
-			ver := globalWorker.getHandshakeVersion()
+			ver := hsVer
 			if ver == "" {
 				if envVer := strings.TrimSpace(os.Getenv("LEAN_VERSION")); envVer != "" {
 					ver = "Lean " + envVer
@@ -210,7 +448,9 @@ func DetectLocalLeanToolchain() RuntimeStatus {
 			st.LeanPath = extBin
 			st.LeanVersion = ver
 			st.EngineMode = EngineModeForLeanMode(mode)
-			st.WorkerActive = globalWorker.isAlive()
+			st.WorkerActive = active
+			st.WorkerSlots = totalSlots
+			st.BusySlots = busySlots
 		}
 		return st
 	}
@@ -254,14 +494,16 @@ func DetectLocalLeanToolchain() RuntimeStatus {
 	st.LeanMode = mode
 	if st.LeanDetected {
 		st.EngineMode = EngineModeForLeanMode(mode)
+		st.WorkerSlots = totalSlots
+		st.BusySlots = busySlots
 	}
-	st.WorkerActive = globalWorker.isAlive()
+	st.WorkerActive = active
 	return st
 }
 
-// WarmupWorker warms up a local Lean worker only when no remote container worker is configured.
+// WarmupWorker warms up local Lean worker subprocesses only when no remote container worker is configured.
 func WarmupWorker() {
-	if GetRemoteWorkerURL() != "" {
+	if len(GetRemoteWorkerURLs()) > 0 {
 		return
 	}
 	st := DetectLocalLeanToolchain()
@@ -269,31 +511,68 @@ func WarmupWorker() {
 		return
 	}
 	go func() {
-		_ = globalWorker.ensureStarted(st.LeanPath)
+		_ = globalWorkerPool.warmupAll(st.LeanPath)
 	}()
 }
 
-// WarmupLocalWorkerSync synchronously boots the local Lean 4 InfoTree worker (used by cmd/lean-worker).
+// WarmupLocalWorkerSync synchronously boots all configured local Lean 4 InfoTree worker slots (used by cmd/lean-worker).
 func WarmupLocalWorkerSync() error {
 	st := DetectLocalLeanToolchain()
 	if !st.LeanDetected || st.LeanPath == "" {
 		return errors.New("local lean binary or precompiled extractor not found")
 	}
-	return globalWorker.ensureStarted(st.LeanPath)
+	return globalWorkerPool.warmupAll(st.LeanPath)
 }
 
-// ElaborateWithLocalWorkerDeps runs elaboration with pre-resolved workspace dependencies.
-func ElaborateWithLocalWorkerDeps(filename, cleanSource string, res WorkspaceResolution) (*ProofForest, error) {
+// TryElaborateWithLocalWorkerDeps attempts to run elaboration on an idle local worker slot
+// with workspace soft affinity, returning `ErrWorkerBusy` immediately if all slots are occupied.
+func TryElaborateWithLocalWorkerDeps(affinityKey, filename, cleanSource string, res WorkspaceResolution) (*ProofForest, error) {
 	st := DetectLocalLeanToolchain()
 	if !st.LeanDetected || st.LeanPath == "" {
 		return nil, errors.New("local lean binary or precompiled extractor not available")
 	}
-	return globalWorker.elaborateWithDeps(st.LeanPath, filename, cleanSource, res)
+	return globalWorkerPool.tryElaborate(st.LeanPath, affinityKey, filename, cleanSource, res)
 }
 
-// ElaborateViaRemoteWorkerWithDeps delegates elaboration and workspace dependency context to `lean-worker`.
-func ElaborateViaRemoteWorkerWithDeps(workerURL, filename, cleanSource string, res WorkspaceResolution) (*ProofForest, error) {
+type defaultBackendDispatcher struct{}
+
+// DefaultWorkerDispatcher returns the direct worker dispatcher that routes elaborations to
+// configured remote `lean-worker` endpoints (or the local subprocess pool) with workspace soft affinity.
+func DefaultWorkerDispatcher() WorkerDispatcher {
+	return defaultBackendDispatcher{}
+}
+
+func (defaultBackendDispatcher) Dispatch(ctx context.Context, meta DispatchContext, filename, cleanSource string, res WorkspaceResolution) (*ProofForest, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	if workerURLs := GetRemoteWorkerURLs(); len(workerURLs) > 0 {
+		return elaborateViaRemotePool(ctx, workerURLs, meta.WorkspaceID, filename, cleanSource, res)
+	}
+
+	rt := DetectLocalLeanToolchain()
+	if !rt.LeanDetected || rt.LeanPath == "" {
+		return nil, errors.New("Lean 4 toolchain not found; install Lean 4 or configure -lean-worker to elaborate proofs.")
+	}
+	return globalWorkerPool.elaborateWaitContext(ctx, rt.LeanPath, meta.WorkspaceID, filename, cleanSource, res)
+}
+
+func hashAffinityIndex(key string, count int) int {
+	if count <= 1 || key == "" {
+		return 0
+	}
+	h := fnv.New32a()
+	_, _ = h.Write([]byte(key))
+	return int(h.Sum32() % uint32(count))
+}
+
+func elaborateViaRemotePool(ctx context.Context, workerURLs []string, affinityKey, filename, cleanSource string, res WorkspaceResolution) (*ProofForest, error) {
 	bodyBytes, err := json.Marshal(WorkerElaborateRequest{
+		AffinityKey:   affinityKey,
 		Module:        res.MainModule,
 		Filename:      filename,
 		Source:        cleanSource,
@@ -303,14 +582,83 @@ func ElaborateViaRemoteWorkerWithDeps(workerURL, filename, cleanSource string, r
 	if err != nil {
 		return nil, err
 	}
-	resp, err := httpClient.Post(workerURL+"/elaborate", "application/json", bytes.NewReader(bodyBytes))
+
+	startIdx := hashAffinityIndex(affinityKey, len(workerURLs))
+	deadline := time.Now().Add(GetWorkerRequestTimeout() + 5*time.Second)
+
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		var lastErr error
+		allBusy := true
+		for k := 0; k < len(workerURLs); k++ {
+			targetURL := workerURLs[(startIdx+k)%len(workerURLs)]
+			forest, callErr := callSingleRemoteWorker(ctx, targetURL, bodyBytes)
+			if callErr == nil {
+				return forest, nil
+			}
+			lastErr = callErr
+			if !errors.Is(callErr, ErrWorkerBusy) {
+				allBusy = false
+				return nil, callErr
+			}
+		}
+		if !allBusy || time.Now().After(deadline) {
+			return nil, lastErr
+		}
+		// All remote slots reported HTTP 503 Busy without starting elaboration; wait briefly
+		// while still honoring caller cancellation before any worker slot begins executing.
+		timer := time.NewTimer(20 * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return nil, ctx.Err()
+		case <-timer.C:
+		}
+	}
+}
+
+func callSingleRemoteWorker(ctx context.Context, workerURL string, bodyBytes []byte) (*ProofForest, error) {
+	// Detach request context once dispatched so client HTTP disconnects do not abort an in-flight
+	// worker HTTP connection (preserving warm `EnvCache` inside `lean-worker`, bounded by `httpClient.Timeout`).
+	reqCtx := context.WithoutCancel(ctx)
+	httpReq, err := http.NewRequestWithContext(reqCtx, http.MethodPost, workerURL+"/elaborate", bytes.NewReader(bodyBytes))
+	if err != nil {
+		return nil, err
+	}
+	httpReq.Header.Set("Content-Type", "application/json")
+
+	resp, err := httpClient.Do(httpReq)
 	if err != nil {
 		return nil, err
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusServiceUnavailable {
+		totalWorkerElaborations.Add(1)
+	}
 
 	var env WorkerElaborateResponse
 	decodeErr := json.NewDecoder(resp.Body).Decode(&env)
+
+	if resp.StatusCode == http.StatusServiceUnavailable || env.Busy {
+		if env.Error != "" {
+			return nil, fmt.Errorf("%w: %s", ErrWorkerBusy, env.Error)
+		}
+		return nil, ErrWorkerBusy
+	}
+	if resp.StatusCode == http.StatusGatewayTimeout || env.TimedOut {
+		if env.Error != "" {
+			return nil, fmt.Errorf("%w: %s", ErrWorkerTimeout, env.Error)
+		}
+		return nil, ErrWorkerTimeout
+	}
+	if env.MemoryLimit {
+		if env.Error != "" {
+			return nil, fmt.Errorf("%w: %s", ErrWorkerMemoryLimit, env.Error)
+		}
+		return nil, ErrWorkerMemoryLimit
+	}
 	if env.Error != "" {
 		return nil, errors.New(env.Error)
 	}
@@ -330,6 +678,12 @@ func ElaborateViaRemoteWorkerWithDeps(workerURL, filename, cleanSource string, r
 		return nil, fmt.Errorf("remote lean-worker engineMode %q does not match configured mode %q", env.Forest.EngineMode, expectedEngine)
 	}
 	return env.Forest, nil
+}
+
+// WorkerElaborationCount returns the cumulative number of kernel elaborations executed by
+// local worker subprocesses or dispatched to remote `lean-worker` endpoints in this process.
+func WorkerElaborationCount() int64 {
+	return totalWorkerElaborations.Load()
 }
 
 // DumpSyntaxRegistry invokes the Lean extractor with `--dump-syntax-registry` and returns the
@@ -432,37 +786,243 @@ func (r *ringTailBuffer) String() string {
 	return strings.TrimSpace(string(r.buf))
 }
 
-type leanWorker struct {
+type workerPool struct {
+	mu       sync.RWMutex
+	slots    []*leanWorkerSlot
+	notifyCh chan struct{}
+}
+
+func newWorkerPool() *workerPool {
+	p := &workerPool{
+		slots:    []*leanWorkerSlot{{}},
+		notifyCh: make(chan struct{}),
+	}
+	return p
+}
+
+func (p *workerPool) resize(target int) {
+	if target < 1 {
+		target = 1
+	}
+	p.mu.RLock()
+	curLen := len(p.slots)
+	p.mu.RUnlock()
+	if curLen == target {
+		return
+	}
+
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if len(p.slots) == target {
+		return
+	}
+	if target > len(p.slots) {
+		for len(p.slots) < target {
+			p.slots = append(p.slots, &leanWorkerSlot{})
+		}
+		return
+	}
+	removed := p.slots[target:]
+	p.slots = p.slots[:target]
+	for _, sl := range removed {
+		go sl.shutdownWhenIdle(p)
+	}
+}
+
+func (p *workerPool) snapshotSlots() []*leanWorkerSlot {
+	p.mu.RLock()
+	out := make([]*leanWorkerSlot, len(p.slots))
+	copy(out, p.slots)
+	p.mu.RUnlock()
+	return out
+}
+
+func (p *workerPool) statusSnapshot() (anyAlive bool, totalSlots int, busySlots int, handshakeVer string) {
+	slots := p.snapshotSlots()
+	totalSlots = len(slots)
+	for _, sl := range slots {
+		if sl.isAlive() {
+			anyAlive = true
+		}
+		if sl.busy.Load() {
+			busySlots++
+		}
+		if handshakeVer == "" {
+			handshakeVer = sl.getHandshakeVersion()
+		}
+	}
+	return anyAlive, totalSlots, busySlots, handshakeVer
+}
+
+func (p *workerPool) warmupAll(leanBin string) error {
+	p.resize(GetWorkerProcs())
+	slots := p.snapshotSlots()
+	errCh := make(chan error, len(slots))
+	var wg sync.WaitGroup
+	for _, sl := range slots {
+		wg.Add(1)
+		go func(slot *leanWorkerSlot) {
+			defer wg.Done()
+			if !tryLockSlot(slot) {
+				return
+			}
+			defer p.releaseSlot(slot)
+			if err := slot.ensureStarted(leanBin); err != nil {
+				errCh <- err
+			}
+		}(sl)
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func tryLockSlot(sl *leanWorkerSlot) bool {
+	if sl.retired.Load() || !sl.busy.CompareAndSwap(false, true) {
+		return false
+	}
+	if sl.retired.Load() {
+		sl.busy.Store(false)
+		return false
+	}
+	return true
+}
+
+// tryAcquireSlot selects an idle slot preferring warm workspace affinity (`lastAffinity == affinityKey`),
+// then the deterministic hash slot for `affinityKey`, then any other idle slot.
+func (p *workerPool) tryAcquireSlot(affinityKey string) (*leanWorkerSlot, bool) {
+	p.resize(GetWorkerProcs())
+	slots := p.snapshotSlots()
+	n := len(slots)
+	if n == 0 {
+		return nil, false
+	}
+
+	if affinityKey != "" {
+		for _, sl := range slots {
+			if sl.getLastAffinity() == affinityKey && tryLockSlot(sl) {
+				return sl, true
+			}
+		}
+	}
+
+	startIdx := hashAffinityIndex(affinityKey, n)
+	for k := 0; k < n; k++ {
+		cand := slots[(startIdx+k)%n]
+		if tryLockSlot(cand) {
+			return cand, true
+		}
+	}
+	return nil, false
+}
+
+func (p *workerPool) releaseSlot(slot *leanWorkerSlot) {
+	slot.busy.Store(false)
+	p.mu.Lock()
+	ch := p.notifyCh
+	p.notifyCh = make(chan struct{})
+	close(ch)
+	p.mu.Unlock()
+}
+
+func (p *workerPool) waitSignal() <-chan struct{} {
+	p.mu.RLock()
+	ch := p.notifyCh
+	p.mu.RUnlock()
+	return ch
+}
+
+func (p *workerPool) tryElaborate(leanBin, affinityKey, filename, cleanSource string, res WorkspaceResolution) (*ProofForest, error) {
+	slot, ok := p.tryAcquireSlot(affinityKey)
+	if !ok {
+		return nil, ErrWorkerBusy
+	}
+	defer p.releaseSlot(slot)
+	return slot.elaborateWithDeps(leanBin, affinityKey, filename, cleanSource, res)
+}
+
+func (p *workerPool) elaborateWaitContext(ctx context.Context, leanBin, affinityKey, filename, cleanSource string, res WorkspaceResolution) (*ProofForest, error) {
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		waitCh := p.waitSignal()
+		if slot, ok := p.tryAcquireSlot(affinityKey); ok {
+			defer p.releaseSlot(slot)
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			return slot.elaborateWithDeps(leanBin, affinityKey, filename, cleanSource, res)
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-waitCh:
+		}
+	}
+}
+
+type leanWorkerSlot struct {
+	busy         atomic.Bool
+	lastAffinity atomic.Value
+
 	mu         sync.Mutex
 	cmd        *exec.Cmd
 	stdin      io.WriteCloser
 	stdout     *bufio.Reader
 	stderrTail *ringTailBuffer
 	reqSeq     int
+	servedReqs int
 	activeMode string
 	handshakeV atomic.Value
 	alive      atomic.Bool
+	retired    atomic.Bool
 }
 
 // isAlive is lock-free so /api/status and /healthz never stall behind a long elaboration.
-func (w *leanWorker) isAlive() bool {
+func (w *leanWorkerSlot) isAlive() bool {
 	return w.alive.Load()
 }
 
-func (w *leanWorker) getHandshakeVersion() string {
+func (w *leanWorkerSlot) getHandshakeVersion() string {
 	if v, ok := w.handshakeV.Load().(string); ok {
 		return v
 	}
 	return ""
 }
 
-func (w *leanWorker) ensureStarted(leanBin string) error {
+func (w *leanWorkerSlot) getLastAffinity() string {
+	if v, ok := w.lastAffinity.Load().(string); ok {
+		return v
+	}
+	return ""
+}
+
+func (w *leanWorkerSlot) shutdownWhenIdle(p *workerPool) {
+	w.retired.Store(true)
+	for w.busy.Load() {
+		<-p.waitSignal()
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.shutdownLocked()
+}
+
+func (w *leanWorkerSlot) ensureStarted(leanBin string) error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	return w.ensureStartedLocked(leanBin)
 }
 
-func (w *leanWorker) ensureStartedLocked(leanBin string) error {
+func (w *leanWorkerSlot) ensureStartedLocked(leanBin string) error {
+	if w.retired.Load() {
+		return errors.New("worker slot retired")
+	}
 	targetMode := GetLeanMode()
 	if w.alive.Load() && w.cmd != nil && w.stdin != nil && w.stdout != nil {
 		if w.activeMode == targetMode {
@@ -552,12 +1112,13 @@ func (w *leanWorker) ensureStartedLocked(leanBin string) error {
 	w.stdin = stdinPipe
 	w.stdout = reader
 	w.stderrTail = stderrTail
+	w.servedReqs = 0
 	w.activeMode = targetMode
 	w.alive.Store(true)
 	return nil
 }
 
-func (w *leanWorker) elaborateWithDeps(leanBin, filename, cleanSource string, res WorkspaceResolution) (*ProofForest, error) {
+func (w *leanWorkerSlot) elaborateWithDeps(leanBin, affinityKey, filename, cleanSource string, res WorkspaceResolution) (*ProofForest, error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 
@@ -567,15 +1128,42 @@ func (w *leanWorker) elaborateWithDeps(leanBin, filename, cleanSource string, re
 		// If an idle `lean` subprocess exited unexpectedly, restart once transparently.
 		forest, err, _ = w.elaborateOnceLocked(leanBin, filename, cleanSource, res)
 	}
+	if err == nil && w.alive.Load() {
+		if affinityKey != "" {
+			w.lastAffinity.Store(affinityKey)
+		}
+		w.maybeRecycleAfterRequestLocked()
+	}
 	return forest, err
 }
 
-func (w *leanWorker) elaborateOnceLocked(leanBin, filename, cleanSource string, res WorkspaceResolution) (*ProofForest, error, bool) {
+func (w *leanWorkerSlot) maybeRecycleAfterRequestLocked() {
+	if w.cmd == nil || w.cmd.Process == nil {
+		return
+	}
+	lim := getSubprocessLimits()
+	if lim.maxRequests > 0 && w.servedReqs >= lim.maxRequests {
+		w.shutdownLocked()
+		return
+	}
+	configMu.RLock()
+	rssFn := processRSSReader
+	configMu.RUnlock()
+	if lim.recycleRSSBytes > 0 && rssFn != nil {
+		if rss, ok := rssFn(w.cmd.Process.Pid); ok && rss > lim.recycleRSSBytes {
+			w.shutdownLocked()
+		}
+	}
+}
+
+func (w *leanWorkerSlot) elaborateOnceLocked(leanBin, filename, cleanSource string, res WorkspaceResolution) (*ProofForest, error, bool) {
 	if err := w.ensureStartedLocked(leanBin); err != nil {
 		return nil, err, false
 	}
 
 	w.reqSeq++
+	w.servedReqs++
+	totalWorkerElaborations.Add(1)
 	reqID := w.reqSeq
 	mainMod := res.MainModule
 	if mainMod == "" {
@@ -620,20 +1208,50 @@ func (w *leanWorker) elaborateOnceLocked(leanBin, filename, cleanSource string, 
 	}()
 
 	reqTimeout := GetWorkerRequestTimeout()
+	timer := time.NewTimer(reqTimeout)
+	defer timer.Stop()
+
+	lim := getSubprocessLimits()
+	configMu.RLock()
+	rssFn := processRSSReader
+	configMu.RUnlock()
+	pid := 0
+	if w.cmd != nil && w.cmd.Process != nil {
+		pid = w.cmd.Process.Pid
+	}
+
+	var rssTicker *time.Ticker
+	var rssTickCh <-chan time.Time
+	if pid > 0 && lim.maxRSSBytes > 0 && rssFn != nil {
+		rssTicker = time.NewTicker(rssPollInterval)
+		rssTickCh = rssTicker.C
+		defer rssTicker.Stop()
+	}
+
 	var line []byte
-	select {
-	case out := <-readCh:
-		if out.err != nil {
+waitLoop:
+	for {
+		select {
+		case out := <-readCh:
+			if out.err != nil {
+				w.shutdownLocked()
+				return nil, w.wrapWithStderr(out.err, stderrSnap), true
+			}
+			line = out.line
+			break waitLoop
+		case <-rssTickCh:
+			if rss, ok := rssFn(pid); ok && rss > lim.maxRSSBytes {
+				w.shutdownLocked()
+				<-readCh
+				return nil, fmt.Errorf("%w (%d MiB > %d MiB); worker restarted", ErrWorkerMemoryLimit, rss>>20, lim.maxRSSBytes>>20), false
+			}
+		case <-timer.C:
+			// Kill the runaway worker process; this closes stdout so the reader goroutine exits immediately,
+			// and the next elaboration call cleanly spawns a fresh warm worker.
 			w.shutdownLocked()
-			return nil, w.wrapWithStderr(out.err, stderrSnap), true
+			<-readCh
+			return nil, fmt.Errorf("%w (exceeded %s); worker restarted", ErrWorkerTimeout, reqTimeout), false
 		}
-		line = out.line
-	case <-time.After(reqTimeout):
-		// Kill the runaway worker process; this closes stdout so the reader goroutine exits immediately,
-		// and the next elaboration call cleanly spawns a fresh warm worker.
-		w.shutdownLocked()
-		<-readCh
-		return nil, fmt.Errorf("%w (exceeded %s); worker restarted", ErrWorkerTimeout, reqTimeout), false
 	}
 
 	var env struct {
@@ -658,7 +1276,7 @@ func (w *leanWorker) elaborateOnceLocked(leanBin, filename, cleanSource string, 
 	return env.Forest, nil, false
 }
 
-func (w *leanWorker) wrapWithStderr(err error, tail *ringTailBuffer) error {
+func (w *leanWorkerSlot) wrapWithStderr(err error, tail *ringTailBuffer) error {
 	if err == nil {
 		return nil
 	}
@@ -669,8 +1287,9 @@ func (w *leanWorker) wrapWithStderr(err error, tail *ringTailBuffer) error {
 	return fmt.Errorf("%w (stderr: %s)", err, extra)
 }
 
-func (w *leanWorker) shutdownLocked() {
+func (w *leanWorkerSlot) shutdownLocked() {
 	w.alive.Store(false)
+	w.lastAffinity.Store("")
 	if w.stdin != nil {
 		_ = w.stdin.Close()
 	}
@@ -682,5 +1301,6 @@ func (w *leanWorker) shutdownLocked() {
 	w.stdin = nil
 	w.stdout = nil
 	w.stderrTail = nil
+	w.servedReqs = 0
 	w.activeMode = ""
 }

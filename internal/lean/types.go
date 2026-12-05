@@ -251,6 +251,7 @@ func (l *SidecarLayout) HasContent() bool {
 
 // WorkerElaborateRequest is the JSON wire request sent to `lean-worker` `/elaborate`.
 type WorkerElaborateRequest struct {
+	AffinityKey   string         `json:"affinityKey,omitempty"`
 	Module        string         `json:"module,omitempty"`
 	Filename      string         `json:"filename"`
 	Source        string         `json:"source"`
@@ -260,8 +261,11 @@ type WorkerElaborateRequest struct {
 
 // WorkerElaborateResponse is the JSON wire response returned by `lean-worker` `/elaborate`.
 type WorkerElaborateResponse struct {
-	Error  string       `json:"error,omitempty"`
-	Forest *ProofForest `json:"forest,omitempty"`
+	Error       string       `json:"error,omitempty"`
+	Busy        bool         `json:"busy,omitempty"`
+	TimedOut    bool         `json:"timedOut,omitempty"`
+	MemoryLimit bool         `json:"memoryLimit,omitempty"`
+	Forest      *ProofForest `json:"forest,omitempty"`
 }
 
 type WorkspaceDep struct {

@@ -2,7 +2,7 @@
 // Supports resizable left/right Inspector panel, collapsible Overview minimap,
 // R-Tree spatial culling, and round-trip .lean elaboration.
 
-import { api } from './api.js';
+import { api, isAbortError } from './api.js';
 import {
   HistoryController,
   createEmptyLayout,
@@ -285,6 +285,15 @@ let savedBoardCamera = null;
 
 const ws = new WorkspaceController({
   onActivateFile(rec, { fitAfter = false } = {}) {
+    if (liveElabAbort) {
+      liveElabAbort.abort();
+      liveElabAbort = null;
+    }
+    if (restoreElabAbort) {
+      restoreElabAbort.abort();
+      restoreElabAbort = null;
+    }
+    inFlightRestoreSnap = null;
     savedBoardCamera = null;
     history.loadStacks(rec.undoStack, rec.redoStack);
     syncHistoryButtons();
@@ -3872,6 +3881,9 @@ function renderDiagnostics(diags) {
 }
 
 let elabReqSeq = 0;
+let liveElabAbort = null;
+let restoreElabAbort = null;
+let inFlightRestoreSnap = null;
 
 async function saveAndElaborateCloud() {
   await elaborateEditorSource(true);
@@ -3881,6 +3893,10 @@ async function elaborateEditorSource(announceSaved = false) {
   const active = ws.activeFile;
   const targetWsId = ws.current.id;
   if (!state.forest || !active || !targetWsId) return;
+  if (liveElabAbort) {
+    liveElabAbort.abort();
+    liveElabAbort = null;
+  }
   const reqId = ++elabReqSeq;
   const prevSnap = normalizeSourceForHashCheck(leanEditor.value) !== normalizeSourceForHashCheck(state.forest.source)
     ? captureSnapshot('Edit source')
@@ -3890,6 +3906,31 @@ async function elaborateEditorSource(announceSaved = false) {
   try {
     active.source = leanEditor.value;
     active.layout = normalizeLayout(state.layout, state.orientation);
+    ws._recomputeDirty(active);
+
+    if (!announceSaved && !active.dirty) {
+      const ctl = new AbortController();
+      liveElabAbort = ctl;
+      const forest = await api.elaborate(
+        {
+          workspaceId: targetWsId,
+          filename: targetPath,
+          source: active.source,
+        },
+        { signal: ctl.signal },
+      );
+      if (reqId !== elabReqSeq || ws.current.id !== targetWsId || ws.current.activePath !== targetPath) return;
+      if (prevSnap) commitUndoSnapshot(prevSnap);
+      if (forest) {
+        active.forest = forest;
+        active.elaboratedSource = forest.source || active.source;
+        active.elaboratedAtRev = ws.current.sourceRev;
+        applyForest(forest, false);
+        announceStatus(`Elaborated ${forest.stats?.totalNodes || 0} nodes in ${forest.parseTimeUs} µs`);
+      }
+      return;
+    }
+
     const data = await ws.persistFileRecord(active, { elaborate: true, setActive: true });
     if (reqId !== elabReqSeq || ws.current.id !== targetWsId || ws.current.activePath !== targetPath) return;
     if (prevSnap) commitUndoSnapshot(prevSnap);
@@ -3902,8 +3943,12 @@ async function elaborateEditorSource(announceSaved = false) {
       );
     }
   } catch (err) {
-    if (reqId !== elabReqSeq) return;
+    if (isAbortError(err) || reqId !== elabReqSeq) return;
     announceStatus(`Elaborate/save failed: ${err.message}`);
+  } finally {
+    if (reqId === elabReqSeq) {
+      liveElabAbort = null;
+    }
   }
 }
 
@@ -3957,42 +4002,71 @@ function syncHistoryButtons() {
 
 async function restoreSnapshot(snap) {
   if (!snap) return;
+  const targetWsId = ws.current.id;
+  const targetFilename = ws.current.activePath || snap.filename;
+
+  inFlightRestoreSnap = snap;
   state.layout = normalizeLayout(snap.layout);
   syncOrientationButtons(state.orientation);
 
-  const targetFilename = ws.current.activePath || snap.filename;
-
-  if (Array.isArray(snap.extraFiles) && snap.extraFiles.length > 0 && ws.current.id) {
-    const batchFiles = [
-      ...snap.extraFiles.map((ef) => ({
-        path: ef.path,
-        source: ef.source,
-        layout: ef.layout ? normalizeLayout(ef.layout) : undefined,
-        updateLayout: Boolean(ef.updateLayout || ef.layout),
-      })),
-      {
-        path: targetFilename,
-        source: snap.source,
-        layout: normalizeLayout(state.layout, state.orientation),
-        updateLayout: true,
-      },
-    ];
-    const data = await ws.saveBatchFiles({
-      files: batchFiles,
-      activePath: targetFilename,
-      elaborate: true,
-    });
-    if (data?.forest) {
-      applyForest(data.forest, false, snap.selectedNodeId);
+  if (Array.isArray(snap.extraFiles) && snap.extraFiles.length > 0 && targetWsId) {
+    try {
+      const batchFiles = [
+        ...snap.extraFiles.map((ef) => ({
+          path: ef.path,
+          source: ef.source,
+          layout: ef.layout ? normalizeLayout(ef.layout) : undefined,
+          updateLayout: Boolean(ef.updateLayout || ef.layout),
+        })),
+        {
+          path: targetFilename,
+          source: snap.source,
+          layout: normalizeLayout(state.layout, state.orientation),
+          updateLayout: true,
+        },
+      ];
+      const data = await ws.saveBatchFiles({
+        files: batchFiles,
+        activePath: targetFilename,
+        elaborate: true,
+      });
+      if (ws.current.id !== targetWsId || ws.current.activePath !== targetFilename) return;
+      if (data?.forest) {
+        applyForest(data.forest, false, snap.selectedNodeId);
+      }
+    } finally {
+      if (inFlightRestoreSnap === snap) {
+        inFlightRestoreSnap = null;
+      }
     }
     return;
   }
 
-  const res = await api.elaborate({
-    workspaceId: ws.current.id || undefined,
-    filename: targetFilename,
-    source: snap.source,
-  });
+  if (restoreElabAbort) {
+    restoreElabAbort.abort();
+  }
+  const ctl = new AbortController();
+  restoreElabAbort = ctl;
+
+  let res;
+  try {
+    res = await api.elaborate(
+      {
+        workspaceId: targetWsId || undefined,
+        filename: targetFilename,
+        source: snap.source,
+      },
+      { signal: ctl.signal },
+    );
+  } finally {
+    if (restoreElabAbort === ctl) {
+      restoreElabAbort = null;
+      if (inFlightRestoreSnap === snap) {
+        inFlightRestoreSnap = null;
+      }
+    }
+  }
+  if (ws.current.id !== targetWsId || (ws.current.activePath && ws.current.activePath !== targetFilename)) return;
   applyForest(res, false, snap.selectedNodeId);
 
   const active = ws.activeFile;
@@ -4107,13 +4181,15 @@ async function performUndo() {
   if (!history.canUndo || state.mutating) return;
   const topUndo = history.undoStack[history.undoStack.length - 1];
   const extraPaths = topUndo?.extraFiles?.map((ef) => ef.path) || null;
-  const prev = history.popUndo(captureSnapshot('Current', { extraFilePaths: extraPaths }));
+  const currentSnap = inFlightRestoreSnap || captureSnapshot('Current', { extraFilePaths: extraPaths });
+  const prev = history.popUndo(currentSnap);
   syncHistoryButtons();
   if (!prev) return;
   try {
     await restoreSnapshot(prev);
     announceStatus(`Undid: ${prev.label}`);
   } catch (err) {
+    if (isAbortError(err)) return;
     announceStatus(`Undo failed: ${err.message}`);
   }
 }
@@ -4122,13 +4198,15 @@ async function performRedo() {
   if (!history.canRedo || state.mutating) return;
   const topRedo = history.redoStack[history.redoStack.length - 1];
   const extraPaths = topRedo?.extraFiles?.map((ef) => ef.path) || null;
-  const next = history.popRedo(captureSnapshot('Current', { extraFilePaths: extraPaths }));
+  const currentSnap = inFlightRestoreSnap || captureSnapshot('Current', { extraFilePaths: extraPaths });
+  const next = history.popRedo(currentSnap);
   syncHistoryButtons();
   if (!next) return;
   try {
     await restoreSnapshot(next);
     announceStatus(`Redid: ${next.label}`);
   } catch (err) {
+    if (isAbortError(err)) return;
     announceStatus(`Redo failed: ${err.message}`);
   }
 }

@@ -1,10 +1,14 @@
 package lean
 
 import (
+	"container/list"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"sync"
@@ -53,32 +57,53 @@ func EmbedLayoutComment(source string, layout *SidecarLayout) string {
 	return leanLayoutCodec.embed(source, layout)
 }
 
+const (
+	defaultForestCacheMaxEntries = 256
+	defaultForestCacheMaxBytes   = 32 << 20 // 32 MiB serialized ProofForest budget
+)
+
 type forestCacheEntry struct {
 	key  string
 	json []byte
 }
 
 type forestCache struct {
-	mu      sync.Mutex
-	entries []forestCacheEntry
+	mu         sync.Mutex
+	maxEntries int
+	maxBytes   int
+	curBytes   int
+	ll         *list.List
+	byKey      map[string]*list.Element
 }
 
-var globalForestLRU = &forestCache{}
+func newForestCache(maxEntries, maxBytes int) *forestCache {
+	return &forestCache{
+		maxEntries: maxEntries,
+		maxBytes:   maxBytes,
+		ll:         list.New(),
+		byKey:      make(map[string]*list.Element, maxEntries),
+	}
+}
+
+var globalForestLRU = newForestCache(defaultForestCacheMaxEntries, defaultForestCacheMaxBytes)
 
 func (c *forestCache) get(key string) *ProofForest {
+	if key == "" {
+		return nil
+	}
 	c.mu.Lock()
-	defer c.mu.Unlock()
-	for idx, ent := range c.entries {
-		if ent.key == key {
-			if idx > 0 {
-				c.entries = append([]forestCacheEntry{ent}, append(c.entries[:idx], c.entries[idx+1:]...)...)
-			}
-			var out ProofForest
-			if json.Unmarshal(ent.json, &out) == nil {
-				return &out
-			}
-			return nil
-		}
+	elem, ok := c.byKey[key]
+	if !ok {
+		c.mu.Unlock()
+		return nil
+	}
+	c.ll.MoveToFront(elem)
+	raw := elem.Value.(forestCacheEntry).json
+	c.mu.Unlock()
+
+	var out ProofForest
+	if json.Unmarshal(raw, &out) == nil {
+		return &out
 	}
 	return nil
 }
@@ -93,14 +118,28 @@ func (c *forestCache) put(key string, forest *ProofForest) {
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	next := make([]forestCacheEntry, 0, 32)
-	next = append(next, forestCacheEntry{key: key, json: raw})
-	for _, ent := range c.entries {
-		if ent.key != key && len(next) < 32 {
-			next = append(next, ent)
-		}
+
+	if elem, ok := c.byKey[key]; ok {
+		prev := elem.Value.(forestCacheEntry)
+		c.curBytes -= len(prev.json)
+		elem.Value = forestCacheEntry{key: key, json: raw}
+		c.curBytes += len(raw)
+		c.ll.MoveToFront(elem)
+	} else {
+		elem := c.ll.PushFront(forestCacheEntry{key: key, json: raw})
+		c.byKey[key] = elem
+		c.curBytes += len(raw)
 	}
-	c.entries = next
+
+	for c.ll.Len() > c.maxEntries || (c.curBytes > c.maxBytes && c.ll.Len() > 1) {
+		back := c.ll.Back()
+		if back == nil {
+			break
+		}
+		evicted := c.ll.Remove(back).(forestCacheEntry)
+		delete(c.byKey, evicted.key)
+		c.curBytes -= len(evicted.json)
+	}
 }
 
 func buildForestCacheKey(backendKey, filename, cleanSource string, res WorkspaceResolution) string {
@@ -124,11 +163,61 @@ func buildForestCacheKey(backendKey, filename, cleanSource string, res Workspace
 	return hex.EncodeToString(sum[:])
 }
 
+// NewDiagnosticForest constructs a non-cached ProofForest carrying a single top-level error diagnostic
+// (used when queue admission fails on post-save workspace endpoints or standalone callers).
+func NewDiagnosticForest(filename, source, message string) *ProofForest {
+	drv := DriverForFilename(filename)
+	clean := drv.StripEmbeddedLayout(source)
+	ext := strings.ToLower(filepath.Ext(strings.TrimSpace(filename)))
+	if ext == "" {
+		ext = ".lean"
+	}
+	lang := "lean4"
+	engineMode := EngineModeForLeanMode(GetLeanMode())
+	if ext == ".v" {
+		lang = "rocq"
+		engineMode = "no-kernel"
+	}
+	return &ProofForest{
+		Language:   lang,
+		FileExt:    ext,
+		Filename:   filename,
+		Source:     clean,
+		SourceHash: ComputeSourceHash(clean),
+		EngineMode: engineMode,
+		Trees:      []DerivationTree{},
+		LemmaLinks: []LemmaLink{},
+		MetaLinks:  []MetaLink{},
+		Diagnostics: []Diagnostic{{
+			Line:     1,
+			Column:   1,
+			Severity: "error",
+			Message:  message,
+		}},
+	}
+}
+
 // ElaborateLeanSourceWithWorkspace elaborates a .lean file exclusively through the active Lean 4 kernel
-// (remote `lean-worker` container if configured, otherwise local `lean` subprocess).
-// It never silently switches to a regex/AST fallback: if the kernel fails or is unavailable,
-// it returns an explicit error diagnostic in the ProofForest.
+// using the default worker dispatcher.
 func ElaborateLeanSourceWithWorkspace(filename, source string, workspaceFiles map[string]string) *ProofForest {
+	forest, err := ElaborateLeanSourceWithDispatcher(context.Background(), DispatchContext{}, DefaultWorkerDispatcher(), filename, source, workspaceFiles)
+	if err != nil {
+		return NewDiagnosticForest(filename, source, err.Error())
+	}
+	return forest
+}
+
+// ElaborateLeanSourceWithDispatcher elaborates a .lean file through `dispatcher`
+// (supporting fair queueing, waiting cancellation, and workspace soft affinity).
+// Cache hits and workspace import-cycle diagnostics return immediately without entering the worker queue.
+func ElaborateLeanSourceWithDispatcher(ctx context.Context, meta DispatchContext, dispatcher WorkerDispatcher, filename, source string, workspaceFiles map[string]string) (*ProofForest, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if dispatcher == nil {
+		dispatcher = DefaultWorkerDispatcher()
+	}
+
 	clean := StripEmbeddedLayout(source)
 	sourceHash := ComputeSourceHash(clean)
 	res := ResolveWorkspaceImports(filename, clean, workspaceFiles)
@@ -141,7 +230,11 @@ func ElaborateLeanSourceWithWorkspace(filename, source string, workspaceFiles ma
 	}
 	cacheKey := buildForestCacheKey(backendTag, filename, clean, res)
 	if cached := globalForestLRU.get(cacheKey); cached != nil {
-		return cached
+		return cached, nil
+	}
+
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 
 	finalize := func(forest *ProofForest, cacheable bool) *ProofForest {
@@ -199,27 +292,29 @@ func ElaborateLeanSourceWithWorkspace(filename, source string, workspaceFiles ma
 		return finalize(&ProofForest{
 			EngineMode:  engineMode,
 			LeanVersion: leanVer,
-		}, true)
+		}, true), nil
 	}
 
-	if workerURL != "" {
-		forest, err := ElaborateViaRemoteWorkerWithDeps(workerURL, filename, clean, res)
-		if err != nil {
-			return mkErrorForest(activeEngineMode, "", "Lean worker error: "+err.Error())
+	if workerURL == "" {
+		rt := DetectLocalLeanToolchain()
+		if !rt.LeanDetected || rt.LeanPath == "" {
+			return mkErrorForest("no-kernel", "", "Lean 4 toolchain not found; install Lean 4 or configure -lean-worker to elaborate proofs."), nil
 		}
-		return finalize(forest, true)
 	}
 
-	rt := DetectLocalLeanToolchain()
-	if rt.LeanDetected && rt.LeanPath != "" {
-		forest, err := globalWorker.elaborateWithDeps(rt.LeanPath, filename, clean, res)
-		if err != nil {
-			return mkErrorForest(rt.EngineMode, rt.LeanVersion, "Lean kernel error: "+err.Error())
+	forest, err := dispatcher.Dispatch(ctx, meta, filename, clean, res)
+	if err != nil {
+		var rej DispatchRejection
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || errors.As(err, &rej) {
+			return nil, err
 		}
-		return finalize(forest, true)
+		if workerURL != "" {
+			return mkErrorForest(activeEngineMode, "", "Lean worker error: "+err.Error()), nil
+		}
+		rt := DetectLocalLeanToolchain()
+		return mkErrorForest(rt.EngineMode, rt.LeanVersion, "Lean kernel error: "+err.Error()), nil
 	}
-
-	return mkErrorForest("no-kernel", "", "Lean 4 toolchain not found; install Lean 4 or configure -lean-worker to elaborate proofs.")
+	return finalize(forest, true), nil
 }
 
 // stripLineComments strips nested `/- ... -/` block comments and `--` line comments from rawLine,

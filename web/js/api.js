@@ -12,6 +12,10 @@ export class ApiError extends Error {
   }
 }
 
+export function isAbortError(err) {
+  return Boolean(err && (err.name === 'AbortError' || err.cause?.name === 'AbortError'));
+}
+
 async function sendRequest(
   url,
   {
@@ -19,16 +23,22 @@ async function sendRequest(
     headers = {},
     body = undefined,
     timeoutMs = DEFAULT_TIMEOUT_MS,
+    signal = undefined,
     timeoutMessage = '',
     failureMessage = 'Network request failed',
   } = {},
 ) {
+  const timeoutSignal = AbortSignal.timeout(timeoutMs);
+  const fetchSignal = signal
+    ? (typeof AbortSignal.any === 'function' ? AbortSignal.any([signal, timeoutSignal]) : signal)
+    : timeoutSignal;
+
   try {
     const resp = await fetch(url, {
       method,
       headers,
       body,
-      signal: AbortSignal.timeout(timeoutMs),
+      signal: fetchSignal,
     });
 
     let data = null;
@@ -47,15 +57,21 @@ async function sendRequest(
     return data;
   } catch (err) {
     if (err instanceof ApiError) throw err;
-    if (err instanceof DOMException && err.name === 'TimeoutError') {
+    if (err?.name === 'TimeoutError') {
       const msg = timeoutMessage || `Request timed out after ${Math.round(timeoutMs / 1000)}s`;
       throw new ApiError(msg, 504, { cause: err });
+    }
+    if (err?.name === 'AbortError') {
+      throw err;
     }
     throw new ApiError(err?.message || failureMessage, 0, { cause: err });
   }
 }
 
-export async function requestJSON(url, { method = 'GET', body = undefined, timeoutMs = DEFAULT_TIMEOUT_MS } = {}) {
+export async function requestJSON(
+  url,
+  { method = 'GET', body = undefined, timeoutMs = DEFAULT_TIMEOUT_MS, signal = undefined } = {},
+) {
   const headers = {};
   let serializedBody;
   if (body !== undefined) {
@@ -67,6 +83,7 @@ export async function requestJSON(url, { method = 'GET', body = undefined, timeo
     headers,
     body: serializedBody,
     timeoutMs,
+    signal,
   });
 }
 
@@ -83,10 +100,11 @@ export async function uploadBinary(url, { contentType, body, timeoutMs = 45_000 
 
 export const api = {
   fetchStatus: () => requestJSON('/api/status', { timeoutMs: 5_000 }),
-  elaborate: ({ workspaceId, filename, source }) =>
+  elaborate: ({ workspaceId, filename, source }, { signal } = {}) =>
     requestJSON('/api/elaborate', {
       method: 'POST',
       timeoutMs: ELABORATE_TIMEOUT_MS,
+      signal,
       body: {
         workspaceId: workspaceId || undefined,
         filename,

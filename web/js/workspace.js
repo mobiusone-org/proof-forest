@@ -325,64 +325,28 @@ export class WorkspaceController {
 
   async persistFileRecord(rec, { elaborate = false, setActive = false } = {}) {
     if (!rec || !this.current.id) return null;
-    rec.saving = true;
-    this._inFlightSaves++;
-    this.cb.onSyncStatusChanged?.();
-
-    try {
-      const sendingSource = rec.source;
-      const sendingLayout = normalizeLayout(rec.layout);
-      const sendingSig = canonicalLayoutSig(sendingLayout);
-      const sourceChanged = sendingSource !== rec.savedSource;
-
-      const data = await api.saveWorkspaceFile(this.current.id, {
+    return this.saveBatchFiles({
+      files: [{
         path: rec.path,
-        source: sendingSource,
-        layout: sendingLayout,
-        elaborate,
-        setActive,
-      });
-
-      rec.savedSource = sendingSource;
-      rec.savedLayoutSig = sendingSig;
-      if (sourceChanged) {
-        this.current.sourceRev++;
-      }
-      this._recomputeDirty(rec);
-
-      if (data.forest) {
-        rec.forest = data.forest;
-        rec.elaboratedSource = data.forest.source || sendingSource;
-        rec.elaboratedAtRev = this.current.sourceRev;
-      }
-      return data;
-    } finally {
-      rec.saving = false;
-      this._inFlightSaves = Math.max(0, this._inFlightSaves - 1);
-      this.cb.onTreeChanged?.();
-    }
+        source: rec.source,
+        layout: rec.layout,
+        updateLayout: true,
+      }],
+      activePath: rec.path,
+      elaborate,
+      setActive,
+    });
   }
 
   /**
-   * Atomically persists one or more workspace files (e.g. symbol rename or multi-file Undo/Redo)
-   * and re-elaborates `activePath` against the updated workspace on the server.
+   * Atomically persists one or more workspace files (single save, layout auto-save, symbol rename,
+   * or multi-file Undo/Redo) and optionally re-elaborates `activePath` on the server.
    */
   async saveBatchFiles({ files, activePath = this.current.activePath, elaborate = true, setActive = false }) {
-    if (!Array.isArray(files) || files.length === 0) return null;
+    if (!Array.isArray(files) || files.length === 0 || !this.current.id) return null;
     if (this._saveTimer) {
       clearTimeout(this._saveTimer);
       this._saveTimer = null;
-    }
-
-    if (!this.current.id) {
-      const activeUpdate = files.find((f) => f.path === activePath) || files[0];
-      const forest = elaborate
-        ? await api.elaborate({
-            filename: activeUpdate.path,
-            source: activeUpdate.source,
-          })
-        : null;
-      return { savedPaths: files.map((f) => f.path), forest };
     }
 
     const touchedRecs = [];
@@ -397,13 +361,40 @@ export class WorkspaceController {
     this.cb.onSyncStatusChanged?.();
 
     try {
-      const payloadFiles = files.map((f) => ({
-        path: f.path,
-        source: f.source,
-        layout: f.layout ? normalizeLayout(f.layout) : undefined,
-        updateLayout: Boolean(f.updateLayout || f.layout),
-      }));
+      let anySourceChanged = false;
+      const sentEntries = files.map((f) => {
+        const rec = this.current.files.get(f.path);
+        const sendingSource = f.source;
+        const updateLayout = Boolean(f.updateLayout || f.layout);
+        const sendingLayout = updateLayout ? normalizeLayout(f.layout) : undefined;
+        const sendingLayoutSig = sendingLayout ? canonicalLayoutSig(sendingLayout) : '';
 
+        if (!rec || sendingSource !== rec.savedSource) {
+          anySourceChanged = true;
+        }
+        // Apply caller-supplied source/layout synchronously before yielding to `await` so
+        // concurrent user edits during network flight are never overwritten on completion.
+        if (rec) {
+          if (rec.source !== sendingSource) {
+            rec.source = sendingSource;
+          }
+          if (updateLayout && sendingLayout && canonicalLayoutSig(rec.layout) !== sendingLayoutSig) {
+            rec.layout = sendingLayout;
+          }
+        }
+        return {
+          payload: {
+            path: f.path,
+            source: sendingSource,
+            layout: sendingLayout,
+            updateLayout,
+          },
+          sendingSource,
+          sendingLayoutSig,
+        };
+      });
+
+      const payloadFiles = sentEntries.map((e) => e.payload);
       const data = await api.saveWorkspaceFiles(this.current.id, {
         files: payloadFiles,
         activeFile: activePath || undefined,
@@ -411,17 +402,22 @@ export class WorkspaceController {
         setActive,
       });
 
-      this.current.sourceRev++;
-      for (const f of payloadFiles) {
-        const rec = this.current.files.get(f.path);
-        if (!rec) continue;
-        rec.source = f.source;
-        rec.savedSource = f.source;
-        if (f.updateLayout && f.layout) {
-          rec.layout = normalizeLayout(f.layout);
-          rec.savedLayoutSig = canonicalLayoutSig(rec.layout);
+      if (anySourceChanged) {
+        this.current.sourceRev++;
+      }
+      let activeSendingSource = null;
+      for (const entry of sentEntries) {
+        const { payload, sendingSource, sendingLayoutSig } = entry;
+        if (payload.path === activePath) {
+          activeSendingSource = sendingSource;
         }
-        if (f.path !== activePath) {
+        const rec = this.current.files.get(payload.path);
+        if (!rec) continue;
+        rec.savedSource = sendingSource;
+        if (payload.updateLayout && payload.layout) {
+          rec.savedLayoutSig = sendingLayoutSig;
+        }
+        if (payload.path !== activePath) {
           // Sibling source changed on disk; invalidate cached forest so switching to it re-elaborates cleanly
           rec.forest = null;
           rec.elaboratedSource = null;
@@ -432,7 +428,7 @@ export class WorkspaceController {
 
       if (data.forest && activePath) {
         const activeRec = this.current.files.get(activePath);
-        if (activeRec) {
+        if (activeRec && (activeSendingSource === null || activeRec.source === activeSendingSource)) {
           activeRec.forest = data.forest;
           activeRec.elaboratedSource = data.forest.source || activeRec.source;
           activeRec.elaboratedAtRev = this.current.sourceRev;
@@ -522,15 +518,15 @@ export class WorkspaceController {
       ? prof.starterTemplate(safeIdent)
       : `-- ${normPath}\n`;
 
-    const data = await api.saveWorkspaceFile(this.current.id, {
-      path: normPath,
-      source: starter,
+    const data = await api.saveWorkspaceFiles(this.current.id, {
+      files: [{ path: normPath, source: starter, updateLayout: false }],
+      activeFile: normPath,
       elaborate: true,
       setActive: true,
     });
 
     this.current.sourceRev++;
-    const savedPath = data.savedPath || normPath;
+    const savedPath = data.savedPaths?.[0] || normPath;
     const emptyLayout = normalizeLayout(null);
     const rec = {
       path: savedPath,

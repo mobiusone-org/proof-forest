@@ -5,14 +5,9 @@ import (
 	"strings"
 )
 
-// EnrichForestForEditing annotates a ProofForest with prover metadata, editability flags,
-// and context-aware rule suggestions for open subgoals.
-func EnrichForestForEditing(forest *ProofForest) {
-	EnrichForestForEditingWithImports(forest, nil)
-}
-
-// EnrichForestForEditingWithImports annotates a ProofForest while also surfacing theorems
-// imported from sibling `.lean` files in the same workspace.
+// EnrichForestForEditingWithImports annotates a ProofForest with editability flags,
+// cross-theorem `LemmaLinks`/`LemmaRefs`, and context-aware rule suggestions while surfacing
+// theorems imported from sibling `.lean` files in the same workspace.
 func EnrichForestForEditingWithImports(forest *ProofForest, imported []DerivationTree) {
 	if forest == nil {
 		return
@@ -24,12 +19,29 @@ func EnrichForestForEditingWithImports(forest *ProofForest, imported []Derivatio
 		forest.FileExt = ".lean"
 	}
 
-	callees := map[string][]string{}
-	for _, lk := range forest.LemmaLinks {
-		callees[lk.ToTreeID] = appendUnique(callees[lk.ToTreeID], lk.FromTreeID)
-	}
-
 	attachDiagnosticsToNodes(forest)
+
+	lemmaLinks := make([]LemmaLink, 0)
+	callees := map[string][]string{}
+	for tIdx := range forest.Trees {
+		tree := &forest.Trees[tIdx]
+		for _, n := range tree.Nodes {
+			n.LemmaRefs = collectNodeLemmaRefs(n, tree, forest.Trees, imported)
+			for _, ref := range n.LemmaRefs {
+				if ref.TreeID != "" && ref.TreeID != tree.ID {
+					lemmaLinks = append(lemmaLinks, LemmaLink{
+						ID:         "lem_" + ref.TreeID + "_" + n.ID,
+						FromTreeID: ref.TreeID,
+						ToTreeID:   tree.ID,
+						ToNodeID:   n.ID,
+						LemmaName:  ref.Name,
+					})
+					callees[tree.ID] = appendUnique(callees[tree.ID], ref.TreeID)
+				}
+			}
+		}
+	}
+	forest.LemmaLinks = lemmaLinks
 
 	for tIdx := range forest.Trees {
 		tree := &forest.Trees[tIdx]
@@ -57,19 +69,16 @@ func EnrichForestForEditingWithImports(forest *ProofForest, imported []Derivatio
 			callableTheorems = append(callableTheorems, imported...)
 		}
 		for _, n := range tree.Nodes {
-			isUnifyLeaf := strings.HasPrefix(n.RuleName, "unify")
-			n.LemmaRefs = collectNodeLemmaRefs(n, tree, forest.Trees, imported)
 			_, subtreeOK := ComputeSubtreeRange(tree, n)
-
-			if n.RuleKind == "open" || n.Status == "open" || n.HasError {
-				n.CanEdit = (n.Hole != nil) || (n.HasError && subtreeOK && !isUnifyLeaf)
-				n.CanPrune = n.HasError && n.RuleKind != "open" && subtreeOK && !isUnifyLeaf
+			if n.Status == "open" || n.Status == "error" {
+				n.CanEdit = (n.Hole != nil) || (n.Status == "error" && subtreeOK)
+				n.CanPrune = n.Status == "error" && subtreeOK
 				if n.CanEdit {
 					n.Actions = synthesizeLeanActions(tree, n, callableTheorems)
 				}
 			} else {
 				n.CanEdit = false
-				n.CanPrune = subtreeOK && !isUnifyLeaf
+				n.CanPrune = subtreeOK
 			}
 		}
 	}
@@ -145,7 +154,7 @@ func collectNodeLemmaRefs(node *DerivationNode, ownerTree *DerivationTree, local
 	if raw == "" {
 		raw = strings.TrimSpace(node.Tactic)
 	}
-	if raw == "" || node.RuleKind == "open" {
+	if raw == "" || node.Status == "open" {
 		return nil
 	}
 
@@ -324,7 +333,7 @@ func attachDiagnosticsToNodes(forest *ProofForest) {
 			bestSpanLen := int(^uint(0) >> 1)
 
 			isAttemptedStep := func(n *DerivationNode) bool {
-				return n != nil && n.Status != "open" && n.RuleKind != "open"
+				return n != nil && n.Status != "open"
 			}
 
 			for _, n := range tr.Nodes {
@@ -539,7 +548,7 @@ func synthesizeLeanActions(tree *DerivationTree, node *DerivationNode, priorTheo
 			continue
 		}
 		arity, concl := inspectArrowSignature(h.Type)
-		if arity > 0 && conclusionCompatible(concl, goalNorm) {
+		if arity > 0 && conclusionCompatible(h.ConclusionHead, node.GoalHead, concl, goalNorm) {
 			strict := normalizeFormula(concl) == goalNorm
 			actions = append(actions, RuleAction{
 				ID:          "apply_" + h.Name,
@@ -558,7 +567,7 @@ func synthesizeLeanActions(tree *DerivationTree, node *DerivationNode, priorTheo
 			continue
 		}
 		arity, concl := inspectTheoremForApply(thm)
-		if conclusionCompatible(concl, goalNorm) {
+		if conclusionCompatible(thm.ConclusionHead, node.GoalHead, concl, goalNorm) {
 			strict := normalizeFormula(concl) == goalNorm
 			desc := fmt.Sprintf("Apply theorem %s : %s", thm.Name, thm.Statement)
 			if thm.OriginModule != "" {
@@ -811,7 +820,7 @@ func inspectTheoremForApply(thm DerivationTree) (arity int, conclusion string) {
 	return inspectArrowSignature(thm.Statement)
 }
 
-func conclusionCompatible(concl, goal string) bool {
+func conclusionCompatible(conclHead, goalHead, concl, goal string) bool {
 	c := normalizeFormula(concl)
 	g := normalizeFormula(goal)
 	if c == "" || g == "" {
@@ -819,6 +828,11 @@ func conclusionCompatible(concl, goal string) bool {
 	}
 	if c == g {
 		return true
+	}
+	if conclHead != "" && goalHead != "" {
+		return conclHead == "*" || goalHead == "*" ||
+			conclHead == goalHead ||
+			shortDeclName(conclHead) == shortDeclName(goalHead)
 	}
 	cHead := strings.Fields(c)
 	gHead := strings.Fields(g)
@@ -828,63 +842,6 @@ func conclusionCompatible(concl, goal string) bool {
 		}
 		if len(cHead) == 1 && len(cHead[0]) <= 2 && cHead[0][0] >= 'A' && cHead[0][0] <= 'Z' {
 			return true
-		}
-	}
-	return hasSharedCustomNotationSymbol(c, g)
-}
-
-func isBuiltInFormulaPunctOrOp(r rune) bool {
-	switch r {
-	case '=', '≠', '<', '>', '≤', '≥', '+', '-', '*', '/', '%', '^',
-		'∧', '∨', '→', '←', '↔', '¬', '∀', '∃', '⊤', '⊥',
-		':', ',', ';', '.', '(', ')', '[', ']', '{', '}', '⟨', '⟩',
-		'_', '\'', '?', '!', '·', 'ℕ', 'ℤ', 'ℚ', 'ℝ':
-		return true
-	}
-	if (r >= '0' && r <= '9') || (r >= '₀' && r <= '₉') ||
-		(r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') ||
-		(r >= 'α' && r <= 'ω') || (r >= 'Α' && r <= 'Ω') ||
-		(r >= 'ₐ' && r <= 'ₜ') {
-		return true
-	}
-	return false
-}
-
-func extractCustomSymbolTokens(s string) []string {
-	var out []string
-	var cur strings.Builder
-	flush := func() {
-		if cur.Len() > 0 {
-			tok := cur.String()
-			out = appendUnique(out, tok)
-			cur.Reset()
-		}
-	}
-	for _, r := range s {
-		if r <= ' ' || isBuiltInFormulaPunctOrOp(r) {
-			flush()
-			continue
-		}
-		cur.WriteRune(r)
-	}
-	flush()
-	return out
-}
-
-func hasSharedCustomNotationSymbol(c, g string) bool {
-	cSyms := extractCustomSymbolTokens(c)
-	if len(cSyms) == 0 {
-		return false
-	}
-	gSyms := extractCustomSymbolTokens(g)
-	if len(gSyms) == 0 {
-		return false
-	}
-	for _, cs := range cSyms {
-		for _, gs := range gSyms {
-			if cs == gs {
-				return true
-			}
 		}
 	}
 	return false

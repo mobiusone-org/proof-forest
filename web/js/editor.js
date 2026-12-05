@@ -984,22 +984,10 @@ export class SourceStudio {
     this.externalTheorems = Array.isArray(forest?.externalTheorems) ? forest.externalTheorems : [];
 
     // Build canonical theorem spans from elaborated DerivationTrees (or language fallback scanner)
-    const errLines = new Set(
-      this.diagnostics.filter((d) => d.severity === 'error').map((d) => d.line),
-    );
-
     if (Array.isArray(forest?.trees) && forest.trees.length > 0) {
       this.spans = forest.trees.map((t) => {
         const startLine = Math.max(1, t.startLine || 1);
         const endLine = Math.max(startLine, t.endLine || startLine);
-        const nodeHasErr = Array.isArray(t.nodes) && t.nodes.some((n) => n.hasError);
-        let diagInSpan = false;
-        for (const ln of errLines) {
-          if (ln >= startLine && ln <= endLine) {
-            diagInSpan = true;
-            break;
-          }
-        }
         return {
           id: t.id,
           rootId: t.rootId,
@@ -1007,7 +995,7 @@ export class SourceStudio {
           declKind: t.declKind || 'theorem',
           startLine,
           endLine,
-          tone: (t.verdict === 'error' || nodeHasErr || diagInSpan)
+          tone: t.verdict === 'error'
             ? 'error'
             : (t.verdict === 'incomplete' || t.verdict === 'unchecked')
               ? 'open'

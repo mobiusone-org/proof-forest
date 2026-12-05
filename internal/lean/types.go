@@ -126,35 +126,33 @@ type Diagnostic struct {
 }
 
 type ForestStats struct {
-	TotalTrees   int `json:"totalTrees"`
-	TotalNodes   int `json:"totalNodes"`
-	ProvenNodes  int `json:"provenNodes"`
-	OpenGoals    int `json:"openGoals"`
-	MacroNodes   int `json:"macroNodes"`
-	CoupledPairs int `json:"coupledPairs"`
+	TotalTrees int `json:"totalTrees"`
+	TotalNodes int `json:"totalNodes"`
+	OpenGoals  int `json:"openGoals"`
 }
 
 type DerivationTree struct {
-	ID           string            `json:"id"`
-	Name         string            `json:"name"`
-	OriginModule string            `json:"originModule,omitempty"`
-	OriginFile   string            `json:"originFile,omitempty"`
-	DeclKind     string            `json:"declKind"` // theorem | lemma | example | def
-	Statement    string            `json:"statement"`
-	Verdict      string            `json:"verdict"` // verified | axiomatic | incomplete | error | unchecked
-	UsedAxioms   []string          `json:"usedAxioms,omitempty"`
-	Range        *SyntaxRange      `json:"range,omitempty"`
-	StartLine    int               `json:"startLine"`
-	EndLine      int               `json:"endLine"`
-	RootID       string            `json:"rootId"`
-	Nodes        []*DerivationNode `json:"nodes"`
+	ID             string            `json:"id"`
+	Name           string            `json:"name"`
+	OriginModule   string            `json:"originModule,omitempty"`
+	OriginFile     string            `json:"originFile,omitempty"`
+	DeclKind       string            `json:"declKind"` // theorem | lemma | example | def
+	Statement      string            `json:"statement"`
+	ConclusionHead string            `json:"conclusionHead,omitempty"`
+	Verdict        string            `json:"verdict"` // verified | axiomatic | incomplete | error | unchecked
+	UsedAxioms     []string          `json:"usedAxioms,omitempty"`
+	Range          *SyntaxRange      `json:"range,omitempty"`
+	StartLine      int               `json:"startLine"`
+	EndLine        int               `json:"endLine"`
+	RootID         string            `json:"rootId"`
+	Nodes          []*DerivationNode `json:"nodes"`
 }
 
 type Hypothesis struct {
-	Name   string `json:"name"`
-	Type   string `json:"type"`
-	IsNew  bool   `json:"isNew,omitempty"`
-	Origin string `json:"origin,omitempty"`
+	Name           string `json:"name"`
+	Type           string `json:"type"`
+	ConclusionHead string `json:"conclusionHead,omitempty"`
+	IsNew          bool   `json:"isNew,omitempty"`
 }
 
 type RuleAction struct {
@@ -171,31 +169,29 @@ type RuleAction struct {
 }
 
 type DerivationNode struct {
-	ID          string             `json:"id"`
-	Path        string             `json:"path,omitempty"`
-	TreeID      string             `json:"treeId"`
-	ParentID    string             `json:"parentId,omitempty"`
-	PremiseIDs  []string           `json:"premiseIds"`
-	BranchLabel string             `json:"branchLabel,omitempty"`
-	Goal        string             `json:"goal"`
-	Tactic      string             `json:"tactic"`
-	RawTactic   string             `json:"rawTactic"`
-	RuleName    string             `json:"ruleName"`
-	RuleKind    string             `json:"ruleKind"` // intro | structural | rewrite | apply | macro | axiom | open
-	Status      string             `json:"status"`   // closed | open | error
-	Range       *SyntaxRange       `json:"range,omitempty"`
-	Hole        *GoalHole          `json:"hole,omitempty"`
-	Hypotheses  []Hypothesis       `json:"hypotheses"`
-	AddedHyps   []Hypothesis       `json:"addedHyps,omitempty"`
-	MetaVars    []string           `json:"metaVars,omitempty"`
-	Depth       int                `json:"depth"`
-	SourceLine  int                `json:"sourceLine"`
-	CanEdit     bool               `json:"canEdit,omitempty"`
-	CanPrune    bool               `json:"canPrune,omitempty"`
-	HasError    bool               `json:"hasError,omitempty"`
-	Errors      []Diagnostic       `json:"errors,omitempty"`
-	LemmaRefs   []TheoremRefTarget `json:"lemmaRefs,omitempty"`
-	Actions     []RuleAction       `json:"actions,omitempty"`
+	ID         string             `json:"id"`
+	TreeID     string             `json:"treeId"`
+	ParentID   string             `json:"parentId,omitempty"`
+	PremiseIDs []string           `json:"premiseIds"`
+	Goal       string             `json:"goal"`
+	GoalHead   string             `json:"goalHead,omitempty"`
+	Tactic     string             `json:"tactic"`
+	RawTactic  string             `json:"rawTactic"`
+	RuleName   string             `json:"ruleName"`
+	RuleKind   string             `json:"ruleKind"` // intro | structural | rewrite | apply | macro | axiom | open
+	Status     string             `json:"status"`   // closed | open | error
+	Range      *SyntaxRange       `json:"range,omitempty"`
+	Hole       *GoalHole          `json:"hole,omitempty"`
+	Hypotheses []Hypothesis       `json:"hypotheses"`
+	MetaVars   []string           `json:"metaVars,omitempty"`
+	Depth      int                `json:"depth"`
+	SourceLine int                `json:"sourceLine"`
+	CanEdit    bool               `json:"canEdit,omitempty"`
+	CanPrune   bool               `json:"canPrune,omitempty"`
+	HasError   bool               `json:"hasError,omitempty"`
+	Errors     []Diagnostic       `json:"errors,omitempty"`
+	LemmaRefs  []TheoremRefTarget `json:"lemmaRefs,omitempty"`
+	Actions    []RuleAction       `json:"actions,omitempty"`
 }
 
 type LemmaLink struct {

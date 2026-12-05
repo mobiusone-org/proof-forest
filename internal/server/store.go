@@ -163,10 +163,6 @@ func NewWorkspaceStore(examplesFS embed.FS, rootDir string) (*WorkspaceStore, er
 	return st, nil
 }
 
-func (s *WorkspaceStore) RootDir() string {
-	return s.rootDir
-}
-
 func (s *WorkspaceStore) Templates() []WorkspaceTemplate {
 	out := make([]WorkspaceTemplate, len(s.templates))
 	copy(out, s.templates)
@@ -434,8 +430,13 @@ func writeProjectMetaFile(wsDir string, meta WorkspaceMeta) error {
 	return atomicWriteFile(metaPath, append(b, '\n'))
 }
 
-func (s *WorkspaceStore) scanWorkspaceFilesLocked(wsDir string) ([]WorkspaceFileEntry, error) {
-	var files []WorkspaceFileEntry
+type discoveredWorkspaceFile struct {
+	relPOSIX string
+	fullPath string
+}
+
+func (s *WorkspaceStore) scanWorkspaceFilePathsLocked(wsDir string) ([]discoveredWorkspaceFile, error) {
+	var found []discoveredWorkspaceFile
 	err := filepath.WalkDir(wsDir, func(curPath string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return nil
@@ -475,18 +476,39 @@ func (s *WorkspaceStore) scanWorkspaceFilesLocked(wsDir string) ([]WorkspaceFile
 		if nErr != nil {
 			return nil
 		}
+		found = append(found, discoveredWorkspaceFile{
+			relPOSIX: relPOSIX,
+			fullPath: curPath,
+		})
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	sort.Slice(found, func(i, j int) bool {
+		return found[i].relPOSIX < found[j].relPOSIX
+	})
+	return found, nil
+}
 
-		rawBytes, readErr := os.ReadFile(curPath)
+func (s *WorkspaceStore) scanWorkspaceFilesLocked(wsDir string) ([]WorkspaceFileEntry, error) {
+	paths, err := s.scanWorkspaceFilePathsLocked(wsDir)
+	if err != nil {
+		return nil, err
+	}
+	files := make([]WorkspaceFileEntry, 0, len(paths))
+	for _, item := range paths {
+		rawBytes, readErr := os.ReadFile(item.fullPath)
 		if readErr != nil {
-			return nil
+			continue
 		}
 		rawStr := string(rawBytes)
-		drv := lean.DriverForFilename(relPOSIX)
+		drv := lean.DriverForFilename(item.relPOSIX)
 		var layout *lean.SidecarLayout
 
-		scRel := SidecarRelPathForSource(relPOSIX)
+		scRel := SidecarRelPathForSource(item.relPOSIX)
 		if _, scFull, scErr := resolveSafeFileInWorkspace(wsDir, scRel); scErr == nil {
-			if scBytes, err := os.ReadFile(scFull); err == nil {
+			if scBytes, sErr := os.ReadFile(scFull); sErr == nil {
 				var parsed lean.SidecarLayout
 				if json.Unmarshal(scBytes, &parsed) == nil {
 					layout = &parsed
@@ -498,19 +520,11 @@ func (s *WorkspaceStore) scanWorkspaceFilesLocked(wsDir string) ([]WorkspaceFile
 		}
 		cleanSrc := drv.StripEmbeddedLayout(rawStr)
 		files = append(files, WorkspaceFileEntry{
-			Path:   relPOSIX,
+			Path:   item.relPOSIX,
 			Source: cleanSrc,
 			Layout: layout,
 		})
-		return nil
-	})
-	if err != nil {
-		return nil, err
 	}
-
-	sort.Slice(files, func(i, j int) bool {
-		return files[i].Path < files[j].Path
-	})
 	return files, nil
 }
 
@@ -532,14 +546,14 @@ func (s *WorkspaceStore) ListWorkspaces() ([]WorkspaceMeta, error) {
 		if dErr != nil {
 			continue
 		}
-		files, fErr := s.scanWorkspaceFilesLocked(wsDir)
-		if fErr != nil || len(files) == 0 {
+		paths, fErr := s.scanWorkspaceFilePathsLocked(wsDir)
+		if fErr != nil || len(paths) == 0 {
 			continue
 		}
 		meta := readProjectMetaFile(wsDir, wsID)
-		meta.FileCount = len(files)
-		if !containsFilePath(files, meta.ActiveFile) {
-			meta.ActiveFile = files[0].Path
+		meta.FileCount = len(paths)
+		if !containsDiscoveredPath(paths, meta.ActiveFile) {
+			meta.ActiveFile = paths[0].relPOSIX
 		}
 		if meta.UpdatedAt == "" {
 			if info, iErr := ent.Info(); iErr == nil {
@@ -662,11 +676,11 @@ func (s *WorkspaceStore) UpdateWorkspaceMeta(wsID, newTitle, activeFile string) 
 		if nErr != nil {
 			return nil, nErr
 		}
-		files, sErr := s.scanWorkspaceFilesLocked(wsDir)
+		paths, sErr := s.scanWorkspaceFilePathsLocked(wsDir)
 		if sErr != nil {
 			return nil, sErr
 		}
-		if !containsFilePath(files, norm) {
+		if !containsDiscoveredPath(paths, norm) {
 			return nil, fmt.Errorf("active file %q does not exist in workspace", norm)
 		}
 		meta.ActiveFile = norm
@@ -700,47 +714,17 @@ func (s *WorkspaceStore) DeleteWorkspace(wsID string) error {
 	return nil
 }
 
-// SaveFile persists both clean source and updated SidecarLayout onto disk.
-func (s *WorkspaceStore) SaveFile(wsID, relPath, source string, layout *lean.SidecarLayout, setActive bool) (*WorkspaceSnapshot, string, error) {
-	return s.saveFileInternal(wsID, relPath, source, layout, setActive, true)
-}
-
 // SaveSourceOnly persists mutated source code without touching or deleting an existing `.proof-forest.json` sidecar.
 func (s *WorkspaceStore) SaveSourceOnly(wsID, relPath, source string, setActive bool) (*WorkspaceSnapshot, string, error) {
-	return s.saveFileInternal(wsID, relPath, source, nil, setActive, false)
-}
-
-func (s *WorkspaceStore) saveFileInternal(wsID, relPath, source string, layout *lean.SidecarLayout, setActive, updateLayout bool) (*WorkspaceSnapshot, string, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	wsDir, err := s.resolveWorkspaceDirLocked(wsID)
-	if err != nil {
+	snap, savedPaths, err := s.SaveFiles(wsID, []BatchFileUpdate{{
+		Path:         relPath,
+		Source:       source,
+		UpdateLayout: false,
+	}}, relPath, setActive)
+	if err != nil || len(savedPaths) == 0 {
 		return nil, "", err
 	}
-	if _, err := os.Stat(wsDir); err != nil {
-		return nil, "", fmt.Errorf("%w: %q", ErrWorkspaceNotFound, wsID)
-	}
-
-	normSrc, err := lean.NormalizeSourceWorkspacePath(relPath)
-	if err != nil {
-		return nil, "", err
-	}
-	if err := s.writeWorkspaceFileLocked(wsDir, normSrc, source, layout, updateLayout); err != nil {
-		return nil, "", err
-	}
-
-	meta := readProjectMetaFile(wsDir, wsID)
-	if setActive || meta.ActiveFile == "" {
-		meta.ActiveFile = normSrc
-	}
-	meta.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
-	if err := writeProjectMetaFile(wsDir, meta); err != nil {
-		return nil, "", err
-	}
-
-	snap, err := s.loadWorkspaceLocked(wsID)
-	return snap, normSrc, err
+	return snap, savedPaths[0], nil
 }
 
 // SaveFiles atomically validates and persists multiple workspace files under a single store lock.
@@ -1296,6 +1280,18 @@ func cleanupEmptyParents(wsDir, startDir string) {
 		_ = os.Remove(cur)
 		cur = filepath.Dir(cur)
 	}
+}
+
+func containsDiscoveredPath(paths []discoveredWorkspaceFile, target string) bool {
+	if target == "" {
+		return false
+	}
+	for _, p := range paths {
+		if p.relPOSIX == target {
+			return true
+		}
+	}
+	return false
 }
 
 func containsFilePath(files []WorkspaceFileEntry, target string) bool {

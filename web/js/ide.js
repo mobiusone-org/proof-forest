@@ -333,13 +333,6 @@ function findTopLevelColon(s) {
   return -1;
 }
 
-const LEAN4_TOP_STOP_WORDS = new Set([
-  'import', 'open', 'variable', 'variables', 'namespace', 'section', 'end',
-  'universe', 'universes', 'export', 'mutual',
-  'notation', 'prefix', 'postfix', 'infix', 'infixl', 'infixr',
-  'set_option', 'deriving', 'attribute', 'include', 'omit',
-]);
-
 const MODIFIER_WORDS = new Set([
   'private', 'protected', 'noncomputable', 'partial', 'unsafe', 'scoped', 'local',
   'Local', 'Global',
@@ -392,6 +385,7 @@ export function extractFileSymbols(source, filePath = 'Main.lean', profile = nul
     : filePath.replace(/\.[^.]+$/, '').replace(/\//g, '.');
 
   const declStarters = activeProfile.vocabulary?.declStarters || new Set(['theorem', 'lemma', 'def', 'inductive']);
+  const topStopWords = activeProfile.vocabulary?.topStopWords || new Set();
   const anonStarter = activeProfile.id === 'rocq' ? 'Example' : 'example';
 
   // Track namespace / Module scope by 1-based line
@@ -540,7 +534,7 @@ export function extractFileSymbols(source, filePath = 'Main.lean', profile = nul
     }
 
     const stopHead = trimmed.replace(/^(?:(?:scoped|local)\s+)+/, '').split(/[\s:]/)[0];
-    if (atTopOrNsIndent && (trimmed.startsWith('#') || LEAN4_TOP_STOP_WORDS.has(stopHead))) {
+    if (atTopOrNsIndent && (trimmed.startsWith('#') || topStopWords.has(stopHead))) {
       finalizeCurrent(line1);
       pendingAttrLine = 0;
       continue;
@@ -1227,6 +1221,26 @@ export function computeCompletions({
     }
   }
 
+  const knownInductiveNames = new Set(['False', 'And', 'Or', 'Exists', 'Nat', 'List', 'Option', 'Sum', 'Prod']);
+  for (const srcAnalysis of [analysis, ...importedAnalyses]) {
+    for (const d of srcAnalysis?.declarations || []) {
+      if (d.category === 'ind' && d.shortName) {
+        knownInductiveNames.add(d.shortName);
+      }
+      if (d.category === 'ind' && d.qualifiedName) {
+        knownInductiveNames.add(d.qualifiedName);
+      }
+    }
+  }
+  const hasInductiveHead = (typeStr) => {
+    if (!typeStr) return false;
+    if (/[∨∧∃↔⊥]/.test(typeStr)) return true;
+    for (const tok of typeStr.split(/[^A-Za-z0-9_'.α-ωΑ-Ω₀-₉ₐ-ₜ⁰-⁹]+/)) {
+      if (tok && knownInductiveNames.has(tok)) return true;
+    }
+    return false;
+  };
+
   for (const hyp of localMap.values()) {
     const mScore = scoreCandidateMatch(hyp.name, prefix);
     if (prefix && mScore <= 0) continue;
@@ -1239,7 +1253,7 @@ export function computeCompletions({
     } else if ((tacticVerb === 'apply' || tacticVerb === 'eapply' || tacticVerb === 'refine') && goalFit.conclusion) {
       boost += 110;
       recommended = true;
-    } else if ((tacticVerb === 'cases' || tacticVerb === 'induction' || tacticVerb === 'destruct') && /[∨∧∃]|Step|HasType|Steps|List|Option/.test(hyp.type)) {
+    } else if ((tacticVerb === 'cases' || tacticVerb === 'induction' || tacticVerb === 'destruct') && hasInductiveHead(hyp.type)) {
       boost += 85;
       recommended = true;
     } else if (rwBracketMatch && /[=↔]/.test(hyp.type)) {

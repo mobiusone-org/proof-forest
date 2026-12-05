@@ -18,7 +18,7 @@ func main() {
 		fmt.Fprintf(os.Stderr, "failed to write %s: %v\n", *out, err)
 		os.Exit(1)
 	}
-	forest := lean.ElaborateLeanSource(*out, src)
+	forest := lean.ElaborateLeanSourceWithWorkspace(*out, src, nil)
 	errCount := 0
 	for _, d := range forest.Diagnostics {
 		if d.Severity == "error" {

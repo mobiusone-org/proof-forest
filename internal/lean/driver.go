@@ -11,8 +11,6 @@ import (
 // ProverDriver abstracts prover-specific elaboration, interactive proof patching,
 // and embedded layout comments so the HTTP workspace layer and whiteboard stay prover-agnostic.
 type ProverDriver interface {
-	LanguageID() string
-	DisplayName() string
 	FileExtensions() []string
 	Elaborate(filename, source string, workspaceFiles map[string]string) *ProofForest
 	Mutate(req MutateRequest, workspaceFiles map[string]string) (*MutateResponse, error)
@@ -127,8 +125,6 @@ func DriverForFilename(filename string) ProverDriver {
 	return defaultLeanDriver
 }
 
-func (d *LeanDriver) LanguageID() string       { return "lean4" }
-func (d *LeanDriver) DisplayName() string      { return "Lean 4" }
 func (d *LeanDriver) FileExtensions() []string { return []string{".lean"} }
 
 func (d *LeanDriver) Elaborate(filename, source string, workspaceFiles map[string]string) *ProofForest {
@@ -151,8 +147,6 @@ func (d *LeanDriver) EmbedLayoutComment(source string, layout *SidecarLayout) st
 	return EmbedLayoutComment(source, layout)
 }
 
-func (s *stubProverDriver) LanguageID() string       { return s.id }
-func (s *stubProverDriver) DisplayName() string      { return s.displayName }
 func (s *stubProverDriver) FileExtensions() []string { return s.exts }
 
 func (s *stubProverDriver) Elaborate(filename, source string, _ map[string]string) *ProofForest {

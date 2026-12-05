@@ -11,18 +11,25 @@ import (
 	"unicode/utf8"
 )
 
-var (
-	declHeaderRe = regexp.MustCompile(`^(theorem|lemma|example)\s+([A-Za-z0-9_'.α-ωΑ-Ω₀-₉]+)?\s*(.*)$`)
-	byAssignRe   = regexp.MustCompile(`:=\s*by\b`)
-)
+var byAssignRe = regexp.MustCompile(`:=\s*by\b`)
 
 type declBlock struct {
 	kind      string
 	name      string
+	nsPrefix  string
 	header    string
 	startLine int
 	endLine   int
 	isPrivate bool
+	scopeKey  string
+	ctorNames []string
+}
+
+func (d declBlock) qualName() string {
+	if d.nsPrefix == "" || d.name == "" || strings.HasPrefix(d.name, "example_") {
+		return d.name
+	}
+	return d.nsPrefix + "." + d.name
 }
 
 // ComputeSourceHash returns the hex SHA-256 digest of normalized clean source.
@@ -117,11 +124,6 @@ func buildForestCacheKey(backendKey, filename, cleanSource string, res Workspace
 	return hex.EncodeToString(sum[:])
 }
 
-// ElaborateLeanSource elaborates a standalone .lean file without sibling workspace imports.
-func ElaborateLeanSource(filename, source string) *ProofForest {
-	return ElaborateLeanSourceWithWorkspace(filename, source, nil)
-}
-
 // ElaborateLeanSourceWithWorkspace elaborates a .lean file exclusively through the active Lean 4 kernel
 // (remote `lean-worker` container if configured, otherwise local `lean` subprocess).
 // It never silently switches to a regex/AST fallback: if the kernel fails or is unavailable,
@@ -187,7 +189,7 @@ func ElaborateLeanSourceWithWorkspace(filename, source string, workspaceFiles ma
 		engineMode := activeEngineMode
 		leanVer := ""
 		if workerURL == "" {
-			if rt := DetectLocalLeanToolchain(""); rt.LeanDetected {
+			if rt := DetectLocalLeanToolchain(); rt.LeanDetected {
 				leanVer = rt.LeanVersion
 				engineMode = rt.EngineMode
 			} else {
@@ -208,7 +210,7 @@ func ElaborateLeanSourceWithWorkspace(filename, source string, workspaceFiles ma
 		return finalize(forest, true)
 	}
 
-	rt := DetectLocalLeanToolchain("")
+	rt := DetectLocalLeanToolchain()
 	if rt.LeanDetected && rt.LeanPath != "" {
 		forest, err := globalWorker.elaborateWithDeps(rt.LeanPath, filename, clean, res)
 		if err != nil {
@@ -307,11 +309,56 @@ func isNonTheoremTopCommand(s string) bool {
 	return false
 }
 
-func scanDeclarations(source string) []declBlock {
-	return scanDeclarationsWithOptions(StripEmbeddedLayout(source), false)
+func readLeanDeclIdent(s string) (ident, rest string) {
+	runes := []rune(s)
+	if len(runes) == 0 || !isLeanIdentStart(runes[0]) {
+		return "", s
+	}
+	i := 1
+	for i < len(runes) {
+		if isLeanIdentPart(runes[i]) {
+			i++
+		} else if runes[i] == '.' && i+1 < len(runes) && isLeanIdentStart(runes[i+1]) {
+			i++
+		} else {
+			break
+		}
+	}
+	ident = string(runes[:i])
+	rest = strings.TrimSpace(string(runes[i:]))
+	return ident, rest
+}
+
+func parseDeclKeywordAndName(unmod string, includeNonTheorems bool) (kind, name, rest string, ok bool) {
+	keywords := []string{"theorem", "lemma", "example"}
+	if includeNonTheorems {
+		keywords = append(keywords, "def", "abbrev", "inductive", "structure", "class", "axiom", "opaque")
+	}
+	for _, kw := range keywords {
+		if !strings.HasPrefix(unmod, kw) {
+			continue
+		}
+		if len(unmod) > len(kw) && unmod[len(kw)] != ' ' && unmod[len(kw)] != '\t' {
+			continue
+		}
+		rem := strings.TrimSpace(unmod[len(kw):])
+		if kw == "example" {
+			return kw, "", rem, true
+		}
+		nm, after := readLeanDeclIdent(rem)
+		if nm == "" {
+			return "", "", "", false
+		}
+		return kw, nm, after, true
+	}
+	return "", "", "", false
 }
 
 func scanDeclarationsWithOptions(cleanSource string, includeIndented bool) []declBlock {
+	return scanScopedDeclarations(cleanSource, includeIndented, false)
+}
+
+func scanScopedDeclarations(cleanSource string, includeIndented, includeNonTheorems bool) []declBlock {
 	rawLines := strings.Split(cleanSource, "\n")
 	var decls []declBlock
 
@@ -319,6 +366,22 @@ func scanDeclarationsWithOptions(cleanSource string, includeIndented bool) []dec
 	var cur *declBlock
 	inByBody := false
 	pendingStartLine := 0
+	var scopeStack []string
+	scopeSeq := 0
+
+	curScopeKey := func() string {
+		return strings.Join(scopeStack, "/")
+	}
+
+	curNsPrefix := func() string {
+		var parts []string
+		for _, entry := range scopeStack {
+			if strings.HasPrefix(entry, "ns:") {
+				parts = append(parts, entry[3:])
+			}
+		}
+		return strings.Join(parts, ".")
+	}
 
 	flushCur := func() {
 		if cur != nil {
@@ -346,20 +409,56 @@ func scanDeclarationsWithOptions(cleanSource string, includeIndented bool) []dec
 			continue
 		}
 
-		if atDeclIndent && isNonTheoremTopCommand(unmod) {
-			flushCur()
-			pendingStartLine = 0
-			continue
-		}
-
 		if atDeclIndent {
-			if m := declHeaderRe.FindStringSubmatch(unmod); m != nil {
+			fields := strings.Fields(unmod)
+			if len(fields) > 0 {
+				switch fields[0] {
+				case "namespace":
+					flushCur()
+					pendingStartLine = 0
+					if len(fields) >= 2 {
+						for _, seg := range strings.Split(fields[1], ".") {
+							if seg != "" {
+								scopeStack = append(scopeStack, "ns:"+seg)
+							}
+						}
+					}
+					continue
+				case "section":
+					flushCur()
+					pendingStartLine = 0
+					scopeSeq++
+					secName := ""
+					if len(fields) >= 2 {
+						secName = fields[1]
+					}
+					scopeStack = append(scopeStack, fmt.Sprintf("sec#%d:%s", scopeSeq, secName))
+					continue
+				case "mutual":
+					flushCur()
+					pendingStartLine = 0
+					scopeSeq++
+					scopeStack = append(scopeStack, fmt.Sprintf("mut#%d", scopeSeq))
+					continue
+				case "end":
+					flushCur()
+					pendingStartLine = 0
+					popCount := 1
+					if len(fields) >= 2 {
+						popCount = len(strings.Split(fields[1], "."))
+					}
+					for k := 0; k < popCount && len(scopeStack) > 0; k++ {
+						scopeStack = scopeStack[:len(scopeStack)-1]
+					}
+					continue
+				}
+			}
+
+			if kind, name, rest, ok := parseDeclKeywordAndName(unmod, includeNonTheorems); ok {
 				flushCur()
-				name := m[2]
 				if name == "" {
 					name = fmt.Sprintf("example_%d", len(decls)+1)
 				}
-				rest := m[3]
 				inByBody = false
 				if byIdx := findByAssign(rest); byIdx >= 0 {
 					rest = strings.TrimSpace(rest[:byIdx])
@@ -374,13 +473,21 @@ func scanDeclarationsWithOptions(cleanSource string, includeIndented bool) []dec
 					pendingStartLine = 0
 				}
 				cur = &declBlock{
-					kind:      m[1],
+					kind:      kind,
 					name:      name,
+					nsPrefix:  curNsPrefix(),
 					header:    rest,
 					startLine: startLn,
 					endLine:   lineNo,
 					isPrivate: isPriv,
+					scopeKey:  curScopeKey(),
 				}
+				continue
+			}
+
+			if isNonTheoremTopCommand(unmod) {
+				flushCur()
+				pendingStartLine = 0
 				continue
 			}
 		}
@@ -388,6 +495,14 @@ func scanDeclarationsWithOptions(cleanSource string, includeIndented bool) []dec
 
 		if cur != nil {
 			cur.endLine = lineNo
+			if cur.kind == "inductive" && strings.HasPrefix(trimmed, "|") {
+				if ctor, _ := readLeanDeclIdent(strings.TrimSpace(trimmed[1:])); ctor != "" {
+					cur.ctorNames = appendUnique(cur.ctorNames, ctor)
+					if cur.name != "" {
+						cur.ctorNames = appendUnique(cur.ctorNames, cur.name+"."+ctor)
+					}
+				}
+			}
 			if !inByBody {
 				if byIdx := findByAssign(trimmed); byIdx >= 0 {
 					before := strings.TrimSpace(trimmed[:byIdx])
@@ -695,16 +810,35 @@ func containsIdentifier(haystack, ident string) bool {
 	}
 }
 
-func sanitizeID(s string) string {
+// sanitizeTreeID mirrors `ProofForestExtractor.lean` and `web/js/history.js` (`sanitizeTreeIdent`)
+// so tree IDs stay identical across Lean, Go, and JS even for Unicode math identifiers like `step₁`.
+func sanitizeTreeID(s string) string {
 	var b strings.Builder
-	for _, r := range s {
-		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '_' {
+	for _, r := range strings.TrimSpace(s) {
+		if r == '.' || r == '\'' || r == ' ' || r == '\t' || r == '\n' || r == '\r' {
+			b.WriteByte('_')
+		} else {
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
+}
+
+// sanitizeLeanIdentFragment produces a valid Lean 4 identifier prefix (e.g. `Ns.step₁` -> `Ns_step₁`).
+func sanitizeLeanIdentFragment(s string) string {
+	var b strings.Builder
+	for _, r := range strings.TrimSpace(s) {
+		if isLeanIdentPart(r) && r != '\'' && r != '?' && r != '!' {
 			b.WriteRune(r)
 		} else {
 			b.WriteByte('_')
 		}
 	}
-	return b.String()
+	out := strings.Trim(b.String(), "_")
+	if out == "" || !isLeanIdentStart([]rune(out)[0]) {
+		return "lemma_" + out
+	}
+	return out
 }
 
 func appendUnique(slice []string, item string) []string {

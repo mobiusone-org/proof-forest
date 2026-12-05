@@ -111,13 +111,9 @@ func PathToModuleName(relPath string) string {
 	return strings.Join(out, ".")
 }
 
-// ModuleNameToPath converts a Lean 4 module name (`TypeSafety.Syntax`) into `TypeSafety/Syntax.lean`.
-func ModuleNameToPath(modName string) string {
-	s := strings.TrimSpace(modName)
-	if s == "" {
-		return DefaultLeanFilename
-	}
-	return strings.ReplaceAll(s, ".", "/") + ".lean"
+func computeWorkspaceDepHash(module, cleanSource string, childHashes []string) string {
+	sum := sha256.Sum256([]byte(module + "\x00" + cleanSource + "\x00" + strings.Join(childHashes, ",")))
+	return hex.EncodeToString(sum[:12])
 }
 
 // ParseLeanImportHeader extracts top-level `import` declarations from the Lean file header,
@@ -280,8 +276,7 @@ func ResolveWorkspaceImports(filename, cleanSource string, workspaceFiles map[st
 		stack = stack[:len(stack)-1]
 		visitState[entry.module] = visited
 
-		sum := sha256.Sum256([]byte(entry.module + "\x00" + entry.cleanSource + "\x00" + strings.Join(childHashes, ",")))
-		shortHash := hex.EncodeToString(sum[:12])
+		shortHash := computeWorkspaceDepHash(entry.module, entry.cleanSource, childHashes)
 		depHashByMod[entry.module] = shortHash
 
 		topoDeps = append(topoDeps, WorkspaceDep{
@@ -354,8 +349,7 @@ func RecomputeWorkspaceDepHashes(deps []WorkspaceDep) []WorkspaceDep {
 				childHashes = append(childHashes, imp.Module+"="+h)
 			}
 		}
-		sum := sha256.Sum256([]byte(d.Module + "\x00" + cleanSrc + "\x00" + strings.Join(childHashes, ",")))
-		shortHash := hex.EncodeToString(sum[:12])
+		shortHash := computeWorkspaceDepHash(d.Module, cleanSrc, childHashes)
 		hashByMod[d.Module] = shortHash
 		out[i] = WorkspaceDep{
 			Module:   d.Module,
@@ -386,7 +380,6 @@ func dedupStdlibImports(in []StdlibImport) []StdlibImport {
 // extractImportedTheoremsFromSource scans public top-level and namespaced `theorem`/`lemma` declarations
 // in an imported sibling `.lean` file so rule suggestions and definition jumps can reference them.
 func extractImportedTheoremsFromSource(moduleName, filePath, cleanSource string) []DerivationTree {
-	nsByLine := scanNamespacePrefixesByLine(cleanSource)
 	decls := scanDeclarationsWithOptions(cleanSource, true)
 	srcLines := strings.Split(cleanSource, "\n")
 	out := make([]DerivationTree, 0, len(decls))
@@ -396,10 +389,7 @@ func extractImportedTheoremsFromSource(moduleName, filePath, cleanSource string)
 			continue
 		}
 		_, initHyps, goal := parseSignature(d.header)
-		qualName := d.name
-		if d.startLine > 0 && d.startLine <= len(nsByLine) && nsByLine[d.startLine-1] != "" {
-			qualName = nsByLine[d.startLine-1] + "." + d.name
-		}
+		qualName := d.qualName()
 		sLn := d.startLine - 1
 		if sLn < 0 {
 			sLn = 0
@@ -410,12 +400,13 @@ func extractImportedTheoremsFromSource(moduleName, filePath, cleanSource string)
 		}
 		declSlice := strings.Join(srcLines[sLn:eLn], "\n")
 		verdict := "verified"
-		nodeStatus := "closed"
-		if containsIdentifier(declSlice, "sorry") || containsIdentifier(declSlice, "admit") {
+		nodeStatus := "open"
+		if !containsIdentifier(declSlice, "sorry") && !containsIdentifier(declSlice, "admit") {
+			nodeStatus = "closed"
+		} else {
 			verdict = "incomplete"
-			nodeStatus = "open"
 		}
-		treeID := "import_" + sanitizeID(moduleName) + "_" + sanitizeID(qualName)
+		treeID := "import_" + sanitizeTreeID(moduleName) + "_" + sanitizeTreeID(qualName)
 		rootID := treeID + "_r"
 		rootNode := &DerivationNode{
 			ID:         rootID,
@@ -437,64 +428,6 @@ func extractImportedTheoremsFromSource(moduleName, filePath, cleanSource string)
 			RootID:       rootID,
 			Nodes:        []*DerivationNode{rootNode},
 		})
-	}
-	return out
-}
-
-func scanNamespacePrefixesByLine(cleanSource string) []string {
-	lines := strings.Split(cleanSource, "\n")
-	out := make([]string, len(lines))
-	type scopeFrame struct {
-		kind string // "namespace" | "section"
-		name string
-	}
-	var stack []scopeFrame
-	blockDepth := 0
-
-	currentNS := func() string {
-		var parts []string
-		for _, f := range stack {
-			if f.kind == "namespace" && f.name != "" {
-				parts = append(parts, f.name)
-			}
-		}
-		return strings.Join(parts, ".")
-	}
-
-	for idx, raw := range lines {
-		out[idx] = currentNS()
-		trimmed := strings.TrimSpace(stripLineComments(raw, &blockDepth))
-		fields := strings.Fields(trimmed)
-		if len(fields) == 0 {
-			continue
-		}
-		switch fields[0] {
-		case "namespace":
-			if len(fields) >= 2 {
-				for _, seg := range strings.Split(fields[1], ".") {
-					if seg != "" {
-						stack = append(stack, scopeFrame{kind: "namespace", name: seg})
-					}
-				}
-			}
-		case "section":
-			secName := ""
-			if len(fields) >= 2 {
-				secName = fields[1]
-			}
-			stack = append(stack, scopeFrame{kind: "section", name: secName})
-		case "end":
-			if len(fields) == 1 {
-				if len(stack) > 0 {
-					stack = stack[:len(stack)-1]
-				}
-			} else {
-				segs := strings.Split(fields[1], ".")
-				for i := len(segs) - 1; i >= 0 && len(stack) > 0; i-- {
-					stack = stack[:len(stack)-1]
-				}
-			}
-		}
 	}
 	return out
 }

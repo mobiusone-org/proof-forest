@@ -45,12 +45,6 @@ func NewWithWorkspaces(examplesFS embed.FS, workspacesDir string) (*Server, erro
 	}, nil
 }
 
-// SetAllowedHost registers the host component of `-addr` so non-loopback explicit bindings work
-// while cross-site / DNS-rebinding requests to arbitrary Host headers are rejected.
-func (s *Server) SetAllowedHost(listenAddr string) {
-	s.AddAllowedHosts(listenAddr)
-}
-
 // AddAllowedHosts registers comma-separated exact hosts/IPs (e.g. "192.168.1.10,macbook.local")
 // or leading-dot domain suffixes (e.g. ".local,.ts.net") permitted in incoming Host headers.
 func (s *Server) AddAllowedHosts(rawCSV string) {
@@ -388,7 +382,7 @@ func (s *Server) isAllowedRequestHost(rawHost string) bool {
 }
 
 func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
-	st := lean.DetectLeanToolchain("")
+	st := lean.DetectLeanToolchain()
 	writeJSON(w, http.StatusOK, st)
 }
 
@@ -469,6 +463,10 @@ func (s *Server) handleMutate(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	if r.Context().Err() != nil {
 		return
 	}
 
@@ -623,6 +621,33 @@ func (s *Server) handleDeleteWorkspace(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func (s *Server) saveBatchAndElaborate(wsID string, updates []BatchFileUpdate, activeFile string, setActive, elaborate bool) (*WorkspaceSnapshot, []string, *lean.ProofForest, error) {
+	snap, savedPaths, err := s.store.SaveFiles(wsID, updates, activeFile, setActive)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	var forest *lean.ProofForest
+	if elaborate && len(snap.Files) > 0 {
+		targetPath := snap.ActiveFile
+		if strings.TrimSpace(activeFile) != "" {
+			if normTarget, nErr := lean.NormalizeSourceWorkspacePath(activeFile); nErr == nil && containsFilePath(snap.Files, normTarget) {
+				targetPath = normTarget
+			}
+		}
+		var targetSource string
+		for i := range snap.Files {
+			if snap.Files[i].Path == targetPath {
+				targetSource = snap.Files[i].Source
+				break
+			}
+		}
+		wsMap := SourceMapFromEntries(snap.Files)
+		drv := lean.DriverForFilename(targetPath)
+		forest = drv.Elaborate(targetPath, targetSource, wsMap)
+	}
+	return snap, savedPaths, forest, nil
+}
+
 func (s *Server) handleSaveWorkspaceFile(w http.ResponseWriter, r *http.Request) {
 	wsID := r.PathValue("ws")
 	var req struct {
@@ -635,21 +660,18 @@ func (s *Server) handleSaveWorkspaceFile(w http.ResponseWriter, r *http.Request)
 	if !decodeJSONBody(w, r, &req, "invalid file payload") {
 		return
 	}
-	snap, normPath, err := s.store.SaveFile(wsID, req.Path, req.Source, req.Layout, req.SetActive)
+	snap, savedPaths, forest, err := s.saveBatchAndElaborate(wsID, []BatchFileUpdate{{
+		Path:         req.Path,
+		Source:       req.Source,
+		Layout:       req.Layout,
+		UpdateLayout: true,
+	}}, req.Path, req.SetActive, req.Elaborate)
 	if err != nil {
 		writeStoreError(w, err)
 		return
 	}
-
-	var forest *lean.ProofForest
-	if req.Elaborate {
-		wsMap := SourceMapFromEntries(snap.Files)
-		drv := lean.DriverForFilename(normPath)
-		forest = drv.Elaborate(normPath, req.Source, wsMap)
-	}
-
 	writeJSON(w, http.StatusOK, map[string]any{
-		"savedPath": normPath,
+		"savedPath": savedPaths[0],
 		"workspace": snap,
 		"forest":    forest,
 	})
@@ -666,32 +688,11 @@ func (s *Server) handleSaveWorkspaceFiles(w http.ResponseWriter, r *http.Request
 	if !decodeJSONBody(w, r, &req, "invalid batch files payload") {
 		return
 	}
-	snap, savedPaths, err := s.store.SaveFiles(wsID, req.Files, req.ActiveFile, req.SetActive)
+	snap, savedPaths, forest, err := s.saveBatchAndElaborate(wsID, req.Files, req.ActiveFile, req.SetActive, req.Elaborate)
 	if err != nil {
 		writeStoreError(w, err)
 		return
 	}
-
-	var forest *lean.ProofForest
-	if req.Elaborate && len(snap.Files) > 0 {
-		targetPath := snap.ActiveFile
-		if strings.TrimSpace(req.ActiveFile) != "" {
-			if normTarget, nErr := lean.NormalizeSourceWorkspacePath(req.ActiveFile); nErr == nil && containsFilePath(snap.Files, normTarget) {
-				targetPath = normTarget
-			}
-		}
-		var targetSource string
-		for i := range snap.Files {
-			if snap.Files[i].Path == targetPath {
-				targetSource = snap.Files[i].Source
-				break
-			}
-		}
-		wsMap := SourceMapFromEntries(snap.Files)
-		drv := lean.DriverForFilename(targetPath)
-		forest = drv.Elaborate(targetPath, targetSource, wsMap)
-	}
-
 	writeJSON(w, http.StatusOK, map[string]any{
 		"savedPaths": savedPaths,
 		"workspace":  snap,
@@ -723,15 +724,6 @@ func (s *Server) handleRenameWorkspaceEntry(w http.ResponseWriter, r *http.Reque
 func (s *Server) handleDeleteWorkspaceEntry(w http.ResponseWriter, r *http.Request) {
 	wsID := r.PathValue("ws")
 	targetPath := strings.TrimSpace(r.URL.Query().Get("path"))
-	if targetPath == "" && r.ContentLength > 0 {
-		var body struct {
-			Path string `json:"path"`
-		}
-		if !decodeJSONBody(w, r, &body, "invalid delete payload") {
-			return
-		}
-		targetPath = strings.TrimSpace(body.Path)
-	}
 	if targetPath == "" {
 		writeError(w, http.StatusBadRequest, "missing path parameter")
 		return
@@ -786,48 +778,6 @@ func (s *Server) handleImportWorkspace(w http.ResponseWriter, r *http.Request) {
 		}
 		if customTitle == "" {
 			customTitle = suggestedTitle
-		}
-		s.finalizeWorkspaceImport(w, customTitle, targetWs, entries)
-		return
-	}
-
-	if strings.HasPrefix(ct, "multipart/form-data") {
-		if err := r.ParseMultipartForm(maxZipTotalBytes); err != nil {
-			var maxErr *http.MaxBytesError
-			if errors.As(err, &maxErr) {
-				writeError(w, http.StatusRequestEntityTooLarge, "multipart upload exceeds size limit")
-				return
-			}
-			writeError(w, http.StatusBadRequest, "failed to parse multipart upload")
-			return
-		}
-		if v := strings.TrimSpace(r.FormValue("targetWs")); v != "" {
-			targetWs = v
-		}
-		if v := strings.TrimSpace(r.FormValue("title")); v != "" {
-			customTitle = v
-		}
-		file, hdr, err := r.FormFile("archive")
-		if err != nil {
-			writeError(w, http.StatusBadRequest, "missing 'archive' file field")
-			return
-		}
-		defer file.Close()
-		zipBytes, ok := readBoundedStream(w, file, "failed to read archive")
-		if !ok {
-			return
-		}
-		suggestedTitle, entries, err := ParseZipArchive(zipBytes)
-		if err != nil {
-			writeError(w, http.StatusBadRequest, err.Error())
-			return
-		}
-		if customTitle == "" {
-			if suggestedTitle != "" {
-				customTitle = suggestedTitle
-			} else {
-				customTitle = strings.TrimSuffix(hdr.Filename, ".zip")
-			}
 		}
 		s.finalizeWorkspaceImport(w, customTitle, targetWs, entries)
 		return

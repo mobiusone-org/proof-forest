@@ -59,6 +59,18 @@ func firstNonEmpty(flagVal, envName string) string {
 	return envString(envName)
 }
 
+func checkRemovedEnvVars() error {
+	for _, removed := range [][2]string{
+		{"PROOF_FOREST_AUTH_MODE", "AUTH_MODE"},
+		{"PROOF_FOREST_TRUSTED_PROXY_CIDRS", "TRUSTED_PROXY_CIDRS"},
+	} {
+		if envString(removed[0]) != "" {
+			return fmt.Errorf("environment variable %s has been removed; use %s instead", removed[0], removed[1])
+		}
+	}
+	return nil
+}
+
 func main() {
 	addr := flag.String("addr", "127.0.0.1:8420", "HTTP listen address")
 	bindAddrFlag := flag.String("bind-addr", "", "External/host bind address when running inside a container (or set PROOF_FOREST_BIND_ADDR)")
@@ -96,6 +108,10 @@ func main() {
 	effectiveBindAddr := firstNonEmpty(*bindAddrFlag, "PROOF_FOREST_BIND_ADDR")
 	if effectiveBindAddr == "" {
 		effectiveBindAddr = *addr
+	}
+
+	if err := checkRemovedEnvVars(); err != nil {
+		log.Fatal(err)
 	}
 
 	authCfg := server.AuthConfig{

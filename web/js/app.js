@@ -13,6 +13,8 @@ import {
   hasAnyTreeOffsets,
   findTreeForDeclaration,
   migrateLayoutByTreeId,
+  enqueuePendingLayoutMigration,
+  drainPendingLayoutMigrations,
 } from './history.js';
 import { computeForestLayout, resolveStageClickTarget } from './layout.js';
 import { ForestRenderer } from './renderer.js';
@@ -2221,6 +2223,19 @@ function applyUnverifiedSource(filename, source, reason = '') {
 
 function applyForest(forest, fitAfter = false, preferredNodeId = null) {
   hidePopoverSafe(nodeContextMenu);
+  const activeRec = ws.activeFile;
+  if (activeRec?.pendingLayoutMigrations?.length > 0) {
+    const { changed, remaining } = drainPendingLayoutMigrations(
+      state.layout,
+      activeRec.pendingLayoutMigrations,
+      forest,
+    );
+    activeRec.pendingLayoutMigrations = remaining;
+    if (changed) {
+      activeRec.layout = normalizeLayout(state.layout);
+      ws.scheduleLayoutAutoSave(state.layout);
+    }
+  }
   state.forest = forest;
   state.ui.pendingParamAction = null;
   state.ui.boardStale = false;
@@ -4341,6 +4356,9 @@ async function restoreSnapshot(snap) {
   const targetFilename = ws.current.activePath || snap.filename;
 
   inFlightRestoreSnap = snap;
+  if (ws.activeFile) {
+    ws.activeFile.pendingLayoutMigrations = [];
+  }
   state.layout = normalizeLayout(snap.layout);
   syncOrientationButtons(state.orientation);
 
@@ -4510,30 +4528,56 @@ async function executeWorkspaceSymbolRename(edits) {
     });
 
     let nextSelectedId = state.ui.selectedNodeId;
-    if (edits.scopeKind === 'decl' && edits.isTheoremTree && preDefiningForest) {
-      const oldTree = findTreeForDeclaration(preDefiningForest, {
-        declLine: edits.declLine,
-        qualifiedName: edits.oldQualifiedName || edits.oldName,
-        shortName: edits.oldName,
-      });
-      if (oldTree?.id) {
-        const legacyNameKey = preDefiningForest.trees?.filter((t) => t.name === oldTree.name).length === 1
+    let layoutMigrationNote = '';
+    if (edits.scopeKind === 'decl' && edits.isTheoremTree) {
+      const targetRec = edits.definingFilePath === activePath ? ws.activeFile : defRec;
+      const targetLayout = edits.definingFilePath === activePath ? nextActiveLayout : defRec?.layout;
+      const hadLayout = hasMeaningfulLayout(targetLayout);
+      const oldTree = preDefiningForest
+        ? findTreeForDeclaration(preDefiningForest, {
+            declLine: edits.declLine,
+            qualifiedName: edits.oldQualifiedName || edits.oldName,
+            shortName: edits.oldName,
+          })
+        : null;
+      const legacyNameKey =
+        oldTree?.id && preDefiningForest?.trees?.filter((t) => t.name === oldTree.name).length === 1
           ? oldTree.name
           : '';
-        if (edits.definingFilePath === activePath && data?.forest) {
-          const newTree = findTreeForDeclaration(data.forest, {
+      const nextPending = targetRec
+        ? enqueuePendingLayoutMigration(targetRec.pendingLayoutMigrations, {
+            oldTreeId: oldTree?.id || '',
             declLine: edits.declLine,
-            qualifiedName: edits.newQualifiedName || edits.newName,
-            shortName: edits.newName,
-          });
-          if (newTree?.id && migrateLayoutByTreeId(nextActiveLayout, oldTree.id, newTree.id, { legacyNameKey })) {
-            if (nextSelectedId && (nextSelectedId === oldTree.id || nextSelectedId.startsWith(`${oldTree.id}_r`))) {
-              nextSelectedId = `${newTree.id}${nextSelectedId.slice(oldTree.id.length)}`;
-            }
-            if (ws.activeFile) {
-              ws.activeFile.layout = normalizeLayout(nextActiveLayout);
+            oldQualifiedName: edits.oldQualifiedName || edits.oldName,
+            oldName: edits.oldName,
+            newQualifiedName: edits.newQualifiedName || edits.newName,
+            newName: edits.newName,
+            legacyNameKey,
+          })
+        : [];
+      const hasQueuedOrResolvedSource = Boolean(oldTree?.id || nextPending.length > (targetRec?.pendingLayoutMigrations?.length || 0) || nextPending.some((m) => m.newName === edits.newName));
+      if (hasQueuedOrResolvedSource && targetRec) {
+        if (edits.definingFilePath === activePath) {
+          if (data?.forest) {
+            const drained = drainPendingLayoutMigrations(nextActiveLayout, nextPending, data.forest);
+            targetRec.pendingLayoutMigrations = drained.remaining;
+            if (drained.changed) {
+              if (oldTree?.id && nextSelectedId && (nextSelectedId === oldTree.id || nextSelectedId.startsWith(`${oldTree.id}_r`))) {
+                const newTree = findTreeForDeclaration(data.forest, {
+                  declLine: edits.declLine,
+                  qualifiedName: edits.newQualifiedName || edits.newName,
+                  shortName: edits.newName,
+                });
+                if (newTree?.id) {
+                  nextSelectedId = `${newTree.id}${nextSelectedId.slice(oldTree.id.length)}`;
+                }
+              }
+              targetRec.layout = normalizeLayout(nextActiveLayout);
               ws.scheduleLayoutAutoSave(nextActiveLayout);
             }
+          } else if (hadLayout) {
+            targetRec.pendingLayoutMigrations = nextPending;
+            layoutMigrationNote = '; layout will migrate on next elaborate';
           }
         } else if (defRec) {
           const defEdit = edits.fileEdits.find((f) => f.path === defRec.path);
@@ -4545,19 +4589,23 @@ async function executeWorkspaceSymbolRename(edits) {
                 source: defEdit.source,
               }).catch(() => null)
             : null;
-          const newTree = findTreeForDeclaration(postDefForest, {
-            declLine: edits.declLine,
-            qualifiedName: edits.newQualifiedName || edits.newName,
-            shortName: edits.newName,
-          });
-          const nextDefLayout = normalizeLayout(defRec.layout);
-          if (newTree?.id && migrateLayoutByTreeId(nextDefLayout, oldTree.id, newTree.id, { legacyNameKey })) {
-            defRec.layout = nextDefLayout;
-            if (ws.canWriteCurrent) {
-              await ws.persistFileRecord(defRec, { elaborate: false }).catch(() => {});
+          if (postDefForest) {
+            const nextDefLayout = normalizeLayout(defRec.layout);
+            const drained = drainPendingLayoutMigrations(nextDefLayout, nextPending, postDefForest);
+            defRec.pendingLayoutMigrations = drained.remaining;
+            if (drained.changed) {
+              defRec.layout = nextDefLayout;
+              if (ws.canWriteCurrent) {
+                await ws.persistFileRecord(defRec, { elaborate: false }).catch(() => {});
+              }
             }
+          } else if (hadLayout) {
+            defRec.pendingLayoutMigrations = nextPending;
+            layoutMigrationNote = `; ${defRec.path} layout will migrate on next elaborate`;
           }
         }
+      } else if (hadLayout) {
+        layoutMigrationNote = '; layout not migrated while unverified';
       }
     }
 
@@ -4571,7 +4619,7 @@ async function executeWorkspaceSymbolRename(edits) {
     const fileNote = edits.fileEdits.length > 1 ? ` across ${edits.fileEdits.length} files` : '';
     const skipNote = data?.elaborationSkipped ? ` — verification skipped (${data.elaborationSkipped})` : '';
     announceStatus(
-      `Renamed ${edits.oldName} → ${edits.newName} (${edits.totalOccurrences} ${edits.totalOccurrences === 1 ? 'ref' : 'refs'}${fileNote})${skipNote}`,
+      `Renamed ${edits.oldName} → ${edits.newName} (${edits.totalOccurrences} ${edits.totalOccurrences === 1 ? 'ref' : 'refs'}${fileNote})${skipNote}${layoutMigrationNote}`,
     );
   } catch (err) {
     ws.markEditorEdited(leanEditor.value, state.layout);

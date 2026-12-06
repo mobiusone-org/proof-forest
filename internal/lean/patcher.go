@@ -805,11 +805,6 @@ func ensureReferencedTheoremsPrecede(forest *ProofForest, cleanSource, targetThm
 	for i, c := range cmds {
 		if targetStartLine > 0 && targetStartLine >= c.Range.StartLine && targetStartLine <= c.Range.EndLine {
 			targetIdx = i
-			for _, sn := range c.ShortNames {
-				if sn == targetThmName {
-					break
-				}
-			}
 			break
 		}
 	}

@@ -17,6 +17,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -981,6 +982,68 @@ func TestIssue11StatusCachingAndFieldRedaction(t *testing.T) {
 	}
 	if got := healthHits.Load(); got != 1 {
 		t.Fatalf("expected 6 /api/status calls to produce 1 worker /healthz request via TTL cache, got %d", got)
+	}
+
+	// 3. Concurrent cold-cache `/api/status` burst coalesces onto a single `/healthz` probe (PR #12 follow-up).
+	var slowHealthHits atomic.Int32
+	slowWorkerSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/healthz" {
+			slowHealthHits.Add(1)
+			time.Sleep(40 * time.Millisecond)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"ok":true,"engineMode":"lean4-proof-only","leanMode":"proof-only","leanDetected":true,"workerActive":true,"workerSlots":4,"busySlots":0,"leanVersion":"4.29.0"}`))
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer slowWorkerSrv.Close()
+
+	lean.SetRemoteWorkerURL(slowWorkerSrv.URL)
+	var wg sync.WaitGroup
+	const burst = 20
+	errCh := make(chan error, burst)
+	for i := 0; i < burst; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			rec := httptest.NewRecorder()
+			openMux.ServeHTTP(rec, newProxyReq(t, http.MethodGet, "/api/status", "alice@example.edu", nil))
+			if rec.Code != http.StatusOK {
+				errCh <- fmt.Errorf("concurrent /api/status got %d", rec.Code)
+			}
+		}()
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatal(err)
+	}
+	if got := slowHealthHits.Load(); got != 1 {
+		t.Fatalf("expected %d concurrent cold-cache /api/status calls to coalesce into 1 worker /healthz probe, got %d", burst, got)
+	}
+}
+
+func TestRemovedLegacyAuthEnvVarsFailFast(t *testing.T) {
+	if err := checkRemovedEnvVars(); err != nil {
+		t.Fatalf("expected clean environment to pass checkRemovedEnvVars, got %v", err)
+	}
+	for _, tc := range []struct {
+		oldName string
+		newName string
+	}{
+		{"PROOF_FOREST_AUTH_MODE", "AUTH_MODE"},
+		{"PROOF_FOREST_TRUSTED_PROXY_CIDRS", "TRUSTED_PROXY_CIDRS"},
+	} {
+		t.Run(tc.oldName, func(t *testing.T) {
+			t.Setenv(tc.oldName, "proxy")
+			err := checkRemovedEnvVars()
+			if err == nil {
+				t.Fatalf("expected error when %s is set", tc.oldName)
+			}
+			if !strings.Contains(err.Error(), tc.oldName) || !strings.Contains(err.Error(), tc.newName) {
+				t.Fatalf("expected error mentioning %s and %s, got %v", tc.oldName, tc.newName, err)
+			}
+		})
 	}
 }
 

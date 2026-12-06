@@ -118,7 +118,9 @@ var (
 	configuredWorkerTimeout time.Duration
 	configuredSubprocLim    subprocessLimits
 
+	remoteProbeMu           sync.Mutex
 	statusCacheMu           sync.Mutex
+	cachedRemoteEpoch       uint64
 	cachedRemoteStatus      RuntimeStatus
 	cachedRemoteUntil       time.Time
 	lastDetectedRemoteSlots atomic.Int32
@@ -140,6 +142,7 @@ var (
 
 func invalidateRemoteStatusCache() {
 	statusCacheMu.Lock()
+	cachedRemoteEpoch++
 	cachedRemoteUntil = time.Time{}
 	statusCacheMu.Unlock()
 }
@@ -371,20 +374,38 @@ func DetectLeanToolchain() RuntimeStatus {
 	goArch := runtime.GOOS + "/" + runtime.GOARCH
 
 	if workerURLs := GetRemoteWorkerURLs(); len(workerURLs) > 0 {
-		now := time.Now()
+		joinedURLs := strings.Join(workerURLs, ",")
 		statusCacheMu.Lock()
-		if now.Before(cachedRemoteUntil) && cachedRemoteStatus.WorkerURL == strings.Join(workerURLs, ",") {
+		if time.Now().Before(cachedRemoteUntil) && cachedRemoteStatus.WorkerURL == joinedURLs {
 			st := cachedRemoteStatus
 			statusCacheMu.Unlock()
 			return st
 		}
 		statusCacheMu.Unlock()
 
+		remoteProbeMu.Lock()
+		defer remoteProbeMu.Unlock()
+
+		workerURLs = GetRemoteWorkerURLs()
+		if len(workerURLs) == 0 {
+			return DetectLocalLeanToolchain()
+		}
+		joinedURLs = strings.Join(workerURLs, ",")
+
+		statusCacheMu.Lock()
+		if time.Now().Before(cachedRemoteUntil) && cachedRemoteStatus.WorkerURL == joinedURLs {
+			st := cachedRemoteStatus
+			statusCacheMu.Unlock()
+			return st
+		}
+		probeEpoch := cachedRemoteEpoch
+		statusCacheMu.Unlock()
+
 		mode := GetLeanMode()
 		st := RuntimeStatus{
 			EngineMode: EngineModeForLeanMode(mode),
 			LeanMode:   mode,
-			WorkerURL:  strings.Join(workerURLs, ","),
+			WorkerURL:  joinedURLs,
 			GoArch:     goArch,
 		}
 		totalSlots := 0
@@ -435,14 +456,18 @@ func DetectLeanToolchain() RuntimeStatus {
 		if anyOK {
 			st.WorkerSlots = totalSlots
 			st.BusySlots = busySlots
-			lastDetectedRemoteSlots.Store(int32(totalSlots))
 			ttl = remoteStatusCacheTTL
 		} else {
 			st.EngineMode = "no-kernel"
 		}
 		statusCacheMu.Lock()
-		cachedRemoteStatus = st
-		cachedRemoteUntil = time.Now().Add(ttl)
+		if cachedRemoteEpoch == probeEpoch {
+			if anyOK {
+				lastDetectedRemoteSlots.Store(int32(totalSlots))
+			}
+			cachedRemoteStatus = st
+			cachedRemoteUntil = time.Now().Add(ttl)
+		}
 		statusCacheMu.Unlock()
 		return st
 	}

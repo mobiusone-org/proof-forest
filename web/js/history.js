@@ -135,6 +135,76 @@ export function migrateLayoutByTreeId(layout, oldTreeId, newTreeId, { legacyName
   return changed;
 }
 
+/**
+ * Queues or chains a pending layout migration for a theorem rename performed while elaboration
+ * is skipped under server load, preserving the original `oldTreeId` across consecutive renames.
+ */
+export function enqueuePendingLayoutMigration(
+  pendingMigrations,
+  {
+    oldTreeId = '',
+    declLine = 0,
+    oldQualifiedName = '',
+    oldName = '',
+    newQualifiedName = '',
+    newName = '',
+    legacyNameKey = '',
+  } = {},
+) {
+  const list = Array.isArray(pendingMigrations) ? pendingMigrations.map((m) => ({ ...m })) : [];
+  const existingIdx = list.findIndex(
+    (m) =>
+      (declLine > 0 && m.declLine === declLine) ||
+      (oldQualifiedName && m.newQualifiedName === oldQualifiedName) ||
+      (oldName && m.newName === oldName),
+  );
+  if (existingIdx >= 0) {
+    list[existingIdx] = {
+      ...list[existingIdx],
+      declLine: declLine || list[existingIdx].declLine,
+      newQualifiedName: newQualifiedName || newName,
+      newName,
+    };
+    return list;
+  }
+  if (!oldTreeId) return list;
+  list.push({
+    oldTreeId,
+    declLine,
+    newQualifiedName: newQualifiedName || newName,
+    newName,
+    legacyNameKey,
+  });
+  return list;
+}
+
+/**
+ * Applies any queued layout migrations (recorded when a theorem rename occurred while elaboration
+ * was skipped under server load) once the next `ProofForest` for that file arrives.
+ */
+export function drainPendingLayoutMigrations(layout, pendingMigrations, forest) {
+  if (!Array.isArray(pendingMigrations) || pendingMigrations.length === 0 || !Array.isArray(forest?.trees)) {
+    return { changed: false, remaining: Array.isArray(pendingMigrations) ? pendingMigrations : [] };
+  }
+  let changed = false;
+  const remaining = [];
+  for (const item of pendingMigrations) {
+    const newTree = findTreeForDeclaration(forest, {
+      declLine: item.declLine,
+      qualifiedName: item.newQualifiedName,
+      shortName: item.newName,
+    });
+    if (newTree?.id) {
+      if (migrateLayoutByTreeId(layout, item.oldTreeId, newTree.id, { legacyNameKey: item.legacyNameKey || '' })) {
+        changed = true;
+      }
+    } else {
+      remaining.push(item);
+    }
+  }
+  return { changed, remaining };
+}
+
 export class HistoryController {
   constructor(maxDepth = 50) {
     this.undoStack = [];

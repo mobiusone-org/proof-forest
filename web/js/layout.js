@@ -23,7 +23,6 @@ export function computeForestLayout(forest, layout = null, options = {}) {
   const orientation = options.orientation || layout?.orientation || 'gentzen'; // 'gentzen' | 'topdown'
   const compactGamma = options.compactGamma !== false;
   const draggingPinnedId = options.draggingPinnedId || null;
-  const treeOffsets = layout?.treeOffsets || {};
   const nodeOffsets = layout?.nodeOffsets || {};
   const foldedNodes = layout?.foldedNodes || {};
   const signY = orientation === 'gentzen' ? -1 : 1;

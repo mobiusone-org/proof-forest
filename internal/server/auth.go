@@ -44,8 +44,8 @@ type Principal struct {
 	CanExecute    bool   `json:"canExecute"`
 }
 
-// Authenticator resolves request principals and scheduling actors behind a single interface
-// so future modes (such as `builtin` or Downstream SSO) require zero changes to Store or route handlers.
+// Authenticator resolves request principals and scheduling actors across server auth modes
+// while keeping Store and HTTP route handlers decoupled from specific identity mechanisms.
 type Authenticator interface {
 	ActorResolver
 	Mode() string
@@ -158,7 +158,7 @@ func normalizeAndValidateAuthConfig(cfg AuthConfig) (AuthConfig, []*net.IPNet, e
 //  2. `AUTH_MODE=none` refuses non-loopback `effectiveBindAddr` or `allowedHostsCSV` unless `AllowInsecureNone` is explicitly enabled.
 //  3. `TrustedProxyCIDRs` and `ProxyUserHeader` are validated upfront.
 func ValidateStartupConfig(rawLeanMode, effectiveBindAddr, allowedHostsCSV string, authCfg AuthConfig) (string, AuthConfig, error) {
-	leanMode, err := ValidateServerModeConfig(rawLeanMode, effectiveBindAddr, allowedHostsCSV)
+	leanMode, err := validateServerModeConfig(rawLeanMode, effectiveBindAddr, allowedHostsCSV)
 	if err != nil {
 		return "", AuthConfig{}, err
 	}
@@ -256,7 +256,7 @@ func resolveClientActorKey(r *http.Request, trustedNets []*net.IPNet) string {
 			}
 		}
 	}
-	return (ipActorResolver{}).ResolveActor(r).Key
+	return directPeerActor(r).Key
 }
 
 func firstHeaderValueToken(v string) string {
@@ -303,7 +303,7 @@ type noneAuthenticator struct{}
 func (*noneAuthenticator) Mode() string { return AuthModeNone }
 
 func (*noneAuthenticator) ResolveActor(r *http.Request) RequestActor {
-	return (ipActorResolver{}).ResolveActor(r)
+	return directPeerActor(r)
 }
 
 func (*noneAuthenticator) ResolvePrincipal(_ *http.Request) (Principal, error) {

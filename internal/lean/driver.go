@@ -138,11 +138,11 @@ func (d *LeanDriver) dispatcherOrDefault() WorkerDispatcher {
 func (d *LeanDriver) FileExtensions() []string { return []string{".lean"} }
 
 func (d *LeanDriver) Elaborate(ctx context.Context, meta DispatchContext, filename, source string, workspaceFiles map[string]string) (*ProofForest, error) {
-	return ElaborateLeanSourceWithDispatcher(ctx, meta, d.dispatcherOrDefault(), filename, source, workspaceFiles)
+	return ElaborateLeanSource(ctx, meta, d.dispatcherOrDefault(), filename, source, workspaceFiles)
 }
 
 func (d *LeanDriver) Mutate(ctx context.Context, meta DispatchContext, req MutateRequest, workspaceFiles map[string]string) (*MutateResponse, error) {
-	return MutateLeanProofWithDispatcher(ctx, meta, d.dispatcherOrDefault(), req, workspaceFiles)
+	return MutateLeanProof(ctx, meta, d.dispatcherOrDefault(), req, workspaceFiles)
 }
 
 func (d *LeanDriver) ExtractEmbeddedLayout(source string) *SidecarLayout {

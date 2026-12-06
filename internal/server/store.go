@@ -4,7 +4,6 @@ import (
 	"archive/zip"
 	"bytes"
 	"crypto/rand"
-	"embed"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -117,8 +116,8 @@ func DefaultStoreConfig(authMode string) StoreConfig {
 type Store interface {
 	Templates() []WorkspaceTemplate
 	GetWorkspaceMeta(wsID string) (WorkspaceMeta, bool)
-	ListWorkspacesFor(p Principal) ([]WorkspaceMeta, error)
-	CreateWorkspaceFor(ownerID, title, templateID string) (*WorkspaceSnapshot, error)
+	ListWorkspaces(p Principal) ([]WorkspaceMeta, error)
+	CreateWorkspace(ownerID, title, templateID string) (*WorkspaceSnapshot, error)
 	ForkWorkspace(sourceWsID, newOwnerID, customTitle, activeFile string, overrides []BatchFileUpdate) (*WorkspaceSnapshot, error)
 	LoadWorkspace(wsID string) (*WorkspaceSnapshot, error)
 	UpdateWorkspaceMeta(wsID, newTitle, activeFile, visibility string) (*WorkspaceSnapshot, error)
@@ -128,14 +127,14 @@ type Store interface {
 	RenameEntry(wsID, oldPath, newPath string) (*WorkspaceSnapshot, string, error)
 	DeleteEntry(wsID, targetPath string) (*WorkspaceSnapshot, error)
 	ReadSourceMap(wsID string) (map[string]string, error)
-	ImportEntriesFor(ownerID, title, targetWsID string, entries []WorkspaceFileEntry) (*WorkspaceSnapshot, error)
+	ImportEntries(ownerID, title, targetWsID string, entries []WorkspaceFileEntry) (*WorkspaceSnapshot, error)
 }
 
 var _ Store = (*WorkspaceStore)(nil)
 
 type WorkspaceStore struct {
 	rootDir               string
-	examplesFS            embed.FS
+	examplesFS            fs.FS
 	templates             []WorkspaceTemplate
 	sharedMode            bool
 	readOnlyDisk          bool
@@ -203,7 +202,7 @@ func defaultTemplates() []WorkspaceTemplate {
 	}
 }
 
-func NewWorkspaceStore(examplesFS embed.FS, rootDir string, cfg StoreConfig) (*WorkspaceStore, error) {
+func NewWorkspaceStore(examplesFS fs.FS, rootDir string, cfg StoreConfig) (*WorkspaceStore, error) {
 	maxPerOwner := cfg.MaxWorkspacesPerOwner
 	if maxPerOwner <= 0 {
 		maxPerOwner = defaultMaxWorkspacesPerOwner
@@ -264,6 +263,17 @@ func NewWorkspaceStore(examplesFS embed.FS, rootDir string, cfg StoreConfig) (*W
 	return st, nil
 }
 
+func (s *WorkspaceStore) readTemplateFile(relPath string) ([]byte, error) {
+	if s.examplesFS == nil {
+		return nil, fmt.Errorf("missing embedded template %s: examples filesystem is nil", relPath)
+	}
+	rawBytes, err := fs.ReadFile(s.examplesFS, "examples/"+relPath)
+	if err != nil {
+		return nil, fmt.Errorf("missing embedded template %s: %w", relPath, err)
+	}
+	return rawBytes, nil
+}
+
 func (s *WorkspaceStore) initVirtualSystemSamples() error {
 	s.systemOrder = make([]string, 0, len(s.templates))
 	s.systemSnaps = make(map[string]WorkspaceSnapshot, len(s.templates))
@@ -276,9 +286,9 @@ func (s *WorkspaceStore) initVirtualSystemSamples() error {
 			if nErr != nil {
 				return nErr
 			}
-			rawBytes, readErr := s.examplesFS.ReadFile("examples/" + relPath)
+			rawBytes, readErr := s.readTemplateFile(relPath)
 			if readErr != nil {
-				return fmt.Errorf("missing embedded template %s: %w", relPath, readErr)
+				return readErr
 			}
 			rawStr := string(rawBytes)
 			drv := lean.DriverForFilename(normRel)
@@ -673,9 +683,9 @@ func (s *WorkspaceStore) materializeTemplateToDisk(wsID, customTitle, ownerID st
 	}
 
 	for _, relPath := range tmpl.Files {
-		rawBytes, readErr := s.examplesFS.ReadFile("examples/" + relPath)
+		rawBytes, readErr := s.readTemplateFile(relPath)
 		if readErr != nil {
-			return WorkspaceMeta{}, fmt.Errorf("missing embedded template %s: %w", relPath, readErr)
+			return WorkspaceMeta{}, readErr
 		}
 		if err := s.writeWorkspaceFile(wsDir, relPath, string(rawBytes), nil, true); err != nil {
 			return WorkspaceMeta{}, err
@@ -1056,7 +1066,7 @@ func (s *WorkspaceStore) readWorkspaceSourcesOnly(wsDir string) (map[string]stri
 	return out, nil
 }
 
-func (s *WorkspaceStore) ListWorkspacesFor(p Principal) ([]WorkspaceMeta, error) {
+func (s *WorkspaceStore) ListWorkspaces(p Principal) ([]WorkspaceMeta, error) {
 	if !s.sharedMode {
 		s.indexMu.RLock()
 		out := make([]WorkspaceMeta, 0, len(s.metaIndex))
@@ -1098,7 +1108,7 @@ func (s *WorkspaceStore) ListWorkspacesFor(p Principal) ([]WorkspaceMeta, error)
 	return out, nil
 }
 
-func (s *WorkspaceStore) CreateWorkspaceFor(ownerID, title, templateID string) (*WorkspaceSnapshot, error) {
+func (s *WorkspaceStore) CreateWorkspace(ownerID, title, templateID string) (*WorkspaceSnapshot, error) {
 	if !s.sharedMode && ownerID == "" {
 		ownerID = OwnerLocal
 	}
@@ -1708,8 +1718,8 @@ func (s *WorkspaceStore) ReadSourceMap(wsID string) (map[string]string, error) {
 	return s.readWorkspaceSourcesOnly(wsDir)
 }
 
-// ImportEntriesFor creates a new workspace (when `targetWsID == ""`) or merges files into an existing workspace.
-func (s *WorkspaceStore) ImportEntriesFor(ownerID, title, targetWsID string, entries []WorkspaceFileEntry) (*WorkspaceSnapshot, error) {
+// ImportEntries creates a new workspace (when `targetWsID == ""`) or merges files into an existing workspace.
+func (s *WorkspaceStore) ImportEntries(ownerID, title, targetWsID string, entries []WorkspaceFileEntry) (*WorkspaceSnapshot, error) {
 	if len(entries) == 0 {
 		return nil, errors.New("no valid proof source files found to import")
 	}

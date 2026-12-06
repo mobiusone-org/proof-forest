@@ -5,13 +5,14 @@ import (
 	"strings"
 )
 
-// EnrichForestForEditingWithImports annotates a ProofForest with editability flags,
+// enrichForestForEditing annotates a ProofForest with editability flags,
 // cross-theorem `LemmaLinks`/`LemmaRefs`, and context-aware rule suggestions while surfacing
 // theorems imported from sibling `.lean` files in the same workspace.
-func EnrichForestForEditingWithImports(forest *ProofForest, imported []DerivationTree) {
+func enrichForestForEditing(forest *ProofForest) {
 	if forest == nil {
 		return
 	}
+	imported := forest.ImportedTheorems
 	if forest.Language == "" {
 		forest.Language = "lean4"
 	}
@@ -69,7 +70,7 @@ func EnrichForestForEditingWithImports(forest *ProofForest, imported []Derivatio
 			callableTheorems = append(callableTheorems, imported...)
 		}
 		for _, n := range tree.Nodes {
-			_, subtreeOK := ComputeSubtreeRange(tree, n)
+			_, subtreeOK := computeSubtreeRange(tree, n)
 			if n.Status == "open" || n.Status == "error" {
 				n.CanEdit = (n.Hole != nil) || (n.Status == "error" && subtreeOK)
 				n.CanPrune = n.Status == "error" && subtreeOK
@@ -84,10 +85,10 @@ func EnrichForestForEditingWithImports(forest *ProofForest, imported []Derivatio
 	}
 }
 
-// ComputeSubtreeRange computes the contiguous byte span [minStart, maxEnd) covering `node`
+// computeSubtreeRange computes the contiguous byte span [minStart, maxEnd) covering `node`
 // and all of its descendants, returning (_, false) if `node` lacks a syntax range or if
 // any sibling/unrelated node's syntax range overlaps `[minStart, maxEnd)` (e.g. `<;>` / `all_goals`).
-func ComputeSubtreeRange(tree *DerivationTree, node *DerivationNode) (*SyntaxRange, bool) {
+func computeSubtreeRange(tree *DerivationTree, node *DerivationNode) (*SyntaxRange, bool) {
 	if tree == nil || node == nil || node.Range == nil {
 		return nil, false
 	}

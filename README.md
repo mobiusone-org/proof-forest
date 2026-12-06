@@ -39,7 +39,7 @@ docker compose up -d --build
 ```
 * Open `http://127.0.0.1:8420` in your browser.
 * By default, the backend runs in **`proof-only` mode** (disallowing metaprogramming/IO execution while tracking user `axiom` dependencies). For single-user loopback use requiring full Lean 4 metaprogramming, start with `LEAN_WORKER_TARGET=worker-full PROOF_FOREST_LEAN_MODE=full docker compose up -d --build` (or `-lean-mode full` on the standalone binary).
-* To expose the proof-only server on a local LAN or behind a local reverse proxy, specify the allowed `Host` values explicitly via `PROOF_FOREST_BIND_ADDR=0.0.0.0 PROOF_FOREST_ALLOWED_HOSTS="192.168.1.10,.local"` (or `-allowed-hosts` when running the standalone binary).
+* For shared or public non-loopback deployments behind TLS, set `PROOF_FOREST_ALLOWED_HOSTS="proof.example.edu"` together with either `AUTH_MODE=public` (stateless Lean 4 Web-style playground with zero server disk writes) or `AUTH_MODE=proxy` + `TRUSTED_PROXY_CIDRS` (authenticated per-user workspaces, `unlisted` link sharing, and 1-click Fork behind `oauth2-proxy`, Authelia, Caddy, Cloudflare Access, or Tailscale; set `PROOF_FOREST_ALLOW_PUBLIC_PLAYGROUND=true` to also let guests try the playground before signing in).
 * Run `docker compose down` to stop the stack.
 
 ### B. Standalone Host Binary

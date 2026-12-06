@@ -892,6 +892,145 @@ summary:focus-visible,
   background: var(--bg-elevated);
 }
 
+.auth-user-badge {
+  padding: 1px 7px;
+  border-radius: 999px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-elevated);
+  color: var(--text-secondary);
+  max-inline-size: 13rem;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.fork-topbar-btn {
+  border-color: color-mix(in oklab, var(--mint) 42%, var(--border-subtle));
+  color: var(--mint);
+}
+
+.ws-access-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 7px 8px;
+  border-radius: 7px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-elevated);
+}
+
+.ws-readonly-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.ws-readonly-text {
+  font-size: var(--fs-xs);
+  color: var(--text-secondary);
+}
+
+.ws-owner-share-box {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.ws-share-toggle-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.ws-share-label {
+  font-size: var(--fs-xs);
+  color: var(--text-primary);
+  cursor: pointer;
+}
+
+.ws-share-switch {
+  accent-color: var(--mint);
+  margin: 0;
+  min-inline-size: 1.05rem;
+  min-block-size: 1.05rem;
+  cursor: pointer;
+}
+
+.ws-share-switch:focus-visible {
+  outline: 2px solid var(--mint);
+  outline-offset: 3px;
+}
+
+.ws-share-link-row {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.ws-share-url {
+  flex: 1 1 auto;
+  min-inline-size: 0;
+  font-size: var(--fs-2xs);
+}
+
+.copy-link-wrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  flex: none;
+}
+
+.copy-link-btn {
+  min-inline-size: 26px;
+  min-block-size: 26px;
+  padding-inline: 6px;
+}
+
+.copy-link-btn .copy-ico-done {
+  display: none;
+}
+
+.copy-link-btn[data-copied] {
+  border-color: color-mix(in oklab, var(--mint) 55%, var(--border-subtle));
+  color: var(--mint);
+}
+
+.copy-link-btn[data-copied] .copy-ico-default {
+  display: none;
+}
+
+.copy-link-btn[data-copied] .copy-ico-done {
+  display: inline-block;
+}
+
+.copy-link-btn[data-failed] {
+  border-color: var(--danger);
+  color: var(--danger);
+}
+
+.copy-tip {
+  position: absolute;
+  inset-block-end: calc(100% + 5px);
+  inset-inline-end: 0;
+  padding: 2px 6px;
+  border-radius: 4px;
+  border: 1px solid var(--border-mid);
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  font-size: var(--fs-2xs);
+  white-space: nowrap;
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity 0.14s ease;
+  z-index: 40;
+}
+
+.copy-tip:not(:empty) {
+  opacity: 1;
+}
+
 .ws-rename-row {
   display: flex;
   align-items: center;
@@ -1072,6 +1211,11 @@ summary:focus-visible,
 .sync-state.is-dirty {
   color: var(--amber);
   background: var(--amber-tint);
+}
+
+.sync-state.is-playground {
+  color: var(--sky);
+  background: color-mix(in oklab, var(--sky) 14%, transparent);
 }
 
 /* Collapsible Slim Left Project File Explorer */

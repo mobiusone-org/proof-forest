@@ -94,11 +94,21 @@ export class WorkspaceController {
     this.workspaces = [];
     this.templates = [];
     this.collapsedFolders = new Set();
+    this.session = {
+      authMode: 'none',
+      authenticated: true,
+      userId: '',
+      canPersist: true,
+      canExecute: true,
+    };
     this.current = {
       id: '',
       title: 'Proof Forest',
       description: '',
       templateId: '',
+      ownerId: '',
+      visibility: 'private',
+      canWrite: true,
       activePath: '',
       sourceRev: 1,
       files: new Map(),
@@ -106,6 +116,41 @@ export class WorkspaceController {
     this._saveTimer = null;
     this._inFlightSaves = 0;
     this._elabAbort = null;
+  }
+
+  setSessionStatus(status = {}) {
+    this.session = {
+      authMode: status.authMode || 'none',
+      authenticated: status.authenticated !== undefined ? Boolean(status.authenticated) : true,
+      userId: status.userId || '',
+      canPersist: status.canPersist !== undefined ? Boolean(status.canPersist) : true,
+      canExecute: status.canExecute !== undefined ? Boolean(status.canExecute) : true,
+    };
+  }
+
+  get isSharedAuthMode() {
+    return this.session.authMode !== 'none';
+  }
+
+  get canWriteCurrent() {
+    return Boolean(this.session.canPersist && this.current.id && this.current.canWrite);
+  }
+
+  /**
+   * Returns in-memory sibling sources modified during a read-only playground session (or imported
+   * locally without a server workspace ID) so cross-module `import` elaborations resolve cleanly.
+   */
+  getPlaygroundOverlayFiles(excludePath = '') {
+    if (this.canWriteCurrent) return undefined;
+    let overlay = null;
+    for (const [p, rec] of this.current.files.entries()) {
+      if (p === excludePath) continue;
+      if (!this.current.id || rec.source !== rec.savedSource) {
+        if (!overlay) overlay = {};
+        overlay[p] = rec.source;
+      }
+    }
+    return overlay || undefined;
   }
 
   get activeFile() {
@@ -124,10 +169,27 @@ export class WorkspaceController {
     return false;
   }
 
-  async bootstrap(preferredWsId = '') {
+  async bootstrap(preferredWsId = '', { urlWsId = '' } = {}) {
+    if (!this.session.canExecute) {
+      this.workspaces = [];
+      this.templates = [];
+      this.cb.onWorkspaceListChanged?.();
+      return;
+    }
+
     const listData = await api.listWorkspaces();
     this.workspaces = listData.workspaces || [];
     this.templates = listData.templates || [];
+
+    const trimmedUrlWs = String(urlWsId || '').trim();
+    if (trimmedUrlWs) {
+      try {
+        await this.openWorkspace(trimmedUrlWs);
+        return;
+      } catch (err) {
+        this.cb.onUrlWorkspaceRejected?.(trimmedUrlWs, err);
+      }
+    }
 
     let targetId = preferredWsId;
     if (!targetId || !this.workspaces.some((w) => w.id === targetId)) {
@@ -136,6 +198,8 @@ export class WorkspaceController {
     }
     if (targetId) {
       await this.openWorkspace(targetId);
+    } else {
+      this.cb.onWorkspaceListChanged?.();
     }
   }
 
@@ -171,10 +235,13 @@ export class WorkspaceController {
     }
 
     this.current = {
-      id: snap.id,
-      title: snap.title || snap.id,
+      id: snap.id || '',
+      title: snap.title || snap.id || 'Scratch Playground',
       description: snap.description || '',
       templateId: snap.templateId || '',
+      ownerId: snap.ownerId || '',
+      visibility: snap.visibility || 'private',
+      canWrite: snap.canWrite !== undefined ? Boolean(snap.canWrite && this.session.canPersist) : Boolean(this.session.canPersist && snap.id),
       activePath: snap.activeFile || snap.files?.[0]?.path || '',
       sourceRev: (this.current.sourceRev || 0) + 1,
       files: nextFiles,
@@ -222,6 +289,39 @@ export class WorkspaceController {
     await this.flushPendingSave();
     const snap = await api.createWorkspace({ title, templateId });
     return this._applySnapshot(snap, { fitAfter: true, clearFiles: true, refreshList: true });
+  }
+
+  async forkCurrentWorkspace({ title = '' } = {}) {
+    if (!this.current.id) {
+      throw new Error('Cannot fork a local scratch buffer without a source workspace.');
+    }
+    this._abortPendingElaboration();
+    this.captureOutgoingState();
+
+    const files = [];
+    for (const rec of this.current.files.values()) {
+      files.push({
+        path: rec.path,
+        source: rec.source,
+        layout: normalizeLayout(rec.layout),
+        updateLayout: true,
+      });
+    }
+    const snap = await api.forkWorkspace(this.current.id, {
+      title: String(title || '').trim() || undefined,
+      activeFile: this.current.activePath || undefined,
+      files,
+    });
+    return this._applySnapshot(snap, { fitAfter: false, clearFiles: true, refreshList: true });
+  }
+
+  async setVisibility(nextVisibility) {
+    if (!this.canWriteCurrent || !this.current.id) return null;
+    const snap = await api.updateWorkspace(this.current.id, { visibility: nextVisibility });
+    this.current.visibility = snap.visibility || nextVisibility;
+    await this.refreshWorkspaceList();
+    this.cb.onTreeChanged?.();
+    return snap;
   }
 
   async renameWorkspace(newTitle, targetWsId = this.current.id) {
@@ -307,6 +407,10 @@ export class WorkspaceController {
     this._recomputeDirty(cur);
     this.cb.onSyncStatusChanged?.();
 
+    if (!this.canWriteCurrent) {
+      return;
+    }
+
     if (this._saveTimer) clearTimeout(this._saveTimer);
     this._saveTimer = setTimeout(() => {
       this._saveTimer = null;
@@ -322,6 +426,9 @@ export class WorkspaceController {
       this._saveTimer = null;
     }
     this.captureOutgoingState();
+    if (!this.canWriteCurrent) {
+      return;
+    }
     const cur = this.activeFile;
     if (cur && cur.dirty) {
       await this.persistFileRecord(cur, { elaborate: false });
@@ -329,7 +436,7 @@ export class WorkspaceController {
   }
 
   async persistFileRecord(rec, { elaborate = false, setActive = false } = {}) {
-    if (!rec || !this.current.id) return null;
+    if (!rec) return null;
     return this.saveBatchFiles({
       files: [{
         path: rec.path,
@@ -345,13 +452,65 @@ export class WorkspaceController {
 
   /**
    * Atomically persists one or more workspace files (single save, layout auto-save, symbol rename,
-   * or multi-file Undo/Redo) and optionally re-elaborates `activePath` on the server.
+   * or multi-file Undo/Redo) when writable, or updates browser-memory playground state when read-only,
+   * and optionally re-elaborates `activePath` on the server.
    */
   async saveBatchFiles({ files, activePath = this.current.activePath, elaborate = true, setActive = false }) {
-    if (!Array.isArray(files) || files.length === 0 || !this.current.id) return null;
+    if (!Array.isArray(files) || files.length === 0) return null;
     if (this._saveTimer) {
       clearTimeout(this._saveTimer);
       this._saveTimer = null;
+    }
+
+    if (!this.canWriteCurrent) {
+      let anySourceChanged = false;
+      const savedPaths = [];
+      for (const f of files) {
+        const rec = this.current.files.get(f.path);
+        const nextLayout = (f.updateLayout || f.layout) ? normalizeLayout(f.layout) : rec?.layout;
+        if (rec) {
+          if (rec.source !== f.source) {
+            rec.source = f.source;
+            anySourceChanged = true;
+          }
+          if (nextLayout) {
+            rec.layout = nextLayout;
+          }
+          if (f.path !== activePath) {
+            rec.forest = null;
+            rec.elaboratedSource = null;
+            rec.elaboratedAtRev = 0;
+          }
+          this._recomputeDirty(rec);
+        }
+        savedPaths.push(f.path);
+      }
+      if (anySourceChanged) {
+        this.current.sourceRev++;
+      }
+      if (setActive && activePath && this.current.files.has(activePath)) {
+        this.current.activePath = activePath;
+      }
+      let forest = null;
+      if (elaborate && activePath) {
+        const activeRec = this.current.files.get(activePath);
+        if (activeRec) {
+          const sendingSource = activeRec.source;
+          forest = await api.elaborate({
+            workspaceId: this.current.id || undefined,
+            workspaceFiles: this.getPlaygroundOverlayFiles(activePath),
+            filename: activePath,
+            source: sendingSource,
+          });
+          if (activeRec.source === sendingSource) {
+            activeRec.forest = forest;
+            activeRec.elaboratedSource = forest.source || sendingSource;
+            activeRec.elaboratedAtRev = this.current.sourceRev;
+          }
+        }
+      }
+      this.cb.onTreeChanged?.();
+      return { savedPaths, forest, persisted: false };
     }
 
     const touchedRecs = [];
@@ -450,18 +609,20 @@ export class WorkspaceController {
     }
   }
 
-  recordServerMutatedResult(forest, layout) {
+  recordServerMutatedResult(forest, layout, { persisted = true } = {}) {
     const cur = this.activeFile;
     if (!cur || !forest) return;
     cur.source = forest.source || cur.source;
-    cur.savedSource = cur.source;
+    if (persisted && this.canWriteCurrent) {
+      cur.savedSource = cur.source;
+    }
     cur.layout = normalizeLayout(layout);
     this.current.sourceRev++;
     cur.forest = forest;
     cur.elaboratedSource = cur.source;
     cur.elaboratedAtRev = this.current.sourceRev;
     this._recomputeDirty(cur);
-    if (cur.dirty) {
+    if (cur.dirty && this.canWriteCurrent) {
       // If client-side layout also changed (e.g. positioning a newly created/extracted theorem), persist sidecar.
       this.scheduleLayoutAutoSave(cur.layout);
     }
@@ -481,7 +642,9 @@ export class WorkspaceController {
     const next = this.activeFile;
     this.cb.onTreeChanged?.();
 
-    api.updateWorkspace(this.current.id, { activeFile: targetPath }).catch(() => {});
+    if (this.canWriteCurrent && this.current.id) {
+      api.updateWorkspace(this.current.id, { activeFile: targetPath }).catch(() => {});
+    }
 
     const canReuseCached =
       next.forest &&
@@ -512,6 +675,7 @@ export class WorkspaceController {
       const forest = await api.elaborate(
         {
           workspaceId: targetWsId,
+          workspaceFiles: this.getPlaygroundOverlayFiles(rec.path),
           filename: rec.path,
           source: rec.source,
         },
@@ -643,12 +807,17 @@ export class WorkspaceController {
     this._abortPendingElaboration();
     await this.flushPendingSave();
 
+    const mergeIntoCurrent = Boolean(intoCurrent && this.canWriteCurrent && this.current.id);
+
     if (arr.length === 1 && arr[0].name.toLowerCase().endsWith('.zip')) {
+      if (!this.session.canPersist) {
+        throw new Error('Sign in to import .zip archives onto the server, or open .lean files/folders directly in Playground mode.');
+      }
       const zipFile = arr[0];
       const qs = new URLSearchParams();
-      if (intoCurrent && this.current.id) qs.set('targetWs', this.current.id);
+      if (mergeIntoCurrent) qs.set('targetWs', this.current.id);
       if (customTitle) qs.set('title', customTitle);
-      else if (!intoCurrent) qs.set('title', zipFile.name.replace(/\.zip$/i, ''));
+      else if (!mergeIntoCurrent) qs.set('title', zipFile.name.replace(/\.zip$/i, ''));
 
       const snap = await api.importWorkspaceZip(qs.toString(), await zipFile.arrayBuffer());
       return this._applySnapshot(snap, { fitAfter: true, clearFiles: true, refreshList: true });
@@ -656,20 +825,54 @@ export class WorkspaceController {
 
     const rawUploads = [];
     for (const f of arr) {
-      const rel = f.webkitRelativePath || f._droppedRelativePath || f.name;
+      const rel = (f.webkitRelativePath || f._droppedRelativePath || f.name).replace(/\\/g, '/').replace(/^\/+/, '');
       const lower = rel.toLowerCase();
       if (!isSupportedSourcePath(lower) && !lower.endsWith(SIDECAR_EXT)) continue;
       if (isReservedProjectFile(lower)) continue;
-      const text = await f.text();
-      rawUploads.push({ path: rel, content: text });
+      rawUploads.push({ path: rel, content: await f.text() });
     }
     if (rawUploads.length === 0) {
       throw new Error(`No supported proof source (.lean, .v) or ${SIDECAR_EXT} files found in selection.`);
     }
 
+    if (!this.session.canPersist) {
+      const sidecars = new Map();
+      const sources = [];
+      for (const item of rawUploads) {
+        if (item.path.toLowerCase().endsWith(SIDECAR_EXT)) {
+          const stem = item.path.slice(0, item.path.length - SIDECAR_EXT.length);
+          try { sidecars.set(stem, JSON.parse(item.content)); } catch {}
+        } else {
+          sources.push(item);
+        }
+      }
+      if (sources.length === 0) {
+        throw new Error('No valid proof source files found in selection.');
+      }
+      const entries = sources.map((s) => {
+        const norm = normalizeClientSourcePath(s.path);
+        const dot = norm.lastIndexOf('.');
+        const stem = dot > 0 ? norm.slice(0, dot) : norm;
+        return {
+          path: norm,
+          source: s.content,
+          layout: sidecars.get(stem) || null,
+        };
+      });
+      const localSnap = {
+        id: '',
+        title: customTitle || entries[0].path.replace(/\.[^./]+$/, ''),
+        canWrite: false,
+        visibility: 'private',
+        activeFile: entries[0].path,
+        files: entries,
+      };
+      return this._applySnapshot(localSnap, { fitAfter: true, clearFiles: true, refreshList: false });
+    }
+
     const snap = await api.importWorkspaceJson({
       title: customTitle,
-      targetWorkspaceId: intoCurrent ? this.current.id : '',
+      targetWorkspaceId: mergeIntoCurrent ? this.current.id : '',
       files: rawUploads,
     });
     return this._applySnapshot(snap, { fitAfter: true, clearFiles: true, refreshList: true });

@@ -29,11 +29,13 @@ const (
 	defaultWebCSP         = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'"
 )
 
-// ServerOption customizes internal Server dependencies (`Store`, `ActorResolver`, `WorkerDispatcher`, or `QueueConfig`).
+// ServerOption customizes internal Server dependencies (`Store`, `StoreConfig`, `Authenticator`, `ActorResolver`, `WorkerDispatcher`, or `QueueConfig`).
 type ServerOption func(*serverBuildOptions)
 
 type serverBuildOptions struct {
 	store      Store
+	storeCfg   *StoreConfig
+	auth       Authenticator
 	actors     ActorResolver
 	dispatcher lean.WorkerDispatcher
 	queueCfg   *QueueConfig
@@ -44,7 +46,17 @@ func WithStore(store Store) ServerOption {
 	return func(o *serverBuildOptions) { o.store = store }
 }
 
-// WithActorResolver overrides request actor resolution (used by tests and Phase 3 `Authenticator`).
+// WithStoreConfig customizes the default `WorkspaceStore` constructed when `WithStore` is not provided.
+func WithStoreConfig(cfg StoreConfig) ServerOption {
+	return func(o *serverBuildOptions) { o.storeCfg = &cfg }
+}
+
+// WithAuthenticator sets the `Authenticator` implementation (and default `ActorResolver`).
+func WithAuthenticator(auth Authenticator) ServerOption {
+	return func(o *serverBuildOptions) { o.auth = auth }
+}
+
+// WithActorResolver overrides request actor resolution independently of `Authenticator` (used by queue tests).
 func WithActorResolver(actors ActorResolver) ServerOption {
 	return func(o *serverBuildOptions) { o.actors = actors }
 }
@@ -59,12 +71,32 @@ func WithQueueConfig(cfg QueueConfig) ServerOption {
 	return func(o *serverBuildOptions) { o.queueCfg = &cfg }
 }
 
+// RouteAuthPolicy declares the coarse authorization class enforced on an `/api/*` route.
+type RouteAuthPolicy string
+
+const (
+	PolicyPublicStatus   RouteAuthPolicy = "public_status"
+	PolicyExecute        RouteAuthPolicy = "execute"
+	PolicyPersist        RouteAuthPolicy = "persist"
+	PolicyWorkspaceRead  RouteAuthPolicy = "workspace_read"
+	PolicyWorkspaceFork  RouteAuthPolicy = "workspace_fork"
+	PolicyWorkspaceOwner RouteAuthPolicy = "workspace_owner"
+)
+
+// APIRouteSpec describes a registered `/api/*` route and its mandatory authorization policy.
+type APIRouteSpec struct {
+	Pattern string
+	Policy  RouteAuthPolicy
+}
+
 type Server struct {
-	store        Store
-	actors       ActorResolver
-	dispatcher   lean.WorkerDispatcher
-	leanDriver   lean.ProverDriver
-	allowedHosts []string
+	store            Store
+	auth             Authenticator
+	actors           ActorResolver
+	dispatcher       lean.WorkerDispatcher
+	leanDriver       lean.ProverDriver
+	allowedHosts     []string
+	registeredRoutes []APIRouteSpec
 }
 
 // NewWithWorkspaces initializes a Server backed by workspacesDir (unless overridden via `WithStore`).
@@ -78,9 +110,22 @@ func NewWithWorkspaces(examplesFS embed.FS, workspacesDir string, opts ...Server
 		}
 	}
 
+	auth := cfg.auth
+	if auth == nil {
+		defaultAuth, aErr := NewAuthenticator(AuthConfig{Mode: AuthModeNone})
+		if aErr != nil {
+			return nil, aErr
+		}
+		auth = defaultAuth
+	}
+
 	store := cfg.store
 	if store == nil {
-		wsStore, err := NewWorkspaceStore(examplesFS, workspacesDir)
+		sCfg := StoreConfigFromEnv(auth.Mode())
+		if cfg.storeCfg != nil {
+			sCfg = *cfg.storeCfg
+		}
+		wsStore, err := NewWorkspaceStoreWithOptions(examplesFS, workspacesDir, sCfg)
 		if err != nil {
 			return nil, err
 		}
@@ -89,7 +134,7 @@ func NewWithWorkspaces(examplesFS embed.FS, workspacesDir string, opts ...Server
 
 	actors := cfg.actors
 	if actors == nil {
-		actors = ipActorResolver{}
+		actors = auth
 	}
 
 	dispatcher := cfg.dispatcher
@@ -105,10 +150,18 @@ func NewWithWorkspaces(examplesFS embed.FS, workspacesDir string, opts ...Server
 
 	return &Server{
 		store:      store,
+		auth:       auth,
 		actors:     actors,
 		dispatcher: dispatcher,
 		leanDriver: &lean.LeanDriver{Dispatcher: dispatcher},
 	}, nil
+}
+
+// RegisteredAPIRoutes returns a copy of all `/api/*` routes registered on this `Server`.
+func (s *Server) RegisteredAPIRoutes() []APIRouteSpec {
+	out := make([]APIRouteSpec, len(s.registeredRoutes))
+	copy(out, s.registeredRoutes)
+	return out
 }
 
 func (s *Server) driverForFilename(filename string) lean.ProverDriver {
@@ -196,12 +249,33 @@ func splitNormalizedHostPort(raw string) (host, port string) {
 }
 
 func isLoopbackHost(h string) bool {
-	switch strings.ToLower(strings.Trim(h, "[]")) {
-	case "127.0.0.1", "localhost", "::1":
+	trimmed := strings.ToLower(strings.Trim(h, "[]"))
+	if trimmed == "localhost" {
 		return true
-	default:
-		return false
 	}
+	if ip := net.ParseIP(trimmed); ip != nil {
+		return ip.IsLoopback()
+	}
+	return false
+}
+
+func inspectNonLoopbackExposure(listenAddr, allowedHostsCSV, remoteWorkerURL string) (nonLoopbackAllowedHost string, nonLoopbackBindAddr bool) {
+	for _, item := range strings.Split(allowedHostsCSV, ",") {
+		if strings.TrimSpace(item) == "" {
+			continue
+		}
+		entry := normalizeAllowedHostEntry(item)
+		if entry == "" || strings.HasPrefix(entry, ".") || !isLoopbackHost(entry) {
+			return strings.TrimSpace(item), false
+		}
+	}
+	if strings.TrimSpace(remoteWorkerURL) == "" {
+		bindHost, _ := splitNormalizedHostPort(listenAddr)
+		if !isLoopbackHost(bindHost) {
+			return "", true
+		}
+	}
+	return "", false
 }
 
 // ValidateServerModeConfig enforces that `--lean-mode=full` is restricted to single-user loopback
@@ -215,47 +289,44 @@ func ValidateServerModeConfig(rawMode, listenAddr, allowedHostsCSV, remoteWorker
 		return mode, nil
 	}
 
-	for _, item := range strings.Split(allowedHostsCSV, ",") {
-		if strings.TrimSpace(item) == "" {
-			continue
-		}
-		entry := normalizeAllowedHostEntry(item)
-		if entry == "" || strings.HasPrefix(entry, ".") || !isLoopbackHost(entry) {
-			return "", fmt.Errorf("full Lean mode is single-user only and cannot be combined with non-loopback allowed host %q", strings.TrimSpace(item))
-		}
+	badHost, badBind := inspectNonLoopbackExposure(listenAddr, allowedHostsCSV, remoteWorkerURL)
+	if badHost != "" {
+		return "", fmt.Errorf("full Lean mode is single-user only and cannot be combined with non-loopback allowed host %q", badHost)
 	}
-
-	if strings.TrimSpace(remoteWorkerURL) == "" {
-		bindHost, _ := splitNormalizedHostPort(listenAddr)
-		if !isLoopbackHost(bindHost) {
-			return "", fmt.Errorf("full Lean mode on local host requires a loopback -addr (got %q); use proof-only mode for shared bindings", listenAddr)
-		}
+	if badBind {
+		return "", fmt.Errorf("full Lean mode on local host requires a loopback -addr (got %q); use proof-only mode for shared bindings", listenAddr)
 	}
 
 	return mode, nil
 }
 
 func (s *Server) RegisterRoutes(mux *http.ServeMux, webFS fs.FS) {
-	api := func(pattern string, h http.HandlerFunc) {
-		mux.HandleFunc(pattern, s.guardAPI(h))
+	s.registeredRoutes = nil
+	api := func(pattern string, policy RouteAuthPolicy, h http.HandlerFunc) {
+		s.registeredRoutes = append(s.registeredRoutes, APIRouteSpec{
+			Pattern: pattern,
+			Policy:  policy,
+		})
+		mux.HandleFunc(pattern, s.guardAPI(policy, h))
 	}
 
-	api("GET /api/status", s.handleStatus)
-	api("POST /api/elaborate", s.handleElaborate)
-	api("POST /api/mutate", s.handleMutate)
-	api("POST /api/export", s.handleExport)
+	api("GET /api/status", PolicyPublicStatus, s.handleStatus)
+	api("POST /api/elaborate", PolicyExecute, s.handleElaborate)
+	api("POST /api/mutate", PolicyExecute, s.handleMutate)
+	api("POST /api/export", PolicyExecute, s.handleExport)
 
-	api("GET /api/workspaces", s.handleListWorkspaces)
-	api("POST /api/workspaces", s.handleCreateWorkspace)
-	api("POST /api/workspaces/import", s.handleImportWorkspace)
-	api("GET /api/workspaces/{ws}", s.handleGetWorkspace)
-	api("PATCH /api/workspaces/{ws}", s.handleUpdateWorkspace)
-	api("DELETE /api/workspaces/{ws}", s.handleDeleteWorkspace)
-	api("PUT /api/workspaces/{ws}/file", s.handleSaveWorkspaceFile)
-	api("PUT /api/workspaces/{ws}/files", s.handleSaveWorkspaceFiles)
-	api("POST /api/workspaces/{ws}/rename", s.handleRenameWorkspaceEntry)
-	api("DELETE /api/workspaces/{ws}/file", s.handleDeleteWorkspaceEntry)
-	api("GET /api/workspaces/{ws}/export-zip", s.handleExportWorkspaceZip)
+	api("GET /api/workspaces", PolicyExecute, s.handleListWorkspaces)
+	api("POST /api/workspaces", PolicyPersist, s.handleCreateWorkspace)
+	api("POST /api/workspaces/import", PolicyPersist, s.handleImportWorkspace)
+	api("GET /api/workspaces/{ws}", PolicyWorkspaceRead, s.handleGetWorkspace)
+	api("POST /api/workspaces/{ws}/fork", PolicyWorkspaceFork, s.handleForkWorkspace)
+	api("PATCH /api/workspaces/{ws}", PolicyWorkspaceOwner, s.handleUpdateWorkspace)
+	api("DELETE /api/workspaces/{ws}", PolicyWorkspaceOwner, s.handleDeleteWorkspace)
+	api("PUT /api/workspaces/{ws}/file", PolicyWorkspaceOwner, s.handleSaveWorkspaceFile)
+	api("PUT /api/workspaces/{ws}/files", PolicyWorkspaceOwner, s.handleSaveWorkspaceFiles)
+	api("POST /api/workspaces/{ws}/rename", PolicyWorkspaceOwner, s.handleRenameWorkspaceEntry)
+	api("DELETE /api/workspaces/{ws}/file", PolicyWorkspaceOwner, s.handleDeleteWorkspaceEntry)
+	api("GET /api/workspaces/{ws}/export-zip", PolicyWorkspaceRead, s.handleExportWorkspaceZip)
 
 	staticETags := computeStaticAssetETags(webFS)
 	fileSrv := http.FileServer(http.FS(webFS))
@@ -298,11 +369,50 @@ func computeStaticAssetETags(webFS fs.FS) map[string]string {
 	return etags
 }
 
-// guardAPI enforces same-origin / loopback boundaries, Content-Type checks, and body size caps
-// across every `/api/` route in a single place.
-func (s *Server) guardAPI(next http.HandlerFunc) http.HandlerFunc {
+type principalContextKey struct{}
+
+func principalFromContext(ctx context.Context) Principal {
+	if p, ok := ctx.Value(principalContextKey{}).(Principal); ok {
+		return p
+	}
+	return localOwnerPrincipal()
+}
+
+func (s *Server) writePersistenceDenied(w http.ResponseWriter, p Principal) {
+	if !p.Authenticated && s.auth != nil && s.auth.Mode() != AuthModePublic {
+		writeError(w, http.StatusUnauthorized, ErrAuthRequired.Error())
+		return
+	}
+	writeError(w, http.StatusForbidden, "workspace persistence is disabled for this session")
+}
+
+// authorizeWorkspaceAccess enforces Read (`needWrite == false`) or Owner (`needWrite == true`)
+// permissions on `wsID` before touching disk, returning `404` whenever the workspace does not exist
+// or is another user's `private` workspace so private workspace IDs are never leaked.
+func (s *Server) authorizeWorkspaceAccess(w http.ResponseWriter, p Principal, wsID string, needWrite bool) (WorkspaceMeta, bool) {
+	cleanID := strings.TrimSpace(wsID)
+	if s.store == nil {
+		writeError(w, http.StatusNotFound, ErrWorkspaceNotFound.Error())
+		return WorkspaceMeta{}, false
+	}
+	meta, exists := s.store.GetWorkspaceMeta(cleanID)
+	if !exists || !CanReadWorkspace(meta, p) {
+		writeError(w, http.StatusNotFound, ErrWorkspaceNotFound.Error())
+		return WorkspaceMeta{}, false
+	}
+	if needWrite && !CanWriteWorkspace(meta, p) {
+		writeError(w, http.StatusForbidden, ErrWorkspaceReadOnly.Error())
+		return WorkspaceMeta{}, false
+	}
+	return meta, true
+}
+
+// guardAPI enforces same-origin / loopback boundaries, Content-Type checks, body size caps,
+// authentication resolution, and coarse route authorization across every `/api/` route.
+func (s *Server) guardAPI(policy RouteAuthPolicy, next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("Cache-Control", "no-store")
 		w.Header().Set("Vary", "Sec-Fetch-Site, Origin")
 
 		if isRemoteWorkerPeerAddr(r.RemoteAddr) {
@@ -328,6 +438,58 @@ func (s *Server) guardAPI(next http.HandlerFunc) http.HandlerFunc {
 			}
 		}
 
+		p := localOwnerPrincipal()
+		if s.auth != nil {
+			resolved, aErr := s.auth.ResolvePrincipal(r)
+			if aErr != nil {
+				writeError(w, http.StatusForbidden, aErr.Error())
+				return
+			}
+			p = resolved
+		}
+
+		switch policy {
+		case PolicyPublicStatus:
+			// Allowed for all peers passing proxy/TLS checks above.
+		case PolicyExecute:
+			if !p.CanExecute {
+				writeError(w, http.StatusUnauthorized, ErrAuthRequired.Error())
+				return
+			}
+		case PolicyPersist:
+			if !p.CanPersist {
+				s.writePersistenceDenied(w, p)
+				return
+			}
+		case PolicyWorkspaceRead:
+			if !p.CanExecute {
+				writeError(w, http.StatusUnauthorized, ErrAuthRequired.Error())
+				return
+			}
+			if _, ok := s.authorizeWorkspaceAccess(w, p, r.PathValue("ws"), false); !ok {
+				return
+			}
+		case PolicyWorkspaceFork:
+			if !p.CanPersist {
+				s.writePersistenceDenied(w, p)
+				return
+			}
+			if _, ok := s.authorizeWorkspaceAccess(w, p, r.PathValue("ws"), false); !ok {
+				return
+			}
+		case PolicyWorkspaceOwner:
+			if !p.CanExecute {
+				writeError(w, http.StatusUnauthorized, ErrAuthRequired.Error())
+				return
+			}
+			if _, ok := s.authorizeWorkspaceAccess(w, p, r.PathValue("ws"), true); !ok {
+				return
+			}
+		default:
+			writeError(w, http.StatusForbidden, "unconfigured API authorization policy")
+			return
+		}
+
 		isImport := r.URL.Path == "/api/workspaces/import"
 		maxBytes := int64(maxJSONRequestBytes)
 		if isImport {
@@ -348,6 +510,8 @@ func (s *Server) guardAPI(next http.HandlerFunc) http.HandlerFunc {
 					writeError(w, http.StatusUnsupportedMediaType, "unsupported Content-Type for workspace import")
 					return
 				}
+			} else if policy == PolicyWorkspaceFork && r.ContentLength == 0 && ct == "" {
+				// Permit bodyless `POST /api/workspaces/{ws}/fork` without requiring a Content-Type header.
 			} else if !strings.HasPrefix(ct, "application/json") {
 				writeError(w, http.StatusUnsupportedMediaType, "Content-Type must be application/json")
 				return
@@ -362,7 +526,7 @@ func (s *Server) guardAPI(next http.HandlerFunc) http.HandlerFunc {
 			}
 		}
 
-		next(w, r)
+		next(w, r.WithContext(context.WithValue(r.Context(), principalContextKey{}, p)))
 	}
 }
 
@@ -474,8 +638,34 @@ func (s *Server) isAllowedRequestHost(rawHost string) bool {
 	return false
 }
 
+// StatusResponse extends `lean.RuntimeStatus` with active authentication mode and caller capabilities.
+type StatusResponse struct {
+	lean.RuntimeStatus
+	AuthMode      string `json:"authMode"`
+	Authenticated bool   `json:"authenticated"`
+	UserID        string `json:"userId,omitempty"`
+	CanPersist    bool   `json:"canPersist"`
+	CanExecute    bool   `json:"canExecute"`
+}
+
 func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
-	st := lean.DetectLeanToolchain()
+	p := principalFromContext(r.Context())
+	mode := AuthModeNone
+	if s.auth != nil {
+		mode = s.auth.Mode()
+	}
+	userID := p.UserID
+	if mode == AuthModeNone {
+		userID = ""
+	}
+	st := StatusResponse{
+		RuntimeStatus: lean.DetectLeanToolchain(),
+		AuthMode:      mode,
+		Authenticated: p.Authenticated,
+		UserID:        userID,
+		CanPersist:    p.CanPersist,
+		CanExecute:    p.CanExecute,
+	}
 	writeJSON(w, http.StatusOK, st)
 }
 
@@ -507,6 +697,10 @@ func decodeJSONBody(w http.ResponseWriter, r *http.Request, dst any, invalidMsg 
 func writeStoreError(w http.ResponseWriter, err error) {
 	if errors.Is(err, ErrWorkspaceNotFound) {
 		writeError(w, http.StatusNotFound, err.Error())
+		return
+	}
+	if errors.Is(err, ErrWorkspaceReadOnly) || errors.Is(err, ErrWorkspaceQuotaExceeded) {
+		writeError(w, http.StatusForbidden, err.Error())
 		return
 	}
 	writeError(w, http.StatusBadRequest, err.Error())
@@ -543,11 +737,35 @@ func writeDispatchOrMutateError(w http.ResponseWriter, r *http.Request, err erro
 	writeError(w, http.StatusBadRequest, err.Error())
 }
 
+func mergePlaygroundOverlaySources(base, overlay map[string]string, allowOverlay bool) (map[string]string, error) {
+	if !allowOverlay || len(overlay) == 0 {
+		return base, nil
+	}
+	if len(overlay) > maxZipEntries {
+		return nil, fmt.Errorf("too many workspaceFiles entries (max %d)", maxZipEntries)
+	}
+	merged := make(map[string]string, len(base)+len(overlay))
+	for k, v := range base {
+		merged[k] = v
+	}
+	for rawPath, src := range overlay {
+		normPath, err := lean.NormalizeSourceWorkspacePath(rawPath)
+		if err != nil {
+			return nil, err
+		}
+		drv := lean.DriverForFilename(normPath)
+		merged[normPath] = drv.StripEmbeddedLayout(src)
+	}
+	return merged, nil
+}
+
 func (s *Server) handleElaborate(w http.ResponseWriter, r *http.Request) {
+	p := principalFromContext(r.Context())
 	var req struct {
-		WorkspaceID string `json:"workspaceId,omitempty"`
-		Filename    string `json:"filename"`
-		Source      string `json:"source"`
+		WorkspaceID    string            `json:"workspaceId,omitempty"`
+		WorkspaceFiles map[string]string `json:"workspaceFiles,omitempty"`
+		Filename       string            `json:"filename"`
+		Source         string            `json:"source"`
 	}
 	if !decodeJSONBody(w, r, &req, "invalid JSON payload") {
 		return
@@ -555,9 +773,24 @@ func (s *Server) handleElaborate(w http.ResponseWriter, r *http.Request) {
 	if strings.TrimSpace(req.Filename) == "" {
 		req.Filename = lean.DefaultLeanFilename
 	}
-	wsFiles := s.readDiskSources(req.WorkspaceID)
+	wsID := strings.TrimSpace(req.WorkspaceID)
+	var wsFiles map[string]string
+	isOwnerWritable := false
+	if wsID != "" {
+		meta, ok := s.authorizeWorkspaceAccess(w, p, wsID, false)
+		if !ok {
+			return
+		}
+		wsFiles = s.readDiskSources(wsID)
+		isOwnerWritable = CanWriteWorkspace(meta, p)
+	}
+	mergedFiles, mErr := mergePlaygroundOverlaySources(wsFiles, req.WorkspaceFiles, !isOwnerWritable)
+	if mErr != nil {
+		writeError(w, http.StatusBadRequest, mErr.Error())
+		return
+	}
 	drv := s.driverForFilename(req.Filename)
-	forest, err := drv.Elaborate(r.Context(), s.dispatchContext(r, req.WorkspaceID), req.Filename, req.Source, wsFiles)
+	forest, err := drv.Elaborate(r.Context(), s.dispatchContext(r, wsID), req.Filename, req.Source, mergedFiles)
 	if err != nil {
 		writeDispatchOrMutateError(w, r, err)
 		return
@@ -569,6 +802,7 @@ func (s *Server) handleElaborate(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleMutate(w http.ResponseWriter, r *http.Request) {
+	p := principalFromContext(r.Context())
 	var req lean.MutateRequest
 	if !decodeJSONBody(w, r, &req, "invalid JSON mutation payload") {
 		return
@@ -576,18 +810,31 @@ func (s *Server) handleMutate(w http.ResponseWriter, r *http.Request) {
 	if strings.TrimSpace(req.Filename) == "" {
 		req.Filename = lean.DefaultLeanFilename
 	}
-	if strings.TrimSpace(req.WorkspaceID) != "" {
+	wsID := strings.TrimSpace(req.WorkspaceID)
+	var wsFiles map[string]string
+	shouldPersist := false
+	if wsID != "" {
+		meta, ok := s.authorizeWorkspaceAccess(w, p, wsID, false)
+		if !ok {
+			return
+		}
 		normPath, nErr := lean.NormalizeSourceWorkspacePath(req.Filename)
 		if nErr != nil {
 			writeError(w, http.StatusBadRequest, nErr.Error())
 			return
 		}
 		req.Filename = normPath
+		wsFiles = s.readDiskSources(wsID)
+		shouldPersist = CanWriteWorkspace(meta, p)
 	}
-	wsFiles := s.readDiskSources(req.WorkspaceID)
+	mergedFiles, mErr := mergePlaygroundOverlaySources(wsFiles, req.WorkspaceFiles, !shouldPersist)
+	if mErr != nil {
+		writeError(w, http.StatusBadRequest, mErr.Error())
+		return
+	}
 
 	drv := s.driverForFilename(req.Filename)
-	res, err := drv.Mutate(r.Context(), s.dispatchContext(r, req.WorkspaceID), req, wsFiles)
+	res, err := drv.Mutate(r.Context(), s.dispatchContext(r, wsID), req, mergedFiles)
 	if err != nil {
 		writeDispatchOrMutateError(w, r, err)
 		return
@@ -597,11 +844,12 @@ func (s *Server) handleMutate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if strings.TrimSpace(req.WorkspaceID) != "" && s.store != nil && res.Forest != nil {
-		if _, _, saveErr := s.store.SaveSourceOnly(req.WorkspaceID, req.Filename, res.Forest.Source, true); saveErr != nil {
+	if shouldPersist && s.store != nil && res.Forest != nil {
+		if _, _, saveErr := s.store.SaveSourceOnly(wsID, req.Filename, res.Forest.Source, true); saveErr != nil {
 			writeStoreError(w, saveErr)
 			return
 		}
+		res.Persisted = true
 	}
 
 	writeJSON(w, http.StatusOK, res)
@@ -675,7 +923,8 @@ func (s *Server) elaborateActiveSnapshot(r *http.Request, snap *WorkspaceSnapsho
 }
 
 func (s *Server) handleListWorkspaces(w http.ResponseWriter, r *http.Request) {
-	list, err := s.store.ListWorkspaces()
+	p := principalFromContext(r.Context())
+	list, err := s.store.ListWorkspacesFor(p)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
@@ -687,6 +936,7 @@ func (s *Server) handleListWorkspaces(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleCreateWorkspace(w http.ResponseWriter, r *http.Request) {
+	p := principalFromContext(r.Context())
 	var req struct {
 		Title      string `json:"title"`
 		TemplateID string `json:"templateId"`
@@ -694,22 +944,54 @@ func (s *Server) handleCreateWorkspace(w http.ResponseWriter, r *http.Request) {
 	if !decodeJSONBody(w, r, &req, "invalid JSON payload") {
 		return
 	}
-	snap, err := s.store.CreateWorkspace(req.Title, req.TemplateID)
+	snap, err := s.store.CreateWorkspaceFor(p.UserID, req.Title, req.TemplateID)
 	if err != nil {
 		writeStoreError(w, err)
 		return
 	}
+	AnnotateSnapshotForPrincipal(snap, p)
+	s.elaborateActiveSnapshot(r, snap)
+	writeJSON(w, http.StatusCreated, snap)
+}
+
+func (s *Server) handleForkWorkspace(w http.ResponseWriter, r *http.Request) {
+	p := principalFromContext(r.Context())
+	wsID := r.PathValue("ws")
+	var req struct {
+		Title      string            `json:"title,omitempty"`
+		ActiveFile string            `json:"activeFile,omitempty"`
+		Files      []BatchFileUpdate `json:"files,omitempty"`
+	}
+	if r.Body != nil && r.ContentLength != 0 {
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
+			var maxErr *http.MaxBytesError
+			if errors.As(err, &maxErr) {
+				writeError(w, http.StatusRequestEntityTooLarge, "request body exceeds size limit")
+				return
+			}
+			writeError(w, http.StatusBadRequest, "invalid JSON fork payload")
+			return
+		}
+	}
+	snap, err := s.store.ForkWorkspace(wsID, p.UserID, req.Title, req.ActiveFile, req.Files)
+	if err != nil {
+		writeStoreError(w, err)
+		return
+	}
+	AnnotateSnapshotForPrincipal(snap, p)
 	s.elaborateActiveSnapshot(r, snap)
 	writeJSON(w, http.StatusCreated, snap)
 }
 
 func (s *Server) handleGetWorkspace(w http.ResponseWriter, r *http.Request) {
+	p := principalFromContext(r.Context())
 	wsID := r.PathValue("ws")
 	snap, err := s.store.LoadWorkspace(wsID)
 	if err != nil {
 		writeStoreError(w, err)
 		return
 	}
+	AnnotateSnapshotForPrincipal(snap, p)
 	if target := strings.TrimSpace(r.URL.Query().Get("file")); target != "" {
 		if containsFilePath(snap.Files, target) {
 			snap.ActiveFile = target
@@ -723,29 +1005,33 @@ func (s *Server) handleGetWorkspace(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleUpdateWorkspace(w http.ResponseWriter, r *http.Request) {
+	p := principalFromContext(r.Context())
 	wsID := r.PathValue("ws")
 	var req struct {
 		Title      string `json:"title"`
 		ActiveFile string `json:"activeFile"`
+		Visibility string `json:"visibility"`
 	}
 	if !decodeJSONBody(w, r, &req, "invalid JSON payload") {
 		return
 	}
-	snap, err := s.store.UpdateWorkspaceMeta(wsID, req.Title, req.ActiveFile)
+	snap, err := s.store.UpdateWorkspaceMeta(wsID, req.Title, req.ActiveFile, req.Visibility)
 	if err != nil {
 		writeStoreError(w, err)
 		return
 	}
+	AnnotateSnapshotForPrincipal(snap, p)
 	writeJSON(w, http.StatusOK, snap)
 }
 
 func (s *Server) handleDeleteWorkspace(w http.ResponseWriter, r *http.Request) {
+	p := principalFromContext(r.Context())
 	wsID := r.PathValue("ws")
 	if err := s.store.DeleteWorkspace(wsID); err != nil {
 		writeStoreError(w, err)
 		return
 	}
-	list, err := s.store.ListWorkspaces()
+	list, err := s.store.ListWorkspacesFor(p)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
@@ -757,10 +1043,12 @@ func (s *Server) handleDeleteWorkspace(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) saveBatchAndElaborate(r *http.Request, wsID string, updates []BatchFileUpdate, activeFile string, setActive, elaborate bool) (*WorkspaceSnapshot, []string, *lean.ProofForest, error) {
+	p := principalFromContext(r.Context())
 	snap, savedPaths, err := s.store.SaveFiles(wsID, updates, activeFile, setActive)
 	if err != nil {
 		return nil, nil, nil, err
 	}
+	AnnotateSnapshotForPrincipal(snap, p)
 	var forest *lean.ProofForest
 	if elaborate && len(snap.Files) > 0 {
 		targetPath := snap.ActiveFile
@@ -841,6 +1129,7 @@ func (s *Server) handleSaveWorkspaceFiles(w http.ResponseWriter, r *http.Request
 }
 
 func (s *Server) handleRenameWorkspaceEntry(w http.ResponseWriter, r *http.Request) {
+	p := principalFromContext(r.Context())
 	wsID := r.PathValue("ws")
 	var req struct {
 		OldPath string `json:"oldPath"`
@@ -854,6 +1143,7 @@ func (s *Server) handleRenameWorkspaceEntry(w http.ResponseWriter, r *http.Reque
 		writeStoreError(w, err)
 		return
 	}
+	AnnotateSnapshotForPrincipal(snap, p)
 	s.elaborateActiveSnapshot(r, snap)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"newPath":   newPath,
@@ -862,6 +1152,7 @@ func (s *Server) handleRenameWorkspaceEntry(w http.ResponseWriter, r *http.Reque
 }
 
 func (s *Server) handleDeleteWorkspaceEntry(w http.ResponseWriter, r *http.Request) {
+	p := principalFromContext(r.Context())
 	wsID := r.PathValue("ws")
 	targetPath := strings.TrimSpace(r.URL.Query().Get("path"))
 	if targetPath == "" {
@@ -873,6 +1164,7 @@ func (s *Server) handleDeleteWorkspaceEntry(w http.ResponseWriter, r *http.Reque
 		writeStoreError(w, err)
 		return
 	}
+	AnnotateSnapshotForPrincipal(snap, p)
 	s.elaborateActiveSnapshot(r, snap)
 	writeJSON(w, http.StatusOK, snap)
 }
@@ -892,19 +1184,33 @@ func readBoundedStream(w http.ResponseWriter, reader io.Reader, badMsg string) (
 }
 
 func (s *Server) finalizeWorkspaceImport(w http.ResponseWriter, r *http.Request, customTitle, targetWs string, entries []WorkspaceFileEntry) {
-	snap, err := s.store.ImportEntries(customTitle, targetWs, entries)
+	p := principalFromContext(r.Context())
+	cleanTarget := strings.TrimSpace(targetWs)
+	if cleanTarget != "" {
+		if _, ok := s.authorizeWorkspaceAccess(w, p, cleanTarget, true); !ok {
+			return
+		}
+	}
+	snap, err := s.store.ImportEntriesFor(p.UserID, customTitle, cleanTarget, entries)
 	if err != nil {
 		writeStoreError(w, err)
 		return
 	}
+	AnnotateSnapshotForPrincipal(snap, p)
 	s.elaborateActiveSnapshot(r, snap)
 	writeJSON(w, http.StatusCreated, snap)
 }
 
 func (s *Server) handleImportWorkspace(w http.ResponseWriter, r *http.Request) {
+	p := principalFromContext(r.Context())
 	ct := strings.ToLower(r.Header.Get("Content-Type"))
 	targetWs := strings.TrimSpace(r.URL.Query().Get("targetWs"))
 	customTitle := strings.TrimSpace(r.URL.Query().Get("title"))
+	if targetWs != "" {
+		if _, ok := s.authorizeWorkspaceAccess(w, p, targetWs, true); !ok {
+			return
+		}
+	}
 
 	if strings.HasPrefix(ct, "application/zip") || strings.HasPrefix(ct, "application/octet-stream") {
 		zipBytes, ok := readBoundedStream(w, r.Body, "failed to read zip stream")

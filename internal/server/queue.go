@@ -65,7 +65,7 @@ func (e *CooldownError) RetryAfterSeconds() int {
 }
 
 // RequestActor identifies the caller for fair scheduling and rate-limiting.
-// Phase 3's `Authenticator` plugs into `ActorResolver` to resolve authenticated UserIDs.
+// Authenticator embeds ActorResolver to map authenticated users and client IPs to scheduling keys.
 type RequestActor struct {
 	Key string
 }
@@ -75,9 +75,7 @@ type ActorResolver interface {
 	ResolveActor(r *http.Request) RequestActor
 }
 
-type ipActorResolver struct{}
-
-func (ipActorResolver) ResolveActor(r *http.Request) RequestActor {
+func directPeerActor(r *http.Request) RequestActor {
 	if r == nil {
 		return RequestActor{Key: "ip:loopback"}
 	}
@@ -162,6 +160,14 @@ func NewFairQueueDispatcher(cfg QueueConfig, backend lean.WorkerDispatcher) *Fai
 		strikesByActor:  make(map[string][]time.Time),
 		cooldownUntil:   make(map[string]time.Time),
 	}
+}
+
+// UnwrapWorkerDispatcher returns the underlying backend dispatcher wrapped by this queue.
+func (q *FairQueueDispatcher) UnwrapWorkerDispatcher() lean.WorkerDispatcher {
+	if q == nil {
+		return nil
+	}
+	return q.backend
 }
 
 func (q *FairQueueDispatcher) effectiveMaxConcurrency() int {

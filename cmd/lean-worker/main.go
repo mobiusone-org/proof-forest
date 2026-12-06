@@ -9,21 +9,11 @@ import (
 	"net"
 	"net/http"
 	"os"
-	"strconv"
 	"strings"
 	"time"
 
 	"proof-forest/internal/lean"
 )
-
-func workerEnvInt(name string) int {
-	if raw := strings.TrimSpace(os.Getenv(name)); raw != "" {
-		if v, err := strconv.Atoi(raw); err == nil && v > 0 {
-			return v
-		}
-	}
-	return 0
-}
 
 func runHealthcheckProbe(listenAddr string) int {
 	_, port, err := net.SplitHostPort(strings.TrimSpace(listenAddr))
@@ -64,30 +54,7 @@ func main() {
 		os.Exit(runHealthcheckProbe(*addr))
 	}
 
-	rawExtractorBin := strings.TrimSpace(*extractorBin)
-	if rawExtractorBin == "" {
-		rawExtractorBin = strings.TrimSpace(os.Getenv("PROOF_FOREST_EXTRACTOR_BIN"))
-	}
-	lean.SetExtractorBinaryPath(rawExtractorBin)
-	lean.SetLeanVersionFallback(strings.TrimSpace(os.Getenv("LEAN_VERSION")))
-
-	procsVal := *procsFlag
-	if procsVal <= 0 {
-		procsVal = workerEnvInt("LEAN_WORKER_PROCS")
-	}
-	if procsVal > 0 {
-		lean.SetWorkerProcs(procsVal)
-	}
-	if rawTimeout := strings.TrimSpace(os.Getenv("LEAN_WORKER_TIMEOUT")); rawTimeout != "" {
-		if d, err := time.ParseDuration(rawTimeout); err == nil && d > 0 {
-			lean.SetWorkerRequestTimeout(d)
-		}
-	}
-	lean.SetSubprocessLimits(
-		int64(workerEnvInt("LEAN_SUBPROCESS_MAX_RSS_MB"))<<20,
-		int64(workerEnvInt("LEAN_SUBPROCESS_RECYCLE_RSS_MB"))<<20,
-		workerEnvInt("LEAN_SUBPROCESS_MAX_REQS"),
-	)
+	lean.ConfigureWorkerFromEnv(*extractorBin, *procsFlag)
 
 	rawMode := strings.TrimSpace(*leanModeFlag)
 	if rawMode == "" {
@@ -166,7 +133,7 @@ func main() {
 			res.MainModule = lean.PathToModuleName(req.Filename)
 		}
 
-		forest, err := lean.TryElaborateWithLocalWorkerDeps(req.AffinityKey, req.Filename, clean, res)
+		forest, err := lean.TryElaborateLocal(req.AffinityKey, req.Filename, clean, res)
 		if err != nil {
 			switch {
 			case errors.Is(err, lean.ErrWorkerBusy):

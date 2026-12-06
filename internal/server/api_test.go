@@ -1,0 +1,386 @@
+package server
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"proof-forest/internal/lean"
+)
+
+func TestSecurityGuardStaticHeadersHostAllowlistAndWorkerIsolation(t *testing.T) {
+	t.Cleanup(func() {
+		lean.SetRemoteWorkerURL("")
+		_ = lean.SetLeanMode(lean.LeanModeProofOnly)
+	})
+	if err := lean.SetLeanMode(lean.LeanModeProofOnly); err != nil {
+		t.Fatalf("SetLeanMode(proof-only): %v", err)
+	}
+
+	rootFS, webSub := fixtureAssetsFS(t)
+	_, mux := newTestServer(t, t.TempDir())
+
+	// 1. Static assets serve ETag + 304 Not Modified + Cache-Control: no-cache + strict CSP + X-Frame-Options: DENY
+	for _, webPath := range []string{"/", "/styles.css", "/js/theme-init.js", "/js/app.js"} {
+		recWeb := httptest.NewRecorder()
+		mux.ServeHTTP(recWeb, newLoopbackReq(http.MethodGet, webPath, nil, ""))
+		if recWeb.Code != http.StatusOK || recWeb.Body.Len() == 0 {
+			t.Fatalf("GET %s failed: status=%d len=%d", webPath, recWeb.Code, recWeb.Body.Len())
+		}
+		if cc := recWeb.Header().Get("Cache-Control"); cc != "no-cache" {
+			t.Fatalf("GET %s expected Cache-Control=no-cache, got %q", webPath, cc)
+		}
+		etag := recWeb.Header().Get("ETag")
+		if etag == "" {
+			t.Fatalf("GET %s expected non-empty ETag", webPath)
+		}
+		condReq := newLoopbackReq(http.MethodGet, webPath, nil, "")
+		condReq.Header.Set("If-None-Match", etag)
+		condRec := httptest.NewRecorder()
+		mux.ServeHTTP(condRec, condReq)
+		if condRec.Code != http.StatusNotModified {
+			t.Fatalf("GET %s with matching If-None-Match expected 304, got %d", webPath, condRec.Code)
+		}
+
+		csp := recWeb.Header().Get("Content-Security-Policy")
+		for _, requiredDirective := range []string{
+			"script-src 'self'",
+			"object-src 'none'",
+			"base-uri 'none'",
+			"frame-ancestors 'none'",
+		} {
+			if !strings.Contains(csp, requiredDirective) {
+				t.Fatalf("GET %s CSP %q missing %q", webPath, csp, requiredDirective)
+			}
+		}
+		if strings.Contains(csp, "script-src 'self' 'unsafe-inline'") {
+			t.Fatalf("script-src must not allow 'unsafe-inline': %q", csp)
+		}
+		if xfo := recWeb.Header().Get("X-Frame-Options"); xfo != "DENY" {
+			t.Fatalf("expected X-Frame-Options=DENY, got %q", xfo)
+		}
+	}
+
+	// 2. Reject text/plain POST
+	recPlain := httptest.NewRecorder()
+	mux.ServeHTTP(recPlain, newLoopbackReq(http.MethodPost, "/api/elaborate", strings.NewReader("{}"), "text/plain"))
+	if recPlain.Code != http.StatusUnsupportedMediaType {
+		t.Fatalf("expected 415 for text/plain POST, got %d", recPlain.Code)
+	}
+
+	// 3. Reject cross-origin Origin header
+	crossReq := newJSONReq(t, http.MethodPost, "/api/elaborate", map[string]string{
+		"filename": "A.lean",
+		"source":   "theorem a : True := by trivial\n",
+	})
+	crossReq.Header.Set("Origin", "https://evil.example")
+	recCross := httptest.NewRecorder()
+	mux.ServeHTTP(recCross, crossReq)
+	if recCross.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for cross-origin Origin, got %d", recCross.Code)
+	}
+
+	// 4. Reject non-loopback Host header
+	badHostReq := newJSONReq(t, http.MethodGet, "/api/status", nil)
+	badHostReq.Host = "evil-rebind.example:8420"
+	recHost := httptest.NewRecorder()
+	mux.ServeHTTP(recHost, badHostReq)
+	if recHost.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for disallowed Host header, got %d", recHost.Code)
+	}
+
+	// 5. Reject unwritable workspace directory on startup instead of silently falling back to /tmp
+	blockingFile := filepath.Join(t.TempDir(), "not-a-directory")
+	if err := os.WriteFile(blockingFile, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := NewWithWorkspaces(rootFS, filepath.Join(blockingFile, "sub")); err == nil {
+		t.Fatalf("expected NewWithWorkspaces to return error when workspacesDir cannot be created")
+	}
+
+	// 6. Lateral HTTP access from remote `lean-worker` sandbox IP to `/api/*` is blocked with 403
+	lean.SetRemoteWorkerURL("http://198.51.100.42:8421")
+	lateralReq := newLoopbackReq(http.MethodGet, "/api/workspaces", nil, "")
+	lateralReq.RemoteAddr = "198.51.100.42:54321"
+	recLateral := httptest.NewRecorder()
+	mux.ServeHTTP(recLateral, lateralReq)
+	lean.SetRemoteWorkerURL("")
+	if recLateral.Code != http.StatusForbidden || !strings.Contains(recLateral.Body.String(), "worker sandbox") {
+		t.Fatalf("expected 403 Forbidden for lateral request from worker IP, got %d (%s)", recLateral.Code, recLateral.Body.String())
+	}
+
+	// 7. Local LAN / reverse-proxy Host allowlist, default-port Origin normalization, and Sec-Fetch-Site guard
+	lanSrv, err := NewWithWorkspaces(rootFS, t.TempDir(), WithWorkerDispatcher(defaultMockDispatcher()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	lanSrv.AddAllowedHosts("0.0.0.0:8420")
+	lanSrv.AddAllowedHosts("192.168.1.10, [fd00::1]:8420, .local, 0.0.0.0, ::, *")
+	lanMux := http.NewServeMux()
+	lanSrv.RegisterRoutes(lanMux, webSub)
+
+	for _, allowedHost := range []string{"127.0.0.1:8420", "192.168.1.10:8420", "[fd00::1]:8420", "macbook.local:8420"} {
+		req := httptest.NewRequest(http.MethodGet, "/api/status", nil)
+		req.Host = allowedHost
+		rec := httptest.NewRecorder()
+		lanMux.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected Host %q to be allowed, got %d (%s)", allowedHost, rec.Code, rec.Body.String())
+		}
+	}
+
+	for _, deniedHost := range []string{"local:8420", "evillocal:8420", "192.168.1.99:8420"} {
+		req := httptest.NewRequest(http.MethodGet, "/api/status", nil)
+		req.Host = deniedHost
+		rec := httptest.NewRecorder()
+		lanMux.ServeHTTP(rec, req)
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("expected Host %q to be rejected with 403, got %d", deniedHost, rec.Code)
+		}
+	}
+
+	// Cross-site GET (no Origin header, Sec-Fetch-Site: cross-site) is blocked even on an allowed LAN Host
+	crossFetchGet := httptest.NewRequest(http.MethodGet, "/api/workspaces", nil)
+	crossFetchGet.Host = "192.168.1.10:8420"
+	crossFetchGet.Header.Set("Sec-Fetch-Site", "cross-site")
+	recCrossGet := httptest.NewRecorder()
+	lanMux.ServeHTTP(recCrossGet, crossFetchGet)
+	if recCrossGet.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for Sec-Fetch-Site: cross-site GET, got %d", recCrossGet.Code)
+	}
+
+	// Same-origin HTTPS behind reverse proxy with or without explicit :443 in Host succeeds; mismatched port or null Origin fails
+	for _, hostHdr := range []string{"macbook.local", "macbook.local:443"} {
+		req := httptest.NewRequest(http.MethodPost, "/api/elaborate", strings.NewReader(`{"filename":"A.lean","source":"theorem a : True := by trivial\n"}`))
+		req.Host = hostHdr
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Origin", "https://macbook.local")
+		req.Header.Set("Sec-Fetch-Site", "same-origin")
+		rec := httptest.NewRecorder()
+		lanMux.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected same-origin HTTPS POST (Host=%q) to succeed, got %d: %s", hostHdr, rec.Code, rec.Body.String())
+		}
+	}
+
+	for _, badOrigin := range []string{"https://macbook.local:8443", "null"} {
+		req := httptest.NewRequest(http.MethodPost, "/api/elaborate", strings.NewReader(`{"filename":"A.lean","source":"theorem a : True := by trivial\n"}`))
+		req.Host = "macbook.local"
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Origin", badOrigin)
+		rec := httptest.NewRecorder()
+		lanMux.ServeHTTP(rec, req)
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("expected Origin %q against Host macbook.local to fail with 403, got %d", badOrigin, rec.Code)
+		}
+	}
+}
+
+func TestStatusCachingCoalescingAndFieldRedaction(t *testing.T) {
+	var healthHits atomic.Int32
+	workerSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/healthz" {
+			healthHits.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"ok":true,"engineMode":"lean4-proof-only","leanMode":"proof-only","leanDetected":true,"workerActive":true,"workerSlots":4,"busySlots":1,"leanPath":"/opt/lean/bin/lean","leanVersion":"4.29.0","goArch":"arm64"}`))
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer workerSrv.Close()
+
+	lean.SetRemoteWorkerURL(workerSrv.URL)
+	t.Cleanup(func() { lean.SetRemoteWorkerURL("") })
+
+	// 1. Unauthenticated visitor on a closed `proxy` server (`canExecute: false`):
+	//    triggers 0 worker `/healthz` calls and leaks no URLs, paths, arch, or version strings.
+	_, closedMux := buildAuthTestStack(t, t.TempDir(), AuthConfig{
+		Mode:                  AuthModeProxy,
+		AllowPublicPlayground: false,
+	}, StoreConfig{SharedMode: true}, nil)
+
+	recClosed := httptest.NewRecorder()
+	closedMux.ServeHTTP(recClosed, newProxyReq(t, http.MethodGet, "/api/status", "", nil))
+	if recClosed.Code != http.StatusOK {
+		t.Fatalf("closed proxy /api/status got %d", recClosed.Code)
+	}
+	if got := healthHits.Load(); got != 0 {
+		t.Fatalf("expected 0 worker /healthz calls for unauthenticated closed-proxy caller, got %d", got)
+	}
+	var closedFields map[string]any
+	if err := json.Unmarshal(recClosed.Body.Bytes(), &closedFields); err != nil {
+		t.Fatalf("decode closed status: %v", err)
+	}
+	for _, forbidden := range []string{"workerUrl", "leanPath", "goArch", "workerSlots", "busySlots", "workerActive", "leanVersion"} {
+		if _, exists := closedFields[forbidden]; exists {
+			t.Fatalf("closed proxy /api/status leaked %q: %s", forbidden, recClosed.Body.String())
+		}
+	}
+
+	// 2. Consecutive `/api/status` calls with `canExecute: true` hit worker `/healthz` once within TTL
+	//    and omit `workerUrl`, `leanPath`, `goArch`, `workerSlots`, `busySlots`, and `workerActive`.
+	_, openMux := buildAuthTestStack(t, t.TempDir(), AuthConfig{
+		Mode:                  AuthModeProxy,
+		AllowPublicPlayground: true,
+	}, StoreConfig{SharedMode: true}, nil)
+
+	for i := 0; i < 6; i++ {
+		rec := httptest.NewRecorder()
+		openMux.ServeHTTP(rec, newProxyReq(t, http.MethodGet, "/api/status", "alice@example.edu", nil))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("call %d /api/status got %d", i+1, rec.Code)
+		}
+		var fields map[string]any
+		if err := json.Unmarshal(rec.Body.Bytes(), &fields); err != nil {
+			t.Fatalf("decode status: %v", err)
+		}
+		for _, forbidden := range []string{"workerUrl", "leanPath", "goArch", "workerSlots", "busySlots", "workerActive"} {
+			if _, exists := fields[forbidden]; exists {
+				t.Fatalf("/api/status leaked internal field %q: %s", forbidden, rec.Body.String())
+			}
+		}
+		if fields["engineMode"] != "lean4-proof-only" || fields["leanVersion"] != "4.29.0" {
+			t.Fatalf("unexpected /api/status payload: %+v", fields)
+		}
+	}
+	if got := healthHits.Load(); got != 1 {
+		t.Fatalf("expected 6 /api/status calls to produce 1 worker /healthz request via TTL cache, got %d", got)
+	}
+
+	// 3. Concurrent cold-cache `/api/status` burst coalesces onto a single `/healthz` probe.
+	var slowHealthHits atomic.Int32
+	slowWorkerSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/healthz" {
+			slowHealthHits.Add(1)
+			time.Sleep(40 * time.Millisecond)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"ok":true,"engineMode":"lean4-proof-only","leanMode":"proof-only","leanDetected":true,"workerActive":true,"workerSlots":4,"busySlots":0,"leanVersion":"4.29.0"}`))
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer slowWorkerSrv.Close()
+
+	lean.SetRemoteWorkerURL(slowWorkerSrv.URL)
+	var wg sync.WaitGroup
+	const burst = 20
+	errCh := make(chan error, burst)
+	for i := 0; i < burst; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			rec := httptest.NewRecorder()
+			openMux.ServeHTTP(rec, newProxyReq(t, http.MethodGet, "/api/status", "alice@example.edu", nil))
+			if rec.Code != http.StatusOK {
+				errCh <- fmt.Errorf("concurrent /api/status got %d", rec.Code)
+			}
+		}()
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatal(err)
+	}
+	if got := slowHealthHits.Load(); got != 1 {
+		t.Fatalf("expected %d concurrent cold-cache /api/status calls to coalesce into 1 worker /healthz probe, got %d", burst, got)
+	}
+}
+
+func TestMutateAPIStaleConflictPersistenceAndContextCancel(t *testing.T) {
+	wsDir := t.TempDir()
+	_, mux := newTestServer(t, wsDir)
+
+	// 1. Stale `sourceHash` on POST /api/mutate is rejected with HTTP 409 Conflict
+	staleRec := httptest.NewRecorder()
+	mux.ServeHTTP(staleRec, newJSONReq(t, http.MethodPost, "/api/mutate", lean.MutateRequest{
+		Filename:   "Inline.lean",
+		Source:     "theorem t : True := by sorry\n",
+		SourceHash: "00000000000000000000000000000000",
+		Operation:  "add_theorem",
+		DeclKind:   "theorem",
+		DeclName:   "other",
+		Goal:       "True",
+	}))
+	if staleRec.Code != http.StatusConflict {
+		t.Fatalf("expected HTTP 409 Conflict for stale sourceHash, got %d (%s)", staleRec.Code, staleRec.Body.String())
+	}
+
+	// 2. Owner POST /api/mutate persists updated source on disk via `SaveSourceOnly` while leaving `.proof-forest.json` sidecar untouched
+	origSrc := "theorem keep_open : True := by\n  sorry\n"
+	recSave := httptest.NewRecorder()
+	mux.ServeHTTP(recSave, newJSONReq(t, http.MethodPut, "/api/workspaces/01-logic/files", map[string]any{
+		"files": []map[string]any{{
+			"path":   "Check.lean",
+			"source": origSrc,
+			"layout": &lean.SidecarLayout{
+				Version:     1,
+				TreeOffsets: map[string]lean.Vec2{"keep_open": {X: 180, Y: -90}},
+			},
+			"updateLayout": true,
+		}},
+		"activeFile": "Check.lean",
+		"elaborate":  false,
+		"setActive":  true,
+	}))
+	if recSave.Code != http.StatusOK {
+		t.Fatalf("save Check.lean failed: %d %s", recSave.Code, recSave.Body.String())
+	}
+
+	recMut := httptest.NewRecorder()
+	mux.ServeHTTP(recMut, newJSONReq(t, http.MethodPost, "/api/mutate", lean.MutateRequest{
+		WorkspaceID: "01-logic",
+		Filename:    "Check.lean",
+		Source:      origSrc,
+		SourceHash:  lean.ComputeSourceHash(origSrc),
+		Operation:   "add_theorem",
+		DeclKind:    "theorem",
+		DeclName:    "added_after",
+		Goal:        "True",
+	}))
+	if recMut.Code != http.StatusOK {
+		t.Fatalf("POST /api/mutate failed: %d %s", recMut.Code, recMut.Body.String())
+	}
+	var mutOut lean.MutateResponse
+	if err := json.Unmarshal(recMut.Body.Bytes(), &mutOut); err != nil || !mutOut.Persisted {
+		t.Fatalf("expected persisted=true on owner mutate, got %+v err=%v", mutOut, err)
+	}
+	if _, err := os.Stat(filepath.Join(wsDir, "01-logic", "Check.proof-forest.json")); err != nil {
+		t.Fatalf("expected Check.proof-forest.json sidecar preserved after server source mutation: %v", err)
+	}
+	diskAfterMut, err := os.ReadFile(filepath.Join(wsDir, "01-logic", "Check.lean"))
+	if err != nil || !strings.Contains(string(diskAfterMut), "theorem added_after") {
+		t.Fatalf("expected mutated source persisted to Check.lean, got %q err=%v", string(diskAfterMut), err)
+	}
+
+	// 3. Canceled request context on POST /api/mutate never persists mutated source onto disk
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	mutReq := newJSONReq(t, http.MethodPost, "/api/mutate", lean.MutateRequest{
+		WorkspaceID: "01-logic",
+		Filename:    "Check.lean",
+		Source:      string(diskAfterMut),
+		SourceHash:  lean.ComputeSourceHash(string(diskAfterMut)),
+		Operation:   "add_theorem",
+		DeclKind:    "theorem",
+		DeclName:    "should_not_persist",
+		Goal:        "True",
+	}).WithContext(ctx)
+	mux.ServeHTTP(httptest.NewRecorder(), mutReq)
+
+	onDisk, rErr := os.ReadFile(filepath.Join(wsDir, "01-logic", "Check.lean"))
+	if rErr != nil {
+		t.Fatalf("read Check.lean: %v", rErr)
+	}
+	if strings.Contains(string(onDisk), "should_not_persist") {
+		t.Fatalf("expected canceled mutate request not to overwrite Check.lean on disk, got:\n%s", string(onDisk))
+	}
+}

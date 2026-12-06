@@ -121,11 +121,11 @@ function applyBatchTreeIdMigrations(layout, moves) {
 
   if (layout.treeOffsets && typeof layout.treeOffsets === 'object') {
     const planned = [];
-    for (const { oldTreeId, newTreeId, legacyNameKey = '' } of moves) {
+    for (const { oldTreeId, newTreeId, fallbackNameKey = '' } of moves) {
       if (!oldTreeId || !newTreeId) continue;
       const fromKeys = [oldTreeId];
-      if (legacyNameKey && legacyNameKey !== oldTreeId) {
-        fromKeys.push(legacyNameKey);
+      if (fallbackNameKey && fallbackNameKey !== oldTreeId) {
+        fromKeys.push(fallbackNameKey);
       }
       for (const fromKey of fromKeys) {
         if (fromKey !== newTreeId && Object.hasOwn(layout.treeOffsets, fromKey)) {
@@ -175,18 +175,6 @@ function applyBatchTreeIdMigrations(layout, moves) {
   return changed;
 }
 
-/**
- * Migrates `treeOffsets`, `nodeOffsets`, and `foldedNodes` inside `layout` using the kernel-assigned
- * `oldTreeId` and `newTreeId` from before and after elaboration, so only the Lean extractor knows the
- * `tree_` rule and namespaced declarations (`Ns.foo`) never clobber top-level declarations (`foo`).
- */
-export function migrateLayoutByTreeId(layout, oldTreeId, newTreeId, { legacyNameKey = '' } = {}) {
-  if (!layout || typeof layout !== 'object' || !oldTreeId || !newTreeId || oldTreeId === newTreeId) {
-    return false;
-  }
-  return applyBatchTreeIdMigrations(layout, [{ oldTreeId, newTreeId, legacyNameKey }]);
-}
-
 function findChainedMigrationIndex(list, { declLine = 0, oldQualifiedName = '', oldName = '' }) {
   if (oldQualifiedName) {
     const qualIdxs = [];
@@ -230,7 +218,7 @@ export function enqueuePendingLayoutMigration(
     oldName = '',
     newQualifiedName = '',
     newName = '',
-    legacyNameKey = '',
+    fallbackNameKey = '',
   } = {},
 ) {
   const list = Array.isArray(pendingMigrations) ? pendingMigrations.map((m) => ({ ...m })) : [];
@@ -250,7 +238,7 @@ export function enqueuePendingLayoutMigration(
     declLine,
     newQualifiedName: newQualifiedName || newName,
     newName,
-    legacyNameKey,
+    fallbackNameKey,
   });
   return list;
 }
@@ -285,7 +273,7 @@ export function drainPendingLayoutMigrations(layout, pendingMigrations, forest) 
     resolved.map(({ item, newTreeId }) => ({
       oldTreeId: item.oldTreeId,
       newTreeId,
-      legacyNameKey: item.legacyNameKey || '',
+      fallbackNameKey: item.fallbackNameKey || '',
     })),
   );
   return { changed, remaining };

@@ -48,7 +48,7 @@ var (
 	ErrWorkerMemoryLimit = errors.New("Lean 4 elaboration exceeded subprocess memory limit")
 
 	// ErrWorkerBusy indicates all persistent worker slots on a `lean-worker` instance are occupied.
-	// `lean-worker` returns HTTP 503 immediately without hidden FIFO mutex queueing.
+	// `lean-worker` returns HTTP 503 immediately so queueing remains centralized in the API server.
 	ErrWorkerBusy = errors.New("all Lean 4 worker slots are busy")
 
 	// ErrLeanToolchainNotFound indicates local execution was requested without a local Lean 4 installation.
@@ -109,7 +109,6 @@ const remoteStatusFailureTTL = 1 * time.Second
 
 var (
 	configMu                sync.RWMutex
-	configuredWorkURL       string
 	configuredWorkURLs      []string
 	configuredLeanMode      string
 	configuredExtractorBin  string
@@ -164,13 +163,11 @@ func parseRemoteURLList(raw string) []string {
 // `lean-worker` endpoints over HTTP (comma-separated, e.g. "http://lean-worker:8421").
 func SetRemoteWorkerURL(rawURL string) {
 	urls := parseRemoteURLList(rawURL)
-	joined := strings.Join(urls, ",")
 	configMu.Lock()
-	configuredWorkURL = joined
 	configuredWorkURLs = urls
 	configMu.Unlock()
 	invalidateRemoteStatusCache()
-	if joined == "" {
+	if len(urls) == 0 {
 		lastDetectedRemoteSlots.Store(0)
 	}
 }
@@ -185,14 +182,6 @@ func GetRemoteWorkerURLs() []string {
 	out := make([]string, len(configuredWorkURLs))
 	copy(out, configuredWorkURLs)
 	return out
-}
-
-// GetRemoteWorkerURL returns the configured remote `lean-worker` URL string, or "" if using local execution.
-func GetRemoteWorkerURL() string {
-	configMu.RLock()
-	u := configuredWorkURL
-	configMu.RUnlock()
-	return u
 }
 
 // SetWorkerProcs configures the number of persistent Lean extractor subprocesses managed in-process.
@@ -313,9 +302,51 @@ func SetSubprocessLimits(maxRSSBytes, recycleRSSBytes int64, maxReqs int) {
 	configMu.Unlock()
 }
 
-// SetSubprocessLimitsForTest overrides subprocess RSS and recycle thresholds in tests
+// ConfigureWorkerFromEnv applies shared Lean worker runtime settings from environment variables
+// (`PROOF_FOREST_EXTRACTOR_BIN`, `LEAN_VERSION`, `LEAN_WORKER_PROCS`, `LEAN_WORKER_TIMEOUT`,
+// `LEAN_SUBPROCESS_MAX_RSS_MB`, `LEAN_SUBPROCESS_RECYCLE_RSS_MB`, `LEAN_SUBPROCESS_MAX_REQS`),
+// allowing explicit CLI flag overrides for `extractorBin` and `procs`.
+func ConfigureWorkerFromEnv(extractorBinOverride string, procsOverride int) {
+	positiveEnvInt := func(name string) int {
+		if raw := strings.TrimSpace(os.Getenv(name)); raw != "" {
+			if v, err := strconv.Atoi(raw); err == nil && v > 0 {
+				return v
+			}
+		}
+		return 0
+	}
+
+	extBin := strings.TrimSpace(extractorBinOverride)
+	if extBin == "" {
+		extBin = strings.TrimSpace(os.Getenv("PROOF_FOREST_EXTRACTOR_BIN"))
+	}
+	SetExtractorBinaryPath(extBin)
+	SetLeanVersionFallback(strings.TrimSpace(os.Getenv("LEAN_VERSION")))
+
+	procs := procsOverride
+	if procs <= 0 {
+		procs = positiveEnvInt("LEAN_WORKER_PROCS")
+	}
+	if procs > 0 {
+		SetWorkerProcs(procs)
+	}
+
+	if rawTimeout := strings.TrimSpace(os.Getenv("LEAN_WORKER_TIMEOUT")); rawTimeout != "" {
+		if d, err := time.ParseDuration(rawTimeout); err == nil && d > 0 {
+			SetWorkerRequestTimeout(d)
+		}
+	}
+
+	SetSubprocessLimits(
+		int64(positiveEnvInt("LEAN_SUBPROCESS_MAX_RSS_MB"))<<20,
+		int64(positiveEnvInt("LEAN_SUBPROCESS_RECYCLE_RSS_MB"))<<20,
+		positiveEnvInt("LEAN_SUBPROCESS_MAX_REQS"),
+	)
+}
+
+// setSubprocessLimitsForTest overrides subprocess RSS and recycle thresholds in tests
 // and returns a restore function.
-func SetSubprocessLimitsForTest(maxRSSBytes, recycleRSSBytes int64, maxReqs int, rssFn func(pid int) (int64, bool)) func() {
+func setSubprocessLimitsForTest(maxRSSBytes, recycleRSSBytes int64, maxReqs int, rssFn func(pid int) (int64, bool)) func() {
 	configMu.Lock()
 	prevLim := configuredSubprocLim
 	prevRSS := processRSSReader
@@ -581,9 +612,9 @@ func WarmupLocalWorkerSync() error {
 	return globalWorkerPool.warmupAll(st.LeanPath)
 }
 
-// TryElaborateWithLocalWorkerDeps attempts to run elaboration on an idle local worker slot
+// TryElaborateLocal attempts to run elaboration on an idle local worker slot
 // with workspace soft affinity, returning `ErrWorkerBusy` immediately if all slots are occupied.
-func TryElaborateWithLocalWorkerDeps(affinityKey, filename, cleanSource string, res WorkspaceResolution) (*ProofForest, error) {
+func TryElaborateLocal(affinityKey, filename, cleanSource string, res WorkspaceResolution) (*ProofForest, error) {
 	st := DetectLocalLeanToolchain()
 	if !st.LeanDetected || st.LeanPath == "" {
 		return nil, errors.New("local lean binary or precompiled extractor not available")
@@ -737,15 +768,15 @@ func callSingleRemoteWorker(ctx context.Context, workerURL string, bodyBytes []b
 	return env.Forest, nil
 }
 
-// WorkerElaborationCount returns the cumulative number of kernel elaborations executed by
+// workerElaborationCount returns the cumulative number of kernel elaborations executed by
 // local worker subprocesses or dispatched to remote `lean-worker` endpoints in this process.
-func WorkerElaborationCount() int64 {
+func workerElaborationCount() int64 {
 	return totalWorkerElaborations.Load()
 }
 
-// DumpSyntaxRegistry invokes the Lean extractor with `--dump-syntax-registry` and returns the
+// dumpSyntaxRegistry invokes the Lean extractor with `--dump-syntax-registry` and returns the
 // JSON snapshot of all syntax categories, node kinds, and attributes after `import Std`.
-func DumpSyntaxRegistry() ([]byte, error) {
+func dumpSyntaxRegistry() ([]byte, error) {
 	st := DetectLocalLeanToolchain()
 	if !st.LeanDetected || st.LeanPath == "" {
 		return nil, errors.New("local Lean toolchain not available for syntax registry dump")

@@ -19,7 +19,7 @@ func main() {
 		fmt.Fprintf(os.Stderr, "failed to write %s: %v\n", *out, err)
 		os.Exit(1)
 	}
-	forest, err := lean.ElaborateLeanSourceWithDispatcher(context.Background(), lean.DispatchContext{}, lean.DefaultWorkerDispatcher(), *out, src, nil)
+	forest, err := lean.ElaborateLeanSource(context.Background(), lean.DispatchContext{}, lean.DefaultWorkerDispatcher(), *out, src, nil)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "failed to elaborate %s: %v\n", *out, err)
 		os.Exit(1)

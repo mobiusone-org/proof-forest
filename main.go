@@ -89,19 +89,7 @@ func main() {
 
 	rawWorkerURL := firstNonEmpty(*workerURL, "LEAN_WORKER_URL")
 	lean.SetRemoteWorkerURL(rawWorkerURL)
-	lean.SetExtractorBinaryPath(firstNonEmpty(*extractorBin, "PROOF_FOREST_EXTRACTOR_BIN"))
-	lean.SetLeanVersionFallback(envString("LEAN_VERSION"))
-	if procs := envPositiveInt("LEAN_WORKER_PROCS"); procs > 0 {
-		lean.SetWorkerProcs(procs)
-	}
-	if timeout := envPositiveDuration("LEAN_WORKER_TIMEOUT"); timeout > 0 {
-		lean.SetWorkerRequestTimeout(timeout)
-	}
-	lean.SetSubprocessLimits(
-		int64(envPositiveInt("LEAN_SUBPROCESS_MAX_RSS_MB"))<<20,
-		int64(envPositiveInt("LEAN_SUBPROCESS_RECYCLE_RSS_MB"))<<20,
-		envPositiveInt("LEAN_SUBPROCESS_MAX_REQS"),
-	)
+	lean.ConfigureWorkerFromEnv(*extractorBin, 0)
 
 	rawMode := firstNonEmpty(*leanModeFlag, "PROOF_FOREST_LEAN_MODE")
 	rawAllowedHosts := firstNonEmpty(*allowedHosts, "PROOF_FOREST_ALLOWED_HOSTS")

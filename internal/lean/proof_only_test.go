@@ -1,40 +1,20 @@
-package main
+package lean
 
 import (
 	"bytes"
 	"encoding/json"
 	"flag"
-	"net/http"
-	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"reflect"
-	"regexp"
 	"strings"
 	"testing"
-
-	"proof-forest/internal/lean"
-	"proof-forest/internal/server"
 )
 
 func TestProofOnlyAllowedConstructs(t *testing.T) {
-	t.Cleanup(func() { _ = lean.SetLeanMode(lean.LeanModeProofOnly) })
-	if err := lean.SetLeanMode(lean.LeanModeProofOnly); err != nil {
+	t.Cleanup(func() { _ = SetLeanMode(LeanModeProofOnly) })
+	if err := SetLeanMode(LeanModeProofOnly); err != nil {
 		t.Fatalf("SetLeanMode(proof-only): %v", err)
-	}
-
-	mux := newTestServer(t, t.TempDir())
-	recStatus := httptest.NewRecorder()
-	mux.ServeHTTP(recStatus, newLoopbackReq(http.MethodGet, "/api/status", nil, ""))
-	if recStatus.Code != http.StatusOK {
-		t.Fatalf("GET /api/status returned %d", recStatus.Code)
-	}
-	var st lean.RuntimeStatus
-	if err := json.Unmarshal(recStatus.Body.Bytes(), &st); err != nil {
-		t.Fatalf("unmarshal status: %v", err)
-	}
-	if st.EngineMode != "lean4-proof-only" || st.LeanMode != "proof-only" {
-		t.Fatalf("expected default status lean4-proof-only / proof-only, got %+v", st)
 	}
 
 	src := `import Std
@@ -76,7 +56,7 @@ theorem decide_kernel_cfg : 2 + 3 = 5 := by
 end ScopedVars
 end AllowedDemo
 `
-	forest := mustElaborateLeanForTest(t, "AllowedDemo.lean", src, nil)
+	forest := mustElaborateLean(t, "AllowedDemo.lean", src, nil)
 	if forest.EngineMode != "lean4-proof-only" {
 		t.Fatalf("expected EngineMode=lean4-proof-only, got %q", forest.EngineMode)
 	}
@@ -101,8 +81,8 @@ end AllowedDemo
 }
 
 func TestProofOnlyDisallowedConstructsAndPerCommandSkip(t *testing.T) {
-	t.Cleanup(func() { _ = lean.SetLeanMode(lean.LeanModeProofOnly) })
-	_ = lean.SetLeanMode(lean.LeanModeProofOnly)
+	t.Cleanup(func() { _ = SetLeanMode(LeanModeProofOnly) })
+	_ = SetLeanMode(LeanModeProofOnly)
 
 	cases := []struct {
 		name   string
@@ -137,7 +117,7 @@ func TestProofOnlyDisallowedConstructsAndPerCommandSkip(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			f := mustElaborateLeanForTest(t, "Reject.lean", tc.source, nil)
+			f := mustElaborateLean(t, "Reject.lean", tc.source, nil)
 			if f.EngineMode != "lean4-proof-only" {
 				t.Fatalf("case %s expected EngineMode=lean4-proof-only, got %q (diags=%+v)", tc.name, f.EngineMode, f.Diagnostics)
 			}
@@ -170,7 +150,7 @@ func TestProofOnlyDisallowedConstructsAndPerCommandSkip(t *testing.T) {
 theorem after_eval (Q : Prop) (hq : Q) : Q := by
   exact hq
 `
-	skipForest := mustElaborateLeanForTest(t, "SkipMiddle.lean", skipSrc, nil)
+	skipForest := mustElaborateLean(t, "SkipMiddle.lean", skipSrc, nil)
 	if len(skipForest.Trees) != 2 {
 		t.Fatalf("expected 2 surviving trees around skipped #eval, got %d (%+v)", len(skipForest.Trees), skipForest.Trees)
 	}
@@ -191,9 +171,9 @@ theorem after_eval (Q : Prop) (hq : Q) : Q := by
 	}
 }
 
-func TestProofOnlyAutoParamThreeFoldDefense(t *testing.T) {
-	t.Cleanup(func() { _ = lean.SetLeanMode(lean.LeanModeProofOnly) })
-	_ = lean.SetLeanMode(lean.LeanModeProofOnly)
+func TestProofOnlyAutoParamDefense(t *testing.T) {
+	t.Cleanup(func() { _ = SetLeanMode(LeanModeProofOnly) })
+	_ = SetLeanMode(LeanModeProofOnly)
 
 	vectors := []struct {
 		name   string
@@ -223,7 +203,7 @@ where
 
 	for _, v := range vectors {
 		t.Run(v.name, func(t *testing.T) {
-			f := mustElaborateLeanForTest(t, "AutoParamCheck.lean", v.source, nil)
+			f := mustElaborateLean(t, "AutoParamCheck.lean", v.source, nil)
 			hasErr := false
 			for _, d := range f.Diagnostics {
 				if d.Severity == "error" && strings.Contains(d.Message, "proof-only mode") {
@@ -244,15 +224,15 @@ where
 	}
 
 	// Confirm warm worker environment remains completely clean after rollbacks
-	clean := mustElaborateLeanForTest(t, "CleanAfterRollback.lean", "theorem still_clean : True := by\n  trivial\n", nil)
+	clean := mustElaborateLean(t, "CleanAfterRollback.lean", "theorem still_clean : True := by\n  trivial\n", nil)
 	if len(clean.Trees) != 1 || clean.Trees[0].Verdict != "verified" {
 		t.Fatalf("expected warm worker to elaborate verified theorem cleanly after rollbacks, got %+v", clean)
 	}
 }
 
 func TestCollectAxiomsVerdictClassificationAndTransitiveSorry(t *testing.T) {
-	t.Cleanup(func() { _ = lean.SetLeanMode(lean.LeanModeProofOnly) })
-	_ = lean.SetLeanMode(lean.LeanModeProofOnly)
+	t.Cleanup(func() { _ = SetLeanMode(LeanModeProofOnly) })
+	_ = SetLeanMode(LeanModeProofOnly)
 
 	// 1. User `axiom` -> `"axiomatic"` with `usedAxioms`, while `Classical.em` and constructive proofs stay `"verified"`
 	axiomSrc := `axiom magic_oracle (P : Prop) : P
@@ -266,7 +246,7 @@ theorem uses_classical_em (P : Prop) : P ∨ ¬P := by
 theorem constructive_id (P : Prop) (hp : P) : P := by
   exact hp
 `
-	axForest := mustElaborateLeanForTest(t, "AxiomsCheck.lean", axiomSrc, nil)
+	axForest := mustElaborateLean(t, "AxiomsCheck.lean", axiomSrc, nil)
 	for _, d := range axForest.Diagnostics {
 		if d.Severity == "error" {
 			t.Fatalf("unexpected error diagnostic in AxiomsCheck.lean: %+v", d)
@@ -296,7 +276,7 @@ theorem downstream_thm (Q : Prop) : Q := by
 example (R : Prop) : R := by
   exact sorry_helper R
 `
-	sorryForest := mustElaborateLeanForTest(t, "TransitiveSorry.lean", transSorrySrc, nil)
+	sorryForest := mustElaborateLean(t, "TransitiveSorry.lean", transSorrySrc, nil)
 	if len(sorryForest.Trees) != 3 {
 		t.Fatalf("expected 3 trees in TransitiveSorry.lean, got %d (%+v)", len(sorryForest.Trees), sorryForest.Trees)
 	}
@@ -308,76 +288,13 @@ example (R : Prop) : R := by
 	}
 }
 
-func TestFullModeToggleSingleUserGuardWorkerIsolationAndWebCSP(t *testing.T) {
+func TestFullModeToggleAndExtractorScriptVerification(t *testing.T) {
 	t.Cleanup(func() {
-		lean.SetRemoteWorkerURL("")
-		_ = lean.SetLeanMode(lean.LeanModeProofOnly)
+		SetRemoteWorkerURL("")
+		_ = SetLeanMode(LeanModeProofOnly)
 	})
 
-	// 1. ValidateServerModeConfig loopback enforcement for `--lean-mode=full`
-	if mode, err := server.ValidateServerModeConfig("proof-only", "0.0.0.0:8420", "192.168.1.10,.local"); err != nil || mode != "proof-only" {
-		t.Fatalf("expected proof-only on shared binding to pass, got mode=%q err=%v", mode, err)
-	}
-	if mode, err := server.ValidateServerModeConfig("full", "127.0.0.1:8420", "localhost,[::1]"); err != nil || mode != "full" {
-		t.Fatalf("expected full mode on loopback binding to pass, got mode=%q err=%v", mode, err)
-	}
-	if _, err := server.ValidateServerModeConfig("full", "0.0.0.0:8420", ""); err == nil {
-		t.Fatalf("expected full mode on 0.0.0.0:8420 to fail")
-	}
-	if _, err := server.ValidateServerModeConfig("full", "127.0.0.1:8420", "192.168.1.10"); err == nil {
-		t.Fatalf("expected full mode with non-loopback allowed-hosts to fail")
-	}
-	if _, err := server.ValidateServerModeConfig("full", "127.0.0.1:8420", ".local"); err == nil {
-		t.Fatalf("expected full mode with wildcard suffix allowed-hosts to fail")
-	}
-
-	// 2. Lateral HTTP access from remote `lean-worker` sandbox IP to `/api/*` MUST be blocked with 403
-	mux := newTestServer(t, t.TempDir())
-	lean.SetRemoteWorkerURL("http://198.51.100.42:8421")
-	lateralReq := newLoopbackReq(http.MethodGet, "/api/workspaces", nil, "")
-	lateralReq.RemoteAddr = "198.51.100.42:54321"
-	recLateral := httptest.NewRecorder()
-	mux.ServeHTTP(recLateral, lateralReq)
-	lean.SetRemoteWorkerURL("")
-	if recLateral.Code != http.StatusForbidden || !strings.Contains(recLateral.Body.String(), "worker sandbox") {
-		t.Fatalf("expected 403 Forbidden for lateral request from worker IP, got %d (%s)", recLateral.Code, recLateral.Body.String())
-	}
-
-	// 3. Web CSP headers and zero inline `<script>` tags in `web/index.html`
-	for _, webPath := range []string{"/", "/js/theme-init.js"} {
-		recWeb := httptest.NewRecorder()
-		mux.ServeHTTP(recWeb, newLoopbackReq(http.MethodGet, webPath, nil, ""))
-		if recWeb.Code != http.StatusOK {
-			t.Fatalf("GET %s failed: %d", webPath, recWeb.Code)
-		}
-		csp := recWeb.Header().Get("Content-Security-Policy")
-		for _, requiredDirective := range []string{
-			"script-src 'self'",
-			"object-src 'none'",
-			"base-uri 'none'",
-			"frame-ancestors 'none'",
-		} {
-			if !strings.Contains(csp, requiredDirective) {
-				t.Fatalf("GET %s CSP %q missing %q", webPath, csp, requiredDirective)
-			}
-		}
-		if strings.Contains(csp, "script-src 'self' 'unsafe-inline'") {
-			t.Fatalf("script-src must not allow 'unsafe-inline': %q", csp)
-		}
-		if xfo := recWeb.Header().Get("X-Frame-Options"); xfo != "DENY" {
-			t.Fatalf("expected X-Frame-Options=DENY, got %q", xfo)
-		}
-		if webPath == "/" {
-			scriptTagRe := regexp.MustCompile(`(?i)<script\b[^>]*>`)
-			for _, tag := range scriptTagRe.FindAllString(recWeb.Body.String(), -1) {
-				if !strings.Contains(strings.ToLower(tag), "src=") {
-					t.Fatalf("found inline <script> tag without src= in index.html violating strict CSP: %s", tag)
-				}
-			}
-		}
-	}
-
-	// 4. Tampering with `/tmp/proof-forest-extractor-*.lean` is detected and repaired via SHA-256 verification on worker restart
+	// 1. Tampering with `/tmp/proof-forest-extractor-*.lean` is detected and repaired via SHA-256 verification on worker restart
 	matches, _ := filepath.Glob(filepath.Join(os.TempDir(), "proof-forest-extractor-*.lean"))
 	for _, m := range matches {
 		_ = os.Remove(m)
@@ -386,11 +303,11 @@ func TestFullModeToggleSingleUserGuardWorkerIsolationAndWebCSP(t *testing.T) {
 		}
 	}
 
-	// 5. Switching to `full` mode restarts worker cleanly, repairs `/tmp` script, and permits `#eval`
-	if err := lean.SetLeanMode(lean.LeanModeFull); err != nil {
+	// 2. Switching to `full` mode restarts worker cleanly, repairs `/tmp` script, and permits `#eval`
+	if err := SetLeanMode(LeanModeFull); err != nil {
 		t.Fatalf("SetLeanMode(full): %v", err)
 	}
-	fullForest := mustElaborateLeanForTest(t, "FullModeCheck.lean", "#eval 21 * 2\n\ntheorem full_ok : True := by\n  trivial\n", nil)
+	fullForest := mustElaborateLean(t, "FullModeCheck.lean", "#eval 21 * 2\n\ntheorem full_ok : True := by\n  trivial\n", nil)
 	if fullForest.EngineMode != "lean4-kernel" {
 		t.Fatalf("expected EngineMode=lean4-kernel in full mode, got %q", fullForest.EngineMode)
 	}
@@ -403,11 +320,11 @@ func TestFullModeToggleSingleUserGuardWorkerIsolationAndWebCSP(t *testing.T) {
 		t.Fatalf("expected verified theorem in full mode, got %+v", fullForest.Trees)
 	}
 
-	// Switching back to `proof-only` restarts worker and blocks `#eval` again
-	if err := lean.SetLeanMode(lean.LeanModeProofOnly); err != nil {
+	// 3. Switching back to `proof-only` restarts worker and blocks `#eval` again
+	if err := SetLeanMode(LeanModeProofOnly); err != nil {
 		t.Fatalf("SetLeanMode(proof-only): %v", err)
 	}
-	backToProofOnly := mustElaborateLeanForTest(t, "BackToProofOnly.lean", "#eval 21 * 2\n", nil)
+	backToProofOnly := mustElaborateLean(t, "BackToProofOnly.lean", "#eval 21 * 2\n", nil)
 	if backToProofOnly.EngineMode != "lean4-proof-only" {
 		t.Fatalf("expected EngineMode=lean4-proof-only after switching back, got %q", backToProofOnly.EngineMode)
 	}
@@ -443,9 +360,9 @@ type syntaxRegistrySnapshot struct {
 var updateLeanSnapshot = flag.Bool("update-lean-snapshot", false, "write updated Lean syntax/attribute registry snapshot")
 
 func TestProofOnlySyntaxRegistrySnapshot(t *testing.T) {
-	raw, err := lean.DumpSyntaxRegistry()
+	raw, err := dumpSyntaxRegistry()
 	if err != nil {
-		t.Fatalf("DumpSyntaxRegistry failed: %v", err)
+		t.Fatalf("dumpSyntaxRegistry failed: %v", err)
 	}
 	var dump syntaxRegistryDump
 	if err := json.Unmarshal(raw, &dump); err != nil {
@@ -486,7 +403,7 @@ func TestProofOnlySyntaxRegistrySnapshot(t *testing.T) {
 		Attributes:  dump.Attributes,
 	}
 
-	snapPath := filepath.Join("internal", "lean", "testdata", "lean_syntax_registry_snapshot.json")
+	snapPath := filepath.Join("testdata", "lean_syntax_registry_snapshot.json")
 	if *updateLeanSnapshot || os.Getenv("UPDATE_LEAN_SNAPSHOT") == "1" {
 		if err := os.MkdirAll(filepath.Dir(snapPath), 0o755); err != nil {
 			t.Fatalf("mkdir testdata: %v", err)
@@ -533,8 +450,8 @@ func TestProofOnlySyntaxRegistrySnapshot(t *testing.T) {
 }
 
 func TestProofOnlyUserDefinedNotationsAndSecurityBoundaries(t *testing.T) {
-	t.Cleanup(func() { _ = lean.SetLeanMode(lean.LeanModeProofOnly) })
-	if err := lean.SetLeanMode(lean.LeanModeProofOnly); err != nil {
+	t.Cleanup(func() { _ = SetLeanMode(LeanModeProofOnly) })
+	if err := SetLeanMode(LeanModeProofOnly); err != nil {
 		t.Fatalf("SetLeanMode(proof-only): %v", err)
 	}
 
@@ -582,7 +499,7 @@ theorem unrelated_turnstile : 0 ⊢ₜ 0 := by
 theorem app_typed_open (Δ : List Ty) : Δ ⊢ₜ Tm.zero : Ty.nat := by
   sorry
 `
-	fSingle := mustElaborateLeanForTest(t, "NotationSingle.lean", singleFileSrc, nil)
+	fSingle := mustElaborateLean(t, "NotationSingle.lean", singleFileSrc, nil)
 	for _, d := range fSingle.Diagnostics {
 		if d.Severity == "error" {
 			t.Fatalf("unexpected error diagnostic in NotationSingle.lean: %+v", d)
@@ -656,7 +573,7 @@ theorem second_cached_consumer (Δ : List Ty) (h : Δ ⊢ₜ Tm.zero : (Ty.nat �
 	}
 
 	for _, targetFile := range []string{"Lang/Typing.lean", "Lang/SecondConsumer.lean"} {
-		resF := mustElaborateLeanForTest(t, targetFile, wsFiles[targetFile], wsFiles)
+		resF := mustElaborateLean(t, targetFile, wsFiles[targetFile], wsFiles)
 		for _, d := range resF.Diagnostics {
 			if d.Severity == "error" {
 				t.Fatalf("unexpected error in %s: %+v", targetFile, d)
@@ -671,7 +588,7 @@ theorem second_cached_consumer (Δ : List Ty) (h : Δ ⊢ₜ Tm.zero : (Ty.nat �
 	}
 
 	// Unrelated standalone file MUST NOT inherit `Lang/Syntax.lean`'s custom notations from warm worker
-	unrelated := mustElaborateLeanForTest(t, "Unrelated.lean", "theorem leak_check (x y z : Nat) : x ⊢ₜ y : z := by sorry\n", nil)
+	unrelated := mustElaborateLean(t, "Unrelated.lean", "theorem leak_check (x y z : Nat) : x ⊢ₜ y : z := by sorry\n", nil)
 	leakRejected := false
 	for _, d := range unrelated.Diagnostics {
 		if d.Severity == "error" {
@@ -721,14 +638,14 @@ theorem second_cached_consumer (Δ : List Ty) (h : Δ ⊢ₜ Tm.zero : (Ty.nat �
 			source: "infixl:65 \"   \" => Nat.add\n",
 		},
 		{
-			name:   "macro_rules_still_forbidden",
+			name:   "macro_rules_forbidden",
 			source: "macro_rules | `(1) => `(1)\n",
 		},
 	}
 
 	for _, rc := range rejectCases {
 		t.Run(rc.name, func(t *testing.T) {
-			rf := mustElaborateLeanForTest(t, "RejectNotation.lean", rc.source, nil)
+			rf := mustElaborateLean(t, "RejectNotation.lean", rc.source, nil)
 			hasPolicyErr := false
 			for _, d := range rf.Diagnostics {
 				if d.Severity == "error" && strings.Contains(d.Message, "proof-only mode") {
@@ -749,7 +666,7 @@ theorem second_cached_consumer (Δ : List Ty) (h : Δ ⊢ₜ Tm.zero : (Ty.nat �
 theorem survives_after_bad_notation (P : Prop) (hp : P) : P := by
   exact hp
 `
-	rbForest := mustElaborateLeanForTest(t, "RollbackNotation.lean", rollbackSrc, nil)
+	rbForest := mustElaborateLean(t, "RollbackNotation.lean", rollbackSrc, nil)
 	if len(rbForest.Trees) != 1 || rbForest.Trees[0].Name != "survives_after_bad_notation" || rbForest.Trees[0].Verdict != "verified" {
 		t.Fatalf("expected survives_after_bad_notation to remain verified after rolled-back bad notation, got trees=%+v diags=%+v",
 			rbForest.Trees, rbForest.Diagnostics)
@@ -778,7 +695,7 @@ theorem uses_axiom_notation : True := by
 theorem uses_sorry_notation : True := by
   exact SORRY_TRUE
 `
-	axNotForest := mustElaborateLeanForTest(t, "AxiomViaNotation.lean", hiddenAxiomNotationSrc, nil)
+	axNotForest := mustElaborateLean(t, "AxiomViaNotation.lean", hiddenAxiomNotationSrc, nil)
 	if len(axNotForest.Trees) != 3 {
 		t.Fatalf("expected 3 trees in AxiomViaNotation.lean, got %d (%+v)", len(axNotForest.Trees), axNotForest.Trees)
 	}
@@ -804,8 +721,8 @@ infixl:65 " ⊕₀ " => Nat.add
 theorem helper_not : ⟪0⟫ := by
   exact Box.mk 0
 `
-	fBeforeHoist := mustElaborateLeanForTest(t, "HoistNotation.lean", hoistNotationSrc, nil)
-	mutHoist, err := mutateLeanForTest(lean.MutateRequest{
+	fBeforeHoist := mustElaborateLean(t, "HoistNotation.lean", hoistNotationSrc, nil)
+	mutHoist, err := mutateLean(MutateRequest{
 		Filename:   "HoistNotation.lean",
 		Source:     fBeforeHoist.Source,
 		SourceHash: fBeforeHoist.SourceHash,

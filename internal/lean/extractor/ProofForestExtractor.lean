@@ -79,6 +79,7 @@ structure NodeOut where
 structure TreeOut where
   id             : String
   name           : String
+  qualifiedName  : String := ""
   originModule   : String := ""
   originFile     : String := ""
   declKind       : String
@@ -1482,6 +1483,7 @@ def extractImportedTheoremsFromBundles
             out := out ++ [{
               id             := treeId
               name           := qualName
+              qualifiedName  := qualName
               originModule   := modName
               originFile     := filePath
               declKind       := "theorem"
@@ -2072,10 +2074,20 @@ unsafe def elaborateToJson
 
             -- Transitive axiom & indirect-sorry inspection via `Lean.collectAxioms`
             let mut usedAxSet : NameSet := {}
+            let mut qualDeclName : String := ""
             if declKind != "example" then
               let matchedConsts := bundle.addedConsts.filter fun c =>
-                let cs := c.eraseMacroScopes.toString
-                cs == rawName || cs.endsWith ("." ++ rawName)
+                let userC := (Lean.privateToUserName? c).getD c
+                let cs := userC.eraseMacroScopes.toString
+                !userC.isAnonymous && !userC.hasMacroScopes && !hasInternalNameComponent userC && !isCompilerGeneratedAuxSuffix userC &&
+                  (cs == rawName || cs.endsWith ("." ++ rawName))
+              match matchedConsts.head? with
+              | some c0 =>
+                qualDeclName := ((Lean.privateToUserName? c0).getD c0).eraseMacroScopes.toString
+              | none =>
+                qualDeclName := match bundle.cmdOut with
+                  | some co => if co.nsPrefix.isEmpty then declName else s!"{co.nsPrefix}.{declName}"
+                  | none    => declName
               let targetConsts := if matchedConsts.isEmpty then bundle.addedConsts else matchedConsts
               for c in targetConsts do
                 for ax in collectAxiomsPure envAtCmd c do
@@ -2128,6 +2140,7 @@ unsafe def elaborateToJson
             treesOut := treesOut ++ [{
               id             := treeId
               name           := declName
+              qualifiedName  := qualDeclName
               declKind       := declKind
               statement      := rootGoalStr
               conclusionHead := rootConclusionHead

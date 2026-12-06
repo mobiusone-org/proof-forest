@@ -148,6 +148,7 @@ type ForestStats struct {
 type DerivationTree struct {
 	ID             string            `json:"id"`
 	Name           string            `json:"name"`
+	QualifiedName  string            `json:"qualifiedName,omitempty"`
 	OriginModule   string            `json:"originModule,omitempty"`
 	OriginFile     string            `json:"originFile,omitempty"`
 	DeclKind       string            `json:"declKind"` // theorem | lemma | example | def

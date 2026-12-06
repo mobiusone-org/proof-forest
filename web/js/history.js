@@ -67,29 +67,112 @@ function isNodeKeyForTreeId(key, treeId) {
   return /^_r(?:_\d+)*$/.test(key.slice(treeId.length));
 }
 
+function treeMatchesQualifiedName(t, qualifiedName) {
+  if (!t || !qualifiedName) return false;
+  if (t.qualifiedName) return t.qualifiedName === qualifiedName;
+  return t.name === qualifiedName;
+}
+
+function treeMatchesShortName(t, { qualifiedName = '', shortName = '' } = {}) {
+  if (!t || !shortName) return false;
+  if (qualifiedName && t.qualifiedName && t.qualifiedName !== qualifiedName) return false;
+  return t.name === shortName;
+}
+
+export function treeMatchesDeclarationName(t, { qualifiedName = '', shortName = '' } = {}) {
+  return treeMatchesQualifiedName(t, qualifiedName) || treeMatchesShortName(t, { qualifiedName, shortName });
+}
+
 export function findTreeForDeclaration(forest, { declLine = 0, qualifiedName = '', shortName = '' } = {}) {
   const trees = forest?.trees;
   if (!Array.isArray(trees) || trees.length === 0) return null;
+  const hasNameFilter = Boolean(qualifiedName || shortName);
   if (declLine > 0) {
     const covering = trees.filter((t) => {
       const s = t.startLine || 0;
       const e = t.endLine || s;
       return s > 0 && declLine >= s && declLine <= e;
     });
-    if (covering.length === 1) return covering[0];
-    if (covering.length > 1) {
-      return covering.find((t) => t.name === qualifiedName || t.name === shortName) || covering[0];
+    if (!hasNameFilter) {
+      return covering.length > 0 ? covering[0] : null;
     }
+    const byQual = covering.find((t) => treeMatchesQualifiedName(t, qualifiedName));
+    if (byQual) return byQual;
+    const byShort = covering.find((t) => treeMatchesShortName(t, { qualifiedName, shortName }));
+    if (byShort) return byShort;
   }
   if (qualifiedName) {
-    const exactQual = trees.filter((t) => t.name === qualifiedName);
+    const exactQual = trees.filter((t) => treeMatchesQualifiedName(t, qualifiedName));
     if (exactQual.length === 1) return exactQual[0];
+    if (exactQual.length > 1) return null;
   }
   if (shortName) {
-    const exactShort = trees.filter((t) => t.name === shortName);
+    const exactShort = trees.filter((t) => treeMatchesShortName(t, { qualifiedName, shortName }));
     if (exactShort.length === 1) return exactShort[0];
   }
   return null;
+}
+
+function applyBatchTreeIdMigrations(layout, moves) {
+  if (!layout || typeof layout !== 'object' || !Array.isArray(moves) || moves.length === 0) {
+    return false;
+  }
+  let changed = false;
+
+  if (layout.treeOffsets && typeof layout.treeOffsets === 'object') {
+    const planned = [];
+    for (const { oldTreeId, newTreeId, legacyNameKey = '' } of moves) {
+      if (!oldTreeId || !newTreeId) continue;
+      const fromKeys = [oldTreeId];
+      if (legacyNameKey && legacyNameKey !== oldTreeId) {
+        fromKeys.push(legacyNameKey);
+      }
+      for (const fromKey of fromKeys) {
+        if (fromKey !== newTreeId && Object.hasOwn(layout.treeOffsets, fromKey)) {
+          planned.push({ fromKey, toKey: newTreeId, val: layout.treeOffsets[fromKey] });
+        }
+      }
+    }
+    if (planned.length > 0) {
+      for (const { fromKey } of planned) {
+        delete layout.treeOffsets[fromKey];
+      }
+      for (const { toKey, val } of planned) {
+        layout.treeOffsets[toKey] = val;
+      }
+      changed = true;
+    }
+  }
+
+  const migratePrefixedMap = (obj) => {
+    if (!obj || typeof obj !== 'object') return;
+    const planned = [];
+    for (const key of Object.keys(obj)) {
+      for (const { oldTreeId, newTreeId } of moves) {
+        if (oldTreeId && newTreeId && oldTreeId !== newTreeId && isNodeKeyForTreeId(key, oldTreeId)) {
+          planned.push({
+            fromKey: key,
+            toKey: `${newTreeId}${key.slice(oldTreeId.length)}`,
+            val: obj[key],
+          });
+          break;
+        }
+      }
+    }
+    if (planned.length > 0) {
+      for (const { fromKey } of planned) {
+        delete obj[fromKey];
+      }
+      for (const { toKey, val } of planned) {
+        obj[toKey] = val;
+      }
+      changed = true;
+    }
+  };
+
+  migratePrefixedMap(layout.nodeOffsets);
+  migratePrefixedMap(layout.foldedNodes);
+  return changed;
 }
 
 /**
@@ -101,38 +184,37 @@ export function migrateLayoutByTreeId(layout, oldTreeId, newTreeId, { legacyName
   if (!layout || typeof layout !== 'object' || !oldTreeId || !newTreeId || oldTreeId === newTreeId) {
     return false;
   }
-  let changed = false;
+  return applyBatchTreeIdMigrations(layout, [{ oldTreeId, newTreeId, legacyNameKey }]);
+}
 
-  if (layout.treeOffsets && typeof layout.treeOffsets === 'object') {
-    const fromKeys = [oldTreeId];
-    if (legacyNameKey && legacyNameKey !== oldTreeId) {
-      fromKeys.push(legacyNameKey);
+function findChainedMigrationIndex(list, { declLine = 0, oldQualifiedName = '', oldName = '' }) {
+  if (oldQualifiedName) {
+    const qualIdxs = [];
+    for (let i = 0; i < list.length; i++) {
+      if (list[i].newQualifiedName === oldQualifiedName) qualIdxs.push(i);
     }
-    for (const fromKey of fromKeys) {
-      if (fromKey !== newTreeId && Object.hasOwn(layout.treeOffsets, fromKey)) {
-        const pos = layout.treeOffsets[fromKey];
-        delete layout.treeOffsets[fromKey];
-        layout.treeOffsets[newTreeId] = pos;
-        changed = true;
-      }
+    if (qualIdxs.length === 1) return qualIdxs[0];
+    if (qualIdxs.length > 1 && declLine > 0) {
+      const byLine = qualIdxs.find((i) => list[i].declLine === declLine);
+      if (byLine !== undefined) return byLine;
+    }
+    for (let i = 0; i < list.length; i++) {
+      if (!list[i].newQualifiedName && oldName && list[i].newName === oldName) return i;
+    }
+    return -1;
+  }
+  if (oldName) {
+    const shortIdxs = [];
+    for (let i = 0; i < list.length; i++) {
+      if (list[i].newName === oldName) shortIdxs.push(i);
+    }
+    if (shortIdxs.length === 1) return shortIdxs[0];
+    if (shortIdxs.length > 1 && declLine > 0) {
+      const byLine = shortIdxs.find((i) => list[i].declLine === declLine);
+      if (byLine !== undefined) return byLine;
     }
   }
-
-  const migratePrefixedMap = (obj) => {
-    if (!obj || typeof obj !== 'object') return;
-    for (const key of Object.keys(obj)) {
-      if (isNodeKeyForTreeId(key, oldTreeId)) {
-        const val = obj[key];
-        delete obj[key];
-        obj[`${newTreeId}${key.slice(oldTreeId.length)}`] = val;
-        changed = true;
-      }
-    }
-  };
-
-  migratePrefixedMap(layout.nodeOffsets);
-  migratePrefixedMap(layout.foldedNodes);
-  return changed;
+  return -1;
 }
 
 /**
@@ -152,12 +234,7 @@ export function enqueuePendingLayoutMigration(
   } = {},
 ) {
   const list = Array.isArray(pendingMigrations) ? pendingMigrations.map((m) => ({ ...m })) : [];
-  const existingIdx = list.findIndex(
-    (m) =>
-      (declLine > 0 && m.declLine === declLine) ||
-      (oldQualifiedName && m.newQualifiedName === oldQualifiedName) ||
-      (oldName && m.newName === oldName),
-  );
+  const existingIdx = findChainedMigrationIndex(list, { declLine, oldQualifiedName, oldName });
   if (existingIdx >= 0) {
     list[existingIdx] = {
       ...list[existingIdx],
@@ -186,22 +263,31 @@ export function drainPendingLayoutMigrations(layout, pendingMigrations, forest) 
   if (!Array.isArray(pendingMigrations) || pendingMigrations.length === 0 || !Array.isArray(forest?.trees)) {
     return { changed: false, remaining: Array.isArray(pendingMigrations) ? pendingMigrations : [] };
   }
-  let changed = false;
+  const resolved = [];
   const remaining = [];
   for (const item of pendingMigrations) {
-    const newTree = findTreeForDeclaration(forest, {
-      declLine: item.declLine,
-      qualifiedName: item.newQualifiedName,
-      shortName: item.newName,
-    });
-    if (newTree?.id) {
-      if (migrateLayoutByTreeId(layout, item.oldTreeId, newTree.id, { legacyNameKey: item.legacyNameKey || '' })) {
-        changed = true;
-      }
+    const names = { qualifiedName: item.newQualifiedName, shortName: item.newName };
+    let newTree = findTreeForDeclaration(forest, { declLine: item.declLine, ...names });
+    if (!treeMatchesDeclarationName(newTree, names)) {
+      newTree = findTreeForDeclaration(forest, names);
+    }
+    if (newTree?.id && treeMatchesDeclarationName(newTree, names)) {
+      resolved.push({ item, newTreeId: newTree.id });
     } else {
       remaining.push(item);
     }
   }
+  if (resolved.length === 0) {
+    return { changed: false, remaining };
+  }
+  const changed = applyBatchTreeIdMigrations(
+    layout,
+    resolved.map(({ item, newTreeId }) => ({
+      oldTreeId: item.oldTreeId,
+      newTreeId,
+      legacyNameKey: item.legacyNameKey || '',
+    })),
+  );
   return { changed, remaining };
 }
 

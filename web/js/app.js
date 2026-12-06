@@ -4128,6 +4128,14 @@ let liveElabAbort = null;
 let restoreElabAbort = null;
 let inFlightRestoreSnap = null;
 
+function cancelInFlightEditorElaboration() {
+  elabReqSeq++;
+  if (liveElabAbort) {
+    liveElabAbort.abort();
+    liveElabAbort = null;
+  }
+}
+
 const copyFeedbackTimers = new WeakMap();
 let lastCopyAnnouncement = '';
 
@@ -4352,6 +4360,7 @@ function syncHistoryButtons() {
 
 async function restoreSnapshot(snap) {
   if (!snap) return;
+  cancelInFlightEditorElaboration();
   const targetWsId = ws.current.id;
   const targetFilename = ws.current.activePath || snap.filename;
 
@@ -4438,6 +4447,7 @@ async function restoreSnapshot(snap) {
 
 async function executeWorkspaceSymbolRename(edits) {
   if (!edits || !Array.isArray(edits.fileEdits) || edits.fileEdits.length === 0 || state.mutating) return;
+  cancelInFlightEditorElaboration();
   state.mutating = true;
 
   const activePath = ws.current.activePath || state.forest?.filename || 'Main.lean';
@@ -4670,6 +4680,7 @@ async function mutateProof(payload) {
     announceStatus(`Source has un-elaborated edits — press Elaborate (${SHORTCUTS.mod}↵) before applying rules`);
     return null;
   }
+  cancelInFlightEditorElaboration();
   state.mutating = true;
   hidePopoverSafe(nodeContextMenu);
 

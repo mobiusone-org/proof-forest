@@ -1138,6 +1138,19 @@ end S
 		t.Fatalf("expected intervening variable scope barrier rejection, got err=%v", vbErr)
 	}
 
+	// 2e. Kernel extractor populates `QualifiedName` (`bar` vs `Ns.bar`) for disambiguating namespaced trees
+	qualSrc := "theorem bar : True := by\n  trivial\n\nnamespace Ns\ntheorem bar : True := by\n  sorry\nend Ns\n"
+	fQual := mustElaborateLeanForTest(t, "QualNames.lean", qualSrc, nil)
+	if len(fQual.Trees) != 2 {
+		t.Fatalf("expected 2 trees in QualNames.lean, got %d", len(fQual.Trees))
+	}
+	if fQual.Trees[0].Name != "bar" || fQual.Trees[0].QualifiedName != "bar" {
+		t.Fatalf("expected top-level tree Name=bar QualifiedName=bar, got %+v", fQual.Trees[0])
+	}
+	if fQual.Trees[1].Name != "bar" || fQual.Trees[1].QualifiedName != "Ns.bar" {
+		t.Fatalf("expected namespaced tree Name=bar QualifiedName=Ns.bar, got %+v", fQual.Trees[1])
+	}
+
 	// 3. Canceled request context on POST /api/mutate must never persist mutated source onto disk
 	wsDir := t.TempDir()
 	mux := newTestServer(t, wsDir)

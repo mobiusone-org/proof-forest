@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -20,8 +21,59 @@ import (
 //go:embed web examples
 var embeddedAssets embed.FS
 
+func envString(name string) string {
+	return strings.TrimSpace(os.Getenv(name))
+}
+
+func envBool(name string) bool {
+	switch strings.ToLower(envString(name)) {
+	case "1", "true", "yes", "on":
+		return true
+	default:
+		return false
+	}
+}
+
+func envPositiveInt(name string) int {
+	if raw := envString(name); raw != "" {
+		if v, err := strconv.Atoi(raw); err == nil && v > 0 {
+			return v
+		}
+	}
+	return 0
+}
+
+func envPositiveDuration(name string) time.Duration {
+	if raw := envString(name); raw != "" {
+		if d, err := time.ParseDuration(raw); err == nil && d > 0 {
+			return d
+		}
+	}
+	return 0
+}
+
+func firstNonEmpty(flagVal, envName string) string {
+	if v := strings.TrimSpace(flagVal); v != "" {
+		return v
+	}
+	return envString(envName)
+}
+
+func checkRemovedEnvVars() error {
+	for _, removed := range [][2]string{
+		{"PROOF_FOREST_AUTH_MODE", "AUTH_MODE"},
+		{"PROOF_FOREST_TRUSTED_PROXY_CIDRS", "TRUSTED_PROXY_CIDRS"},
+	} {
+		if envString(removed[0]) != "" {
+			return fmt.Errorf("environment variable %s has been removed; use %s instead", removed[0], removed[1])
+		}
+	}
+	return nil
+}
+
 func main() {
 	addr := flag.String("addr", "127.0.0.1:8420", "HTTP listen address")
+	bindAddrFlag := flag.String("bind-addr", "", "External/host bind address when running inside a container (or set PROOF_FOREST_BIND_ADDR)")
 	leanModeFlag := flag.String("lean-mode", "", "Lean backend mode: proof-only (default) | full (single-user loopback only)")
 	authModeFlag := flag.String("auth-mode", "", "Authentication mode: none (default on loopback) | public (stateless playground) | proxy (or set AUTH_MODE)")
 	trustedProxyCIDRs := flag.String("trusted-proxy-cidrs", "", "Comma-separated trusted reverse proxy CIDRs for proxy auth / X-Forwarded-* (or set TRUSTED_PROXY_CIDRS)")
@@ -35,48 +87,43 @@ func main() {
 	workspacesFlag := flag.String("workspaces", "", "Persistent server workspaces root directory (or set PROOF_FOREST_WORKSPACES_DIR)")
 	flag.Parse()
 
-	rawWorkerURL := strings.TrimSpace(*workerURL)
-	if rawWorkerURL == "" {
-		rawWorkerURL = strings.TrimSpace(os.Getenv("LEAN_WORKER_URL"))
-	}
+	rawWorkerURL := firstNonEmpty(*workerURL, "LEAN_WORKER_URL")
 	lean.SetRemoteWorkerURL(rawWorkerURL)
+	lean.SetExtractorBinaryPath(firstNonEmpty(*extractorBin, "PROOF_FOREST_EXTRACTOR_BIN"))
+	lean.SetLeanVersionFallback(envString("LEAN_VERSION"))
+	if procs := envPositiveInt("LEAN_WORKER_PROCS"); procs > 0 {
+		lean.SetWorkerProcs(procs)
+	}
+	if timeout := envPositiveDuration("LEAN_WORKER_TIMEOUT"); timeout > 0 {
+		lean.SetWorkerRequestTimeout(timeout)
+	}
+	lean.SetSubprocessLimits(
+		int64(envPositiveInt("LEAN_SUBPROCESS_MAX_RSS_MB"))<<20,
+		int64(envPositiveInt("LEAN_SUBPROCESS_RECYCLE_RSS_MB"))<<20,
+		envPositiveInt("LEAN_SUBPROCESS_MAX_REQS"),
+	)
 
-	rawExtractorBin := strings.TrimSpace(*extractorBin)
-	if rawExtractorBin == "" {
-		rawExtractorBin = strings.TrimSpace(os.Getenv("PROOF_FOREST_EXTRACTOR_BIN"))
-	}
-	lean.SetExtractorBinaryPath(rawExtractorBin)
-
-	rawMode := strings.TrimSpace(*leanModeFlag)
-	if rawMode == "" {
-		rawMode = os.Getenv("PROOF_FOREST_LEAN_MODE")
-	}
-	rawAllowedHosts := strings.TrimSpace(*allowedHosts)
-	if rawAllowedHosts == "" {
-		rawAllowedHosts = os.Getenv("PROOF_FOREST_ALLOWED_HOSTS")
-	}
-
-	authCfg := server.AuthConfigFromEnv()
-	if strings.TrimSpace(*authModeFlag) != "" {
-		authCfg.Mode = strings.TrimSpace(*authModeFlag)
-	}
-	if strings.TrimSpace(*trustedProxyCIDRs) != "" {
-		authCfg.TrustedProxyCIDRs = strings.TrimSpace(*trustedProxyCIDRs)
-	}
-	if strings.TrimSpace(*proxyUserHeader) != "" {
-		authCfg.ProxyUserHeader = strings.TrimSpace(*proxyUserHeader)
-	}
-	if *allowPublicPlayground {
-		authCfg.AllowPublicPlayground = true
-	}
-	if *allowInsecureNone {
-		authCfg.AllowInsecureNone = true
-	}
-	if *allowInsecureHTTP {
-		authCfg.AllowInsecureHTTP = true
+	rawMode := firstNonEmpty(*leanModeFlag, "PROOF_FOREST_LEAN_MODE")
+	rawAllowedHosts := firstNonEmpty(*allowedHosts, "PROOF_FOREST_ALLOWED_HOSTS")
+	effectiveBindAddr := firstNonEmpty(*bindAddrFlag, "PROOF_FOREST_BIND_ADDR")
+	if effectiveBindAddr == "" {
+		effectiveBindAddr = *addr
 	}
 
-	validatedMode, validatedAuthCfg, mErr := server.ValidateStartupConfig(rawMode, *addr, rawAllowedHosts, rawWorkerURL, authCfg)
+	if err := checkRemovedEnvVars(); err != nil {
+		log.Fatal(err)
+	}
+
+	authCfg := server.AuthConfig{
+		Mode:                  firstNonEmpty(*authModeFlag, "AUTH_MODE"),
+		TrustedProxyCIDRs:     firstNonEmpty(*trustedProxyCIDRs, "TRUSTED_PROXY_CIDRS"),
+		ProxyUserHeader:       firstNonEmpty(*proxyUserHeader, "PROOF_FOREST_PROXY_USER_HEADER"),
+		AllowPublicPlayground: *allowPublicPlayground || envBool("PROOF_FOREST_ALLOW_PUBLIC_PLAYGROUND"),
+		AllowInsecureNone:     *allowInsecureNone || envBool("PROOF_FOREST_ALLOW_INSECURE_NONE"),
+		AllowInsecureHTTP:     *allowInsecureHTTP || envBool("PROOF_FOREST_ALLOW_INSECURE_HTTP"),
+	}
+
+	validatedMode, validatedAuthCfg, mErr := server.ValidateStartupConfig(rawMode, effectiveBindAddr, rawAllowedHosts, authCfg)
 	if mErr != nil {
 		log.Fatalf("invalid server configuration: %v", mErr)
 	}
@@ -88,10 +135,7 @@ func main() {
 		log.Fatalf("failed to configure Lean mode: %v", err)
 	}
 
-	wsRoot := *workspacesFlag
-	if wsRoot == "" {
-		wsRoot = os.Getenv("PROOF_FOREST_WORKSPACES_DIR")
-	}
+	wsRoot := firstNonEmpty(*workspacesFlag, "PROOF_FOREST_WORKSPACES_DIR")
 	if wsRoot == "" && validatedAuthCfg.Mode != server.AuthModePublic {
 		if workDir, err := os.Getwd(); err == nil && workDir != "" {
 			wsRoot = filepath.Join(workDir, "workspaces")
@@ -108,11 +152,29 @@ func main() {
 		log.Fatalf("remote lean-worker mode %q does not match server mode %q", st.LeanMode, validatedMode)
 	}
 	lean.WarmupWorker()
+
+	storeCfg := server.DefaultStoreConfig(validatedAuthCfg.Mode)
+	storeCfg.LegacyOwner = envString("PROOF_FOREST_LEGACY_OWNER")
+	if maxWS := envPositiveInt("PROOF_FOREST_MAX_WORKSPACES_PER_USER"); maxWS > 0 {
+		storeCfg.MaxWorkspacesPerOwner = maxWS
+	}
+
+	queueCfg := server.QueueConfig{
+		MaxConcurrency:      envPositiveInt("PROOF_FOREST_MAX_CONCURRENT_ELAB"),
+		MaxQueueDepth:       envPositiveInt("PROOF_FOREST_MAX_QUEUE_DEPTH"),
+		MaxPerActorInFlight: envPositiveInt("PROOF_FOREST_MAX_PER_ACTOR_INFLIGHT"),
+		MaxPerActorQueued:   envPositiveInt("PROOF_FOREST_MAX_PER_ACTOR_QUEUED"),
+		CooldownStrikes:     envPositiveInt("PROOF_FOREST_TIMEOUT_STRIKES"),
+		CooldownWindow:      envPositiveDuration("PROOF_FOREST_TIMEOUT_WINDOW"),
+		CooldownDuration:    envPositiveDuration("PROOF_FOREST_TIMEOUT_COOLDOWN"),
+	}
+
 	srv, err := server.NewWithWorkspaces(
 		embeddedAssets,
 		wsRoot,
 		server.WithAuthenticator(authenticator),
-		server.WithStoreConfig(server.StoreConfigFromEnv(validatedAuthCfg.Mode)),
+		server.WithStoreConfig(storeCfg),
+		server.WithQueueConfig(queueCfg),
 	)
 	if err != nil {
 		log.Fatalf("failed to initialize workspaces directory %q: %v", wsRoot, err)

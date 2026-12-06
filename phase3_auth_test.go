@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"go/ast"
 	"go/parser"
 	"go/token"
@@ -15,6 +17,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -93,46 +96,58 @@ func newProxyReq(t *testing.T, method, pathStr, user string, body any) *http.Req
 }
 
 func TestStartupConfigModeGuards(t *testing.T) {
+	t.Cleanup(func() { lean.SetRemoteWorkerURL("") })
+
 	// 1. `--lean-mode=full` combined with `public` or `proxy` must fail fast.
 	for _, mode := range []string{server.AuthModePublic, server.AuthModeProxy} {
-		if _, _, err := server.ValidateStartupConfig("full", "127.0.0.1:8420", "", "", server.AuthConfig{Mode: mode}); err == nil {
+		if _, _, err := server.ValidateStartupConfig("full", "127.0.0.1:8420", "", server.AuthConfig{Mode: mode}); err == nil {
 			t.Fatalf("expected full Lean mode with AUTH_MODE=%q to fail startup validation", mode)
 		}
 	}
 
-	// 2. `AUTH_MODE=none` exposed to non-loopback `allowed-hosts` or non-loopback host `-addr` must fail without explicit opt-in.
-	if _, _, err := server.ValidateStartupConfig("proof-only", "127.0.0.1:8420", "proof.example.edu", "", server.AuthConfig{Mode: server.AuthModeNone}); err == nil {
+	// 2. `AUTH_MODE=none` exposed to non-loopback `allowed-hosts` or non-loopback `effectiveBindAddr`
+	//    must fail without explicit opt-in — even when `LEAN_WORKER_URL` is configured (Issue #11 Probe A).
+	if _, _, err := server.ValidateStartupConfig("proof-only", "127.0.0.1:8420", "proof.example.edu", server.AuthConfig{Mode: server.AuthModeNone}); err == nil {
 		t.Fatalf("expected AUTH_MODE=none with non-loopback allowed-hosts to fail without AllowInsecureNone")
 	}
-	if _, _, err := server.ValidateStartupConfig("proof-only", "0.0.0.0:8420", "", "", server.AuthConfig{Mode: server.AuthModeNone}); err == nil {
-		t.Fatalf("expected AUTH_MODE=none on bare-host 0.0.0.0:8420 to fail without AllowInsecureNone")
+	if _, _, err := server.ValidateStartupConfig("proof-only", "0.0.0.0:8420", "", server.AuthConfig{Mode: server.AuthModeNone}); err == nil {
+		t.Fatalf("expected AUTH_MODE=none on 0.0.0.0:8420 to fail without AllowInsecureNone")
 	}
-	if _, _, err := server.ValidateStartupConfig("proof-only", ":8420", "", "", server.AuthConfig{Mode: server.AuthModeNone}); err == nil {
+	if _, _, err := server.ValidateStartupConfig("proof-only", ":8420", "", server.AuthConfig{Mode: server.AuthModeNone}); err == nil {
 		t.Fatalf("expected AUTH_MODE=none on wildcard :8420 to fail without AllowInsecureNone")
 	}
-	if _, _, err := server.ValidateStartupConfig("proof-only", "0.0.0.0:8420", "proof.example.edu", "", server.AuthConfig{
+	lean.SetRemoteWorkerURL("http://lean-worker:8421")
+	if _, _, err := server.ValidateStartupConfig("proof-only", "0.0.0.0", "", server.AuthConfig{Mode: server.AuthModeNone}); err == nil {
+		t.Fatalf("expected AUTH_MODE=none with PROOF_FOREST_BIND_ADDR=0.0.0.0 to fail even with remote worker configured")
+	}
+	if _, _, err := server.ValidateStartupConfig("full", "0.0.0.0", "", server.AuthConfig{Mode: server.AuthModeNone}); err == nil {
+		t.Fatalf("expected --lean-mode=full with PROOF_FOREST_BIND_ADDR=0.0.0.0 to fail even with remote worker configured")
+	}
+
+	// 3. Default `docker compose up` (`PROOF_FOREST_BIND_ADDR=127.0.0.1` + remote worker URL) works out-of-the-box.
+	if _, _, err := server.ValidateStartupConfig("proof-only", "127.0.0.1", "", server.AuthConfig{Mode: server.AuthModeNone}); err != nil {
+		t.Fatalf("expected default local docker compose configuration (127.0.0.1) to pass, got: %v", err)
+	}
+	lean.SetRemoteWorkerURL("")
+
+	if _, _, err := server.ValidateStartupConfig("proof-only", "0.0.0.0:8420", "proof.example.edu", server.AuthConfig{
 		Mode:              server.AuthModeNone,
 		AllowInsecureNone: true,
 	}); err != nil {
 		t.Fatalf("expected explicit AllowInsecureNone opt-in in proof-only mode to succeed, got: %v", err)
 	}
 
-	// 3. Default `docker compose up` (`0.0.0.0:8420` inside container + remote worker URL + loopback-only Host allowlist) works out-of-the-box.
-	if _, _, err := server.ValidateStartupConfig("proof-only", "0.0.0.0:8420", "", "http://lean-worker:8421", server.AuthConfig{Mode: server.AuthModeNone}); err != nil {
-		t.Fatalf("expected default local docker compose configuration to pass, got: %v", err)
-	}
-
 	// 4. `public` and `proxy` succeed on non-loopback hosts; invalid CIDRs or unknown modes fail fast.
-	if _, _, err := server.ValidateStartupConfig("proof-only", "0.0.0.0:8420", "proof.example.edu", "http://lean-worker:8421", server.AuthConfig{Mode: server.AuthModePublic}); err != nil {
+	if _, _, err := server.ValidateStartupConfig("proof-only", "0.0.0.0:8420", "proof.example.edu", server.AuthConfig{Mode: server.AuthModePublic}); err != nil {
 		t.Fatalf("expected AUTH_MODE=public on non-loopback host to succeed, got: %v", err)
 	}
-	if _, _, err := server.ValidateStartupConfig("proof-only", "0.0.0.0:8420", "proof.example.edu", "", server.AuthConfig{
+	if _, _, err := server.ValidateStartupConfig("proof-only", "0.0.0.0:8420", "proof.example.edu", server.AuthConfig{
 		Mode:              server.AuthModeProxy,
 		TrustedProxyCIDRs: "not-a-cidr",
 	}); err == nil {
 		t.Fatalf("expected invalid TRUSTED_PROXY_CIDRS to fail startup validation")
 	}
-	if _, _, err := server.ValidateStartupConfig("proof-only", "127.0.0.1:8420", "", "", server.AuthConfig{Mode: "oidc"}); err == nil {
+	if _, _, err := server.ValidateStartupConfig("proof-only", "127.0.0.1:8420", "", server.AuthConfig{Mode: "oidc"}); err == nil {
 		t.Fatalf("expected unsupported AUTH_MODE to fail startup validation")
 	}
 }
@@ -270,7 +285,6 @@ func TestExhaustiveAPIRouteAuthorizationMatrix(t *testing.T) {
 		"POST /api/workspaces/{ws}/fork":      server.PolicyWorkspaceFork,
 		"PATCH /api/workspaces/{ws}":          server.PolicyWorkspaceOwner,
 		"DELETE /api/workspaces/{ws}":         server.PolicyWorkspaceOwner,
-		"PUT /api/workspaces/{ws}/file":       server.PolicyWorkspaceOwner,
 		"PUT /api/workspaces/{ws}/files":      server.PolicyWorkspaceOwner,
 		"POST /api/workspaces/{ws}/rename":    server.PolicyWorkspaceOwner,
 		"DELETE /api/workspaces/{ws}/file":    server.PolicyWorkspaceOwner,
@@ -390,7 +404,6 @@ func TestExhaustiveAPIRouteAuthorizationMatrix(t *testing.T) {
 			{http.MethodGet, "/api/workspaces/" + wsPriv.ID, nil},
 			{http.MethodGet, "/api/workspaces/" + wsPriv.ID + "/export-zip", nil},
 			{http.MethodPatch, "/api/workspaces/" + wsPriv.ID, map[string]string{"title": "Hijack"}},
-			{http.MethodPut, "/api/workspaces/" + wsPriv.ID + "/file", map[string]any{"path": "Main.lean", "source": "-- pwn"}},
 			{http.MethodPut, "/api/workspaces/" + wsPriv.ID + "/files", map[string]any{"files": []map[string]any{{"path": "Main.lean", "source": "-- pwn"}}}},
 			{http.MethodPost, "/api/workspaces/" + wsPriv.ID + "/rename", map[string]string{"oldPath": "Main.lean", "newPath": "Moved.lean"}},
 			{http.MethodDelete, "/api/workspaces/" + wsPriv.ID + "/file?path=Main.lean", nil},
@@ -484,7 +497,6 @@ func TestExhaustiveAPIRouteAuthorizationMatrix(t *testing.T) {
 				body   any
 			}{
 				{http.MethodPatch, "/api/workspaces/" + readableID, map[string]string{"title": "Nope"}},
-				{http.MethodPut, "/api/workspaces/" + readableID + "/file", map[string]any{"path": "Main.lean", "source": "-- nope"}},
 				{http.MethodPut, "/api/workspaces/" + readableID + "/files", map[string]any{"files": []map[string]any{{"path": "Main.lean", "source": "-- nope"}}}},
 				{http.MethodPost, "/api/workspaces/" + readableID + "/rename", map[string]string{"oldPath": "Main.lean", "newPath": "Other.lean"}},
 				{http.MethodDelete, "/api/workspaces/" + readableID + "/file?path=Main.lean", nil},
@@ -898,5 +910,312 @@ func TestPhase3RealKernelMultiFilePlaygroundAndFork(t *testing.T) {
 	}
 	if _, sysDirErr := os.Stat(filepath.Join(wsRoot, "04-type-safety")); !os.IsNotExist(sysDirErr) {
 		t.Fatalf("expected virtual system sample 04-type-safety never written to disk (err=%v)", sysDirErr)
+	}
+}
+
+func TestIssue11StatusCachingAndFieldRedaction(t *testing.T) {
+	var healthHits atomic.Int32
+	workerSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/healthz" {
+			healthHits.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"ok":true,"engineMode":"lean4-proof-only","leanMode":"proof-only","leanDetected":true,"workerActive":true,"workerSlots":4,"busySlots":1,"leanPath":"/opt/lean/bin/lean","leanVersion":"4.29.0","goArch":"arm64"}`))
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer workerSrv.Close()
+
+	lean.SetRemoteWorkerURL(workerSrv.URL)
+	t.Cleanup(func() { lean.SetRemoteWorkerURL("") })
+
+	// 1. Unauthenticated visitor on a closed `proxy` server (`canExecute: false`):
+	//    must trigger 0 worker `/healthz` calls and leak no URLs, paths, arch, or version strings.
+	_, closedMux := buildAuthTestStack(t, t.TempDir(), server.AuthConfig{
+		Mode:                  server.AuthModeProxy,
+		AllowPublicPlayground: false,
+	}, server.StoreConfig{SharedMode: true}, nil)
+
+	recClosed := httptest.NewRecorder()
+	closedMux.ServeHTTP(recClosed, newProxyReq(t, http.MethodGet, "/api/status", "", nil))
+	if recClosed.Code != http.StatusOK {
+		t.Fatalf("closed proxy /api/status got %d", recClosed.Code)
+	}
+	if got := healthHits.Load(); got != 0 {
+		t.Fatalf("expected 0 worker /healthz calls for unauthenticated closed-proxy caller, got %d", got)
+	}
+	var closedFields map[string]any
+	if err := json.Unmarshal(recClosed.Body.Bytes(), &closedFields); err != nil {
+		t.Fatalf("decode closed status: %v", err)
+	}
+	for _, forbidden := range []string{"workerUrl", "leanPath", "goArch", "workerSlots", "busySlots", "workerActive", "leanVersion"} {
+		if _, exists := closedFields[forbidden]; exists {
+			t.Fatalf("closed proxy /api/status leaked %q: %s", forbidden, recClosed.Body.String())
+		}
+	}
+
+	// 2. Six consecutive `/api/status` calls with `canExecute: true` must hit worker `/healthz` ONCE
+	//    and omit `workerUrl`, `leanPath`, `goArch`, `workerSlots`, `busySlots`, and `workerActive` (Issue #11 Probe B).
+	_, openMux := buildAuthTestStack(t, t.TempDir(), server.AuthConfig{
+		Mode:                  server.AuthModeProxy,
+		AllowPublicPlayground: true,
+	}, server.StoreConfig{SharedMode: true}, nil)
+
+	for i := 0; i < 6; i++ {
+		rec := httptest.NewRecorder()
+		openMux.ServeHTTP(rec, newProxyReq(t, http.MethodGet, "/api/status", "alice@example.edu", nil))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("call %d /api/status got %d", i+1, rec.Code)
+		}
+		var fields map[string]any
+		if err := json.Unmarshal(rec.Body.Bytes(), &fields); err != nil {
+			t.Fatalf("decode status: %v", err)
+		}
+		for _, forbidden := range []string{"workerUrl", "leanPath", "goArch", "workerSlots", "busySlots", "workerActive"} {
+			if _, exists := fields[forbidden]; exists {
+				t.Fatalf("/api/status leaked internal field %q: %s", forbidden, rec.Body.String())
+			}
+		}
+		if fields["engineMode"] != "lean4-proof-only" || fields["leanVersion"] != "4.29.0" {
+			t.Fatalf("unexpected /api/status payload: %+v", fields)
+		}
+	}
+	if got := healthHits.Load(); got != 1 {
+		t.Fatalf("expected 6 /api/status calls to produce 1 worker /healthz request via TTL cache, got %d", got)
+	}
+
+	// 3. Concurrent cold-cache `/api/status` burst coalesces onto a single `/healthz` probe (PR #12 follow-up).
+	var slowHealthHits atomic.Int32
+	slowWorkerSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/healthz" {
+			slowHealthHits.Add(1)
+			time.Sleep(40 * time.Millisecond)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"ok":true,"engineMode":"lean4-proof-only","leanMode":"proof-only","leanDetected":true,"workerActive":true,"workerSlots":4,"busySlots":0,"leanVersion":"4.29.0"}`))
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer slowWorkerSrv.Close()
+
+	lean.SetRemoteWorkerURL(slowWorkerSrv.URL)
+	var wg sync.WaitGroup
+	const burst = 20
+	errCh := make(chan error, burst)
+	for i := 0; i < burst; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			rec := httptest.NewRecorder()
+			openMux.ServeHTTP(rec, newProxyReq(t, http.MethodGet, "/api/status", "alice@example.edu", nil))
+			if rec.Code != http.StatusOK {
+				errCh <- fmt.Errorf("concurrent /api/status got %d", rec.Code)
+			}
+		}()
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatal(err)
+	}
+	if got := slowHealthHits.Load(); got != 1 {
+		t.Fatalf("expected %d concurrent cold-cache /api/status calls to coalesce into 1 worker /healthz probe, got %d", burst, got)
+	}
+}
+
+func TestRemovedLegacyAuthEnvVarsFailFast(t *testing.T) {
+	if err := checkRemovedEnvVars(); err != nil {
+		t.Fatalf("expected clean environment to pass checkRemovedEnvVars, got %v", err)
+	}
+	for _, tc := range []struct {
+		oldName string
+		newName string
+	}{
+		{"PROOF_FOREST_AUTH_MODE", "AUTH_MODE"},
+		{"PROOF_FOREST_TRUSTED_PROXY_CIDRS", "TRUSTED_PROXY_CIDRS"},
+	} {
+		t.Run(tc.oldName, func(t *testing.T) {
+			t.Setenv(tc.oldName, "proxy")
+			err := checkRemovedEnvVars()
+			if err == nil {
+				t.Fatalf("expected error when %s is set", tc.oldName)
+			}
+			if !strings.Contains(err.Error(), tc.oldName) || !strings.Contains(err.Error(), tc.newName) {
+				t.Fatalf("expected error mentioning %s and %s, got %v", tc.oldName, tc.newName, err)
+			}
+		})
+	}
+}
+
+func TestIssue11PerWorkspaceFileAndByteLimits(t *testing.T) {
+	wsRoot := t.TempDir()
+	_, mux := buildAuthTestStack(t, wsRoot, server.AuthConfig{
+		Mode: server.AuthModeProxy,
+	}, server.StoreConfig{SharedMode: true}, nil)
+
+	recCreate := httptest.NewRecorder()
+	mux.ServeHTTP(recCreate, newProxyReq(t, http.MethodPost, "/api/workspaces", "alice@example.edu", map[string]string{
+		"title": "Bounded Workspace",
+	}))
+	if recCreate.Code != http.StatusCreated {
+		t.Fatalf("create failed: %d %s", recCreate.Code, recCreate.Body.String())
+	}
+	var created server.WorkspaceSnapshot
+	_ = json.Unmarshal(recCreate.Body.Bytes(), &created)
+
+	mkBatch := func(prefix string, n int) []map[string]any {
+		out := make([]map[string]any, 0, n)
+		for i := 0; i < n; i++ {
+			out = append(out, map[string]any{
+				"path":   fmt.Sprintf("%s/F%03d.lean", prefix, i),
+				"source": "theorem ok : True := trivial\n",
+			})
+		}
+		return out
+	}
+
+	// 1. Save 200 files (plus initial Main.lean = 201 <= 250) -> 200 OK.
+	recBatch1 := httptest.NewRecorder()
+	mux.ServeHTTP(recBatch1, newProxyReq(t, http.MethodPut, "/api/workspaces/"+created.ID+"/files", "alice@example.edu", map[string]any{
+		"files":     mkBatch("Part1", 200),
+		"elaborate": false,
+	}))
+	if recBatch1.Code != http.StatusOK {
+		t.Fatalf("expected 200 files batch to pass, got %d %s", recBatch1.Code, recBatch1.Body.String())
+	}
+
+	// 2. Save another 60 files (261 > 250) -> rejected with 413, leaving 201 files untouched on disk (Issue #11 Probe C).
+	recBatch2 := httptest.NewRecorder()
+	mux.ServeHTTP(recBatch2, newProxyReq(t, http.MethodPut, "/api/workspaces/"+created.ID+"/files", "alice@example.edu", map[string]any{
+		"files":     mkBatch("Part2", 60),
+		"elaborate": false,
+	}))
+	if recBatch2.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("expected 413 Request Entity Too Large when exceeding 250 files, got %d (%s)", recBatch2.Code, recBatch2.Body.String())
+	}
+	if _, err := os.Stat(filepath.Join(wsRoot, created.ID, "Part2")); !os.IsNotExist(err) {
+		t.Fatalf("expected rejected batch save not to write Part2 directory onto disk (err=%v)", err)
+	}
+
+	// 3. Merge import (`targetWorkspaceId`) exceeding 250 files -> rejected with 413 as well.
+	impFiles := make([]map[string]string, 0, 60)
+	for i := 0; i < 60; i++ {
+		impFiles = append(impFiles, map[string]string{
+			"path":    fmt.Sprintf("Imported/I%03d.lean", i),
+			"content": "theorem ok : True := trivial\n",
+		})
+	}
+	recMergeImp := httptest.NewRecorder()
+	mux.ServeHTTP(recMergeImp, newProxyReq(t, http.MethodPost, "/api/workspaces/import", "alice@example.edu", map[string]any{
+		"targetWorkspaceId": created.ID,
+		"files":             impFiles,
+	}))
+	if recMergeImp.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("expected merge import >250 files to return 413, got %d (%s)", recMergeImp.Code, recMergeImp.Body.String())
+	}
+
+	// 4. Total workspace byte cap (32 MiB) across repeated saves is enforced pre-write.
+	store, err := server.NewWorkspaceStore(embeddedAssets, t.TempDir(), server.StoreConfig{SharedMode: true})
+	if err != nil {
+		t.Fatalf("NewWorkspaceStore: %v", err)
+	}
+	byteWs, err := store.CreateWorkspaceFor("alice@example.edu", "Byte Cap Test", "")
+	if err != nil {
+		t.Fatalf("CreateWorkspaceFor: %v", err)
+	}
+	sevenMiBComment := "-- " + strings.Repeat("x", 7<<20) + "\ntheorem big : True := trivial\n"
+	for i := 0; i < 4; i++ {
+		if _, _, sErr := store.SaveFiles(byteWs.ID, []server.BatchFileUpdate{{
+			Path:   fmt.Sprintf("Chunk%d.lean", i),
+			Source: sevenMiBComment,
+		}}, "", false); sErr != nil {
+			t.Fatalf("chunk %d (<= 28 MiB) unexpectedly failed: %v", i, sErr)
+		}
+	}
+	if _, _, fifthErr := store.SaveFiles(byteWs.ID, []server.BatchFileUpdate{{
+		Path:   "Chunk4.lean",
+		Source: sevenMiBComment,
+	}}, "", false); !errors.Is(fifthErr, server.ErrWorkspaceSizeLimit) {
+		t.Fatalf("expected 5th 7 MiB chunk (~35 MiB > 32 MiB) to fail with ErrWorkspaceSizeLimit, got %v", fifthErr)
+	}
+}
+
+type alwaysBusyDispatcher struct{}
+
+func (alwaysBusyDispatcher) Dispatch(_ context.Context, _ lean.DispatchContext, _, _ string, _ lean.WorkspaceResolution) (*lean.ProofForest, error) {
+	return nil, lean.ErrWorkerBusy
+}
+
+func TestIssue11QueueFullWorkspaceEndpointsSkipElaborationCleanly(t *testing.T) {
+	_, mux := buildAuthTestStack(t, t.TempDir(), server.AuthConfig{
+		Mode: server.AuthModeProxy,
+	}, server.StoreConfig{SharedMode: true}, alwaysBusyDispatcher{})
+
+	// 1. Direct `/api/elaborate` returns `503 Service Unavailable`.
+	recElab := httptest.NewRecorder()
+	mux.ServeHTTP(recElab, newProxyReq(t, http.MethodPost, "/api/elaborate", "alice@example.edu", map[string]string{
+		"filename": "Main.lean",
+		"source":   "theorem busy_test : True := trivial\n",
+	}))
+	if recElab.Code != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503 on /api/elaborate when busy, got %d (%s)", recElab.Code, recElab.Body.String())
+	}
+
+	// 2. Importing, opening, batch-saving, and forking uncached workspace sources succeed (`201`/`200`)
+	//    with `forest == nil` and `elaborationSkipped != ""` — NEVER fabricating a Line-1 Lean diagnostic!
+	recCreate := httptest.NewRecorder()
+	mux.ServeHTTP(recCreate, newProxyReq(t, http.MethodPost, "/api/workspaces/import", "alice@example.edu", map[string]any{
+		"title": "Busy Import",
+		"files": []map[string]string{{"path": "Main.lean", "content": "theorem uncached_busy_open_1 : True := trivial\n"}},
+	}))
+	if recCreate.Code != http.StatusCreated {
+		t.Fatalf("import while busy failed: %d %s", recCreate.Code, recCreate.Body.String())
+	}
+	var created server.WorkspaceSnapshot
+	_ = json.Unmarshal(recCreate.Body.Bytes(), &created)
+	if created.Forest != nil || created.ElaborationSkipped == "" {
+		t.Fatalf("expected Forest==nil and ElaborationSkipped set on import under load, got forest=%+v skip=%q", created.Forest, created.ElaborationSkipped)
+	}
+
+	recGet := httptest.NewRecorder()
+	mux.ServeHTTP(recGet, newProxyReq(t, http.MethodGet, "/api/workspaces/"+created.ID, "alice@example.edu", nil))
+	if recGet.Code != http.StatusOK {
+		t.Fatalf("get while busy failed: %d", recGet.Code)
+	}
+	var opened server.WorkspaceSnapshot
+	_ = json.Unmarshal(recGet.Body.Bytes(), &opened)
+	if opened.Forest != nil || opened.ElaborationSkipped == "" {
+		t.Fatalf("expected Forest==nil and ElaborationSkipped set on open under load, got forest=%+v skip=%q", opened.Forest, opened.ElaborationSkipped)
+	}
+
+	recSave := httptest.NewRecorder()
+	mux.ServeHTTP(recSave, newProxyReq(t, http.MethodPut, "/api/workspaces/"+created.ID+"/files", "alice@example.edu", map[string]any{
+		"files":     []map[string]any{{"path": "Main.lean", "source": "theorem uncached_busy_save_2 : True := trivial\n"}},
+		"elaborate": true,
+	}))
+	if recSave.Code != http.StatusOK {
+		t.Fatalf("save while busy failed: %d %s", recSave.Code, recSave.Body.String())
+	}
+	var saveResp struct {
+		Forest             *lean.ProofForest        `json:"forest"`
+		ElaborationSkipped string                   `json:"elaborationSkipped"`
+		Workspace          server.WorkspaceSnapshot `json:"workspace"`
+	}
+	_ = json.Unmarshal(recSave.Body.Bytes(), &saveResp)
+	if saveResp.Forest != nil || saveResp.ElaborationSkipped == "" || saveResp.Workspace.Files[0].Source != "theorem uncached_busy_save_2 : True := trivial\n" {
+		t.Fatalf("expected save under load to persist source with forest=nil & elaborationSkipped, got %+v", saveResp)
+	}
+
+	recFork := httptest.NewRecorder()
+	mux.ServeHTTP(recFork, newProxyReq(t, http.MethodPost, "/api/workspaces/"+created.ID+"/fork", "alice@example.edu", map[string]any{
+		"files": []map[string]any{{"path": "Main.lean", "source": "theorem uncached_busy_fork_3 : True := trivial\n"}},
+	}))
+	if recFork.Code != http.StatusCreated {
+		t.Fatalf("fork while busy failed: %d %s", recFork.Code, recFork.Body.String())
+	}
+	var forked server.WorkspaceSnapshot
+	_ = json.Unmarshal(recFork.Body.Bytes(), &forked)
+	if forked.Forest != nil || forked.ElaborationSkipped == "" {
+		t.Fatalf("expected Forest==nil and ElaborationSkipped set on fork under load, got forest=%+v skip=%q", forked.Forest, forked.ElaborationSkipped)
 	}
 }

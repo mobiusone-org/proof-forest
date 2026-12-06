@@ -51,6 +51,25 @@ func newJSONReq(t *testing.T, method, target string, payload any) *http.Request 
 	return newLoopbackReq(method, target, bytes.NewReader(b), "application/json")
 }
 
+func mustElaborateLeanForTest(t *testing.T, filename, source string, wsFiles map[string]string) *lean.ProofForest {
+	t.Helper()
+	f, err := lean.ElaborateLeanSourceWithDispatcher(context.Background(), lean.DispatchContext{}, lean.DefaultWorkerDispatcher(), filename, source, wsFiles)
+	if err != nil {
+		t.Fatalf("ElaborateLeanSourceWithDispatcher(%s): %v", filename, err)
+	}
+	return f
+}
+
+func mutateLeanForTest(req lean.MutateRequest, wsFiles map[string]string) (*lean.MutateResponse, error) {
+	return lean.MutateLeanProofWithDispatcher(
+		context.Background(),
+		lean.DispatchContext{WorkspaceID: req.WorkspaceID},
+		lean.DefaultWorkerDispatcher(),
+		req,
+		wsFiles,
+	)
+}
+
 func TestStaticAssetsTemplatesAndKernelHonesty(t *testing.T) {
 	mux := newTestServer(t, t.TempDir())
 
@@ -142,30 +161,31 @@ func TestStaticAssetsTemplatesAndKernelHonesty(t *testing.T) {
 		Orientation: "gentzen",
 		TreeOffsets: map[string]lean.Vec2{"demo": {X: 320, Y: -140}},
 	}
-	embedded := lean.EmbedLayoutComment(origLean, layout)
+	drv := lean.DriverForFilename("Demo.lean")
+	embedded := drv.EmbedLayoutComment(origLean, layout)
 	if !strings.Contains(embedded, "/-! @proof-forest") {
 		t.Fatalf("expected embedded @proof-forest doc comment")
 	}
-	if stripped := lean.StripEmbeddedLayout(embedded); stripped != origLean {
+	if stripped := drv.StripEmbeddedLayout(embedded); stripped != origLean {
 		t.Fatalf("round-trip strip mismatch:\ngot:  %q\nwant: %q", stripped, origLean)
 	}
-	extracted := lean.ExtractEmbeddedLayout(embedded)
+	extracted := drv.ExtractEmbeddedLayout(embedded)
 	if extracted == nil || extracted.TreeOffsets["demo"].X != 320 {
 		t.Fatalf("failed to extract embedded layout: %+v", extracted)
 	}
 
 	// 4. Verify `0-1` (`import Std` works repeatedly + `import NoSuchModule` reports 1 clean header error)
-	stdForest := lean.ElaborateLeanSourceWithWorkspace("StdCheck.lean", "import Std\n\ntheorem std_ok (n : Nat) : n = n := by\n  rfl\n", nil)
+	stdForest := mustElaborateLeanForTest(t, "StdCheck.lean", "import Std\n\ntheorem std_ok (n : Nat) : n = n := by\n  rfl\n", nil)
 	if len(stdForest.Trees) != 1 || stdForest.Trees[0].Verdict != "verified" {
 		t.Fatalf("expected `import Std` theorem to elaborate verified, got trees=%+v diags=%+v", stdForest.Trees, stdForest.Diagnostics)
 	}
-	badImp := lean.ElaborateLeanSourceWithWorkspace("BadImport.lean", "import NoSuchModuleXYZ\n\ntheorem t : True := by\n  trivial\n", nil)
+	badImp := mustElaborateLeanForTest(t, "BadImport.lean", "import NoSuchModuleXYZ\n\ntheorem t : True := by\n  trivial\n", nil)
 	if len(badImp.Diagnostics) != 1 || badImp.Diagnostics[0].Line != 1 || badImp.Diagnostics[0].Severity != "error" {
 		t.Fatalf("expected single line-1 header error for unknown import, got %+v", badImp.Diagnostics)
 	}
 
 	// 5. Verify `1-1` (`exact ⟨by sorry, hq⟩` is marked `incomplete`, never `verified`!)
-	hiddenSorry := lean.ElaborateLeanSourceWithWorkspace("HiddenSorry.lean", "theorem sneaky (P Q : Prop) (hq : Q) : P ∧ Q := by\n  exact ⟨by sorry, hq⟩\n", nil)
+	hiddenSorry := mustElaborateLeanForTest(t, "HiddenSorry.lean", "theorem sneaky (P Q : Prop) (hq : Q) : P ∧ Q := by\n  exact ⟨by sorry, hq⟩\n", nil)
 	if len(hiddenSorry.Trees) != 1 || hiddenSorry.Trees[0].Verdict != "incomplete" {
 		t.Fatalf("expected `exact ⟨by sorry, hq⟩` verdict to be 'incomplete', got %+v", hiddenSorry.Trees)
 	}
@@ -301,7 +321,7 @@ func TestSpanBasedPatcherAndStaleGuard(t *testing.T) {
 
 	// 1. Symptom 1 (`2-2`): `constructor` leaving 2 unsolved goals without `sorry` -> applying rule to 2nd goal hits 2nd goal!
 	unsolvedSrc := "theorem pair_unsolved (P Q : Prop) (hp : P) (hq : Q) : P ∧ Q := by\n  constructor\n"
-	f0 := lean.ElaborateLeanSourceWithWorkspace("Pair.lean", unsolvedSrc, nil)
+	f0 := mustElaborateLeanForTest(t, "Pair.lean", unsolvedSrc, nil)
 	_, secondGoal := f0.FindNode("tree_pair_unsolved_r_1")
 	if secondGoal == nil || !secondGoal.CanEdit || secondGoal.Hole == nil || secondGoal.Hole.GoalIndex != 1 {
 		t.Fatalf("expected 2nd unsolved goal with GoalIndex=1, got %+v", secondGoal)
@@ -327,7 +347,7 @@ func TestSpanBasedPatcherAndStaleGuard(t *testing.T) {
 
 	// 2. Symptom 2 (`2-2`): `by intro h; exact h` -> resetting `exact h` keeps `intro h` intact!
 	inlineSeq := "theorem id_inline (P : Prop) : P → P := by intro h; exact h\n"
-	fInline := lean.ElaborateLeanSourceWithWorkspace("Inline.lean", inlineSeq, nil)
+	fInline := mustElaborateLeanForTest(t, "Inline.lean", inlineSeq, nil)
 	afterResetLeaf := postMutate(lean.MutateRequest{
 		Filename:   "Inline.lean",
 		Source:     fInline.Source,
@@ -532,7 +552,7 @@ func TestBottomUpConnectHoistingAndRangeDiagnostics(t *testing.T) {
 	}
 
 	// Byte-range diagnostic overlap onto errored node (`2-1`)
-	errForest := lean.ElaborateLeanSourceWithWorkspace("Err.lean", "theorem err_demo (P : Prop) : P := by\n  exact nonexistent_hyp\n", nil)
+	errForest := mustElaborateLeanForTest(t, "Err.lean", "theorem err_demo (P : Prop) : P := by\n  exact nonexistent_hyp\n", nil)
 	if len(errForest.Trees) != 1 || errForest.Trees[0].Verdict != "error" {
 		t.Fatalf("expected tree verdict 'error', got %+v", errForest.Trees)
 	}
@@ -543,7 +563,7 @@ func TestBottomUpConnectHoistingAndRangeDiagnostics(t *testing.T) {
 
 	// Open Proof Obligation vs Rejected Step criterion:
 	// 1. Valid partial derivation with `Tactic.unsolvedGoals` + `sorry` stays `incomplete` (never `error`)
-	partialForest := lean.ElaborateLeanSourceWithWorkspace("Partial.lean", "theorem partial_demo (P Q : Prop) : P ∧ Q := by\n  constructor\n  · sorry\n", nil)
+	partialForest := mustElaborateLeanForTest(t, "Partial.lean", "theorem partial_demo (P Q : Prop) : P ∧ Q := by\n  constructor\n  · sorry\n", nil)
 	if len(partialForest.Trees) != 1 || partialForest.Trees[0].Verdict != "incomplete" {
 		t.Fatalf("expected valid partial derivation verdict 'incomplete', got %+v", partialForest.Trees)
 	}
@@ -559,14 +579,14 @@ func TestBottomUpConnectHoistingAndRangeDiagnostics(t *testing.T) {
 	}
 
 	// 2. Explicit `done` assertion failure IS a rejected tactic step (`error`)
-	doneForest := lean.ElaborateLeanSourceWithWorkspace("DoneFail.lean", "theorem done_demo (P : Prop) : P := by\n  done\n", nil)
+	doneForest := mustElaborateLeanForTest(t, "DoneFail.lean", "theorem done_demo (P : Prop) : P := by\n  done\n", nil)
 	if len(doneForest.Trees) != 1 || doneForest.Trees[0].Verdict != "error" {
 		t.Fatalf("expected failed explicit `done` assertion to yield verdict 'error', got %+v", doneForest.Trees)
 	}
 
 	// 3. Rejected tactic in one branch marks only the attempted tactic as `error`, leaving sibling `sorry` as `open`
 	mixedBranchSrc := "theorem mixed_branch (P Q R : Prop) (h : P ∨ Q) : R := by\n  cases h with\n  | inl hp =>\n    exact hp\n  | inr hq =>\n    sorry\n"
-	mixedForest := lean.ElaborateLeanSourceWithWorkspace("Mixed.lean", mixedBranchSrc, nil)
+	mixedForest := mustElaborateLeanForTest(t, "Mixed.lean", mixedBranchSrc, nil)
 	if len(mixedForest.Trees) != 1 || mixedForest.Trees[0].Verdict != "error" {
 		t.Fatalf("expected mixed branch with type mismatch to have tree verdict 'error', got %+v", mixedForest.Trees)
 	}
@@ -581,7 +601,7 @@ func TestBottomUpConnectHoistingAndRangeDiagnostics(t *testing.T) {
 
 	// 4. Trailing incomplete tactic before next theorem or EOF is classified as `error` without tainting the next theorem
 	trailingSrc := "theorem broken_tail : True := by\n  trivial\n  exact\n\ntheorem clean_after : True := by\n  trivial\n"
-	trailingForest := lean.ElaborateLeanSourceWithWorkspace("Trailing.lean", trailingSrc, nil)
+	trailingForest := mustElaborateLeanForTest(t, "Trailing.lean", trailingSrc, nil)
 	if len(trailingForest.Trees) != 2 {
 		t.Fatalf("expected 2 trees in Trailing.lean, got %+v", trailingForest.Trees)
 	}
@@ -594,7 +614,7 @@ func TestBottomUpConnectHoistingAndRangeDiagnostics(t *testing.T) {
 
 	// 5. Hygienic (`_@._hyg`) and shadowed binders are marked inaccessible (`✝`) and never leak raw macro scopes
 	shadowSrc := "theorem shadow_hyg (P Q : Prop) (h : P) : Q → (∃ _ : P, Q) → Q := by\n  intro h hex\n  cases hex with\n  | intro _ hq =>\n    sorry\n"
-	shadowForest := lean.ElaborateLeanSourceWithWorkspace("Shadow.lean", shadowSrc, nil)
+	shadowForest := mustElaborateLeanForTest(t, "Shadow.lean", shadowSrc, nil)
 	_, shadowOpen := shadowForest.FindNode("tree_shadow_hyg_r_0_0")
 	if shadowOpen == nil {
 		t.Fatalf("missing shadow_hyg open leaf")
@@ -627,18 +647,22 @@ func TestWorkspaceStoreMultiKernelPathsAndSidecarDecoupling(t *testing.T) {
 
 	// 1. Save Lean file with SidecarLayout, then mutate via /api/mutate (`3-1`): sidecar on disk MUST survive untouched!
 	recSave := httptest.NewRecorder()
-	mux.ServeHTTP(recSave, newJSONReq(t, http.MethodPut, "/api/workspaces/algebra-study/file", map[string]any{
-		"path":      "Algebra/Monoid.lean",
-		"source":    "theorem id_refl (x : Nat) : x = x := by\n  sorry\n",
-		"elaborate": true,
-		"setActive": true,
-		"layout": &lean.SidecarLayout{
-			Version:     1,
-			TreeOffsets: map[string]lean.Vec2{"id_refl": {X: 180, Y: -90}},
-		},
+	mux.ServeHTTP(recSave, newJSONReq(t, http.MethodPut, "/api/workspaces/algebra-study/files", map[string]any{
+		"files": []map[string]any{{
+			"path":   "Algebra/Monoid.lean",
+			"source": "theorem id_refl (x : Nat) : x = x := by\n  sorry\n",
+			"layout": &lean.SidecarLayout{
+				Version:     1,
+				TreeOffsets: map[string]lean.Vec2{"id_refl": {X: 180, Y: -90}},
+			},
+			"updateLayout": true,
+		}},
+		"activeFile": "Algebra/Monoid.lean",
+		"elaborate":  true,
+		"setActive":  true,
 	}))
 	if recSave.Code != http.StatusOK {
-		t.Fatalf("PUT file failed: %d %s", recSave.Code, recSave.Body.String())
+		t.Fatalf("PUT files failed: %d %s", recSave.Code, recSave.Body.String())
 	}
 
 	recMut := httptest.NewRecorder()
@@ -660,10 +684,13 @@ func TestWorkspaceStoreMultiKernelPathsAndSidecarDecoupling(t *testing.T) {
 
 	// 2. Verify multi-kernel `.v` file path is preserved as `Logic/RocqDemo.v` (never `RocqDemo.v.lean`!)
 	recRocq := httptest.NewRecorder()
-	mux.ServeHTTP(recRocq, newJSONReq(t, http.MethodPut, "/api/workspaces/algebra-study/file", map[string]any{
-		"path":      "Logic/RocqDemo.v",
-		"source":    "Theorem id_prop : forall P : Prop, P -> P.\nProof. intro H. exact H. Qed.\n",
-		"elaborate": true,
+	mux.ServeHTTP(recRocq, newJSONReq(t, http.MethodPut, "/api/workspaces/algebra-study/files", map[string]any{
+		"files": []map[string]any{{
+			"path":   "Logic/RocqDemo.v",
+			"source": "Theorem id_prop : forall P : Prop, P -> P.\nProof. intro H. exact H. Qed.\n",
+		}},
+		"activeFile": "Logic/RocqDemo.v",
+		"elaborate":  true,
 	}))
 	if recRocq.Code != http.StatusOK {
 		t.Fatalf("PUT .v file failed: %d %s", recRocq.Code, recRocq.Body.String())
@@ -674,9 +701,11 @@ func TestWorkspaceStoreMultiKernelPathsAndSidecarDecoupling(t *testing.T) {
 
 	// 3. Reject path traversal with 400 (not 500) and reject moving a folder inside itself without leaving orphans
 	recBad := httptest.NewRecorder()
-	mux.ServeHTTP(recBad, newJSONReq(t, http.MethodPut, "/api/workspaces/algebra-study/file", map[string]any{
-		"path":   "../escape.lean",
-		"source": "theorem bad : True := by trivial\n",
+	mux.ServeHTTP(recBad, newJSONReq(t, http.MethodPut, "/api/workspaces/algebra-study/files", map[string]any{
+		"files": []map[string]any{{
+			"path":   "../escape.lean",
+			"source": "theorem bad : True := by trivial\n",
+		}},
 	}))
 	if recBad.Code != http.StatusBadRequest {
 		t.Fatalf("expected 400 Bad Request for path traversal '../escape.lean', got %d", recBad.Code)
@@ -752,13 +781,11 @@ func TestWorkspaceImportResolutionAndZipRoundTrip(t *testing.T) {
 	}
 
 	// 3. Circular workspace imports on disk emit a clean cycle diagnostic
-	mux.ServeHTTP(httptest.NewRecorder(), newJSONReq(t, http.MethodPut, "/api/workspaces/04-type-safety/file", map[string]any{
-		"path":   "Cycle/B.lean",
-		"source": "import Cycle.A\ntheorem tb (P : Prop) (hp : P) : P := by exact hp\n",
-	}))
-	mux.ServeHTTP(httptest.NewRecorder(), newJSONReq(t, http.MethodPut, "/api/workspaces/04-type-safety/file", map[string]any{
-		"path":   "Cycle/A.lean",
-		"source": "import Cycle.B\ntheorem ta (P : Prop) (hp : P) : P := by exact hp\n",
+	mux.ServeHTTP(httptest.NewRecorder(), newJSONReq(t, http.MethodPut, "/api/workspaces/04-type-safety/files", map[string]any{
+		"files": []map[string]any{
+			{"path": "Cycle/B.lean", "source": "import Cycle.A\ntheorem tb (P : Prop) (hp : P) : P := by exact hp\n"},
+			{"path": "Cycle/A.lean", "source": "import Cycle.B\ntheorem ta (P : Prop) (hp : P) : P := by exact hp\n"},
+		},
 	}))
 	recCycle := httptest.NewRecorder()
 	mux.ServeHTTP(recCycle, newJSONReq(t, http.MethodPost, "/api/elaborate", map[string]any{
@@ -780,16 +807,19 @@ func TestWorkspaceImportResolutionAndZipRoundTrip(t *testing.T) {
 
 	// 4. ZIP Export & Import round-trip (`sidecar` and `embedded`) + Zip-Slip rejection
 	mux.ServeHTTP(httptest.NewRecorder(), newJSONReq(t, http.MethodDelete, "/api/workspaces/04-type-safety/file?path=Cycle", nil))
-	mux.ServeHTTP(httptest.NewRecorder(), newJSONReq(t, http.MethodPut, "/api/workspaces/04-type-safety/file", map[string]any{
-		"path":   "TypeSafety/Preservation.lean",
-		"source": mutRes.Forest.Source,
-		"layout": &lean.SidecarLayout{
-			Version:     1,
-			TreeOffsets: map[string]lean.Vec2{"preservation": {X: 410, Y: -220}},
-			Notes: []lean.BoardNote{{
-				ID: "note_zip_1", Body: "Preserved across ZIP round-trip", Color: "amber", X: 120, Y: 80,
-			}},
-		},
+	mux.ServeHTTP(httptest.NewRecorder(), newJSONReq(t, http.MethodPut, "/api/workspaces/04-type-safety/files", map[string]any{
+		"files": []map[string]any{{
+			"path":   "TypeSafety/Preservation.lean",
+			"source": mutRes.Forest.Source,
+			"layout": &lean.SidecarLayout{
+				Version:     1,
+				TreeOffsets: map[string]lean.Vec2{"preservation": {X: 410, Y: -220}},
+				Notes: []lean.BoardNote{{
+					ID: "note_zip_1", Body: "Preserved across ZIP round-trip", Color: "amber", X: 120, Y: 80,
+				}},
+			},
+			"updateLayout": true,
+		}},
 	}))
 
 	for _, mode := range []string{"sidecar", "embedded"} {
@@ -855,13 +885,16 @@ func TestBatchSaveFilesCrossFileRenameAndSidecarPreservation(t *testing.T) {
 		}
 	}
 
-	mux.ServeHTTP(httptest.NewRecorder(), newJSONReq(t, http.MethodPut, "/api/workspaces/04-type-safety/file", map[string]any{
-		"path":   "TypeSafety/Syntax.lean",
-		"source": syntaxSrc,
-		"layout": &lean.SidecarLayout{
-			Version:     1,
-			TreeOffsets: map[string]lean.Vec2{"skk_type": {X: 120, Y: -60}},
-		},
+	mux.ServeHTTP(httptest.NewRecorder(), newJSONReq(t, http.MethodPut, "/api/workspaces/04-type-safety/files", map[string]any{
+		"files": []map[string]any{{
+			"path":   "TypeSafety/Syntax.lean",
+			"source": syntaxSrc,
+			"layout": &lean.SidecarLayout{
+				Version:     1,
+				TreeOffsets: map[string]lean.Vec2{"skk_type": {X: 120, Y: -60}},
+			},
+			"updateLayout": true,
+		}},
 	}))
 
 	// 1. Reject batch containing an invalid traversal path BEFORE modifying any file on disk
@@ -960,11 +993,11 @@ def magicVal (t : Tag) : Nat :=
 theorem step₁ : magicVal Tag.zero = 2 := by
   rfl
 `
-	fDef := lean.ElaborateLeanSourceWithWorkspace("DefHoist.lean", defDepSrc, nil)
+	fDef := mustElaborateLeanForTest(t, "DefHoist.lean", defDepSrc, nil)
 	if len(fDef.Trees) != 2 || fDef.Trees[1].ID != "tree_step₁" {
 		t.Fatalf("expected Unicode tree ID 'tree_step₁', got trees=%+v", fDef.Trees)
 	}
-	hoistedRes, err := lean.MutateLeanProof(lean.MutateRequest{
+	hoistedRes, err := mutateLeanForTest(lean.MutateRequest{
 		Filename:   "DefHoist.lean",
 		Source:     fDef.Source,
 		SourceHash: fDef.SourceHash,
@@ -996,8 +1029,8 @@ theorem inner_lem : True := by
   trivial
 end Inner
 `
-	fNs := lean.ElaborateLeanSourceWithWorkspace("CrossNs.lean", crossNsSrc, nil)
-	_, nsErr := lean.MutateLeanProof(lean.MutateRequest{
+	fNs := mustElaborateLeanForTest(t, "CrossNs.lean", crossNsSrc, nil)
+	_, nsErr := mutateLeanForTest(lean.MutateRequest{
 		Filename:   "CrossNs.lean",
 		Source:     fNs.Source,
 		SourceHash: fNs.SourceHash,
@@ -1023,8 +1056,8 @@ theorem lem : True := by
   trivial
 end B
 `
-	fShadowNs := lean.ElaborateLeanSourceWithWorkspace("ShadowNs.lean", shadowNsSrc, nil)
-	shadowRes, sErr := lean.MutateLeanProof(lean.MutateRequest{
+	fShadowNs := mustElaborateLeanForTest(t, "ShadowNs.lean", shadowNsSrc, nil)
+	shadowRes, sErr := mutateLeanForTest(lean.MutateRequest{
 		Filename:   "ShadowNs.lean",
 		Source:     fShadowNs.Source,
 		SourceHash: fShadowNs.SourceHash,
@@ -1039,16 +1072,98 @@ end B
 		t.Fatalf("expected 0 open goals in ShadowNs.lean, got %d\nsource:\n%s", shadowRes.Forest.Stats.OpenGoals, shadowRes.Forest.Source)
 	}
 
+	// 2c. Kernel command-graph hoisting preserves `/-- ... -/` docstrings, `structure` constructor/field deps,
+	//     and intermediate user `notation` commands without leaving orphaned docstrings behind!
+	docStructNotSrc := `theorem top_target : 7 = 7 := by
+  sorry
+
+/-- Boxed natural number wrapper. -/
+structure WrapNat where
+  val : Nat
+
+notation "⟦" n "⟧" => WrapNat.val (WrapNat.mk n)
+
+/-- Identity via wrapped notation. -/
+theorem wrap_seven : ⟦7⟧ = 7 := by
+  rfl
+`
+	fDocStruct := mustElaborateLeanForTest(t, "DocStructNot.lean", docStructNotSrc, nil)
+	docStructRes, dsErr := mutateLeanForTest(lean.MutateRequest{
+		Filename:   "DocStructNot.lean",
+		Source:     fDocStruct.Source,
+		SourceHash: fDocStruct.SourceHash,
+		Operation:  "connect_lemma",
+		DeclName:   "wrap_seven",
+		NodeID:     "tree_top_target_r",
+	}, nil)
+	if dsErr != nil {
+		t.Fatalf("expected docstring+structure+notation hoisting to succeed, got: %v", dsErr)
+	}
+	for _, d := range docStructRes.Forest.Diagnostics {
+		if d.Severity == "error" {
+			t.Fatalf("unexpected compiler error after hoisting docstring+structure+notation: %+v\nsource:\n%s", d, docStructRes.Forest.Source)
+		}
+	}
+	if docStructRes.Forest.Stats.OpenGoals != 0 {
+		t.Fatalf("expected 0 open goals in DocStructNot.lean, got %d\nsource:\n%s", docStructRes.Forest.Stats.OpenGoals, docStructRes.Forest.Source)
+	}
+	if strings.Index(docStructRes.Forest.Source, "/-- Boxed natural number wrapper. -/") > strings.Index(docStructRes.Forest.Source, "structure WrapNat") ||
+		strings.Index(docStructRes.Forest.Source, "/-- Identity via wrapped notation. -/") > strings.Index(docStructRes.Forest.Source, "theorem wrap_seven") ||
+		strings.Index(docStructRes.Forest.Source, "theorem wrap_seven") > strings.Index(docStructRes.Forest.Source, "theorem top_target") {
+		t.Fatalf("expected docstrings, WrapNat, notation, and wrap_seven hoisted intact above top_target, got:\n%s", docStructRes.Forest.Source)
+	}
+
+	// 2d. Intervening `variable` command between consumer and helper acts as a scope barrier
+	varBarrierSrc := `section S
+theorem before_var : True := by
+  sorry
+
+variable (Q : Prop)
+
+theorem after_var : Q → True := by
+  intro _
+  trivial
+end S
+`
+	fVarBarrier := mustElaborateLeanForTest(t, "VarBarrier.lean", varBarrierSrc, nil)
+	_, vbErr := mutateLeanForTest(lean.MutateRequest{
+		Filename:   "VarBarrier.lean",
+		Source:     fVarBarrier.Source,
+		SourceHash: fVarBarrier.SourceHash,
+		Operation:  "apply_tactic",
+		NodeID:     "tree_before_var_r",
+		Tactic:     "exact after_var True.intro",
+	}, nil)
+	if vbErr == nil || !strings.Contains(vbErr.Error(), "boundary") {
+		t.Fatalf("expected intervening variable scope barrier rejection, got err=%v", vbErr)
+	}
+
+	// 2e. Kernel extractor populates `QualifiedName` (`bar` vs `Ns.bar`) for disambiguating namespaced trees
+	qualSrc := "theorem bar : True := by\n  trivial\n\nnamespace Ns\ntheorem bar : True := by\n  sorry\nend Ns\n"
+	fQual := mustElaborateLeanForTest(t, "QualNames.lean", qualSrc, nil)
+	if len(fQual.Trees) != 2 {
+		t.Fatalf("expected 2 trees in QualNames.lean, got %d", len(fQual.Trees))
+	}
+	if fQual.Trees[0].Name != "bar" || fQual.Trees[0].QualifiedName != "bar" {
+		t.Fatalf("expected top-level tree Name=bar QualifiedName=bar, got %+v", fQual.Trees[0])
+	}
+	if fQual.Trees[1].Name != "bar" || fQual.Trees[1].QualifiedName != "Ns.bar" {
+		t.Fatalf("expected namespaced tree Name=bar QualifiedName=Ns.bar, got %+v", fQual.Trees[1])
+	}
+
 	// 3. Canceled request context on POST /api/mutate must never persist mutated source onto disk
 	wsDir := t.TempDir()
 	mux := newTestServer(t, wsDir)
 	origSrc := "theorem keep_open : True := by\n  sorry\n"
 	recSave := httptest.NewRecorder()
-	mux.ServeHTTP(recSave, newJSONReq(t, http.MethodPut, "/api/workspaces/01-logic/file", map[string]any{
-		"path":      "CancelCheck.lean",
-		"source":    origSrc,
-		"elaborate": true,
-		"setActive": true,
+	mux.ServeHTTP(recSave, newJSONReq(t, http.MethodPut, "/api/workspaces/01-logic/files", map[string]any{
+		"files": []map[string]any{{
+			"path":   "CancelCheck.lean",
+			"source": origSrc,
+		}},
+		"activeFile": "CancelCheck.lean",
+		"elaborate":  true,
+		"setActive":  true,
 	}))
 	if recSave.Code != http.StatusOK {
 		t.Fatalf("save CancelCheck.lean failed: %d %s", recSave.Code, recSave.Body.String())

@@ -49,6 +49,31 @@ go build -o proof-forest .
 ```
 ブラウザで `http://127.0.0.1:8420` を開いてください（ホスト上の `lean` ツールチェインを検出してローカルワーカーを起動します。導出木の生成・対話編集には Lean 4 環境が必要です）。
 
+### C. 共有環境・リバースプロキシ配下での運用（`AUTH_MODE=public` / `proxy`）
+
+`AUTH_MODE=proxy`（`TRUSTED_PROXY_CIDRS` 内のピアからの `X-Forwarded-User` ヘッダを信頼するモード）を利用する際は、以下の **2 つの前提条件** を必ず満たしてください。いずれかが崩れると、第三者が任意のユーザになりすまして非公開 Workspace の閲覧・書き換え・削除を行えます。
+
+1. **アプリケーションポート（`8420`）へはリバースプロキシ経由でのみ到達可能にすること。** 同一ホスト上のプロキシから接続する場合は `PROOF_FOREST_BIND_ADDR=127.0.0.1` を維持し、コンテナ間接続とする場合は `8420` を外部公開せず専用内部ネットワークで接続してください。`0.0.0.0:8420` を公開したまま Docker ブリッジのサブネットを `TRUSTED_PROXY_CIDRS` に追加すると、NAT により外部クライアントの送信元 IP がブリッジゲートウェイに見え、全クライアントが信頼済みプロキシ扱いになるため絶対に行わないでください。
+2. **プロキシ側で外部から届いた認証・転送ヘッダを必ず破棄・上書きすること。** クライアントが付与した `X-Forwarded-User`（または `PROOF_FOREST_PROXY_USER_HEADER` 指定ヘッダ）・`X-Forwarded-For`・`X-Forwarded-Proto` をプロキシで無条件に除去／上書きしてください（`PROOF_FOREST_ALLOW_PUBLIC_PLAYGROUND=true` 時の未認証リクエストを含む）。
+
+| 環境変数 | 既定値 | 用途 |
+| :--- | :--- | :--- |
+| `AUTH_MODE` | `none` | `none`（ローカル単一ユーザ）、`public`（ディスク書き込みゼロの公開プレイグラウンド）、`proxy`（認証プロキシ連携＋`unlisted` 共有＋Fork） |
+| `PROOF_FOREST_BIND_ADDR` | `127.0.0.1` | コンテナ公開時のホスト側バインド IP（`compose.yaml` 用、設定時は公開検査で `-addr` より優先）。`AUTH_MODE=none` や `full` の誤公開を起動時に防止 |
+| `PROOF_FOREST_ALLOWED_HOSTS` | ループバックのみ | 許可する `Host` ヘッダまたは `.domain` サフィックスのカンマ区切り（例：`proof.example.edu`） |
+| `TRUSTED_PROXY_CIDRS` | `127.0.0.0/8,::1/128` | `X-Forwarded-*` ヘッダを信頼するプロキシ送信元 IP / CIDR リスト |
+| `PROOF_FOREST_PROXY_USER_HEADER` | `X-Forwarded-User` | `proxy` モードで認証済みユーザ ID を受け取るヘッダ名 |
+| `PROOF_FOREST_ALLOW_PUBLIC_PLAYGROUND` | `false` | `proxy` モードで未ログイン訪問者にもプレイグラウンド試用・`unlisted` 閲覧を許可 |
+| `PROOF_FOREST_ALLOW_INSECURE_NONE` / `PROOF_FOREST_ALLOW_INSECURE_HTTP` | `false` | 非ループバックでの `AUTH_MODE=none` 許可／非ループバック `proxy` での平文 HTTP 許可（明示指定用） |
+| `PROOF_FOREST_WORKSPACES_DIR` | `./workspaces` | Workspace 永続化ディレクトリ（`none` を含む全モードで 1 Workspace あたり最大 `250` ファイル／`32 MiB`） |
+| `PROOF_FOREST_MAX_WORKSPACES_PER_USER` / `PROOF_FOREST_LEGACY_OWNER` | `64` / *(空)* | 共有モードでのユーザ別最大 Workspace 数 ／ 既存の所有者未設定 Workspace を起動時に引き継ぐユーザ ID |
+| `PROOF_FOREST_LEAN_MODE` | `proof-only` | `proof-only`（`#eval`・IO・メタ拡張遮断）または `full`（ローカル単一ユーザ専用） |
+| `LEAN_WORKER_URL` / `LEAN_WORKER_PROCS` / `LEAN_WORKER_TIMEOUT` | *(ローカル)* / `2`（`compose`） / `10s`（`full` 時 `25s`） | `lean-worker` URL（カンマ区切り複数指定可）、ワーカーあたり常駐プロセス数（`1..16`）、1 検証あたりタイムアウト |
+| `LEAN_SUBPROCESS_MAX_RSS_MB` / `LEAN_SUBPROCESS_RECYCLE_RSS_MB` / `LEAN_SUBPROCESS_MAX_REQS` | `1536` / `1024` / `250` | サブプロセス強制終了 RSS 上限、リクエスト後の再起動 RSS 閾値、リクエスト回数上限 |
+| `PROOF_FOREST_MAX_CONCURRENT_ELAB` / `PROOF_FOREST_MAX_QUEUE_DEPTH` | ワーカー総容量 / `32` | 全体同時検証数と Fair Queue 待機上限（満杯時は `503` または `elaborationSkipped`） |
+| `PROOF_FOREST_MAX_PER_ACTOR_INFLIGHT` / `PROOF_FOREST_MAX_PER_ACTOR_QUEUED` | `1`（4スロット以上は `2`） / `6` | アクター（ユーザ／IP）ごとの同時実行数・待機数上限（超過時は `429`） |
+| `PROOF_FOREST_TIMEOUT_STRIKES` / `PROOF_FOREST_TIMEOUT_WINDOW` / `PROOF_FOREST_TIMEOUT_COOLDOWN` | `2` / `60s` / `15s` | 連続タイムアウト検知回数、集計ウィンドウ、クールダウン期間 |
+
 ## 主な操作
 
 | 操作 | 動作 |

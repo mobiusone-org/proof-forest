@@ -49,6 +49,31 @@ go build -o proof-forest .
 ```
 Open `http://127.0.0.1:8420` in your browser (detects the local `lean` toolchain on `PATH` or `~/.elan/bin`; Lean 4 is required for kernel elaboration and interactive proof editing).
 
+### C. Shared & Reverse-Proxy Deployments (`AUTH_MODE=public` / `proxy`)
+
+When running `AUTH_MODE=proxy` (trusting `X-Forwarded-User` from peers in `TRUSTED_PROXY_CIDRS`), **both** preconditions below MUST hold at all times — if either breaks, an attacker can forge the user header and read, overwrite, or delete other users' private workspaces:
+
+1. **Port `8420` is reachable only through the reverse proxy.** Keep `PROOF_FOREST_BIND_ADDR=127.0.0.1` when the proxy runs on the same host, or connect the proxy and `proof-forest` over an internal Docker network without publishing `8420` externally. Never add a Docker bridge subnet to `TRUSTED_PROXY_CIDRS` while `0.0.0.0:8420` is published, because NATted external clients can appear with the bridge gateway IP.
+2. **The proxy strips and overwrites incoming identity headers.** Configure the proxy to discard any client-sent `X-Forwarded-User` (or `PROOF_FOREST_PROXY_USER_HEADER`), `X-Forwarded-For`, and `X-Forwarded-Proto` headers on every request, including unauthenticated requests when `PROOF_FOREST_ALLOW_PUBLIC_PLAYGROUND=true`.
+
+| Variable | Default | Purpose |
+| :--- | :--- | :--- |
+| `AUTH_MODE` | `none` | `none` (single-user loopback), `public` (stateless playground, zero disk writes), or `proxy` (authenticated workspaces + `unlisted` links + Fork) |
+| `PROOF_FOREST_BIND_ADDR` | `127.0.0.1` | Published host bind IP (`compose.yaml`); validated at startup so `AUTH_MODE=none` and `full` mode refuse accidental non-loopback exposure |
+| `PROOF_FOREST_ALLOWED_HOSTS` | loopback only | Comma-separated allowed `Host` headers or `.domain` suffixes (e.g. `proof.example.edu`) |
+| `TRUSTED_PROXY_CIDRS` | `127.0.0.0/8,::1/128` | Proxy peer IP/CIDR allowlist trusted to supply `X-Forwarded-*` headers |
+| `PROOF_FOREST_PROXY_USER_HEADER` | `X-Forwarded-User` | Header carrying the authenticated user ID in `proxy` mode |
+| `PROOF_FOREST_ALLOW_PUBLIC_PLAYGROUND` | `false` | Allow unauthenticated visitors in `proxy` mode to use the stateless playground and open `unlisted` links |
+| `PROOF_FOREST_ALLOW_INSECURE_NONE` / `PROOF_FOREST_ALLOW_INSECURE_HTTP` | `false` | Explicit opt-ins to permit `AUTH_MODE=none` on non-loopback bindings or plain HTTP on non-loopback `proxy` requests |
+| `PROOF_FOREST_WORKSPACES_DIR` | `./workspaces` | Persistent workspace directory (`250` files / `32 MiB` max per workspace) |
+| `PROOF_FOREST_MAX_WORKSPACES_PER_USER` / `PROOF_FOREST_LEGACY_OWNER` | `64` / *(empty)* | Per-user workspace cap in shared modes / User ID to claim pre-existing unowned workspaces on startup |
+| `PROOF_FOREST_LEAN_MODE` | `proof-only` | `proof-only` (blocks `#eval`/IO/metaprogramming) or `full` (single-user loopback only) |
+| `LEAN_WORKER_URL` / `LEAN_WORKER_PROCS` / `LEAN_WORKER_TIMEOUT` | *(local)* / `2` (`compose`) / `10s` (`25s` full) | Comma-separated `lean-worker` URLs, persistent Lean slots per worker (`1..16`), and per-elaboration timeout |
+| `LEAN_SUBPROCESS_MAX_RSS_MB` / `LEAN_SUBPROCESS_RECYCLE_RSS_MB` / `LEAN_SUBPROCESS_MAX_REQS` | `1536` / `1024` / `250` | Per-subprocess hard RSS kill limit, post-request soft RSS recycle threshold, and request recycle count |
+| `PROOF_FOREST_MAX_CONCURRENT_ELAB` / `PROOF_FOREST_MAX_QUEUE_DEPTH` | worker capacity / `4 ×` capacity | Global concurrent elaborations and bounded fair-queue depth (`503` / `elaborationSkipped` when full) |
+| `PROOF_FOREST_MAX_PER_ACTOR_INFLIGHT` / `PROOF_FOREST_MAX_PER_ACTOR_QUEUED` | `2` / `4` | Per-actor in-flight and queued elaboration caps (`429` when exceeded) |
+| `PROOF_FOREST_TIMEOUT_STRIKES` / `PROOF_FOREST_TIMEOUT_WINDOW` / `PROOF_FOREST_TIMEOUT_COOLDOWN` | `2` / `60s` / `15s` | Repeated-timeout strike count, observation window, and actor cooldown duration |
+
 ## Controls & Shortcuts
 
 | Input | Action |

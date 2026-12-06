@@ -7,8 +7,6 @@ import (
 	"math"
 	"net"
 	"net/http"
-	"os"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -132,66 +130,22 @@ type FairQueueDispatcher struct {
 	cooldownUntil   map[string]time.Time
 }
 
-func envPositiveInt(name string) int {
-	if raw := strings.TrimSpace(os.Getenv(name)); raw != "" {
-		if v, err := strconv.Atoi(raw); err == nil && v > 0 {
-			return v
-		}
-	}
-	return 0
-}
-
-func envPositiveDuration(name string) time.Duration {
-	if raw := strings.TrimSpace(os.Getenv(name)); raw != "" {
-		if d, err := time.ParseDuration(raw); err == nil && d > 0 {
-			return d
-		}
-	}
-	return 0
-}
-
 // NewFairQueueDispatcher constructs a FairQueueDispatcher wrapping `backend` (defaulting to `lean.DefaultWorkerDispatcher()`).
 func NewFairQueueDispatcher(cfg QueueConfig, backend lean.WorkerDispatcher) *FairQueueDispatcher {
-	if cfg.MaxConcurrency <= 0 {
-		cfg.MaxConcurrency = envPositiveInt("PROOF_FOREST_MAX_CONCURRENT_ELAB")
-	}
 	if cfg.MaxQueueDepth <= 0 {
-		if v := envPositiveInt("PROOF_FOREST_MAX_QUEUE_DEPTH"); v > 0 {
-			cfg.MaxQueueDepth = v
-		} else {
-			cfg.MaxQueueDepth = defaultMaxQueueDepth
-		}
-	}
-	if cfg.MaxPerActorInFlight <= 0 {
-		cfg.MaxPerActorInFlight = envPositiveInt("PROOF_FOREST_MAX_PER_ACTOR_INFLIGHT")
+		cfg.MaxQueueDepth = defaultMaxQueueDepth
 	}
 	if cfg.MaxPerActorQueued <= 0 {
-		if v := envPositiveInt("PROOF_FOREST_MAX_PER_ACTOR_QUEUED"); v > 0 {
-			cfg.MaxPerActorQueued = v
-		} else {
-			cfg.MaxPerActorQueued = defaultMaxPerActorQueued
-		}
+		cfg.MaxPerActorQueued = defaultMaxPerActorQueued
 	}
 	if cfg.CooldownStrikes <= 0 {
-		if v := envPositiveInt("PROOF_FOREST_TIMEOUT_STRIKES"); v > 0 {
-			cfg.CooldownStrikes = v
-		} else {
-			cfg.CooldownStrikes = defaultCooldownStrikes
-		}
+		cfg.CooldownStrikes = defaultCooldownStrikes
 	}
 	if cfg.CooldownWindow <= 0 {
-		if d := envPositiveDuration("PROOF_FOREST_TIMEOUT_WINDOW"); d > 0 {
-			cfg.CooldownWindow = d
-		} else {
-			cfg.CooldownWindow = defaultCooldownWindow
-		}
+		cfg.CooldownWindow = defaultCooldownWindow
 	}
 	if cfg.CooldownDuration <= 0 {
-		if d := envPositiveDuration("PROOF_FOREST_TIMEOUT_COOLDOWN"); d > 0 {
-			cfg.CooldownDuration = d
-		} else {
-			cfg.CooldownDuration = defaultCooldownDuration
-		}
+		cfg.CooldownDuration = defaultCooldownDuration
 	}
 	if cfg.Now == nil {
 		cfg.Now = time.Now

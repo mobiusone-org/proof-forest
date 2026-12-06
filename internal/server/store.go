@@ -40,6 +40,8 @@ var (
 	ErrWorkspaceReadOnly = errors.New("workspace is read-only; fork it to save changes")
 	// ErrWorkspaceQuotaExceeded indicates an owner reached the maximum workspace count (`HTTP 403`).
 	ErrWorkspaceQuotaExceeded = errors.New("workspace limit reached for current user")
+	// ErrWorkspaceSizeLimit indicates a workspace exceeded the per-workspace file count or byte cap (`HTTP 413`).
+	ErrWorkspaceSizeLimit = errors.New("workspace size limit exceeded")
 )
 
 var wsSlugCharsRe = regexp.MustCompile(`[^a-zA-Z0-9._-]+`)
@@ -75,8 +77,9 @@ type WorkspaceFileEntry struct {
 
 type WorkspaceSnapshot struct {
 	WorkspaceMeta
-	Files  []WorkspaceFileEntry `json:"files"`
-	Forest *lean.ProofForest    `json:"forest,omitempty"`
+	Files              []WorkspaceFileEntry `json:"files"`
+	Forest             *lean.ProofForest    `json:"forest,omitempty"`
+	ElaborationSkipped string               `json:"elaborationSkipped,omitempty"`
 }
 
 type RawUploadFile struct {
@@ -100,18 +103,13 @@ type StoreConfig struct {
 	MaxWorkspacesPerOwner int
 }
 
-// StoreConfigFromEnv builds a `StoreConfig` derived from the active `AuthConfig` and environment variables.
-func StoreConfigFromEnv(authMode string) StoreConfig {
+// DefaultStoreConfig builds the baseline `StoreConfig` for a given `AUTH_MODE`.
+func DefaultStoreConfig(authMode string) StoreConfig {
 	mode, _ := NormalizeAuthMode(authMode)
-	maxPerOwner := envPositiveInt("PROOF_FOREST_MAX_WORKSPACES_PER_USER")
-	if maxPerOwner <= 0 {
-		maxPerOwner = defaultMaxWorkspacesPerOwner
-	}
 	return StoreConfig{
 		SharedMode:            mode != AuthModeNone,
 		ReadOnlyDisk:          mode == AuthModePublic,
-		LegacyOwner:           strings.TrimSpace(os.Getenv("PROOF_FOREST_LEGACY_OWNER")),
-		MaxWorkspacesPerOwner: maxPerOwner,
+		MaxWorkspacesPerOwner: defaultMaxWorkspacesPerOwner,
 	}
 }
 
@@ -119,9 +117,7 @@ func StoreConfigFromEnv(authMode string) StoreConfig {
 type Store interface {
 	Templates() []WorkspaceTemplate
 	GetWorkspaceMeta(wsID string) (WorkspaceMeta, bool)
-	ListWorkspaces() ([]WorkspaceMeta, error)
 	ListWorkspacesFor(p Principal) ([]WorkspaceMeta, error)
-	CreateWorkspace(title, templateID string) (*WorkspaceSnapshot, error)
 	CreateWorkspaceFor(ownerID, title, templateID string) (*WorkspaceSnapshot, error)
 	ForkWorkspace(sourceWsID, newOwnerID, customTitle, activeFile string, overrides []BatchFileUpdate) (*WorkspaceSnapshot, error)
 	LoadWorkspace(wsID string) (*WorkspaceSnapshot, error)
@@ -132,7 +128,6 @@ type Store interface {
 	RenameEntry(wsID, oldPath, newPath string) (*WorkspaceSnapshot, string, error)
 	DeleteEntry(wsID, targetPath string) (*WorkspaceSnapshot, error)
 	ReadSourceMap(wsID string) (map[string]string, error)
-	ImportEntries(title, targetWsID string, entries []WorkspaceFileEntry) (*WorkspaceSnapshot, error)
 	ImportEntriesFor(ownerID, title, targetWsID string, entries []WorkspaceFileEntry) (*WorkspaceSnapshot, error)
 }
 
@@ -208,11 +203,7 @@ func defaultTemplates() []WorkspaceTemplate {
 	}
 }
 
-func NewWorkspaceStore(examplesFS embed.FS, rootDir string) (*WorkspaceStore, error) {
-	return NewWorkspaceStoreWithOptions(examplesFS, rootDir, StoreConfig{})
-}
-
-func NewWorkspaceStoreWithOptions(examplesFS embed.FS, rootDir string, cfg StoreConfig) (*WorkspaceStore, error) {
+func NewWorkspaceStore(examplesFS embed.FS, rootDir string, cfg StoreConfig) (*WorkspaceStore, error) {
 	maxPerOwner := cfg.MaxWorkspacesPerOwner
 	if maxPerOwner <= 0 {
 		maxPerOwner = defaultMaxWorkspacesPerOwner
@@ -310,7 +301,6 @@ func (s *WorkspaceStore) initVirtualSystemSamples() error {
 			TemplateID:  tmpl.ID,
 			OwnerID:     OwnerSystem,
 			Visibility:  VisibilityUnlisted,
-			CanWrite:    false,
 			ActiveFile:  active,
 			FileCount:   len(files),
 			UpdatedAt:   nowStr,
@@ -666,7 +656,6 @@ func (s *WorkspaceStore) bootstrapIndex() error {
 			if meta.Visibility == "" {
 				meta.Visibility = VisibilityPrivate
 			}
-			meta.CanWrite = true
 		}
 		s.metaIndex[wsID] = meta
 		s.wsLocks[wsID] = &sync.RWMutex{}
@@ -707,7 +696,6 @@ func (s *WorkspaceStore) materializeTemplateToDisk(wsID, customTitle, ownerID st
 		TemplateID:  tmpl.ID,
 		OwnerID:     ownerID,
 		Visibility:  VisibilityPrivate,
-		CanWrite:    !s.sharedMode,
 		ActiveFile:  tmpl.ActiveFile,
 		FileCount:   len(tmpl.Files),
 		UpdatedAt:   time.Now().UTC().Format(time.RFC3339),
@@ -1068,15 +1056,6 @@ func (s *WorkspaceStore) readWorkspaceSourcesOnly(wsDir string) (map[string]stri
 	return out, nil
 }
 
-func (s *WorkspaceStore) ListWorkspaces() ([]WorkspaceMeta, error) {
-	return s.ListWorkspacesFor(Principal{
-		UserID:        OwnerLocal,
-		Authenticated: true,
-		CanPersist:    !s.readOnlyDisk,
-		CanExecute:    true,
-	})
-}
-
 func (s *WorkspaceStore) ListWorkspacesFor(p Principal) ([]WorkspaceMeta, error) {
 	if !s.sharedMode {
 		s.indexMu.RLock()
@@ -1119,10 +1098,6 @@ func (s *WorkspaceStore) ListWorkspacesFor(p Principal) ([]WorkspaceMeta, error)
 	return out, nil
 }
 
-func (s *WorkspaceStore) CreateWorkspace(title, templateID string) (*WorkspaceSnapshot, error) {
-	return s.CreateWorkspaceFor(OwnerLocal, title, templateID)
-}
-
 func (s *WorkspaceStore) CreateWorkspaceFor(ownerID, title, templateID string) (*WorkspaceSnapshot, error) {
 	if !s.sharedMode && ownerID == "" {
 		ownerID = OwnerLocal
@@ -1148,7 +1123,6 @@ func (s *WorkspaceStore) CreateWorkspaceFor(ownerID, title, templateID string) (
 					return nil, lErr
 				}
 				commit(snap.WorkspaceMeta)
-				snap.CanWrite = true
 				return snap, nil
 			}
 		}
@@ -1190,7 +1164,6 @@ func (s *WorkspaceStore) CreateWorkspaceFor(ownerID, title, templateID string) (
 		return nil, lErr
 	}
 	commit(snap.WorkspaceMeta)
-	snap.CanWrite = true
 	return snap, nil
 }
 
@@ -1238,6 +1211,19 @@ func (s *WorkspaceStore) ForkWorkspace(sourceWsID, newOwnerID, customTitle, acti
 		}
 	}
 	sort.Strings(order)
+
+	projected := make(map[string]projectedFileWrite, len(mergedByPath))
+	for _, relPath := range order {
+		ent := mergedByPath[relPath]
+		pw, pErr := buildProjectedFileWrite(ent.Path, ent.Source, ent.Layout, true)
+		if pErr != nil {
+			return nil, pErr
+		}
+		projected[relPath] = pw
+	}
+	if err := s.checkProjectedWorkspaceLimits("", projected); err != nil {
+		return nil, err
+	}
 
 	forkTitle := strings.TrimSpace(customTitle)
 	if forkTitle == "" {
@@ -1302,7 +1288,6 @@ func (s *WorkspaceStore) ForkWorkspace(sourceWsID, newOwnerID, customTitle, acti
 		return nil, lErr
 	}
 	commit(snap.WorkspaceMeta)
-	snap.CanWrite = true
 	return snap, nil
 }
 
@@ -1330,11 +1315,8 @@ func (s *WorkspaceStore) loadWorkspaceFromDir(wsID, wsDir string) (*WorkspaceSna
 	}
 
 	meta := readProjectMetaFile(wsDir, wsID)
-	if !s.sharedMode {
-		if meta.OwnerID == "" {
-			meta.OwnerID = OwnerLocal
-		}
-		meta.CanWrite = true
+	if !s.sharedMode && meta.OwnerID == "" {
+		meta.OwnerID = OwnerLocal
 	}
 	meta.FileCount = len(files)
 	if !containsFilePath(files, meta.ActiveFile) {
@@ -1505,6 +1487,18 @@ func (s *WorkspaceStore) SaveFiles(wsID string, updates []BatchFileUpdate, activ
 			return nil, nil, sErr
 		}
 		normActive = na
+	}
+
+	projected := make(map[string]projectedFileWrite, len(validated))
+	for _, item := range validated {
+		pw, pErr := buildProjectedFileWrite(item.normPath, item.source, item.layout, item.updateLayout)
+		if pErr != nil {
+			return nil, nil, pErr
+		}
+		projected[item.normPath] = pw
+	}
+	if err := s.checkProjectedWorkspaceLimits(wsDir, projected); err != nil {
+		return nil, nil, err
 	}
 
 	savedPaths := make([]string, 0, len(validated))
@@ -1714,11 +1708,7 @@ func (s *WorkspaceStore) ReadSourceMap(wsID string) (map[string]string, error) {
 	return s.readWorkspaceSourcesOnly(wsDir)
 }
 
-// ImportEntries creates a new workspace (when `targetWsID == ""`) or merges files into an existing workspace.
-func (s *WorkspaceStore) ImportEntries(title, targetWsID string, entries []WorkspaceFileEntry) (*WorkspaceSnapshot, error) {
-	return s.ImportEntriesFor(OwnerLocal, title, targetWsID, entries)
-}
-
+// ImportEntriesFor creates a new workspace (when `targetWsID == ""`) or merges files into an existing workspace.
 func (s *WorkspaceStore) ImportEntriesFor(ownerID, title, targetWsID string, entries []WorkspaceFileEntry) (*WorkspaceSnapshot, error) {
 	if len(entries) == 0 {
 		return nil, errors.New("no valid proof source files found to import")
@@ -1727,8 +1717,27 @@ func (s *WorkspaceStore) ImportEntriesFor(ownerID, title, targetWsID string, ent
 		ownerID = OwnerLocal
 	}
 
+	projected := make(map[string]projectedFileWrite, len(entries))
+	for _, ent := range entries {
+		normSrc, nErr := lean.NormalizeSourceWorkspacePath(ent.Path)
+		if nErr != nil {
+			continue
+		}
+		pw, pErr := buildProjectedFileWrite(normSrc, ent.Source, ent.Layout, true)
+		if pErr != nil {
+			return nil, pErr
+		}
+		projected[normSrc] = pw
+	}
+	if len(projected) == 0 {
+		return nil, errors.New("no valid source paths in import payload")
+	}
+
 	wsID := strings.TrimSpace(targetWsID)
 	if wsID == "" {
+		if err := s.checkProjectedWorkspaceLimits("", projected); err != nil {
+			return nil, err
+		}
 		cleanTitle := strings.TrimSpace(title)
 		if cleanTitle == "" {
 			base := path.Base(entries[0].Path)
@@ -1767,7 +1776,6 @@ func (s *WorkspaceStore) ImportEntriesFor(ownerID, title, targetWsID string, ent
 			return nil, lErr
 		}
 		commit(snap.WorkspaceMeta)
-		snap.CanWrite = true
 		return snap, nil
 	}
 
@@ -1776,6 +1784,10 @@ func (s *WorkspaceStore) ImportEntriesFor(ownerID, title, targetWsID string, ent
 		return nil, err
 	}
 	defer unlock()
+
+	if err := s.checkProjectedWorkspaceLimits(wsDir, projected); err != nil {
+		return nil, err
+	}
 
 	firstImportedPath, wErr := s.writeImportedEntriesToDir(wsDir, entries)
 	if wErr != nil {
@@ -1793,6 +1805,79 @@ func (s *WorkspaceStore) ImportEntriesFor(ownerID, title, targetWsID string, ent
 	}
 	s.setMetaIndex(wsID, snap.WorkspaceMeta)
 	return snap, nil
+}
+
+type projectedFileWrite struct {
+	cleanBytes   int64
+	sidecarBytes int64
+	updateLayout bool
+}
+
+func buildProjectedFileWrite(normSrc, source string, layout *lean.SidecarLayout, updateLayout bool) (projectedFileWrite, error) {
+	drv := lean.DriverForFilename(normSrc)
+	if updateLayout && layout == nil {
+		layout = drv.ExtractEmbeddedLayout(source)
+	}
+	cleanSrc := drv.StripEmbeddedLayout(source)
+	var scBytes int64
+	if updateLayout && layout.HasContent() {
+		marshaled, err := json.MarshalIndent(layout, "", "  ")
+		if err != nil {
+			return projectedFileWrite{}, err
+		}
+		scBytes = int64(len(marshaled) + 1)
+	}
+	return projectedFileWrite{
+		cleanBytes:   int64(len(cleanSrc)),
+		sidecarBytes: scBytes,
+		updateLayout: updateLayout,
+	}, nil
+}
+
+func (s *WorkspaceStore) checkProjectedWorkspaceLimits(wsDir string, incoming map[string]projectedFileWrite) error {
+	fileCount := len(incoming)
+	var totalBytes int64
+	for _, pw := range incoming {
+		totalBytes += pw.cleanBytes + pw.sidecarBytes
+	}
+
+	if wsDir != "" {
+		existingPaths, err := s.scanWorkspaceFilePaths(wsDir)
+		if err != nil {
+			return err
+		}
+		for _, item := range existingPaths {
+			if pw, overwritten := incoming[item.relPOSIX]; overwritten {
+				if !pw.updateLayout {
+					scRel := SidecarRelPathForSource(item.relPOSIX)
+					if _, scFull, sErr := resolveSafeFileInWorkspace(wsDir, scRel); sErr == nil {
+						if st, stErr := os.Stat(scFull); stErr == nil {
+							totalBytes += st.Size()
+						}
+					}
+				}
+				continue
+			}
+			fileCount++
+			if st, stErr := os.Stat(item.fullPath); stErr == nil {
+				totalBytes += st.Size()
+			}
+			scRel := SidecarRelPathForSource(item.relPOSIX)
+			if _, scFull, sErr := resolveSafeFileInWorkspace(wsDir, scRel); sErr == nil {
+				if st, stErr := os.Stat(scFull); stErr == nil {
+					totalBytes += st.Size()
+				}
+			}
+		}
+	}
+
+	if fileCount > maxZipEntries {
+		return fmt.Errorf("%w: workspace exceeds maximum of %d files", ErrWorkspaceSizeLimit, maxZipEntries)
+	}
+	if totalBytes > maxZipTotalBytes {
+		return fmt.Errorf("%w: workspace exceeds 32 MiB limit", ErrWorkspaceSizeLimit)
+	}
+	return nil
 }
 
 func (s *WorkspaceStore) writeImportedEntriesToDir(wsDir string, entries []WorkspaceFileEntry) (string, error) {

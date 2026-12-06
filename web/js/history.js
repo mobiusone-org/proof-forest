@@ -61,51 +61,58 @@ export function hasAnyTreeOffsets(layout, trees = []) {
   return trees.some((t) => Boolean(getTreeOffset(layout, t)));
 }
 
-export function sanitizeTreeIdent(s) {
-  return String(s || '').trim().replace(/[.'\s]/g, '_');
-}
-
 function isNodeKeyForTreeId(key, treeId) {
   if (key === treeId) return true;
   if (!key.startsWith(treeId)) return false;
   return /^_r(?:_\d+)*$/.test(key.slice(treeId.length));
 }
 
-/**
- * Migrates `treeOffsets`, `nodeOffsets`, and `foldedNodes` inside `layout` when a top-level
- * theorem/lemma is renamed from `oldName` to `newName`, preserving whiteboard positions,
- * detached premise subtrees, and collapsed subtree states without touching sibling theorems
- * whose names share a prefix (such as `foo` vs `foo_lem`).
- */
-export function migrateLayoutForRenamedTree(layout, oldName, newName) {
-  if (!layout || typeof layout !== 'object' || !oldName || !newName || oldName === newName) {
-    return false;
+export function findTreeForDeclaration(forest, { declLine = 0, qualifiedName = '', shortName = '' } = {}) {
+  const trees = forest?.trees;
+  if (!Array.isArray(trees) || trees.length === 0) return null;
+  if (declLine > 0) {
+    const covering = trees.filter((t) => {
+      const s = t.startLine || 0;
+      const e = t.endLine || s;
+      return s > 0 && declLine >= s && declLine <= e;
+    });
+    if (covering.length === 1) return covering[0];
+    if (covering.length > 1) {
+      return covering.find((t) => t.name === qualifiedName || t.name === shortName) || covering[0];
+    }
   }
-  const oldShort = oldName.includes('.') ? oldName.slice(oldName.lastIndexOf('.') + 1) : oldName;
-  const newShort = newName.includes('.') ? newName.slice(newName.lastIndexOf('.') + 1) : newName;
-  const oldFullTreeId = `tree_${sanitizeTreeIdent(oldName)}`;
-  const oldShortTreeId = `tree_${sanitizeTreeIdent(oldShort)}`;
-  const newFullTreeId = `tree_${sanitizeTreeIdent(newName)}`;
-  const newShortTreeId = `tree_${sanitizeTreeIdent(newShort)}`;
+  if (qualifiedName) {
+    const exactQual = trees.filter((t) => t.name === qualifiedName);
+    if (exactQual.length === 1) return exactQual[0];
+  }
+  if (shortName) {
+    const exactShort = trees.filter((t) => t.name === shortName);
+    if (exactShort.length === 1) return exactShort[0];
+  }
+  return null;
+}
 
-  const treeIdPairs = [[oldFullTreeId, newFullTreeId]];
-  if (oldShortTreeId !== oldFullTreeId) {
-    treeIdPairs.push([oldShortTreeId, newShortTreeId]);
+/**
+ * Migrates `treeOffsets`, `nodeOffsets`, and `foldedNodes` inside `layout` using the kernel-assigned
+ * `oldTreeId` and `newTreeId` from before and after elaboration, so only the Lean extractor knows the
+ * `tree_` rule and namespaced declarations (`Ns.foo`) never clobber top-level declarations (`foo`).
+ */
+export function migrateLayoutByTreeId(layout, oldTreeId, newTreeId, { legacyNameKey = '' } = {}) {
+  if (!layout || typeof layout !== 'object' || !oldTreeId || !newTreeId || oldTreeId === newTreeId) {
+    return false;
   }
   let changed = false;
 
   if (layout.treeOffsets && typeof layout.treeOffsets === 'object') {
-    const offsetPairs = [
-      [oldFullTreeId, newFullTreeId],
-      [oldShortTreeId, newShortTreeId],
-      [oldName, newFullTreeId],
-      [oldShort, newShortTreeId],
-    ];
-    for (const [fromKey, toKey] of offsetPairs) {
-      if (fromKey !== toKey && Object.hasOwn(layout.treeOffsets, fromKey)) {
+    const fromKeys = [oldTreeId];
+    if (legacyNameKey && legacyNameKey !== oldTreeId) {
+      fromKeys.push(legacyNameKey);
+    }
+    for (const fromKey of fromKeys) {
+      if (fromKey !== newTreeId && Object.hasOwn(layout.treeOffsets, fromKey)) {
         const pos = layout.treeOffsets[fromKey];
         delete layout.treeOffsets[fromKey];
-        layout.treeOffsets[toKey] = pos;
+        layout.treeOffsets[newTreeId] = pos;
         changed = true;
       }
     }
@@ -114,15 +121,11 @@ export function migrateLayoutForRenamedTree(layout, oldName, newName) {
   const migratePrefixedMap = (obj) => {
     if (!obj || typeof obj !== 'object') return;
     for (const key of Object.keys(obj)) {
-      for (const [fromPrefix, toPrefix] of treeIdPairs) {
-        if (fromPrefix !== toPrefix && isNodeKeyForTreeId(key, fromPrefix)) {
-          const val = obj[key];
-          delete obj[key];
-          const nextKey = `${toPrefix}${key.slice(fromPrefix.length)}`;
-          obj[nextKey] = val;
-          changed = true;
-          break;
-        }
+      if (isNodeKeyForTreeId(key, oldTreeId)) {
+        const val = obj[key];
+        delete obj[key];
+        obj[`${newTreeId}${key.slice(oldTreeId.length)}`] = val;
+        changed = true;
       }
     }
   };

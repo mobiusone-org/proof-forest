@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"net"
 	"net/http"
-	"os"
 	"strings"
 
 	"proof-forest/internal/lean"
@@ -61,36 +60,6 @@ type AuthConfig struct {
 	AllowPublicPlayground bool
 	TrustedProxyCIDRs     string
 	ProxyUserHeader       string
-}
-
-func parseEnvBool(name string) bool {
-	switch strings.ToLower(strings.TrimSpace(os.Getenv(name))) {
-	case "1", "true", "yes", "on":
-		return true
-	default:
-		return false
-	}
-}
-
-// AuthConfigFromEnv reads `AUTH_MODE` and `PROOF_FOREST_*` auth settings from environment variables.
-func AuthConfigFromEnv() AuthConfig {
-	mode := strings.TrimSpace(os.Getenv("AUTH_MODE"))
-	if mode == "" {
-		mode = strings.TrimSpace(os.Getenv("PROOF_FOREST_AUTH_MODE"))
-	}
-	trustedCIDRs := strings.TrimSpace(os.Getenv("TRUSTED_PROXY_CIDRS"))
-	if trustedCIDRs == "" {
-		trustedCIDRs = strings.TrimSpace(os.Getenv("PROOF_FOREST_TRUSTED_PROXY_CIDRS"))
-	}
-	userHdr := strings.TrimSpace(os.Getenv("PROOF_FOREST_PROXY_USER_HEADER"))
-	return AuthConfig{
-		Mode:                  mode,
-		AllowInsecureNone:     parseEnvBool("PROOF_FOREST_ALLOW_INSECURE_NONE"),
-		AllowInsecureHTTP:     parseEnvBool("PROOF_FOREST_ALLOW_INSECURE_HTTP"),
-		AllowPublicPlayground: parseEnvBool("PROOF_FOREST_ALLOW_PUBLIC_PLAYGROUND"),
-		TrustedProxyCIDRs:     trustedCIDRs,
-		ProxyUserHeader:       userHdr,
-	}
 }
 
 // NormalizeAuthMode normalizes and validates an `AUTH_MODE` value.
@@ -186,10 +155,10 @@ func normalizeAndValidateAuthConfig(cfg AuthConfig) (AuthConfig, []*net.IPNet, e
 
 // ValidateStartupConfig validates the joint Lean backend mode, network exposure, and `AuthConfig` invariants:
 //  1. `--lean-mode=full` is strictly single-user local (`AUTH_MODE=none` + loopback only).
-//  2. `AUTH_MODE=none` refuses non-loopback exposure unless `AllowInsecureNone` is explicitly enabled.
+//  2. `AUTH_MODE=none` refuses non-loopback `effectiveBindAddr` or `allowedHostsCSV` unless `AllowInsecureNone` is explicitly enabled.
 //  3. `TrustedProxyCIDRs` and `ProxyUserHeader` are validated upfront.
-func ValidateStartupConfig(rawLeanMode, listenAddr, allowedHostsCSV, remoteWorkerURL string, authCfg AuthConfig) (string, AuthConfig, error) {
-	leanMode, err := ValidateServerModeConfig(rawLeanMode, listenAddr, allowedHostsCSV, remoteWorkerURL)
+func ValidateStartupConfig(rawLeanMode, effectiveBindAddr, allowedHostsCSV string, authCfg AuthConfig) (string, AuthConfig, error) {
+	leanMode, err := ValidateServerModeConfig(rawLeanMode, effectiveBindAddr, allowedHostsCSV)
 	if err != nil {
 		return "", AuthConfig{}, err
 	}
@@ -203,7 +172,7 @@ func ValidateStartupConfig(rawLeanMode, listenAddr, allowedHostsCSV, remoteWorke
 	}
 
 	if normCfg.Mode == AuthModeNone && !normCfg.AllowInsecureNone {
-		if badHost, nonLoopbackAddr := inspectNonLoopbackExposure(listenAddr, allowedHostsCSV, remoteWorkerURL); badHost != "" || nonLoopbackAddr {
+		if badHost, nonLoopbackAddr := inspectNonLoopbackExposure(effectiveBindAddr, allowedHostsCSV); badHost != "" || nonLoopbackAddr {
 			return "", AuthConfig{}, errors.New("AUTH_MODE=none cannot be exposed to non-loopback hosts without explicit -allow-insecure-none / PROOF_FOREST_ALLOW_INSECURE_NONE=1; use AUTH_MODE=public for a stateless playground or AUTH_MODE=proxy behind a reverse proxy")
 		}
 	}

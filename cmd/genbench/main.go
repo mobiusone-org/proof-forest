@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"flag"
 	"fmt"
 	"os"
@@ -18,7 +19,11 @@ func main() {
 		fmt.Fprintf(os.Stderr, "failed to write %s: %v\n", *out, err)
 		os.Exit(1)
 	}
-	forest := lean.ElaborateLeanSourceWithWorkspace(*out, src, nil)
+	forest, err := lean.ElaborateLeanSourceWithDispatcher(context.Background(), lean.DispatchContext{}, lean.DefaultWorkerDispatcher(), *out, src, nil)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "failed to elaborate %s: %v\n", *out, err)
+		os.Exit(1)
+	}
 	errCount := 0
 	for _, d := range forest.Diagnostics {
 		if d.Severity == "error" {

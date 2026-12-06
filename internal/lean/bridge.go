@@ -50,6 +50,9 @@ var (
 	// ErrWorkerBusy indicates all persistent worker slots on a `lean-worker` instance are occupied.
 	// `lean-worker` returns HTTP 503 immediately without hidden FIFO mutex queueing.
 	ErrWorkerBusy = errors.New("all Lean 4 worker slots are busy")
+
+	// ErrLeanToolchainNotFound indicates local execution was requested without a local Lean 4 installation.
+	ErrLeanToolchainNotFound = errors.New("Lean 4 toolchain not found; install Lean 4 or configure -lean-worker to elaborate proofs.")
 )
 
 type RuntimeStatus struct {
@@ -85,21 +88,39 @@ type DispatchRejection interface {
 	IsDispatchRejection() bool
 }
 
+// IsDispatchRejection reports whether `err` represents a queue-admission, rate-limit, or worker-busy
+// rejection caused by load rather than an in-band kernel diagnostic.
+func IsDispatchRejection(err error) bool {
+	if err == nil {
+		return false
+	}
+	var rej DispatchRejection
+	return errors.As(err, &rej) || errors.Is(err, ErrWorkerBusy)
+}
+
 type subprocessLimits struct {
 	maxRSSBytes     int64
 	recycleRSSBytes int64
 	maxRequests     int
 }
 
-var (
-	configMu               sync.RWMutex
-	configuredWorkURL      string
-	configuredWorkURLs     []string
-	configuredLeanMode     string
-	configuredExtractorBin string
-	configuredWorkerProcs  int
-	configuredSubprocLim   subprocessLimits
+const remoteStatusCacheTTL = 5 * time.Second
+const remoteStatusFailureTTL = 1 * time.Second
 
+var (
+	configMu                sync.RWMutex
+	configuredWorkURL       string
+	configuredWorkURLs      []string
+	configuredLeanMode      string
+	configuredExtractorBin  string
+	configuredLeanVersion   string
+	configuredWorkerProcs   int
+	configuredWorkerTimeout time.Duration
+	configuredSubprocLim    subprocessLimits
+
+	statusCacheMu           sync.Mutex
+	cachedRemoteStatus      RuntimeStatus
+	cachedRemoteUntil       time.Time
 	lastDetectedRemoteSlots atomic.Int32
 	totalWorkerElaborations atomic.Int64
 
@@ -116,6 +137,12 @@ var (
 		Timeout: 2 * time.Second,
 	}
 )
+
+func invalidateRemoteStatusCache() {
+	statusCacheMu.Lock()
+	cachedRemoteUntil = time.Time{}
+	statusCacheMu.Unlock()
+}
 
 func parseRemoteURLList(raw string) []string {
 	var out []string
@@ -139,6 +166,7 @@ func SetRemoteWorkerURL(rawURL string) {
 	configuredWorkURL = joined
 	configuredWorkURLs = urls
 	configMu.Unlock()
+	invalidateRemoteStatusCache()
 	if joined == "" {
 		lastDetectedRemoteSlots.Store(0)
 	}
@@ -147,14 +175,13 @@ func SetRemoteWorkerURL(rawURL string) {
 // GetRemoteWorkerURLs returns all configured remote `lean-worker` base URLs, or nil for local execution.
 func GetRemoteWorkerURLs() []string {
 	configMu.RLock()
-	if len(configuredWorkURLs) > 0 {
-		out := make([]string, len(configuredWorkURLs))
-		copy(out, configuredWorkURLs)
-		configMu.RUnlock()
-		return out
+	defer configMu.RUnlock()
+	if len(configuredWorkURLs) == 0 {
+		return nil
 	}
-	configMu.RUnlock()
-	return parseRemoteURLList(os.Getenv("LEAN_WORKER_URL"))
+	out := make([]string, len(configuredWorkURLs))
+	copy(out, configuredWorkURLs)
+	return out
 }
 
 // GetRemoteWorkerURL returns the configured remote `lean-worker` URL string, or "" if using local execution.
@@ -162,18 +189,10 @@ func GetRemoteWorkerURL() string {
 	configMu.RLock()
 	u := configuredWorkURL
 	configMu.RUnlock()
-	if u != "" {
-		return u
-	}
-	urls := parseRemoteURLList(os.Getenv("LEAN_WORKER_URL"))
-	if len(urls) == 0 {
-		return ""
-	}
-	return strings.Join(urls, ",")
+	return u
 }
 
 // SetWorkerProcs configures the number of persistent Lean extractor subprocesses managed in-process.
-// Passing n <= 0 resets to reading `LEAN_WORKER_PROCS` (default 1).
 func SetWorkerProcs(n int) {
 	if n > maxAllowedWorkerProcs {
 		n = maxAllowedWorkerProcs
@@ -184,6 +203,7 @@ func SetWorkerProcs(n int) {
 	configMu.Lock()
 	configuredWorkerProcs = n
 	configMu.Unlock()
+	invalidateRemoteStatusCache()
 	globalWorkerPool.resize(GetWorkerProcs())
 }
 
@@ -194,14 +214,6 @@ func GetWorkerProcs() int {
 	configMu.RUnlock()
 	if n > 0 {
 		return n
-	}
-	if raw := strings.TrimSpace(os.Getenv("LEAN_WORKER_PROCS")); raw != "" {
-		if parsed, err := strconv.Atoi(raw); err == nil && parsed > 0 {
-			if parsed > maxAllowedWorkerProcs {
-				return maxAllowedWorkerProcs
-			}
-			return parsed
-		}
 	}
 	return 1
 }
@@ -228,6 +240,7 @@ func SetLeanMode(rawMode string) error {
 	configMu.Lock()
 	configuredLeanMode = norm
 	configMu.Unlock()
+	invalidateRemoteStatusCache()
 	return nil
 }
 
@@ -239,9 +252,6 @@ func GetLeanMode() string {
 	if m != "" {
 		return m
 	}
-	if envMode, err := NormalizeLeanMode(os.Getenv("PROOF_FOREST_LEAN_MODE")); err == nil {
-		return envMode
-	}
 	return LeanModeProofOnly
 }
 
@@ -251,30 +261,53 @@ func SetExtractorBinaryPath(binPath string) {
 	configMu.Lock()
 	configuredExtractorBin = strings.TrimSpace(binPath)
 	configMu.Unlock()
+	invalidateRemoteStatusCache()
 }
 
 func getExtractorBinaryPath() string {
 	configMu.RLock()
 	p := configuredExtractorBin
 	configMu.RUnlock()
-	if p != "" {
-		return p
-	}
-	return strings.TrimSpace(os.Getenv("PROOF_FOREST_EXTRACTOR_BIN"))
+	return p
 }
 
-// GetWorkerRequestTimeout returns the per-request elaboration timeout for the active mode,
-// honoring optional `LEAN_WORKER_TIMEOUT` overrides.
+// SetLeanVersionFallback sets the display version string used before a precompiled extractor completes handshake.
+func SetLeanVersionFallback(ver string) {
+	configMu.Lock()
+	configuredLeanVersion = strings.TrimSpace(ver)
+	configMu.Unlock()
+}
+
+// SetWorkerRequestTimeout configures an explicit per-request elaboration timeout override (`<= 0` uses mode defaults).
+func SetWorkerRequestTimeout(d time.Duration) {
+	configMu.Lock()
+	configuredWorkerTimeout = d
+	configMu.Unlock()
+}
+
+// GetWorkerRequestTimeout returns the per-request elaboration timeout for the active mode.
 func GetWorkerRequestTimeout() time.Duration {
-	if raw := strings.TrimSpace(os.Getenv("LEAN_WORKER_TIMEOUT")); raw != "" {
-		if d, err := time.ParseDuration(raw); err == nil && d > 0 {
-			return d
-		}
+	configMu.RLock()
+	override := configuredWorkerTimeout
+	configMu.RUnlock()
+	if override > 0 {
+		return override
 	}
 	if GetLeanMode() == LeanModeFull {
 		return fullModeWorkerTimeout
 	}
 	return proofOnlyWorkerTimeout
+}
+
+// SetSubprocessLimits configures subprocess hard/soft RSS limits and max-requests-before-recycle (`<= 0` uses defaults).
+func SetSubprocessLimits(maxRSSBytes, recycleRSSBytes int64, maxReqs int) {
+	configMu.Lock()
+	configuredSubprocLim = subprocessLimits{
+		maxRSSBytes:     maxRSSBytes,
+		recycleRSSBytes: recycleRSSBytes,
+		maxRequests:     maxReqs,
+	}
+	configMu.Unlock()
 }
 
 // SetSubprocessLimitsForTest overrides subprocess RSS and recycle thresholds in tests
@@ -283,15 +316,11 @@ func SetSubprocessLimitsForTest(maxRSSBytes, recycleRSSBytes int64, maxReqs int,
 	configMu.Lock()
 	prevLim := configuredSubprocLim
 	prevRSS := processRSSReader
-	configuredSubprocLim = subprocessLimits{
-		maxRSSBytes:     maxRSSBytes,
-		recycleRSSBytes: recycleRSSBytes,
-		maxRequests:     maxReqs,
-	}
 	if rssFn != nil {
 		processRSSReader = rssFn
 	}
 	configMu.Unlock()
+	SetSubprocessLimits(maxRSSBytes, recycleRSSBytes, maxReqs)
 	return func() {
 		configMu.Lock()
 		configuredSubprocLim = prevLim
@@ -307,27 +336,12 @@ func getSubprocessLimits() subprocessLimits {
 
 	if lim.maxRSSBytes <= 0 {
 		lim.maxRSSBytes = defaultSubprocessMaxRSSBytes
-		if raw := strings.TrimSpace(os.Getenv("LEAN_SUBPROCESS_MAX_RSS_MB")); raw != "" {
-			if mb, err := strconv.ParseInt(raw, 10, 64); err == nil && mb > 0 {
-				lim.maxRSSBytes = mb << 20
-			}
-		}
 	}
 	if lim.recycleRSSBytes <= 0 {
 		lim.recycleRSSBytes = defaultSubprocessRecycleRSSByte
-		if raw := strings.TrimSpace(os.Getenv("LEAN_SUBPROCESS_RECYCLE_RSS_MB")); raw != "" {
-			if mb, err := strconv.ParseInt(raw, 10, 64); err == nil && mb > 0 {
-				lim.recycleRSSBytes = mb << 20
-			}
-		}
 	}
 	if lim.maxRequests <= 0 {
 		lim.maxRequests = defaultSubprocessMaxRequests
-		if raw := strings.TrimSpace(os.Getenv("LEAN_SUBPROCESS_MAX_REQS")); raw != "" {
-			if n, err := strconv.Atoi(raw); err == nil && n > 0 {
-				lim.maxRequests = n
-			}
-		}
 	}
 	return lim
 }
@@ -357,6 +371,15 @@ func DetectLeanToolchain() RuntimeStatus {
 	goArch := runtime.GOOS + "/" + runtime.GOARCH
 
 	if workerURLs := GetRemoteWorkerURLs(); len(workerURLs) > 0 {
+		now := time.Now()
+		statusCacheMu.Lock()
+		if now.Before(cachedRemoteUntil) && cachedRemoteStatus.WorkerURL == strings.Join(workerURLs, ",") {
+			st := cachedRemoteStatus
+			statusCacheMu.Unlock()
+			return st
+		}
+		statusCacheMu.Unlock()
+
 		mode := GetLeanMode()
 		st := RuntimeStatus{
 			EngineMode: EngineModeForLeanMode(mode),
@@ -408,13 +431,19 @@ func DetectLeanToolchain() RuntimeStatus {
 				}
 			}
 		}
+		ttl := remoteStatusFailureTTL
 		if anyOK {
 			st.WorkerSlots = totalSlots
 			st.BusySlots = busySlots
 			lastDetectedRemoteSlots.Store(int32(totalSlots))
-			return st
+			ttl = remoteStatusCacheTTL
+		} else {
+			st.EngineMode = "no-kernel"
 		}
-		st.EngineMode = "no-kernel"
+		statusCacheMu.Lock()
+		cachedRemoteStatus = st
+		cachedRemoteUntil = time.Now().Add(ttl)
+		statusCacheMu.Unlock()
 		return st
 	}
 
@@ -438,8 +467,11 @@ func DetectLocalLeanToolchain() RuntimeStatus {
 		if info, err := os.Stat(extBin); err == nil && !info.IsDir() {
 			ver := hsVer
 			if ver == "" {
-				if envVer := strings.TrimSpace(os.Getenv("LEAN_VERSION")); envVer != "" {
-					ver = "Lean " + envVer
+				configMu.RLock()
+				fbVer := configuredLeanVersion
+				configMu.RUnlock()
+				if fbVer != "" {
+					ver = "Lean " + fbVer
 				} else {
 					ver = "Lean 4"
 				}
@@ -556,7 +588,7 @@ func (defaultBackendDispatcher) Dispatch(ctx context.Context, meta DispatchConte
 
 	rt := DetectLocalLeanToolchain()
 	if !rt.LeanDetected || rt.LeanPath == "" {
-		return nil, errors.New("Lean 4 toolchain not found; install Lean 4 or configure -lean-worker to elaborate proofs.")
+		return nil, ErrLeanToolchainNotFound
 	}
 	return globalWorkerPool.elaborateWaitContext(ctx, rt.LeanPath, meta.WorkspaceID, filename, cleanSource, res)
 }

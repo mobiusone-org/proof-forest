@@ -44,6 +44,8 @@ type ProofForest struct {
 	LeanVersion      string               `json:"leanVersion,omitempty"`
 	ParseTimeUs      int64                `json:"parseTimeUs"`
 	Trees            []DerivationTree     `json:"trees"`
+	ImportedTheorems []DerivationTree     `json:"importedTheorems,omitempty"`
+	Commands         []CommandUnit        `json:"commands,omitempty"`
 	LemmaLinks       []LemmaLink          `json:"lemmaLinks"`
 	MetaLinks        []MetaLink           `json:"metaLinks"`
 	ExternalTheorems []ExternalTheoremRef `json:"externalTheorems,omitempty"`
@@ -76,6 +78,18 @@ type SyntaxRange struct {
 	StartCol  int `json:"startCol"`
 	EndLine   int `json:"endLine"`
 	EndCol    int `json:"endCol"`
+}
+
+// CommandUnit describes a kernel-parsed top-level command span, scope key, declared constants,
+// and intra-file dependency command indices returned directly by ProofForestExtractor.lean.
+type CommandUnit struct {
+	Range      SyntaxRange `json:"range"`
+	ScopeKey   string      `json:"scopeKey"`
+	NsPrefix   string      `json:"nsPrefix,omitempty"`
+	IsMovable  bool        `json:"isMovable,omitempty"`
+	DeclNames  []string    `json:"declNames,omitempty"`
+	ShortNames []string    `json:"shortNames,omitempty"`
+	Deps       []int       `json:"deps,omitempty"`
 }
 
 // GoalHole describes how an open goal maps to clean source:
@@ -183,6 +197,7 @@ type DerivationNode struct {
 	Range      *SyntaxRange       `json:"range,omitempty"`
 	Hole       *GoalHole          `json:"hole,omitempty"`
 	Hypotheses []Hypothesis       `json:"hypotheses"`
+	TypeParams []Hypothesis       `json:"typeParams,omitempty"`
 	MetaVars   []string           `json:"metaVars,omitempty"`
 	Depth      int                `json:"depth"`
 	SourceLine int                `json:"sourceLine"`

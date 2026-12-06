@@ -11,7 +11,8 @@ import {
   getTreeOffset,
   setTreeOffset,
   hasAnyTreeOffsets,
-  migrateLayoutForRenamedTree,
+  findTreeForDeclaration,
+  migrateLayoutByTreeId,
 } from './history.js';
 import { computeForestLayout, resolveStageClickTarget } from './layout.js';
 import { ForestRenderer } from './renderer.js';
@@ -299,7 +300,7 @@ function selectNodeForSourceLine(line, { announceKind = '' } = {}) {
 let savedBoardCamera = null;
 
 const ws = new WorkspaceController({
-  onActivateFile(rec, { fitAfter = false } = {}) {
+  onActivateFile(rec, { fitAfter = false, elaborationSkipped = '' } = {}) {
     if (liveElabAbort) {
       liveElabAbort.abort();
       liveElabAbort = null;
@@ -330,7 +331,11 @@ const ws = new WorkspaceController({
     } catch {}
     syncBrowserWorkspaceQueryParam();
 
-    applyForest(rec.forest, fitAfter, rec.selectedNodeId);
+    if (rec.forest) {
+      applyForest(rec.forest, fitAfter, rec.selectedNodeId);
+    } else {
+      applyUnverifiedSource(rec.path, rec.source, elaborationSkipped);
+    }
     syncCloudTopbarUI();
   },
 
@@ -339,7 +344,7 @@ const ws = new WorkspaceController({
   },
 
   readLiveEditorAndBoardState() {
-    if (!state.forest) return null;
+    if (!state.forest && !ws.activeFile) return null;
     return {
       source: leanEditor.value,
       layout: normalizeLayout(state.layout, state.orientation),
@@ -2161,7 +2166,7 @@ function normalizeSourceForHashCheck(src) {
 }
 
 function isBoardStale() {
-  if (!state.forest) return false;
+  if (!state.forest) return Boolean(ws.activeFile);
   return normalizeSourceForHashCheck(leanEditor.value) !== normalizeSourceForHashCheck(state.forest.source);
 }
 
@@ -2190,6 +2195,27 @@ function syncEngineBadge({ engineMode = '', leanVersion = '', language = '' } = 
   } else {
     engineBadge.textContent = 'NO LEAN KERNEL';
     engineBadge.title = 'Lean 4 toolchain not detected';
+  }
+}
+
+function applyUnverifiedSource(filename, source, reason = '') {
+  hidePopoverSafe(nodeContextMenu);
+  state.forest = null;
+  state.scene = null;
+  state.ui.selectedNodeId = null;
+  state.ui.pendingParamAction = null;
+  state.ui.boardStale = true;
+
+  sourceStudio.setForest({ filename, source, trees: [], diagnostics: [] }, { filename });
+  renderDiagnostics([]);
+
+  if (statForestSummary) statForestSummary.textContent = '0 theorems';
+  statNodes.textContent = '0';
+  statParse.textContent = '—';
+  statOpenGoals.textContent = 'PENDING';
+  inspectorBody.innerHTML = `<p class="empty-hint">Verification skipped while server is busy — press Elaborate (${SHORTCUTS.elaborate}) to verify.</p>`;
+  if (reason) {
+    announceStatus(`Opened ${filename}; verification skipped (${reason}) — press ${SHORTCUTS.elaborate} to retry`);
   }
 }
 
@@ -4193,13 +4219,14 @@ async function saveAndElaborateCloud() {
 async function elaborateEditorSource(announceSaved = false) {
   const active = ws.activeFile;
   const targetWsId = ws.current.id;
-  if (!state.forest || !active) return;
+  if (!active) return;
   if (liveElabAbort) {
     liveElabAbort.abort();
     liveElabAbort = null;
   }
   const reqId = ++elabReqSeq;
-  const prevSnap = normalizeSourceForHashCheck(leanEditor.value) !== normalizeSourceForHashCheck(state.forest.source)
+  const hadForestBefore = Boolean(state.forest);
+  const prevSnap = state.forest && normalizeSourceForHashCheck(leanEditor.value) !== normalizeSourceForHashCheck(state.forest.source)
     ? captureSnapshot('Edit source')
     : null;
   const targetPath = active.path;
@@ -4227,7 +4254,7 @@ async function elaborateEditorSource(announceSaved = false) {
         active.forest = forest;
         active.elaboratedSource = forest.source || active.source;
         active.elaboratedAtRev = ws.current.sourceRev;
-        applyForest(forest, false);
+        applyForest(forest, !hadForestBefore);
         announceStatus(`Elaborated ${forest.stats?.totalNodes || 0} nodes in ${forest.parseTimeUs} µs`);
       }
       return;
@@ -4237,7 +4264,7 @@ async function elaborateEditorSource(announceSaved = false) {
     if (reqId !== elabReqSeq || ws.current.id !== targetWsId || ws.current.activePath !== targetPath) return;
     if (prevSnap) commitUndoSnapshot(prevSnap);
     if (data?.forest) {
-      applyForest(data.forest, false);
+      applyForest(data.forest, !hadForestBefore);
       const wasPersisted = data.persisted !== false && ws.canWriteCurrent;
       announceStatus(
         !wasPersisted
@@ -4246,6 +4273,9 @@ async function elaborateEditorSource(announceSaved = false) {
             ? `Saved ${active.path} (${data.forest.stats?.totalNodes || 0} nodes)`
             : `Elaborated & saved ${data.forest.stats?.totalNodes || 0} nodes in ${data.forest.parseTimeUs} µs`,
       );
+    } else if (data?.elaborationSkipped) {
+      syncBoardStaleState();
+      announceStatus(`Saved ${active.path}; verification skipped (${data.elaborationSkipped}) — press ${SHORTCUTS.elaborate} to retry`);
     }
   } catch (err) {
     if (isAbortError(err) || reqId !== elabReqSeq) return;
@@ -4338,6 +4368,8 @@ async function restoreSnapshot(snap) {
       if (ws.current.id !== targetWsId || ws.current.activePath !== targetFilename) return;
       if (data?.forest) {
         applyForest(data.forest, false, snap.selectedNodeId);
+      } else if (data?.elaborationSkipped) {
+        applyUnverifiedSource(targetFilename, snap.source, data.elaborationSkipped);
       }
     } finally {
       if (inFlightRestoreSnap === snap) {
@@ -4413,20 +4445,33 @@ async function executeWorkspaceSymbolRename(edits) {
     extraFiles: preExtraFiles,
   });
 
-  // Migrate SidecarLayout (`treeOffsets`, `nodeOffsets`, `foldedNodes`) on copies first so state stays clean on error
   const nextActiveLayout = normalizeLayout(state.layout, state.orientation);
-  const migratedSiblingLayouts = new Map();
+  const defRec = edits.definingFilePath && edits.definingFilePath !== activePath
+    ? ws.current.files.get(edits.definingFilePath) || null
+    : null;
+  let preDefiningForest = null;
   if (edits.scopeKind === 'decl' && edits.isTheoremTree) {
-    if (edits.definingFilePath === activePath) {
-      migrateLayoutForRenamedTree(nextActiveLayout, edits.oldQualifiedName || edits.oldName, edits.newQualifiedName || edits.newName);
-      migrateLayoutForRenamedTree(nextActiveLayout, edits.oldName, edits.newName);
-    } else {
-      const defRec = ws.current.files.get(edits.definingFilePath);
-      if (defRec) {
-        const nextDefLayout = normalizeLayout(defRec.layout);
-        migrateLayoutForRenamedTree(nextDefLayout, edits.oldQualifiedName || edits.oldName, edits.newQualifiedName || edits.newName);
-        migrateLayoutForRenamedTree(nextDefLayout, edits.oldName, edits.newName);
-        migratedSiblingLayouts.set(edits.definingFilePath, nextDefLayout);
+    if (edits.definingFilePath === activePath && hasMeaningfulLayout(nextActiveLayout)) {
+      if (state.forest && !isBoardStale()) {
+        preDefiningForest = state.forest;
+      } else {
+        preDefiningForest = await api.elaborate({
+          workspaceId: ws.current.id || undefined,
+          workspaceFiles: ws.getPlaygroundOverlayFiles(activePath),
+          filename: activePath,
+          source: activeEdit ? activeEdit.prevSource : leanEditor.value,
+        }).catch(() => null);
+      }
+    } else if (defRec && hasMeaningfulLayout(defRec.layout)) {
+      if (defRec.forest && defRec.elaboratedSource === defRec.source) {
+        preDefiningForest = defRec.forest;
+      } else {
+        preDefiningForest = await api.elaborate({
+          workspaceId: ws.current.id || undefined,
+          workspaceFiles: ws.getPlaygroundOverlayFiles(defRec.path),
+          filename: defRec.path,
+          source: defRec.source,
+        }).catch(() => null);
       }
     }
   }
@@ -4441,12 +4486,10 @@ async function executeWorkspaceSymbolRename(edits) {
         updateLayout: true,
       };
     }
-    const migratedLayout = migratedSiblingLayouts.get(fe.path) || null;
     return {
       path: fe.path,
       source: fe.source,
-      layout: migratedLayout || undefined,
-      updateLayout: Boolean(migratedLayout),
+      updateLayout: false,
     };
   });
 
@@ -4465,14 +4508,70 @@ async function executeWorkspaceSymbolRename(edits) {
       activePath,
       elaborate: true,
     });
+
+    let nextSelectedId = state.ui.selectedNodeId;
+    if (edits.scopeKind === 'decl' && edits.isTheoremTree && preDefiningForest) {
+      const oldTree = findTreeForDeclaration(preDefiningForest, {
+        declLine: edits.declLine,
+        qualifiedName: edits.oldQualifiedName || edits.oldName,
+        shortName: edits.oldName,
+      });
+      if (oldTree?.id) {
+        const legacyNameKey = preDefiningForest.trees?.filter((t) => t.name === oldTree.name).length === 1
+          ? oldTree.name
+          : '';
+        if (edits.definingFilePath === activePath && data?.forest) {
+          const newTree = findTreeForDeclaration(data.forest, {
+            declLine: edits.declLine,
+            qualifiedName: edits.newQualifiedName || edits.newName,
+            shortName: edits.newName,
+          });
+          if (newTree?.id && migrateLayoutByTreeId(nextActiveLayout, oldTree.id, newTree.id, { legacyNameKey })) {
+            if (nextSelectedId && (nextSelectedId === oldTree.id || nextSelectedId.startsWith(`${oldTree.id}_r`))) {
+              nextSelectedId = `${newTree.id}${nextSelectedId.slice(oldTree.id.length)}`;
+            }
+            if (ws.activeFile) {
+              ws.activeFile.layout = normalizeLayout(nextActiveLayout);
+              ws.scheduleLayoutAutoSave(nextActiveLayout);
+            }
+          }
+        } else if (defRec) {
+          const defEdit = edits.fileEdits.find((f) => f.path === defRec.path);
+          const postDefForest = defEdit
+            ? await api.elaborate({
+                workspaceId: ws.current.id || undefined,
+                workspaceFiles: ws.getPlaygroundOverlayFiles(defRec.path),
+                filename: defRec.path,
+                source: defEdit.source,
+              }).catch(() => null)
+            : null;
+          const newTree = findTreeForDeclaration(postDefForest, {
+            declLine: edits.declLine,
+            qualifiedName: edits.newQualifiedName || edits.newName,
+            shortName: edits.newName,
+          });
+          const nextDefLayout = normalizeLayout(defRec.layout);
+          if (newTree?.id && migrateLayoutByTreeId(nextDefLayout, oldTree.id, newTree.id, { legacyNameKey })) {
+            defRec.layout = nextDefLayout;
+            if (ws.canWriteCurrent) {
+              await ws.persistFileRecord(defRec, { elaborate: false }).catch(() => {});
+            }
+          }
+        }
+      }
+    }
+
     state.layout = nextActiveLayout;
     commitUndoSnapshot(preSnap);
     if (data?.forest) {
-      applyForest(data.forest, false, state.ui.selectedNodeId);
+      applyForest(data.forest, false, nextSelectedId);
+    } else if (data?.elaborationSkipped) {
+      syncBoardStaleState();
     }
     const fileNote = edits.fileEdits.length > 1 ? ` across ${edits.fileEdits.length} files` : '';
+    const skipNote = data?.elaborationSkipped ? ` — verification skipped (${data.elaborationSkipped})` : '';
     announceStatus(
-      `Renamed ${edits.oldName} → ${edits.newName} (${edits.totalOccurrences} ${edits.totalOccurrences === 1 ? 'ref' : 'refs'}${fileNote})`,
+      `Renamed ${edits.oldName} → ${edits.newName} (${edits.totalOccurrences} ${edits.totalOccurrences === 1 ? 'ref' : 'refs'}${fileNote})${skipNote}`,
     );
   } catch (err) {
     ws.markEditorEdited(leanEditor.value, state.layout);

@@ -270,6 +270,8 @@ export class WorkspaceController {
     if (active?.forest) {
       const shouldFit = typeof fitAfter === 'function' ? fitAfter(active) : fitAfter;
       this.cb.onActivateFile(active, { fitAfter: shouldFit });
+    } else if (active && snap.elaborationSkipped) {
+      this.cb.onActivateFile(active, { fitAfter: false, elaborationSkipped: snap.elaborationSkipped });
     } else if (active) {
       await this._elaborateAndActivate(active, { fitAfter: true });
     }
@@ -747,6 +749,8 @@ export class WorkspaceController {
 
     if (rec.forest) {
       this.cb.onActivateFile(rec, { fitAfter: true });
+    } else if (data.elaborationSkipped) {
+      this.cb.onActivateFile(rec, { fitAfter: false, elaborationSkipped: data.elaborationSkipped });
     } else {
       await this._elaborateAndActivate(rec, { fitAfter: true });
     }
@@ -779,6 +783,8 @@ export class WorkspaceController {
     const active = this.activeFile;
     if (active?.forest) {
       this.cb.onActivateFile(active, { fitAfter: false });
+    } else if (active && snap.elaborationSkipped) {
+      this.cb.onActivateFile(active, { fitAfter: false, elaborationSkipped: snap.elaborationSkipped });
     } else if (active) {
       await this._elaborateAndActivate(active, { fitAfter: false });
     }

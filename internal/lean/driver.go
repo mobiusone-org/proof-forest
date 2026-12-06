@@ -146,15 +146,15 @@ func (d *LeanDriver) Mutate(ctx context.Context, meta DispatchContext, req Mutat
 }
 
 func (d *LeanDriver) ExtractEmbeddedLayout(source string) *SidecarLayout {
-	return ExtractEmbeddedLayout(source)
+	return leanLayoutCodec.extract(source)
 }
 
 func (d *LeanDriver) StripEmbeddedLayout(source string) string {
-	return StripEmbeddedLayout(source)
+	return leanLayoutCodec.strip(source)
 }
 
 func (d *LeanDriver) EmbedLayoutComment(source string, layout *SidecarLayout) string {
-	return EmbedLayoutComment(source, layout)
+	return leanLayoutCodec.embed(source, layout)
 }
 
 func (s *stubProverDriver) FileExtensions() []string { return s.exts }

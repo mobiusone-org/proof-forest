@@ -39,7 +39,7 @@ func newTestServerWithOpts(t *testing.T, wsDir string, opts ...server.ServerOpti
 	if err != nil {
 		t.Fatalf("failed to sub web fs: %v", err)
 	}
-	store, err := server.NewWorkspaceStore(embeddedAssets, wsDir)
+	store, err := server.NewWorkspaceStore(embeddedAssets, wsDir, server.StoreConfig{})
 	if err != nil {
 		t.Fatalf("NewWorkspaceStore failed: %v", err)
 	}
@@ -656,7 +656,7 @@ func TestReducedMutationElaborationsAndExpandedForestLRU(t *testing.T) {
 	src0 := "theorem single_pass_demo (P Q : Prop) : (P ∧ Q) → (P ∨ Q) ∧ P := by\n  sorry\n"
 
 	beforeInit := lean.WorkerElaborationCount()
-	f0 := lean.ElaborateLeanSourceWithWorkspace("SinglePass.lean", src0, nil)
+	f0 := mustElaborateLeanForTest(t, "SinglePass.lean", src0, nil)
 	if delta := lean.WorkerElaborationCount() - beforeInit; delta != 1 {
 		t.Fatalf("expected 1 kernel elaboration for initial source, got %d", delta)
 	}
@@ -664,7 +664,7 @@ func TestReducedMutationElaborationsAndExpandedForestLRU(t *testing.T) {
 	assertOneElabMutate := func(stepName string, req lean.MutateRequest) *lean.MutateResponse {
 		t.Helper()
 		before := lean.WorkerElaborationCount()
-		res, err := lean.MutateLeanProof(req, nil)
+		res, err := mutateLeanForTest(req, nil)
 		if err != nil {
 			t.Fatalf("%s failed: %v", stepName, err)
 		}
@@ -785,7 +785,7 @@ func TestReducedMutationElaborationsAndExpandedForestLRU(t *testing.T) {
 }
 
 func TestPerWorkspaceLockingAndInMemoryMetadataIndexConcurrency(t *testing.T) {
-	store, err := server.NewWorkspaceStore(embeddedAssets, t.TempDir())
+	store, err := server.NewWorkspaceStore(embeddedAssets, t.TempDir(), server.StoreConfig{})
 	if err != nil {
 		t.Fatalf("NewWorkspaceStore: %v", err)
 	}
@@ -802,15 +802,22 @@ func TestPerWorkspaceLockingAndInMemoryMetadataIndexConcurrency(t *testing.T) {
 	var wg sync.WaitGroup
 	errCh := make(chan error, workers*10)
 
+	localPrincipal := server.Principal{
+		UserID:        server.OwnerLocal,
+		Authenticated: true,
+		CanPersist:    true,
+		CanExecute:    true,
+	}
+
 	// Concurrently create, save, rename, list, read source map, update meta, and delete independent workspaces
 	for w := 0; w < workers; w++ {
 		wg.Add(1)
 		go func(id int) {
 			defer wg.Done()
 			title := fmt.Sprintf("Concurrent Lab %d", id)
-			snap, cErr := store.CreateWorkspace(title, "")
+			snap, cErr := store.CreateWorkspaceFor(server.OwnerLocal, title, "")
 			if cErr != nil {
-				errCh <- fmt.Errorf("worker %d CreateWorkspace: %w", id, cErr)
+				errCh <- fmt.Errorf("worker %d CreateWorkspaceFor: %w", id, cErr)
 				return
 			}
 			wsID := snap.ID
@@ -832,8 +839,8 @@ func TestPerWorkspaceLockingAndInMemoryMetadataIndexConcurrency(t *testing.T) {
 					return
 				}
 
-				if list, lErr := store.ListWorkspaces(); lErr != nil || len(list) == 0 {
-					errCh <- fmt.Errorf("worker %d step %d ListWorkspaces: err=%v len=%d", id, step, lErr, len(list))
+				if list, lErr := store.ListWorkspacesFor(localPrincipal); lErr != nil || len(list) == 0 {
+					errCh <- fmt.Errorf("worker %d step %d ListWorkspacesFor: err=%v len=%d", id, step, lErr, len(list))
 					return
 				}
 			}
@@ -863,7 +870,7 @@ func TestPerWorkspaceLockingAndInMemoryMetadataIndexConcurrency(t *testing.T) {
 		t.Fatal(e)
 	}
 
-	finalList, err := store.ListWorkspaces()
+	finalList, err := store.ListWorkspacesFor(localPrincipal)
 	if err != nil {
 		t.Fatalf("final ListWorkspaces: %v", err)
 	}

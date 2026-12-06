@@ -11,14 +11,12 @@ import (
 )
 
 // WorkspaceResolution holds the resolved dependency graph, stdlib header imports,
-// cycle diagnostics, and imported theorem signatures for a file inside a workspace.
+// and cycle diagnostics for a file inside a workspace.
 type WorkspaceResolution struct {
 	MainModule       string
 	StdlibImports    []StdlibImport
 	Deps             []WorkspaceDep
 	CycleDiagnostics []Diagnostic
-	ImportedTheorems []DerivationTree
-	ExternalRefs     []ExternalTheoremRef
 }
 
 // NormalizeWorkspacePath validates and normalizes a workspace-relative POSIX file path.
@@ -308,28 +306,6 @@ func ResolveWorkspaceImports(filename, cleanSource string, workspaceFiles map[st
 
 	res.StdlibImports = dedupStdlibImports(stdlibCollected)
 	res.Deps = topoDeps
-
-	// Extract callable theorem signatures from all transitive workspace dependencies
-	seenThm := map[string]bool{}
-	for _, dep := range topoDeps {
-		for _, thm := range extractImportedTheoremsFromSource(dep.Module, dep.Filename, dep.Source) {
-			if !seenThm[thm.Name] {
-				seenThm[thm.Name] = true
-				res.ImportedTheorems = append(res.ImportedTheorems, thm)
-				res.ExternalRefs = append(res.ExternalRefs, ExternalTheoremRef{
-					Name:      thm.Name,
-					ShortName: shortDeclName(thm.Name),
-					Module:    dep.Module,
-					FilePath:  dep.Filename,
-					DeclKind:  thm.DeclKind,
-					Statement: thm.Statement,
-					StartLine: thm.StartLine,
-					EndLine:   thm.EndLine,
-				})
-			}
-		}
-	}
-
 	return res
 }
 
@@ -373,61 +349,6 @@ func dedupStdlibImports(in []StdlibImport) []StdlibImport {
 		}
 		seen[it.Module] = true
 		out = append(out, it)
-	}
-	return out
-}
-
-// extractImportedTheoremsFromSource scans public top-level and namespaced `theorem`/`lemma` declarations
-// in an imported sibling `.lean` file so rule suggestions and definition jumps can reference them.
-func extractImportedTheoremsFromSource(moduleName, filePath, cleanSource string) []DerivationTree {
-	decls := scanDeclarationsWithOptions(cleanSource, true)
-	srcLines := strings.Split(cleanSource, "\n")
-	out := make([]DerivationTree, 0, len(decls))
-
-	for _, d := range decls {
-		if d.isPrivate || d.kind == "example" || d.name == "" || strings.HasPrefix(d.name, "example_") {
-			continue
-		}
-		_, initHyps, goal := parseSignature(d.header)
-		qualName := d.qualName()
-		sLn := d.startLine - 1
-		if sLn < 0 {
-			sLn = 0
-		}
-		eLn := d.endLine
-		if eLn > len(srcLines) {
-			eLn = len(srcLines)
-		}
-		declSlice := strings.Join(srcLines[sLn:eLn], "\n")
-		verdict := "verified"
-		nodeStatus := "open"
-		if !containsIdentifier(declSlice, "sorry") && !containsIdentifier(declSlice, "admit") {
-			nodeStatus = "closed"
-		} else {
-			verdict = "incomplete"
-		}
-		treeID := "import_" + sanitizeTreeID(moduleName) + "_" + sanitizeTreeID(qualName)
-		rootID := treeID + "_r"
-		rootNode := &DerivationNode{
-			ID:         rootID,
-			TreeID:     treeID,
-			Goal:       goal,
-			Hypotheses: initHyps,
-			Status:     nodeStatus,
-		}
-		out = append(out, DerivationTree{
-			ID:           treeID,
-			Name:         qualName,
-			OriginModule: moduleName,
-			OriginFile:   filePath,
-			DeclKind:     d.kind,
-			Statement:    goal,
-			Verdict:      verdict,
-			StartLine:    d.startLine,
-			EndLine:      d.endLine,
-			RootID:       rootID,
-			Nodes:        []*DerivationNode{rootNode},
-		})
 	}
 	return out
 }

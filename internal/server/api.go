@@ -121,11 +121,11 @@ func NewWithWorkspaces(examplesFS embed.FS, workspacesDir string, opts ...Server
 
 	store := cfg.store
 	if store == nil {
-		sCfg := StoreConfigFromEnv(auth.Mode())
+		sCfg := DefaultStoreConfig(auth.Mode())
 		if cfg.storeCfg != nil {
 			sCfg = *cfg.storeCfg
 		}
-		wsStore, err := NewWorkspaceStoreWithOptions(examplesFS, workspacesDir, sCfg)
+		wsStore, err := NewWorkspaceStore(examplesFS, workspacesDir, sCfg)
 		if err != nil {
 			return nil, err
 		}
@@ -259,7 +259,7 @@ func isLoopbackHost(h string) bool {
 	return false
 }
 
-func inspectNonLoopbackExposure(listenAddr, allowedHostsCSV, remoteWorkerURL string) (nonLoopbackAllowedHost string, nonLoopbackBindAddr bool) {
+func inspectNonLoopbackExposure(effectiveBindAddr, allowedHostsCSV string) (nonLoopbackAllowedHost string, nonLoopbackBindAddr bool) {
 	for _, item := range strings.Split(allowedHostsCSV, ",") {
 		if strings.TrimSpace(item) == "" {
 			continue
@@ -269,18 +269,16 @@ func inspectNonLoopbackExposure(listenAddr, allowedHostsCSV, remoteWorkerURL str
 			return strings.TrimSpace(item), false
 		}
 	}
-	if strings.TrimSpace(remoteWorkerURL) == "" {
-		bindHost, _ := splitNormalizedHostPort(listenAddr)
-		if !isLoopbackHost(bindHost) {
-			return "", true
-		}
+	bindHost, _ := splitNormalizedHostPort(effectiveBindAddr)
+	if !isLoopbackHost(bindHost) {
+		return "", true
 	}
 	return "", false
 }
 
 // ValidateServerModeConfig enforces that `--lean-mode=full` is restricted to single-user loopback
-// bindings and never combined with non-loopback `allowedHosts` or non-loopback local `-addr`.
-func ValidateServerModeConfig(rawMode, listenAddr, allowedHostsCSV, remoteWorkerURL string) (string, error) {
+// bindings and never combined with non-loopback `allowedHosts` or non-loopback bind addresses.
+func ValidateServerModeConfig(rawMode, effectiveBindAddr, allowedHostsCSV string) (string, error) {
 	mode, err := lean.NormalizeLeanMode(rawMode)
 	if err != nil {
 		return "", err
@@ -289,12 +287,12 @@ func ValidateServerModeConfig(rawMode, listenAddr, allowedHostsCSV, remoteWorker
 		return mode, nil
 	}
 
-	badHost, badBind := inspectNonLoopbackExposure(listenAddr, allowedHostsCSV, remoteWorkerURL)
+	badHost, badBind := inspectNonLoopbackExposure(effectiveBindAddr, allowedHostsCSV)
 	if badHost != "" {
 		return "", fmt.Errorf("full Lean mode is single-user only and cannot be combined with non-loopback allowed host %q", badHost)
 	}
 	if badBind {
-		return "", fmt.Errorf("full Lean mode on local host requires a loopback -addr (got %q); use proof-only mode for shared bindings", listenAddr)
+		return "", fmt.Errorf("full Lean mode requires a loopback bind address (got %q); use proof-only mode for shared bindings", effectiveBindAddr)
 	}
 
 	return mode, nil
@@ -322,7 +320,6 @@ func (s *Server) RegisterRoutes(mux *http.ServeMux, webFS fs.FS) {
 	api("POST /api/workspaces/{ws}/fork", PolicyWorkspaceFork, s.handleForkWorkspace)
 	api("PATCH /api/workspaces/{ws}", PolicyWorkspaceOwner, s.handleUpdateWorkspace)
 	api("DELETE /api/workspaces/{ws}", PolicyWorkspaceOwner, s.handleDeleteWorkspace)
-	api("PUT /api/workspaces/{ws}/file", PolicyWorkspaceOwner, s.handleSaveWorkspaceFile)
 	api("PUT /api/workspaces/{ws}/files", PolicyWorkspaceOwner, s.handleSaveWorkspaceFiles)
 	api("POST /api/workspaces/{ws}/rename", PolicyWorkspaceOwner, s.handleRenameWorkspaceEntry)
 	api("DELETE /api/workspaces/{ws}/file", PolicyWorkspaceOwner, s.handleDeleteWorkspaceEntry)
@@ -505,8 +502,7 @@ func (s *Server) guardAPI(policy RouteAuthPolicy, next http.HandlerFunc) http.Ha
 			if isImport {
 				if !strings.HasPrefix(ct, "application/json") &&
 					!strings.HasPrefix(ct, "application/zip") &&
-					!strings.HasPrefix(ct, "application/octet-stream") &&
-					!strings.HasPrefix(ct, "multipart/form-data") {
+					!strings.HasPrefix(ct, "application/octet-stream") {
 					writeError(w, http.StatusUnsupportedMediaType, "unsupported Content-Type for workspace import")
 					return
 				}
@@ -515,14 +511,6 @@ func (s *Server) guardAPI(policy RouteAuthPolicy, next http.HandlerFunc) http.Ha
 			} else if !strings.HasPrefix(ct, "application/json") {
 				writeError(w, http.StatusUnsupportedMediaType, "Content-Type must be application/json")
 				return
-			}
-		case http.MethodDelete:
-			if r.ContentLength > 0 {
-				ct := strings.ToLower(strings.TrimSpace(r.Header.Get("Content-Type")))
-				if !strings.HasPrefix(ct, "application/json") {
-					writeError(w, http.StatusUnsupportedMediaType, "Content-Type must be application/json")
-					return
-				}
 			}
 		}
 
@@ -638,9 +626,13 @@ func (s *Server) isAllowedRequestHost(rawHost string) bool {
 	return false
 }
 
-// StatusResponse extends `lean.RuntimeStatus` with active authentication mode and caller capabilities.
+// StatusResponse exposes only UI-visible engine and session capabilities without internal worker URLs,
+// host filesystem paths, CPU architecture, or worker slot counts.
 type StatusResponse struct {
-	lean.RuntimeStatus
+	EngineMode    string `json:"engineMode,omitempty"`
+	LeanMode      string `json:"leanMode,omitempty"`
+	LeanDetected  bool   `json:"leanDetected"`
+	LeanVersion   string `json:"leanVersion,omitempty"`
 	AuthMode      string `json:"authMode"`
 	Authenticated bool   `json:"authenticated"`
 	UserID        string `json:"userId,omitempty"`
@@ -659,12 +651,18 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		userID = ""
 	}
 	st := StatusResponse{
-		RuntimeStatus: lean.DetectLeanToolchain(),
 		AuthMode:      mode,
 		Authenticated: p.Authenticated,
 		UserID:        userID,
 		CanPersist:    p.CanPersist,
 		CanExecute:    p.CanExecute,
+	}
+	if p.CanExecute {
+		rt := lean.DetectLeanToolchain()
+		st.EngineMode = rt.EngineMode
+		st.LeanMode = rt.LeanMode
+		st.LeanDetected = rt.LeanDetected
+		st.LeanVersion = rt.LeanVersion
 	}
 	writeJSON(w, http.StatusOK, st)
 }
@@ -703,6 +701,10 @@ func writeStoreError(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusForbidden, err.Error())
 		return
 	}
+	if errors.Is(err, ErrWorkspaceSizeLimit) {
+		writeError(w, http.StatusRequestEntityTooLarge, err.Error())
+		return
+	}
 	writeError(w, http.StatusBadRequest, err.Error())
 }
 
@@ -721,7 +723,7 @@ func writeDispatchOrMutateError(w http.ResponseWriter, r *http.Request, err erro
 		writeError(w, http.StatusTooManyRequests, err.Error())
 		return
 	}
-	if errors.Is(err, ErrQueueFull) {
+	if errors.Is(err, ErrQueueFull) || errors.Is(err, lean.ErrWorkerBusy) {
 		w.Header().Set("Retry-After", "1")
 		writeError(w, http.StatusServiceUnavailable, err.Error())
 		return
@@ -916,7 +918,9 @@ func (s *Server) elaborateActiveSnapshot(r *http.Request, snap *WorkspaceSnapsho
 	drv := s.driverForFilename(activeEntry.Path)
 	forest, err := drv.Elaborate(r.Context(), s.dispatchContext(r, snap.ID), activeEntry.Path, activeEntry.Source, wsMap)
 	if err != nil {
-		snap.Forest = lean.NewDiagnosticForest(activeEntry.Path, activeEntry.Source, err.Error())
+		if !errors.Is(err, context.Canceled) {
+			snap.ElaborationSkipped = err.Error()
+		}
 		return
 	}
 	snap.Forest = forest
@@ -1068,41 +1072,14 @@ func (s *Server) saveBatchAndElaborate(r *http.Request, wsID string, updates []B
 		drv := s.driverForFilename(targetPath)
 		elabForest, elabErr := drv.Elaborate(r.Context(), s.dispatchContext(r, wsID), targetPath, targetSource, wsMap)
 		if elabErr != nil {
-			forest = lean.NewDiagnosticForest(targetPath, targetSource, elabErr.Error())
+			if !errors.Is(elabErr, context.Canceled) {
+				snap.ElaborationSkipped = elabErr.Error()
+			}
 		} else {
 			forest = elabForest
 		}
 	}
 	return snap, savedPaths, forest, nil
-}
-
-func (s *Server) handleSaveWorkspaceFile(w http.ResponseWriter, r *http.Request) {
-	wsID := r.PathValue("ws")
-	var req struct {
-		Path      string              `json:"path"`
-		Source    string              `json:"source"`
-		Layout    *lean.SidecarLayout `json:"layout,omitempty"`
-		Elaborate bool                `json:"elaborate"`
-		SetActive bool                `json:"setActive"`
-	}
-	if !decodeJSONBody(w, r, &req, "invalid file payload") {
-		return
-	}
-	snap, savedPaths, forest, err := s.saveBatchAndElaborate(r, wsID, []BatchFileUpdate{{
-		Path:         req.Path,
-		Source:       req.Source,
-		Layout:       req.Layout,
-		UpdateLayout: true,
-	}}, req.Path, req.SetActive, req.Elaborate)
-	if err != nil {
-		writeStoreError(w, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]any{
-		"savedPath": savedPaths[0],
-		"workspace": snap,
-		"forest":    forest,
-	})
 }
 
 func (s *Server) handleSaveWorkspaceFiles(w http.ResponseWriter, r *http.Request) {
@@ -1121,11 +1098,15 @@ func (s *Server) handleSaveWorkspaceFiles(w http.ResponseWriter, r *http.Request
 		writeStoreError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
+	resp := map[string]any{
 		"savedPaths": savedPaths,
 		"workspace":  snap,
 		"forest":     forest,
-	})
+	}
+	if snap.ElaborationSkipped != "" {
+		resp["elaborationSkipped"] = snap.ElaborationSkipped
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 func (s *Server) handleRenameWorkspaceEntry(w http.ResponseWriter, r *http.Request) {

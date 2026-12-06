@@ -14,9 +14,9 @@ var ErrStaleSourceHash = errors.New("proof board is out of sync with un-elaborat
 
 type elaborateSourceFunc func(cleanSource string) (*ProofForest, error)
 
-// MutateLeanProofWithDispatcher executes a span-based proof mutation against a Lean 4 file
+// MutateLeanProof executes a span-based proof mutation against a Lean 4 file
 // using `dispatcher` so queue fairness, waiting cancellation, and workspace soft affinity apply consistently.
-func MutateLeanProofWithDispatcher(ctx context.Context, meta DispatchContext, dispatcher WorkerDispatcher, req MutateRequest, workspaceFiles map[string]string) (*MutateResponse, error) {
+func MutateLeanProof(ctx context.Context, meta DispatchContext, dispatcher WorkerDispatcher, req MutateRequest, workspaceFiles map[string]string) (*MutateResponse, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -41,7 +41,7 @@ func MutateLeanProofWithDispatcher(ctx context.Context, meta DispatchContext, di
 	}
 
 	elabFn := func(src string) (*ProofForest, error) {
-		return ElaborateLeanSourceWithDispatcher(ctx, meta, dispatcher, filename, src, workspaceFiles)
+		return ElaborateLeanSource(ctx, meta, dispatcher, filename, src, workspaceFiles)
 	}
 
 	switch req.Operation {
@@ -229,7 +229,7 @@ func applyTacticMutationWithForest(elabFn elaborateSourceFunc, cleanSource strin
 	var directSpan *sorrySpan
 	wasErrorNode := node.Status == "error"
 	if wasErrorNode {
-		subRange, ok := ComputeSubtreeRange(tree, node)
+		subRange, ok := computeSubtreeRange(tree, node)
 		if !ok || subRange == nil {
 			return nil, errors.New("cannot replace errored tactic without a distinct syntax span")
 		}
@@ -479,7 +479,7 @@ func pruneNodeMutation(elabFn elaborateSourceFunc, cleanSource string, req Mutat
 		return nil, fmt.Errorf("target node %q not found", req.NodeID)
 	}
 
-	subRange, ok := ComputeSubtreeRange(tree, node)
+	subRange, ok := computeSubtreeRange(tree, node)
 	if !ok || subRange == nil {
 		return nil, errors.New("cannot reset tactic whose syntax overlaps another branch")
 	}

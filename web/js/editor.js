@@ -132,13 +132,15 @@ export function detectApplePlatform(nav = globalThis.navigator) {
 }
 
 export function formatPlatformShortcuts(isApple = detectApplePlatform()) {
+  const mod = isApple ? '⌘' : 'Ctrl+';
   return {
     isApple,
-    mod: isApple ? '⌘' : 'Ctrl+',
+    mod,
     modKey: isApple ? '⌘' : 'Ctrl',
     modShift: isApple ? '⌘⇧' : 'Ctrl+Shift+',
     altKey: isApple ? '⌥' : 'Alt',
     shiftPrefix: isApple ? '⇧' : 'Shift+',
+    elaborate: `${mod}↵`,
   };
 }
 

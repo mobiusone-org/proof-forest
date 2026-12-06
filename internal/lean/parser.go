@@ -129,10 +129,22 @@ func buildForestCacheKey(backendKey, filename, cleanSource string, res Workspace
 	return hex.EncodeToString(sum[:])
 }
 
-// ElaborateLeanSourceWithDispatcher elaborates a .lean file through `dispatcher`
+func usesKernelBackend(d WorkerDispatcher) bool {
+	for d != nil {
+		if u, ok := d.(interface{ UnwrapWorkerDispatcher() WorkerDispatcher }); ok {
+			d = u.UnwrapWorkerDispatcher()
+			continue
+		}
+		break
+	}
+	_, isDefault := d.(defaultBackendDispatcher)
+	return isDefault
+}
+
+// ElaborateLeanSource elaborates a .lean file through `dispatcher`
 // (supporting fair queueing, waiting cancellation, and workspace soft affinity).
 // Cache hits and workspace import-cycle diagnostics return immediately without entering the worker queue.
-func ElaborateLeanSourceWithDispatcher(ctx context.Context, meta DispatchContext, dispatcher WorkerDispatcher, filename, source string, workspaceFiles map[string]string) (*ProofForest, error) {
+func ElaborateLeanSource(ctx context.Context, meta DispatchContext, dispatcher WorkerDispatcher, filename, source string, workspaceFiles map[string]string) (*ProofForest, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -144,15 +156,18 @@ func ElaborateLeanSourceWithDispatcher(ctx context.Context, meta DispatchContext
 	sourceHash := ComputeSourceHash(clean)
 	res := ResolveWorkspaceImports(filename, clean, workspaceFiles)
 
-	workerURL := GetRemoteWorkerURL()
+	workerURL := strings.Join(GetRemoteWorkerURLs(), ",")
 	activeMode := GetLeanMode()
 	backendTag := "local:" + activeMode
 	if workerURL != "" {
 		backendTag = "remote:" + workerURL + ":" + activeMode
 	}
+	useCache := usesKernelBackend(dispatcher)
 	cacheKey := buildForestCacheKey(backendTag, filename, clean, res)
-	if cached := globalForestLRU.get(cacheKey); cached != nil {
-		return cached, nil
+	if useCache {
+		if cached := globalForestLRU.get(cacheKey); cached != nil {
+			return cached, nil
+		}
 	}
 
 	if err := ctx.Err(); err != nil {
@@ -196,8 +211,8 @@ func ElaborateLeanSourceWithDispatcher(ctx context.Context, meta DispatchContext
 		if forest.MetaLinks == nil {
 			forest.MetaLinks = []MetaLink{}
 		}
-		EnrichForestForEditingWithImports(forest, forest.ImportedTheorems)
-		if cacheable {
+		enrichForestForEditing(forest)
+		if useCache && cacheable {
 			globalForestLRU.put(cacheKey, forest)
 		}
 		return forest

@@ -12,7 +12,6 @@ import {
   setTreeOffset,
   hasAnyTreeOffsets,
   findTreeForDeclaration,
-  migrateLayoutByTreeId,
   enqueuePendingLayoutMigration,
   drainPendingLayoutMigrations,
 } from './history.js';
@@ -4550,7 +4549,7 @@ async function executeWorkspaceSymbolRename(edits) {
             shortName: edits.oldName,
           })
         : null;
-      const legacyNameKey =
+      const fallbackNameKey =
         oldTree?.id && preDefiningForest?.trees?.filter((t) => t.name === oldTree.name).length === 1
           ? oldTree.name
           : '';
@@ -4562,7 +4561,7 @@ async function executeWorkspaceSymbolRename(edits) {
             oldName: edits.oldName,
             newQualifiedName: edits.newQualifiedName || edits.newName,
             newName: edits.newName,
-            legacyNameKey,
+            fallbackNameKey,
           })
         : [];
       const hasQueuedOrResolvedSource = Boolean(oldTree?.id || nextPending.length > (targetRec?.pendingLayoutMigrations?.length || 0) || nextPending.some((m) => m.newName === edits.newName));

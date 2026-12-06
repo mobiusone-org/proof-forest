@@ -3,7 +3,6 @@ package server
 import (
 	"context"
 	"crypto/sha256"
-	"embed"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -29,14 +28,13 @@ const (
 	defaultWebCSP         = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'"
 )
 
-// ServerOption customizes internal Server dependencies (`Store`, `StoreConfig`, `Authenticator`, `ActorResolver`, `WorkerDispatcher`, or `QueueConfig`).
+// ServerOption customizes internal Server dependencies (`Store`, `StoreConfig`, `Authenticator`, `WorkerDispatcher`, or `QueueConfig`).
 type ServerOption func(*serverBuildOptions)
 
 type serverBuildOptions struct {
 	store      Store
 	storeCfg   *StoreConfig
 	auth       Authenticator
-	actors     ActorResolver
 	dispatcher lean.WorkerDispatcher
 	queueCfg   *QueueConfig
 }
@@ -51,14 +49,9 @@ func WithStoreConfig(cfg StoreConfig) ServerOption {
 	return func(o *serverBuildOptions) { o.storeCfg = &cfg }
 }
 
-// WithAuthenticator sets the `Authenticator` implementation (and default `ActorResolver`).
+// WithAuthenticator sets the `Authenticator` implementation (and scheduling `ActorResolver`).
 func WithAuthenticator(auth Authenticator) ServerOption {
 	return func(o *serverBuildOptions) { o.auth = auth }
-}
-
-// WithActorResolver overrides request actor resolution independently of `Authenticator` (used by queue tests).
-func WithActorResolver(actors ActorResolver) ServerOption {
-	return func(o *serverBuildOptions) { o.actors = actors }
 }
 
 // WithWorkerDispatcher overrides the `lean.WorkerDispatcher` directly.
@@ -83,8 +76,7 @@ const (
 	PolicyWorkspaceOwner RouteAuthPolicy = "workspace_owner"
 )
 
-// APIRouteSpec describes a registered `/api/*` route and its mandatory authorization policy.
-type APIRouteSpec struct {
+type apiRouteSpec struct {
 	Pattern string
 	Policy  RouteAuthPolicy
 }
@@ -92,17 +84,16 @@ type APIRouteSpec struct {
 type Server struct {
 	store            Store
 	auth             Authenticator
-	actors           ActorResolver
 	dispatcher       lean.WorkerDispatcher
 	leanDriver       lean.ProverDriver
 	allowedHosts     []string
-	registeredRoutes []APIRouteSpec
+	registeredRoutes []apiRouteSpec
 }
 
 // NewWithWorkspaces initializes a Server backed by workspacesDir (unless overridden via `WithStore`).
 // If workspacesDir is explicitly configured and cannot be created or written,
 // it returns an error immediately instead of silently falling back to an ephemeral temp directory.
-func NewWithWorkspaces(examplesFS embed.FS, workspacesDir string, opts ...ServerOption) (*Server, error) {
+func NewWithWorkspaces(examplesFS fs.FS, workspacesDir string, opts ...ServerOption) (*Server, error) {
 	var cfg serverBuildOptions
 	for _, opt := range opts {
 		if opt != nil {
@@ -132,11 +123,6 @@ func NewWithWorkspaces(examplesFS embed.FS, workspacesDir string, opts ...Server
 		store = wsStore
 	}
 
-	actors := cfg.actors
-	if actors == nil {
-		actors = auth
-	}
-
 	dispatcher := cfg.dispatcher
 	if dispatcher == nil {
 		qCfg := QueueConfig{}
@@ -151,17 +137,9 @@ func NewWithWorkspaces(examplesFS embed.FS, workspacesDir string, opts ...Server
 	return &Server{
 		store:      store,
 		auth:       auth,
-		actors:     actors,
 		dispatcher: dispatcher,
 		leanDriver: &lean.LeanDriver{Dispatcher: dispatcher},
 	}, nil
-}
-
-// RegisteredAPIRoutes returns a copy of all `/api/*` routes registered on this `Server`.
-func (s *Server) RegisteredAPIRoutes() []APIRouteSpec {
-	out := make([]APIRouteSpec, len(s.registeredRoutes))
-	copy(out, s.registeredRoutes)
-	return out
 }
 
 func (s *Server) driverForFilename(filename string) lean.ProverDriver {
@@ -174,8 +152,8 @@ func (s *Server) driverForFilename(filename string) lean.ProverDriver {
 
 func (s *Server) dispatchContext(r *http.Request, workspaceID string) lean.DispatchContext {
 	actorKey := "ip:loopback"
-	if s.actors != nil {
-		if a := strings.TrimSpace(s.actors.ResolveActor(r).Key); a != "" {
+	if s.auth != nil {
+		if a := strings.TrimSpace(s.auth.ResolveActor(r).Key); a != "" {
 			actorKey = a
 		}
 	}
@@ -276,9 +254,9 @@ func inspectNonLoopbackExposure(effectiveBindAddr, allowedHostsCSV string) (nonL
 	return "", false
 }
 
-// ValidateServerModeConfig enforces that `--lean-mode=full` is restricted to single-user loopback
+// validateServerModeConfig enforces that `--lean-mode=full` is restricted to single-user loopback
 // bindings and never combined with non-loopback `allowedHosts` or non-loopback bind addresses.
-func ValidateServerModeConfig(rawMode, effectiveBindAddr, allowedHostsCSV string) (string, error) {
+func validateServerModeConfig(rawMode, effectiveBindAddr, allowedHostsCSV string) (string, error) {
 	mode, err := lean.NormalizeLeanMode(rawMode)
 	if err != nil {
 		return "", err
@@ -301,7 +279,7 @@ func ValidateServerModeConfig(rawMode, effectiveBindAddr, allowedHostsCSV string
 func (s *Server) RegisterRoutes(mux *http.ServeMux, webFS fs.FS) {
 	s.registeredRoutes = nil
 	api := func(pattern string, policy RouteAuthPolicy, h http.HandlerFunc) {
-		s.registeredRoutes = append(s.registeredRoutes, APIRouteSpec{
+		s.registeredRoutes = append(s.registeredRoutes, apiRouteSpec{
 			Pattern: pattern,
 			Policy:  policy,
 		})
@@ -928,7 +906,7 @@ func (s *Server) elaborateActiveSnapshot(r *http.Request, snap *WorkspaceSnapsho
 
 func (s *Server) handleListWorkspaces(w http.ResponseWriter, r *http.Request) {
 	p := principalFromContext(r.Context())
-	list, err := s.store.ListWorkspacesFor(p)
+	list, err := s.store.ListWorkspaces(p)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
@@ -948,7 +926,7 @@ func (s *Server) handleCreateWorkspace(w http.ResponseWriter, r *http.Request) {
 	if !decodeJSONBody(w, r, &req, "invalid JSON payload") {
 		return
 	}
-	snap, err := s.store.CreateWorkspaceFor(p.UserID, req.Title, req.TemplateID)
+	snap, err := s.store.CreateWorkspace(p.UserID, req.Title, req.TemplateID)
 	if err != nil {
 		writeStoreError(w, err)
 		return
@@ -1035,7 +1013,7 @@ func (s *Server) handleDeleteWorkspace(w http.ResponseWriter, r *http.Request) {
 		writeStoreError(w, err)
 		return
 	}
-	list, err := s.store.ListWorkspacesFor(p)
+	list, err := s.store.ListWorkspaces(p)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
@@ -1172,7 +1150,7 @@ func (s *Server) finalizeWorkspaceImport(w http.ResponseWriter, r *http.Request,
 			return
 		}
 	}
-	snap, err := s.store.ImportEntriesFor(p.UserID, customTitle, cleanTarget, entries)
+	snap, err := s.store.ImportEntries(p.UserID, customTitle, cleanTarget, entries)
 	if err != nil {
 		writeStoreError(w, err)
 		return

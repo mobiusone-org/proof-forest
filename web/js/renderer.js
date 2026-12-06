@@ -767,8 +767,6 @@ export class ForestRenderer {
     const zKey = `${z.toFixed(3)}|${typo.scale.toFixed(3)}`;
     const fontPx = `${(typo.mathPx * z).toFixed(2)}px`;
     const linePx = `${(typo.nodeH * z).toFixed(2)}px`;
-    const halfW = this.width * 0.5;
-    const halfH = this.height * 0.5;
 
     for (let i = 0; i < nodesInView.length; i++) {
       const n = nodesInView[i];

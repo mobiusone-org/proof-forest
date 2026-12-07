@@ -3,6 +3,7 @@
 // with R-Tree viewport culling and 3-tier LOD for locked 60-120 FPS at scale.
 
 import { formatSequentHTML, escapeHTML, getTypographyMetrics, clamp, MATH_FAMILY_STR, RULE_FAMILY_STR } from './math.js';
+import { computeNoteConnectorEndpoints } from './layout.js';
 
 const MATH_FAMILY = MATH_FAMILY_STR;
 const RULE_FAMILY = RULE_FAMILY_STR;
@@ -87,6 +88,7 @@ export class ForestRenderer {
     this.mountedNodes = new Map(); // nodeId -> HTMLElement
     this.mountedNotes = new Map(); // noteId -> HTMLElement
     this.visibleScratch = [];
+    this._connScratch = { x1: 0, y1: 0, x2: 0, y2: 0, orient: 'horizontal' };
     this.resizeEpoch = 0;
 
     this.stats = {
@@ -195,6 +197,7 @@ export class ForestRenderer {
     this.visibleScratch.length = 0;
     scene.rtree.search(viewBox, this.visibleScratch);
 
+    const noteConnsInView = [];
     const connsInView = [];
     const barsInView = [];
     const stubsInView = [];
@@ -205,12 +208,40 @@ export class ForestRenderer {
     for (let i = 0; i < this.visibleScratch.length; i++) {
       const item = this.visibleScratch[i];
       switch (item.kind) {
+        case 'noteConnector': noteConnsInView.push(item.ref); break;
         case 'connector': connsInView.push(item.ref); break;
         case 'bar': barsInView.push(item.ref); break;
         case 'stub': stubsInView.push(item.ref); break;
         case 'caption': capsInView.push(item.ref); break;
         case 'node': nodesInView.push(item.ref); break;
         case 'note': notesInView.push(item.ref); break;
+      }
+    }
+
+    if (uiState.noteSprings?.size > 0 && scene.notesById) {
+      for (const [springNoteId, sp] of uiState.noteSprings) {
+        const nt = scene.notesById.get(springNoteId);
+        if (!nt) continue;
+        if (
+          sp.x + nt.w >= viewBox.minX &&
+          sp.x <= viewBox.maxX &&
+          sp.y + nt.h >= viewBox.minY &&
+          sp.y <= viewBox.maxY &&
+          !notesInView.includes(nt)
+        ) {
+          notesInView.push(nt);
+        }
+        const nc = nt.connRef;
+        if (nc && nc.anchorRef && !noteConnsInView.includes(nc)) {
+          const anc = nc.anchorRef;
+          const minX = Math.min(sp.x, anc.x) - 16;
+          const maxX = Math.max(sp.x + nt.w, anc.x + anc.w) + 16;
+          const minY = Math.min(sp.y, anc.y) - 16;
+          const maxY = Math.max(sp.y + nt.h, anc.y + anc.h) + 16;
+          if (maxX >= viewBox.minX && minX <= viewBox.maxX && maxY >= viewBox.minY && minY <= viewBox.maxY) {
+            noteConnsInView.push(nc);
+          }
+        }
       }
     }
 
@@ -231,7 +262,10 @@ export class ForestRenderer {
       }
     }
 
-    // 4. Detached-Pin Leader Lines & Reference Stubs (preserve N-ary bar arity when premises are detached)
+    // 4. Detached-Pin & Sequent-Note Leader Lines + Reference Stubs
+    for (let i = 0; i < noteConnsInView.length; i++) {
+      this._drawNoteConnector(ctx, noteConnsInView[i], z, uiState, pal);
+    }
     for (let i = 0; i < connsInView.length; i++) {
       this._drawPinConnector(ctx, connsInView[i], uiState, pal);
     }
@@ -281,13 +315,22 @@ export class ForestRenderer {
 
     if (z < 0.25) {
       for (let i = 0; i < notesInView.length; i++) {
-        this._drawNoteFallback(ctx, notesInView[i], z, pal);
+        this._drawNoteFallback(ctx, notesInView[i], z, uiState, pal);
       }
     }
 
-    // Live Drag-to-Connect Lemma Wire
+    // Live Drag-to-Connect Lemma Wire or Note Anchor Wire
     if (uiState.activeConnectDrag) {
       this._drawConnectWire(ctx, uiState.activeConnectDrag, z, pal);
+    }
+    if (uiState.activeNoteAnchorDrag) {
+      this._drawConnectWire(
+        ctx,
+        uiState.activeNoteAnchorDrag,
+        z,
+        pal,
+        this._noteAccentColor(uiState.activeNoteAnchorDrag.color, pal),
+      );
     }
 
     ctx.restore();
@@ -298,7 +341,14 @@ export class ForestRenderer {
     ctx.restore();
 
     // 9. Sync Virtualized Frameless Sequent DOM (keep notes interactive down to z >= 0.25)
-    this._syncVirtualizedDOM(nodesInView, domCandidateSet, z >= 0.25 ? notesInView : [], camera, uiState);
+    this._syncVirtualizedDOM(
+      nodesInView,
+      domCandidateSet,
+      z >= 0.25 ? notesInView : [],
+      camera,
+      uiState,
+      scene.visibleNodes.length > 0,
+    );
 
     // 10. Render Flat Minimal Minimap (skip work when collapsed or hidden in compact stage!)
     if (uiState.minimapOpen !== false && this.minimapVisible) {
@@ -372,6 +422,7 @@ export class ForestRenderer {
     const isSelected = uiState.selectedNodeId === n.id;
     const isHovered = uiState.hoveredNodeId === n.id;
     const isDropTarget = uiState.connectTargetNodeId === n.id;
+    const isNoteAnchorTarget = uiState.hoveredNoteAnchorNodeId === n.id;
     const isLineMatch = uiState.activeSourceLine > 0 && uiState.activeSourceLine === n.sourceLine;
     const isOpen = n.status === 'open';
     const hasError = Boolean(n.hasError);
@@ -407,7 +458,7 @@ export class ForestRenderer {
       ctx.roundRect(n.x - 3, n.y, n.w + 6, n.h, 5);
       ctx.fillStyle = pal.errorFill;
       ctx.fill();
-    } else if (isSelected || isLineMatch) {
+    } else if (isSelected || isLineMatch || isNoteAnchorTarget) {
       ctx.beginPath();
       ctx.roundRect(n.x - 3, n.y, n.w + 6, n.h, 5);
       ctx.fillStyle = pal.selectFill;
@@ -503,8 +554,39 @@ export class ForestRenderer {
     ctx.restore();
   }
 
-  _drawConnectWire(ctx, wire, z, pal) {
+  _noteAccentColor(color, pal, { forMinimap = false } = {}) {
+    if (color === 'amber') return pal.amber;
+    if (color === 'sky' || color === 'cyan') return pal.sky;
+    if (color === 'violet') return pal.axiomatic;
+    if (color === 'slate') return forMinimap ? pal.miniNode : pal.rule;
+    return pal.mint;
+  }
+
+  _getNoteVisualPos(nt, uiState) {
+    if (uiState?.noteSprings?.size > 0) {
+      const sp = uiState.noteSprings.get(nt.id);
+      if (sp) return sp;
+    }
+    return nt;
+  }
+
+  _isNoteFollowingDrag(ntOrConn, uiState) {
+    const anchorId = ntOrConn?.resolvedAnchorId || ntOrConn?.anchorNodeId || '';
+    if (!anchorId) return false;
+    const treeId = ntOrConn?.resolvedTreeId || ntOrConn?.treeId || '';
+    if (uiState.passiveMoveTreeId && treeId === uiState.passiveMoveTreeId) {
+      return true;
+    }
+    const br = uiState.passiveMoveBranchId;
+    if (br && (anchorId === br || anchorId.startsWith(`${br}_`))) {
+      return true;
+    }
+    return false;
+  }
+
+  _drawConnectWire(ctx, wire, z, pal, strokeColor = null) {
     ctx.save();
+    const wireColor = strokeColor || pal.mint;
     const dx = wire.x2 - wire.x1;
     const dy = wire.y2 - wire.y1;
     ctx.beginPath();
@@ -517,14 +599,68 @@ export class ForestRenderer {
       ctx.bezierCurveTo(wire.x1, midY, wire.x2, midY, wire.x2, wire.y2);
     }
     ctx.setLineDash([5, 3.5]);
-    ctx.strokeStyle = pal.mint;
+    ctx.strokeStyle = wireColor;
     ctx.lineWidth = (wire.hasTarget ? 1.85 : 1.4) / Math.min(1.15, Math.max(0.45, z));
     ctx.stroke();
     ctx.setLineDash([]);
 
     ctx.beginPath();
     ctx.arc(wire.x2, wire.y2, wire.hasTarget ? 4 : 2.8, 0, Math.PI * 2);
-    ctx.fillStyle = pal.mint;
+    ctx.fillStyle = wireColor;
+    ctx.fill();
+    ctx.restore();
+  }
+
+  _drawNoteConnector(ctx, nc, z, uiState, pal) {
+    if (z < 0.20) return;
+    ctx.save();
+    const sp = uiState.noteSprings?.size > 0 ? uiState.noteSprings.get(nc.noteId) : null;
+    let geom = nc;
+    if (sp && nc.noteRef && nc.anchorRef) {
+      geom = computeNoteConnectorEndpoints(
+        sp.x,
+        sp.y,
+        nc.noteRef.w,
+        nc.noteRef.h,
+        nc.anchorRef,
+        getTypographyMetrics().scale,
+        this._connScratch,
+      );
+      if (!geom) {
+        ctx.restore();
+        return;
+      }
+    }
+
+    const isFollowing = this._isNoteFollowingDrag(nc, uiState);
+    const isHighlighted =
+      !isFollowing && (
+        uiState.hoveredNoteId === nc.noteId ||
+        uiState.focusedNoteId === nc.noteId ||
+        uiState.selectedNodeId === nc.anchorNodeId ||
+        uiState.hoveredNodeId === nc.anchorNodeId
+      );
+    const accent = this._noteAccentColor(nc.color, pal);
+
+    ctx.beginPath();
+    ctx.moveTo(geom.x1, geom.y1);
+    if (geom.orient === 'horizontal') {
+      const midX = (geom.x1 + geom.x2) * 0.5;
+      ctx.bezierCurveTo(midX, geom.y1, midX, geom.y2, geom.x2, geom.y2);
+    } else {
+      const midY = (geom.y1 + geom.y2) * 0.5;
+      ctx.bezierCurveTo(geom.x1, midY, geom.x2, midY, geom.x2, geom.y2);
+    }
+    ctx.setLineDash([3, 3.5]);
+    ctx.strokeStyle = accent;
+    ctx.globalAlpha = isFollowing ? 0.24 : (isHighlighted ? 0.92 : 0.48);
+    ctx.lineWidth = (isHighlighted ? 1.45 : 1.05) / clamp(z, 0.5, 1.15);
+    ctx.stroke();
+    ctx.setLineDash([]);
+
+    ctx.beginPath();
+    ctx.arc(geom.x1, geom.y1, isHighlighted ? 2.4 : 1.9, 0, Math.PI * 2);
+    ctx.fillStyle = accent;
     ctx.fill();
     ctx.restore();
   }
@@ -742,10 +878,14 @@ export class ForestRenderer {
     ctx.restore();
   }
 
-  _drawNoteFallback(ctx, nt, z, pal) {
+  _drawNoteFallback(ctx, nt, z, uiState, pal) {
     ctx.save();
+    if (this._isNoteFollowingDrag(nt, uiState)) {
+      ctx.globalAlpha = 0.42;
+    }
+    const vis = this._getNoteVisualPos(nt, uiState);
     ctx.beginPath();
-    ctx.roundRect(nt.x, nt.y, nt.w, nt.h, 10);
+    ctx.roundRect(vis.x, vis.y, nt.w, nt.h, 10);
     ctx.fillStyle = pal.captionBg;
     ctx.fill();
     ctx.strokeStyle = pal.captionBorder;
@@ -754,7 +894,12 @@ export class ForestRenderer {
     ctx.restore();
   }
 
-  _syncVirtualizedDOM(nodesInView, domCandidateSet, notesInView, camera, uiState) {
+  _truncateNoteGoal(goal, maxChars = 20) {
+    const clean = String(goal || '⊤').replace(/\s+/g, ' ').trim();
+    return clean.length > maxChars ? `${clean.slice(0, maxChars - 1)}…` : clean;
+  }
+
+  _syncVirtualizedDOM(nodesInView, domCandidateSet, notesInView, camera, uiState, hasSequents = false) {
     for (const [id, el] of this.mountedNodes.entries()) {
       if (!domCandidateSet.has(id)) {
         el.remove();
@@ -822,22 +967,43 @@ export class ForestRenderer {
 
     for (const nt of notesInView) {
       let el = this.mountedNotes.get(nt.id);
-      const color = nt.color || 'mint';
+      const rawColor = nt.color || 'slate';
+      const color = rawColor === 'cyan' ? 'sky' : rawColor;
+      const anchorSig = `${nt.resolvedAnchorId || ''}|${nt.resolvedAnchorGoal || ''}|${hasSequents ? '1' : '0'}`;
+
       if (!el) {
         el = document.createElement('div');
         el.className = 'v-board-note';
         el.dataset.noteId = nt.id;
         el.dataset.color = color;
+        const swatchesHtml = [
+          ['slate', 'Slate'],
+          ['mint', 'Mint'],
+          ['amber', 'Amber'],
+          ['sky', 'Sky'],
+          ['violet', 'Violet'],
+        ].map(([cid, label]) => (
+          `<button type="button" class="v-note-swatch" data-action="set-note-color" data-note-id="${escapeHTML(nt.id)}" data-note-color="${cid}" aria-pressed="${String(color === cid)}" aria-label="${label}" title="${label}"></button>`
+        )).join('');
         el.innerHTML = `
-          <div class="v-note-head" title="Drag to move comment">
-            <button type="button" class="v-note-dot" data-action="cycle-note-color" data-note-id="${escapeHTML(nt.id)}" aria-label="Switch note color" title="Switch note color"></button>
+          <div class="v-note-head" title="Drag to move note">
+            <div class="v-note-conn">
+              <button type="button" class="v-note-port" data-note-port="${escapeHTML(nt.id)}">
+                <svg class="v-note-port-svg" viewBox="0 0 16 16" aria-hidden="true">
+                  <circle class="v-note-port-halo" cx="8" cy="8" r="6.5"></circle>
+                  <circle class="v-note-port-ring" cx="8" cy="8" r="3.25"></circle>
+                </svg>
+              </button>
+              <button type="button" class="v-note-target" data-note-target="${escapeHTML(nt.id)}" hidden>
+                <span class="visually-hidden">Anchored to </span><span class="v-note-target-text"></span>
+              </button>
+            </div>
             <span class="v-note-grip" aria-hidden="true"></span>
             <button type="button" class="v-note-del" data-action="del-note" data-note-id="${escapeHTML(nt.id)}" aria-label="Delete note" title="Delete note">×</button>
           </div>
-          <textarea class="v-note-body" data-note-id="${escapeHTML(nt.id)}" rows="2" placeholder="Write comment…" aria-label="Note comment" spellcheck="false"></textarea>
-          <div class="v-note-foot" aria-hidden="true">
-            <span>Drag top bar to move</span>
-            <span>Esc to finish</span>
+          <textarea class="v-note-body" data-note-id="${escapeHTML(nt.id)}" rows="2" placeholder="Write comment…" aria-label="Whiteboard note" spellcheck="false"></textarea>
+          <div class="v-note-foot">
+            <div class="v-note-swatches" role="group" aria-label="Note color">${swatchesHtml}</div>
           </div>
         `;
         const bodyEl = el.querySelector('.v-note-body');
@@ -849,6 +1015,9 @@ export class ForestRenderer {
         const contentSig = `${color}|${nt.body ?? ''}`;
         if (el.dataset.color !== color) {
           el.dataset.color = color;
+          el.querySelectorAll('.v-note-swatch').forEach((sw) => {
+            sw.setAttribute('aria-pressed', String(sw.dataset.noteColor === color));
+          });
         }
         if (el.dataset.contentSig !== contentSig && !el.contains(document.activeElement)) {
           el.dataset.contentSig = contentSig;
@@ -856,6 +1025,49 @@ export class ForestRenderer {
           if (bodyEl && bodyEl.value !== (nt.body ?? '')) bodyEl.value = nt.body ?? '';
         }
       }
+
+      if (el.dataset.anchorSig !== anchorSig) {
+        el.dataset.anchorSig = anchorSig;
+        const connEl = el.querySelector('.v-note-conn');
+        const targetBtn = el.querySelector('.v-note-target');
+        const targetTxtEl = el.querySelector('.v-note-target-text');
+        const portBtn = el.querySelector('.v-note-port');
+        const bodyEl = el.querySelector('.v-note-body');
+        if (connEl && targetBtn && targetTxtEl && portBtn) {
+          if (nt.resolvedAnchorId) {
+            const shortGoal = this._truncateNoteGoal(nt.resolvedAnchorGoal, 19);
+            connEl.hidden = false;
+            connEl.classList.add('is-anchored');
+            targetBtn.hidden = false;
+            targetBtn.title = 'Click to inspect anchored sequent · Drag to move note';
+            targetTxtEl.textContent = `⊢ ${shortGoal}`;
+            portBtn.classList.add('is-anchored');
+            portBtn.setAttribute('aria-label', `Re-anchor note from ⊢ ${shortGoal}`);
+            portBtn.title = 'Drag ● onto another sequent to re-anchor';
+            if (bodyEl) {
+              bodyEl.setAttribute('aria-label', `Note for ⊢ ${this._truncateNoteGoal(nt.resolvedAnchorGoal, 32)}`);
+            }
+          } else {
+            connEl.hidden = false;
+            connEl.classList.remove('is-anchored');
+            targetBtn.hidden = true;
+            targetBtn.title = '';
+            targetTxtEl.textContent = '';
+            portBtn.classList.remove('is-anchored');
+            portBtn.setAttribute(
+              'aria-label',
+              hasSequents ? 'Anchor note to sequent' : 'Unconnected note',
+            );
+            portBtn.title = hasSequents
+              ? 'Drag ○ onto any sequent to anchor note'
+              : 'Unconnected note — add a theorem to anchor';
+            if (bodyEl) bodyEl.setAttribute('aria-label', 'Whiteboard note');
+          }
+        }
+      }
+
+      el.classList.toggle('is-port-dragging', uiState.activeNoteAnchorDrag?.noteId === nt.id);
+      el.classList.toggle('is-following-drag', this._isNoteFollowingDrag(nt, uiState));
 
       if (el.dataset.zKey !== zKey) {
         el.dataset.zKey = zKey;
@@ -870,7 +1082,8 @@ export class ForestRenderer {
           }
         }
       }
-      const { x: sx, y: sy } = this.worldToScreen(nt.x, nt.y, camera);
+      const vis = this._getNoteVisualPos(nt, uiState);
+      const { x: sx, y: sy } = this.worldToScreen(vis.x, vis.y, camera);
       const posKey = `${sx.toFixed(2)},${sy.toFixed(2)}`;
       if (el.dataset.posKey !== posKey) {
         el.dataset.posKey = posKey;
@@ -921,15 +1134,12 @@ export class ForestRenderer {
     if (scene.notes && scene.notes.length > 0) {
       for (let i = 0; i < scene.notes.length; i++) {
         const nt = scene.notes[i];
-        mctx.fillStyle = nt.color === 'amber'
-          ? pal.amber
-          : (nt.color === 'sky' || nt.color === 'cyan')
-            ? pal.sky
-            : pal.mint;
+        const vis = this._getNoteVisualPos(nt, uiState);
+        mctx.fillStyle = this._noteAccentColor(nt.color, pal, { forMinimap: true });
         mctx.globalAlpha = 0.55;
         mctx.fillRect(
-          toMiniX(nt.x),
-          toMiniY(nt.y),
+          toMiniX(vis.x),
+          toMiniY(vis.y),
           Math.max(3, nt.w * scale),
           Math.max(2.5, nt.h * scale)
         );

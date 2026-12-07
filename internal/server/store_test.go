@@ -181,7 +181,14 @@ func TestWorkspaceCycleDiagnosticsAndZipRoundTrip(t *testing.T) {
 				Version:     1,
 				TreeOffsets: map[string]lean.Vec2{"preservation": {X: 410, Y: -220}},
 				Notes: []lean.BoardNote{{
-					ID: "note_zip_1", Body: "Preserved across ZIP round-trip", Color: "amber", X: 120, Y: 80,
+					ID:           "note_zip_1",
+					Body:         "Preserved across ZIP round-trip",
+					Color:        "amber",
+					AnchorNodeID: "tree_preservation_r",
+					OffsetX:      180,
+					OffsetY:      -32,
+					X:            590,
+					Y:            -252,
 				}},
 			},
 			"updateLayout": true,
@@ -211,6 +218,12 @@ func TestWorkspaceCycleDiagnosticsAndZipRoundTrip(t *testing.T) {
 		}
 		if gotMain == nil || gotMain.Layout == nil || gotMain.Layout.TreeOffsets["preservation"].X != 410 {
 			t.Fatalf("layout mismatch after %s round-trip: %+v", mode, gotMain)
+		}
+		if len(gotMain.Layout.Notes) != 1 ||
+			gotMain.Layout.Notes[0].AnchorNodeID != "tree_preservation_r" ||
+			gotMain.Layout.Notes[0].OffsetX != 180 ||
+			gotMain.Layout.Notes[0].OffsetY != -32 {
+			t.Fatalf("note anchor mismatch after %s round-trip: %+v", mode, gotMain.Layout.Notes)
 		}
 	}
 

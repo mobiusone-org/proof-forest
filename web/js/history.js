@@ -12,6 +12,26 @@ export function createEmptyLayout(orientation = 'gentzen') {
   };
 }
 
+function normalizeBoardNote(rawNote) {
+  if (!rawNote || typeof rawNote !== 'object') return null;
+  const anchorNodeId = typeof rawNote.anchorNodeId === 'string' ? rawNote.anchorNodeId.trim() : '';
+  const rawColor = String(rawNote.color || 'slate');
+  const norm = {
+    id: String(rawNote.id || ''),
+    body: String(rawNote.body ?? ''),
+    color: rawColor === 'cyan' ? 'sky' : rawColor,
+    x: Number.isFinite(Number(rawNote.x)) ? Math.round(Number(rawNote.x)) : 0,
+    y: Number.isFinite(Number(rawNote.y)) ? Math.round(Number(rawNote.y)) : 0,
+  };
+  if (rawNote.title) norm.title = String(rawNote.title);
+  if (anchorNodeId) {
+    norm.anchorNodeId = anchorNodeId;
+    norm.offsetX = Number.isFinite(Number(rawNote.offsetX)) ? Math.round(Number(rawNote.offsetX)) : 0;
+    norm.offsetY = Number.isFinite(Number(rawNote.offsetY)) ? Math.round(Number(rawNote.offsetY)) : 0;
+  }
+  return norm;
+}
+
 export function normalizeLayout(raw, fallbackOrientation = 'gentzen') {
   if (!raw || typeof raw !== 'object') {
     return createEmptyLayout(fallbackOrientation);
@@ -24,7 +44,7 @@ export function normalizeLayout(raw, fallbackOrientation = 'gentzen') {
     treeOffsets: copy.treeOffsets && typeof copy.treeOffsets === 'object' ? copy.treeOffsets : {},
     nodeOffsets: copy.nodeOffsets && typeof copy.nodeOffsets === 'object' ? copy.nodeOffsets : {},
     foldedNodes: copy.foldedNodes && typeof copy.foldedNodes === 'object' ? copy.foldedNodes : {},
-    notes: Array.isArray(copy.notes) ? copy.notes : [],
+    notes: Array.isArray(copy.notes) ? copy.notes.map(normalizeBoardNote).filter(Boolean) : [],
   };
 }
 
@@ -172,6 +192,20 @@ function applyBatchTreeIdMigrations(layout, moves) {
 
   migratePrefixedMap(layout.nodeOffsets);
   migratePrefixedMap(layout.foldedNodes);
+
+  if (Array.isArray(layout.notes)) {
+    for (const nt of layout.notes) {
+      if (!nt || typeof nt.anchorNodeId !== 'string' || !nt.anchorNodeId) continue;
+      for (const { oldTreeId, newTreeId } of moves) {
+        if (oldTreeId && newTreeId && oldTreeId !== newTreeId && isNodeKeyForTreeId(nt.anchorNodeId, oldTreeId)) {
+          nt.anchorNodeId = `${newTreeId}${nt.anchorNodeId.slice(oldTreeId.length)}`;
+          changed = true;
+          break;
+        }
+      }
+    }
+  }
+
   return changed;
 }
 

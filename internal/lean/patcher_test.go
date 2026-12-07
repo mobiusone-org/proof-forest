@@ -42,6 +42,16 @@ func TestElaborateImportsHiddenSorryAndEmbeddedLayout(t *testing.T) {
 		Version:     1,
 		Orientation: "gentzen",
 		TreeOffsets: map[string]Vec2{"demo": {X: 320, Y: -140}},
+		Notes: []BoardNote{{
+			ID:           "note_demo_1",
+			Body:         "Apply hpq first",
+			Color:        "mint",
+			AnchorNodeID: "tree_demo_r_0",
+			OffsetX:      164,
+			OffsetY:      -28,
+			X:            484,
+			Y:            -168,
+		}},
 	}
 	drv := DriverForFilename("Demo.lean")
 	embedded := drv.EmbedLayoutComment(origLean, layout)
@@ -54,6 +64,12 @@ func TestElaborateImportsHiddenSorryAndEmbeddedLayout(t *testing.T) {
 	extracted := drv.ExtractEmbeddedLayout(embedded)
 	if extracted == nil || extracted.TreeOffsets["demo"].X != 320 {
 		t.Fatalf("failed to extract embedded layout: %+v", extracted)
+	}
+	if len(extracted.Notes) != 1 ||
+		extracted.Notes[0].AnchorNodeID != "tree_demo_r_0" ||
+		extracted.Notes[0].OffsetX != 164 ||
+		extracted.Notes[0].OffsetY != -28 {
+		t.Fatalf("failed to preserve anchored BoardNote across embedded comment round-trip: %+v", extracted.Notes)
 	}
 
 	// 2. `import Std` elaborates cleanly and unknown imports report a single line-1 header error

@@ -25,13 +25,28 @@ export function canonicalLayoutSig(layout) {
     trees: sortMapEntries(layout.treeOffsets),
     nodes: sortMapEntries(layout.nodeOffsets),
     folds: Object.keys(layout.foldedNodes || {}).filter((k) => layout.foldedNodes[k]).toSorted(),
-    notes: (layout.notes || []).map((n) => ({
-      id: n.id,
-      b: n.body || '',
-      c: n.color || 'mint',
-      x: Math.round(n.x || 0),
-      y: Math.round(n.y || 0),
-    })),
+    notes: (layout.notes || []).map((n) => {
+      const anchor = typeof n.anchorNodeId === 'string' ? n.anchorNodeId.trim() : '';
+      const rawColor = String(n.color || 'slate');
+      const color = rawColor === 'cyan' ? 'sky' : rawColor;
+      if (anchor) {
+        return {
+          id: n.id,
+          b: n.body || '',
+          c: color,
+          a: anchor,
+          ox: Math.round(n.offsetX || 0),
+          oy: Math.round(n.offsetY || 0),
+        };
+      }
+      return {
+        id: n.id,
+        b: n.body || '',
+        c: color,
+        x: Math.round(n.x || 0),
+        y: Math.round(n.y || 0),
+      };
+    }),
   };
   return JSON.stringify(norm);
 }

@@ -1186,38 +1186,6 @@ summary:focus-visible,
   gap: 6px;
 }
 
-.sync-btn {
-  padding-inline: 0.45rem;
-  border-color: transparent;
-  background: transparent;
-}
-
-.sync-state {
-  flex: none;
-  font-size: var(--fs-2xs);
-  font-weight: 600;
-  letter-spacing: 0.04em;
-  padding: 1px 6px;
-  border-radius: 4px;
-  background: var(--bg-code);
-  color: var(--text-muted);
-}
-
-.sync-state.is-saved {
-  color: var(--text-muted);
-  background: transparent;
-}
-
-.sync-state.is-dirty {
-  color: var(--amber);
-  background: var(--amber-tint);
-}
-
-.sync-state.is-playground {
-  color: var(--sky);
-  background: color-mix(in oklab, var(--sky) 14%, transparent);
-}
-
 /* Collapsible Slim Left Project File Explorer */
 .file-drawer {
   width: 100%;
@@ -3048,7 +3016,9 @@ hr.popover-sep {
   cursor: grab;
 }
 
-.canvas-stage.is-pan-mode .v-sequent-row {
+.canvas-stage.is-pan-mode .v-sequent-row,
+.canvas-stage.is-pan-mode .v-board-note,
+.canvas-stage.is-pan-mode .v-board-note * {
   cursor: grab;
 }
 
@@ -3151,7 +3121,7 @@ hr.popover-sep {
 .v-board-note {
   --note-z: 1;
   --note-scale: 1;
-  --note-accent: var(--mint);
+  --note-accent: var(--text-secondary);
   position: absolute;
   top: 0;
   left: 0;
@@ -3166,6 +3136,20 @@ hr.popover-sep {
   flex-direction: column;
   gap: calc(5px * var(--note-scale));
   z-index: 2;
+  transition: opacity 120ms ease;
+
+  @media (prefers-reduced-motion: reduce) {
+    transition: none;
+  }
+}
+
+.v-board-note.is-following-drag {
+  opacity: 0.42;
+  pointer-events: none;
+}
+
+.v-board-note[data-color="mint"] {
+  --note-accent: var(--mint);
 }
 
 .v-board-note[data-color="amber"] {
@@ -3177,37 +3161,165 @@ hr.popover-sep {
   --note-accent: var(--sky);
 }
 
-.v-board-note:focus-within {
+.v-board-note[data-color="violet"] {
+  --note-accent: var(--axiomatic);
+}
+
+.v-board-note.is-editing {
   z-index: 6;
-  border-color: color-mix(in oklab, var(--note-accent) 60%, var(--border-mid));
-  box-shadow:
-    0 0 0 2px color-mix(in oklab, var(--note-accent) 20%, transparent),
-    var(--shadow-popover);
+  border-color: var(--border-strong);
+  box-shadow: var(--shadow-popover);
 }
 
 .v-note-head {
   display: flex;
   align-items: center;
   gap: calc(6px * var(--note-scale));
-  min-block-size: calc(16px * var(--note-scale));
+  min-block-size: calc(22px * var(--note-scale));
   cursor: grab;
 }
 
-.v-note-dot {
-  inline-size: calc(9px * var(--note-scale));
-  block-size: calc(9px * var(--note-scale));
+.v-note-conn {
+  display: inline-flex;
+  align-items: center;
+  min-block-size: calc(22px * var(--note-scale));
+  max-inline-size: calc(164px * var(--note-scale));
+  border-radius: calc(6px * var(--note-scale));
+  border: 1px solid transparent;
+  background: transparent;
+  flex: 0 1 auto;
+  min-inline-size: 0;
+
+  &[hidden] {
+    display: none;
+  }
+
+  &.is-anchored {
+    background: var(--bg-code);
+    border-color: var(--border-mid);
+  }
+
+  .v-board-note.is-port-dragging &.is-anchored {
+    border-color: var(--note-accent);
+  }
+}
+
+.v-note-port {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  inline-size: calc(20px * var(--note-scale));
+  block-size: calc(20px * var(--note-scale));
   padding: 0;
+  border: 0;
   border-radius: 50%;
-  border: 1px solid color-mix(in oklab, var(--note-accent) 65%, transparent);
-  background: var(--note-accent);
-  cursor: pointer;
+  background: transparent;
+  cursor: crosshair;
   flex: none;
+
+  .v-note-conn:not(.is-anchored) > & {
+    margin-inline-start: calc(-3px * var(--note-scale));
+  }
+
+  &:focus-visible {
+    outline: 2px solid var(--note-accent);
+    outline-offset: 2px;
+  }
+}
+
+.v-note-port-svg {
+  inline-size: calc(16px * var(--note-scale));
+  block-size: calc(16px * var(--note-scale));
+  overflow: visible;
+  pointer-events: none;
+}
+
+.v-note-port-halo {
+  fill: transparent;
+}
+
+.v-note-port-ring {
+  fill: none;
+  stroke: var(--note-accent);
+  stroke-width: 1.4;
+}
+
+.v-note-port.is-anchored .v-note-port-ring {
+  fill: var(--note-accent);
+  stroke: var(--note-accent);
+}
+
+.v-board-note.is-port-dragging .v-note-port-halo,
+.v-note-port:focus-visible .v-note-port-halo {
+  fill: color-mix(in oklab, var(--note-accent) 20%, transparent);
+}
+
+.v-board-note.is-port-dragging .v-note-port-ring,
+.v-note-port:focus-visible .v-note-port-ring {
+  fill: var(--note-accent);
+  stroke: var(--note-accent);
+}
+
+@media (hover: hover) {
+  .v-note-port:hover .v-note-port-halo {
+    fill: color-mix(in oklab, var(--note-accent) 20%, transparent);
+  }
+
+  .v-note-port:hover .v-note-port-ring {
+    fill: var(--note-accent);
+    stroke: var(--note-accent);
+  }
+}
+
+.v-note-target {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  align-self: stretch;
+  padding-inline: calc(6px * var(--note-scale)) calc(7px * var(--note-scale));
+  border: 0;
+  border-start-end-radius: calc(5px * var(--note-scale));
+  border-end-end-radius: calc(5px * var(--note-scale));
+  background: transparent;
+  color: var(--text-secondary);
+  font-family: var(--font-math);
+  font-size: calc(var(--fs-xs) * var(--note-z));
+  line-height: 1.2;
+  cursor: pointer;
+  flex: 0 1 auto;
+  min-inline-size: 0;
+
+  &[hidden] {
+    display: none;
+  }
+
+  &::before {
+    content: "";
+    position: absolute;
+    inset-inline-start: 0;
+    inset-block: calc(3.5px * var(--note-scale));
+    inline-size: 1px;
+    background: var(--border-subtle);
+    pointer-events: none;
+  }
+
+  &:focus-visible {
+    outline: 2px solid var(--note-accent);
+    outline-offset: 1px;
+  }
 
   @media (hover: hover) {
     &:hover {
-      scale: 1.2;
+      color: var(--text-primary);
+      background: var(--bg-hover);
     }
   }
+}
+
+.v-note-target-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .v-note-grip {
@@ -3216,12 +3328,12 @@ hr.popover-sep {
   display: flex;
   align-items: center;
   justify-content: center;
-  min-inline-size: calc(24px * var(--note-scale));
+  min-inline-size: calc(16px * var(--note-scale));
   cursor: grab;
 
   &::before {
     content: "";
-    inline-size: calc(24px * var(--note-scale));
+    inline-size: calc(20px * var(--note-scale));
     block-size: calc(3px * var(--note-scale));
     border-radius: 99px;
     background: var(--border-mid);
@@ -3240,8 +3352,8 @@ hr.popover-sep {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  min-inline-size: calc(18px * var(--note-scale));
-  min-block-size: calc(18px * var(--note-scale));
+  min-inline-size: calc(20px * var(--note-scale));
+  min-block-size: calc(20px * var(--note-scale));
   padding: 0;
   border-radius: calc(5px * var(--note-scale));
   font-size: calc(var(--fs-md) * var(--note-z));
@@ -3252,6 +3364,12 @@ hr.popover-sep {
   opacity: 0.35;
   cursor: pointer;
   flex: none;
+
+  &:focus-visible {
+    opacity: 1;
+    outline: 2px solid var(--note-accent);
+    outline-offset: 2px;
+  }
 
   @media (pointer: coarse) {
     opacity: 0.85;
@@ -3267,7 +3385,8 @@ hr.popover-sep {
 }
 
 .v-board-note:hover .v-note-del,
-.v-board-note:focus-within .v-note-del {
+.v-board-note.is-editing .v-note-del,
+.v-note-del:focus-visible {
   opacity: 0.85;
 }
 
@@ -3306,12 +3425,12 @@ hr.popover-sep {
   &:focus {
     outline: none;
     background: var(--bg-code);
-    border-color: color-mix(in oklab, var(--note-accent) 42%, var(--border-mid));
+    border-color: var(--border-mid);
   }
 }
 
 /* Empty resting note keeps a subtle dashed well so the input area stays visually obvious */
-.v-board-note:not(:focus-within) .v-note-body:placeholder-shown {
+.v-board-note:not(.is-editing) .v-note-body:placeholder-shown {
   border-style: dashed;
   border-color: var(--border-subtle);
   background: color-mix(in oklab, var(--bg-code) 30%, transparent);
@@ -3320,17 +3439,98 @@ hr.popover-sep {
 .v-note-foot {
   display: none;
   align-items: center;
-  justify-content: space-between;
-  gap: calc(8px * var(--note-scale));
   padding-inline: calc(2px * var(--note-scale));
-  font-size: calc(var(--fs-2xs) * var(--note-z));
-  color: var(--text-muted);
   user-select: none;
-  pointer-events: none;
 }
 
-.v-board-note:focus-within .v-note-foot {
+.v-board-note.is-editing .v-note-foot {
   display: flex;
+}
+
+.v-note-swatches {
+  display: inline-flex;
+  align-items: center;
+  gap: calc(5px * var(--note-scale));
+}
+
+.v-note-swatch,
+.popover-color-swatch {
+  --sw-fill: var(--text-secondary);
+  --sw-border: color-mix(in oklab, var(--text-secondary) 75%, var(--border-mid));
+  padding: 0;
+  border-radius: 4px;
+  border: 1px solid var(--sw-border);
+  background: var(--sw-fill);
+  cursor: pointer;
+  flex: none;
+
+  &[data-note-color="mint"] {
+    --sw-fill: var(--mint);
+    --sw-border: color-mix(in oklab, var(--mint) 75%, var(--border-mid));
+  }
+
+  &[data-note-color="amber"] {
+    --sw-fill: var(--amber);
+    --sw-border: color-mix(in oklab, var(--amber) 75%, var(--border-mid));
+  }
+
+  &[data-note-color="sky"] {
+    --sw-fill: var(--sky);
+    --sw-border: color-mix(in oklab, var(--sky) 75%, var(--border-mid));
+  }
+
+  &[data-note-color="violet"] {
+    --sw-fill: var(--axiomatic);
+    --sw-border: color-mix(in oklab, var(--axiomatic) 75%, var(--border-mid));
+  }
+
+  &:is([aria-pressed="true"], [aria-checked="true"]) {
+    box-shadow:
+      0 0 0 1.5px var(--bg-surface),
+      0 0 0 3px var(--text-primary);
+  }
+
+  &:focus-visible {
+    outline: 2px solid var(--mint);
+    outline-offset: 2px;
+  }
+
+  @media (hover: hover) {
+    &:hover {
+      scale: 1.12;
+    }
+  }
+}
+
+.v-note-swatch {
+  inline-size: calc(12px * var(--note-scale));
+  block-size: calc(12px * var(--note-scale));
+  border-radius: calc(3.5px * var(--note-scale));
+}
+
+.popover-color-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 0.3rem 0.5rem;
+}
+
+.popover-color-label {
+  font-family: var(--font-sans);
+  font-size: var(--fs-sm);
+  color: var(--text-secondary);
+}
+
+.popover-color-swatches {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+}
+
+.popover-color-swatch {
+  inline-size: 15px;
+  block-size: 15px;
 }
 
 /* Canvas Stage Top-Left Meta & Top-Right Fullscreen Controls */
@@ -3338,7 +3538,7 @@ hr.popover-sep {
   position: absolute;
   top: 14px;
   left: 16px;
-  max-inline-size: calc(100% - 12.5rem);
+  max-inline-size: calc(100% - 5rem);
   display: flex;
   align-items: center;
   gap: 6px;
@@ -3360,25 +3560,20 @@ hr.popover-sep {
   pointer-events: auto;
   display: inline-flex;
   align-items: center;
-  gap: 5px;
-  min-inline-size: 1.75rem;
-  min-block-size: 1.8rem;
-  padding: 0.25rem 0.62rem;
+  justify-content: center;
+  inline-size: 2rem;
+  block-size: 2rem;
+  padding: 0;
   border-radius: 8px;
   border: 1px solid var(--border-subtle);
   background: var(--bg-surface);
   color: var(--text-secondary);
-  font-family: var(--font-sans);
-  font-size: var(--fs-xs);
-  font-weight: 500;
-  line-height: 1.35;
-  white-space: nowrap;
   cursor: pointer;
   flex: none;
 
   @media (pointer: coarse) {
-    min-inline-size: 40px;
-    min-block-size: 38px;
+    inline-size: 40px;
+    block-size: 40px;
   }
 
   @media (hover: hover) {
@@ -3565,6 +3760,24 @@ hr.popover-sep {
 
 .meta-dot {
   color: var(--text-muted);
+}
+
+.meta-zoom-btn {
+  pointer-events: auto;
+  padding: 0;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+
+  @media (hover: hover) {
+    &:hover {
+      color: var(--text-primary);
+    }
+  }
 }
 
 /* Floating Whiteboard Toolbar — Large 9-Button Island Dock:
@@ -4489,14 +4702,6 @@ dialog::backdrop {
   .stage-meta {
     padding: 0.22rem 0.55rem;
     gap: 5px;
-  }
-
-  #btn-fullscreen {
-    padding-inline: 0.42rem;
-  }
-
-  #fullscreen-btn-label {
-    display: none;
   }
 
   .floating-toolbar {

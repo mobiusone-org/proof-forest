@@ -227,12 +227,15 @@ type MetaLink struct {
 }
 
 type BoardNote struct {
-	ID    string  `json:"id"`
-	Title string  `json:"title,omitempty"`
-	Body  string  `json:"body"`
-	Color string  `json:"color"` // mint | amber | sky
-	X     float64 `json:"x"`
-	Y     float64 `json:"y"`
+	ID           string  `json:"id"`
+	Title        string  `json:"title,omitempty"`
+	Body         string  `json:"body"`
+	Color        string  `json:"color"`                  // slate | mint | amber | sky | violet
+	AnchorNodeID string  `json:"anchorNodeId,omitempty"` // sequent node ID when anchored to a derivation step
+	OffsetX      float64 `json:"offsetX,omitempty"`      // note top-left X offset from anchored sequent center
+	OffsetY      float64 `json:"offsetY,omitempty"`      // note top-left Y offset from anchored sequent center
+	X            float64 `json:"x"`                      // world X (fallback when anchor tree is absent, or unanchored)
+	Y            float64 `json:"y"`                      // world Y (fallback when anchor tree is absent, or unanchored)
 }
 
 type Vec2 struct {

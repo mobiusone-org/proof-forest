@@ -15,9 +15,29 @@ import {
   enqueuePendingLayoutMigration,
   drainPendingLayoutMigrations,
 } from './history.js';
-import { computeForestLayout, resolveStageClickTarget } from './layout.js';
+import {
+  computeForestLayout,
+  resolveStageClickTarget,
+  stepNoteSpringsMap,
+  stepCursorPinnedWheelZoom,
+  PAN_DRAG_TAU,
+  PAN_GLIDE_TAU,
+  createPanVelocityBuffer,
+  resetPanVelocityBuffer,
+  recordPanSample,
+  computePanReleaseScreenVelocity,
+  stepExponentialPan,
+} from './layout.js';
 import { ForestRenderer } from './renderer.js';
-import { formatFormulaHTML, escapeHTML, statusBadgeMeta, verdictBadgeMeta, setTypographyScale, clamp } from './math.js';
+import {
+  formatFormulaHTML,
+  escapeHTML,
+  statusBadgeMeta,
+  verdictBadgeMeta,
+  setTypographyScale,
+  getTypographyMetrics,
+  clamp,
+} from './math.js';
 import { WorkspaceController, buildFolderTree } from './workspace.js';
 import {
   SourceStudio,
@@ -71,6 +91,20 @@ const state = {
     targetY: 0,
     targetZoom: 1.0,
     animating: false,
+    wheelZoom: {
+      active: false,
+      targetZoom: 1.0,
+      anchorWx: 0,
+      anchorWy: 0,
+      anchorSx: 0,
+      anchorSy: 0,
+    },
+    panSmooth: {
+      active: false,
+      targetX: 0,
+      targetY: 0,
+      tau: PAN_DRAG_TAU,
+    },
   },
 
   ui: {
@@ -89,6 +123,13 @@ const state = {
     hoveredCapPortTreeId: null,
     connectTargetNodeId: null,
     activeConnectDrag: null,
+    activeNoteAnchorDrag: null,
+    passiveMoveTreeId: null,
+    passiveMoveBranchId: null,
+    noteSprings: new Map(),
+    hoveredNoteId: null,
+    focusedNoteId: null,
+    hoveredNoteAnchorNodeId: null,
     hoveredSymbol: '',
     activeSourceLine: 0,
     pendingParamAction: null,
@@ -116,7 +157,6 @@ const btnLayoutCode = document.getElementById('btn-layout-code');
 
 const btnFullscreen = document.getElementById('btn-fullscreen');
 const fullscreenIconUse = document.getElementById('fullscreen-icon-use');
-const fullscreenBtnLabel = document.getElementById('fullscreen-btn-label');
 const btnToggleFiles = document.getElementById('btn-toggle-files');
 const filesEdgeIconUse = document.getElementById('files-edge-icon-use');
 const btnToggleInspector = document.getElementById('btn-toggle-inspector');
@@ -150,8 +190,6 @@ const workspaceListEl = document.getElementById('workspace-list');
 const templateListEl = document.getElementById('template-list');
 const wsRenameForm = document.getElementById('ws-rename-form');
 const wsRenameInput = document.getElementById('ws-rename-input');
-const topbarSyncState = document.getElementById('topbar-sync-state');
-const btnSaveCloud = document.getElementById('btn-save-cloud');
 
 const btnExplorerNewFile = document.getElementById('btn-explorer-new-file');
 const btnExplorerImport = document.getElementById('btn-explorer-import');
@@ -180,7 +218,6 @@ const statCulled = document.getElementById('stat-culled');
 const statParse = document.getElementById('stat-parse');
 const statLod = document.getElementById('stat-lod');
 const statZoom = document.getElementById('stat-zoom');
-const statForestSummary = document.getElementById('stat-forest-summary');
 const statOpenGoals = document.getElementById('stat-open-goals');
 const liveStatus = document.getElementById('live-status');
 
@@ -200,7 +237,6 @@ const sourceOutlinePopover = document.getElementById('source-outline-popover');
 const sourceOutlineList = document.getElementById('source-outline-list');
 const btnSourceNextIssue = document.getElementById('btn-source-next-issue');
 const sourceIssueLabel = document.getElementById('source-issue-label');
-const btnSourceRename = document.getElementById('btn-source-rename');
 const editorCaretAnchor = document.getElementById('editor-caret-anchor');
 const editorSuggestPopover = document.getElementById('editor-suggest-popover');
 const editorSuggestList = document.getElementById('editor-suggest-list');
@@ -317,6 +353,8 @@ const ws = new WorkspaceController({
 
     state.layout = normalizeLayout(rec.layout);
     syncOrientationButtons(state.orientation);
+    state.camera.wheelZoom.active = false;
+    state.camera.panSmooth.active = false;
 
     if (rec.camera && !fitAfter) {
       state.camera.x = state.camera.targetX = rec.camera.x;
@@ -396,7 +434,6 @@ const sourceStudio = new SourceStudio({
   outlineListEl: sourceOutlineList,
   nextIssueBtn: btnSourceNextIssue,
   issueLabelEl: sourceIssueLabel,
-  renameBtn: btnSourceRename,
   caretAnchorEl: editorCaretAnchor,
   suggestPopover: editorSuggestPopover,
   suggestListEl: editorSuggestList,
@@ -517,11 +554,26 @@ async function init() {
   const reducedMotionMql = window.matchMedia('(prefers-reduced-motion: reduce)');
   reducedMotionMql.addEventListener?.('change', (e) => {
     state.reducedMotion = e.matches;
-    if (e.matches && state.camera.animating) {
-      state.camera.x = state.camera.targetX;
-      state.camera.y = state.camera.targetY;
-      state.camera.zoom = state.camera.targetZoom;
-      state.camera.animating = false;
+    if (e.matches) {
+      clearNoteSprings();
+      if (state.camera.panSmooth.active) {
+        state.camera.x = state.camera.panSmooth.targetX;
+        state.camera.y = state.camera.panSmooth.targetY;
+        state.camera.panSmooth.active = false;
+      }
+      if (state.camera.wheelZoom.active) {
+        const wz = state.camera.wheelZoom;
+        state.camera.zoom = wz.targetZoom;
+        state.camera.x = wz.anchorWx - (wz.anchorSx - renderer.width * 0.5) / wz.targetZoom;
+        state.camera.y = wz.anchorWy - (wz.anchorSy - renderer.height * 0.5) / wz.targetZoom;
+        wz.active = false;
+      }
+      if (state.camera.animating) {
+        state.camera.x = state.camera.targetX;
+        state.camera.y = state.camera.targetY;
+        state.camera.zoom = state.camera.targetZoom;
+        state.camera.animating = false;
+      }
     }
   });
 
@@ -636,7 +688,15 @@ function applyFontScale(pct, persist = true) {
   const rootRemPx = parseFloat(getComputedStyle(document.documentElement).fontSize) || 16;
   setTypographyScale(uiMultiplier * (rootRemPx / 16));
 
-  if (fontBtnLabel) fontBtnLabel.textContent = `${clamped}%`;
+  const isDefaultScale = clamped === 100;
+  if (fontBtnLabel) {
+    fontBtnLabel.textContent = `${clamped}%`;
+    fontBtnLabel.hidden = isDefaultScale;
+  }
+  btnFontSize?.classList.toggle('icon-btn', isDefaultScale);
+  if (btnFontSize) {
+    btnFontSize.title = `Adjust UI and derivation font size (${clamped}%)`;
+  }
   if (fontScaleVal) fontScaleVal.textContent = `${clamped}%`;
   if (fontScaleRange) fontScaleRange.value = String(clamped);
   document.querySelectorAll('.font-preset-btn').forEach((btn) => {
@@ -1363,6 +1423,8 @@ function focusTheoremTreeOnBoard(treeId, focusNode = null, { preferStep = false,
     state.camera.x = state.camera.targetX = (layoutTree.minX + layoutTree.maxX) * 0.5;
     state.camera.y = state.camera.targetY = (layoutTree.minY + layoutTree.maxY) * 0.5;
     state.camera.animating = false;
+    state.camera.wheelZoom.active = false;
+    state.camera.panSmooth.active = false;
     pendingFocusTreeIdOnReveal = treeId;
     pendingFitOnReveal = false;
     return;
@@ -1545,12 +1607,11 @@ function syncPaneLayoutControls() {
   btnLayoutCode?.setAttribute('aria-pressed', String(isCode));
 
   if (btnFullscreen) {
+    const fsLabel = isFullscreen ? 'Exit Fullscreen whiteboard' : 'Fullscreen whiteboard';
     btnFullscreen.setAttribute('aria-pressed', String(isFullscreen));
-    btnFullscreen.setAttribute('aria-label', isFullscreen ? 'Exit Fullscreen whiteboard' : 'Fullscreen whiteboard');
+    btnFullscreen.setAttribute('aria-label', fsLabel);
+    btnFullscreen.title = `${fsLabel} (\\)`;
     fullscreenIconUse?.setAttribute('href', isFullscreen ? '#ico-minimize' : '#ico-maximize');
-    if (fullscreenBtnLabel) {
-      fullscreenBtnLabel.textContent = isFullscreen ? 'Exit Fullscreen' : 'Fullscreen';
-    }
   }
 
   // Sync unified vertical-center edge tabs (`‹` / `›`) for both expanded and collapsed states
@@ -1717,32 +1778,14 @@ function syncCloudTopbarUI() {
 
   const active = ws.activeFile;
   const btnElaborate = document.getElementById('btn-elaborate');
-  if (topbarSyncState) {
-    if (!canWrite) {
-      if (canForkCurrent) {
-        topbarSyncState.textContent = active?.dirty ? `● Fork & Save ${SHORTCUTS.mod}S` : 'Read-only · Fork';
-        topbarSyncState.className = active?.dirty ? 'sync-state is-dirty' : 'sync-state is-playground';
-        if (btnSaveCloud) btnSaveCloud.title = `Fork a writable copy into your workspaces (${SHORTCUTS.mod}S)`;
-      } else {
-        topbarSyncState.textContent = active?.dirty ? '● Playground (unsaved)' : 'Playground';
-        topbarSyncState.className = active?.dirty ? 'sync-state is-dirty' : 'sync-state is-playground';
-        if (btnSaveCloud) btnSaveCloud.title = 'Stateless playground mode — click to Export .lean';
-      }
-    } else if (active?.saving) {
-      topbarSyncState.textContent = 'Saving…';
-      topbarSyncState.className = 'sync-state';
-      if (btnSaveCloud) btnSaveCloud.title = `Save file to cloud workspace (${SHORTCUTS.mod}S)`;
-    } else if (active?.dirty) {
-      topbarSyncState.textContent = `● Save ${SHORTCUTS.mod}S`;
-      topbarSyncState.className = 'sync-state is-dirty';
-      if (btnSaveCloud) btnSaveCloud.title = `Save file to cloud workspace (${SHORTCUTS.mod}S)`;
-    } else {
-      topbarSyncState.textContent = 'Saved';
-      topbarSyncState.className = 'sync-state is-saved';
-      if (btnSaveCloud) btnSaveCloud.title = `Save file to cloud workspace (${SHORTCUTS.mod}S)`;
-    }
+  if (btnElaborate) {
+    btnElaborate.classList.toggle('is-dirty', Boolean(active?.dirty));
+    btnElaborate.title = !canWrite
+      ? `Re-elaborate proof source (${SHORTCUTS.mod}Enter)`
+      : active?.saving
+        ? 'Saving & elaborating…'
+        : `Elaborate & save proof source (${SHORTCUTS.mod}Enter / ${SHORTCUTS.mod}S)`;
   }
-  btnElaborate?.classList.toggle('is-dirty', Boolean(active?.dirty));
 
   syncDocumentTitle(state.forest);
 }
@@ -2201,6 +2244,7 @@ function syncEngineBadge({ engineMode = '', leanVersion = '', language = '' } = 
 
 function applyUnverifiedSource(filename, source, reason = '') {
   hidePopoverSafe(nodeContextMenu);
+  clearNoteSprings();
   state.forest = null;
   state.scene = null;
   state.ui.selectedNodeId = null;
@@ -2210,10 +2254,10 @@ function applyUnverifiedSource(filename, source, reason = '') {
   sourceStudio.setForest({ filename, source, trees: [], diagnostics: [] }, { filename });
   renderDiagnostics([]);
 
-  if (statForestSummary) statForestSummary.textContent = '0 theorems';
   statNodes.textContent = '0';
   statParse.textContent = '—';
   statOpenGoals.textContent = 'PENDING';
+  statOpenGoals.hidden = false;
   inspectorBody.innerHTML = `<p class="empty-hint">Verification skipped while server is busy — press Elaborate (${SHORTCUTS.elaborate}) to verify.</p>`;
   if (reason) {
     announceStatus(`Opened ${filename}; verification skipped (${reason}) — press ${SHORTCUTS.elaborate} to retry`);
@@ -2238,6 +2282,7 @@ function applyForest(forest, fitAfter = false, preferredNodeId = null) {
   state.forest = forest;
   state.ui.pendingParamAction = null;
   state.ui.boardStale = false;
+  clearNoteSprings();
   rebuildScene();
 
   syncDocumentTitle(forest);
@@ -2253,15 +2298,12 @@ function applyForest(forest, fitAfter = false, preferredNodeId = null) {
 
   syncEngineBadge(forest);
 
-  const treeCount = forest.trees?.length ?? 0;
   const openCount = forest.stats?.openGoals ?? 0;
-  if (statForestSummary) {
-    statForestSummary.textContent = `${treeCount} ${treeCount === 1 ? 'theorem' : 'theorems'}`;
-  }
   statNodes.textContent = String(forest.stats?.totalNodes ?? 0);
   const us = forest.parseTimeUs ?? 1;
   statParse.textContent = us >= 1000 ? `${(us / 1000).toFixed(1)} ms` : `${us} µs`;
-  statOpenGoals.textContent = `${openCount} OPEN`;
+  statOpenGoals.textContent = openCount > 0 ? `${openCount} OPEN` : '';
+  statOpenGoals.hidden = openCount === 0;
 
   if (fitAfter) {
     fitForestToScreen(true);
@@ -2278,9 +2320,40 @@ function applyForest(forest, fitAfter = false, preferredNodeId = null) {
 }
 
 let sceneEpoch = 0;
+let noteSpringEpoch = 0;
 let prevFoldPressed = null;
 let prevFoldDisabled = null;
 let prevArrangeDisabled = null;
+
+function clearNoteSprings() {
+  if (state.ui.noteSprings.size > 0) {
+    state.ui.noteSprings.clear();
+    noteSpringEpoch++;
+  }
+}
+
+function isNoteFollowingActiveDrag(nt) {
+  const anchorId = nt?.resolvedAnchorId || '';
+  if (!anchorId) return false;
+  if (state.ui.passiveMoveTreeId && nt.resolvedTreeId === state.ui.passiveMoveTreeId) {
+    return true;
+  }
+  const br = state.ui.passiveMoveBranchId;
+  if (br && (anchorId === br || anchorId.startsWith(`${br}_`))) {
+    return true;
+  }
+  return false;
+}
+
+function seedNoteSpringsForActiveDrag() {
+  if (state.reducedMotion || !state.scene?.notes) return;
+  for (let i = 0; i < state.scene.notes.length; i++) {
+    const nt = state.scene.notes[i];
+    if (isNoteFollowingActiveDrag(nt) && !state.ui.noteSprings.has(nt.id)) {
+      state.ui.noteSprings.set(nt.id, { x: nt.x, y: nt.y, vx: 0, vy: 0 });
+    }
+  }
+}
 
 function syncToolbarState() {
   const btnFold = document.getElementById('btn-fold-depth');
@@ -2348,6 +2421,8 @@ function rebuildScene() {
 }
 
 function setCameraTarget(wx, wy, zoom, { instant = false } = {}) {
+  state.camera.wheelZoom.active = false;
+  state.camera.panSmooth.active = false;
   if (instant || state.reducedMotion) {
     state.camera.x = state.camera.targetX = wx;
     state.camera.y = state.camera.targetY = wy;
@@ -2373,6 +2448,8 @@ function fitForestToScreen(instant = false) {
     state.camera.x = state.camera.targetX = targetX;
     state.camera.y = state.camera.targetY = targetY;
     state.camera.animating = false;
+    state.camera.wheelZoom.active = false;
+    state.camera.panSmooth.active = false;
     pendingFitOnReveal = true;
     return;
   }
@@ -2436,6 +2513,12 @@ function wireCanvasInteractions() {
     return true;
   };
 
+  let lastWheelZoomTs = 0;
+  let trackpadGlideUntil = 0;
+  let continuousTrackpadZoomUntil = 0;
+  const panVelocityBuf = createPanVelocityBuffer(8);
+  const panRelVelScratch = { vx: 0, vy: 0 };
+
   canvasStage.addEventListener('wheel', (e) => {
     const activeNoteTa = e.target.closest?.('textarea.v-note-body');
     if (
@@ -2450,30 +2533,73 @@ function wireCanvasInteractions() {
     e.preventDefault();
     cancelPendingStageMenuOpen();
     state.camera.animating = false;
+    state.camera.panSmooth.active = false;
 
+    const now = performance.now();
     const rect = canvasStage.getBoundingClientRect();
     const sx = e.clientX - rect.left;
     const sy = e.clientY - rect.top;
 
-    const isTrackpadGlide = !e.ctrlKey && !e.metaKey && Math.abs(e.deltaX) > 0;
+    if (!e.ctrlKey && !e.metaKey && Math.abs(e.deltaX) > 0) {
+      trackpadGlideUntil = now + 160;
+    }
+    const isTrackpadGlide = !e.ctrlKey && !e.metaKey && (Math.abs(e.deltaX) > 0 || now < trackpadGlideUntil);
     if (isTrackpadGlide) {
+      state.camera.wheelZoom.active = false;
       state.camera.x += e.deltaX / state.camera.zoom;
       state.camera.y += e.deltaY / state.camera.zoom;
       return;
     }
 
-    const worldBefore = renderer.screenToWorld(sx, sy, state.camera);
-    const sensitivity = e.ctrlKey ? 0.0085 : 0.0018;
-    const factor = Math.exp(-e.deltaY * sensitivity);
-    const nextZoom = clamp(state.camera.zoom * factor, 0.08, 4.00);
+    const pixelDeltaY = e.deltaMode === 1
+      ? e.deltaY * 33
+      : (e.deltaMode === 2 ? e.deltaY * 300 : e.deltaY);
+    if (pixelDeltaY === 0) return;
 
-    state.camera.zoom = nextZoom;
-    state.camera.x = worldBefore.x - (sx - renderer.width * 0.5) / nextZoom;
-    state.camera.y = worldBefore.y - (sy - renderer.height * 0.5) / nextZoom;
+    const dtWheel = now - lastWheelZoomTs;
+    lastWheelZoomTs = now;
+
+    // Keep continuous 60-120Hz trackpad pinch & trackpad momentum streams 1:1 direct (no double-inertia)
+    const isFineTrackpadPinch = e.ctrlKey && e.deltaMode === 0 && Math.abs(pixelDeltaY) < 40;
+    if (!e.ctrlKey && e.deltaMode === 0 && dtWheel < 22 && Math.abs(pixelDeltaY) < 14) {
+      continuousTrackpadZoomUntil = now + 140;
+    }
+    const useDirectZoom = state.reducedMotion || isFineTrackpadPinch || now < continuousTrackpadZoomUntil;
+
+    const sensitivity = e.ctrlKey ? 0.0085 : 0.0018;
+    const factor = Math.exp(-pixelDeltaY * sensitivity);
+
+    if (useDirectZoom) {
+      state.camera.wheelZoom.active = false;
+      const worldBefore = renderer.screenToWorld(sx, sy, state.camera);
+      const nextZoom = clamp(state.camera.zoom * factor, 0.08, 4.00);
+      state.camera.zoom = nextZoom;
+      state.camera.x = worldBefore.x - (sx - renderer.width * 0.5) / nextZoom;
+      state.camera.y = worldBefore.y - (sy - renderer.height * 0.5) / nextZoom;
+      return;
+    }
+
+    // Discrete notched mouse wheel: smooth short log-zoom interpolation pinned strictly at cursor `(sx, sy)`
+    const wz = state.camera.wheelZoom;
+    const baseZoom = wz.active ? wz.targetZoom : state.camera.zoom;
+    const nextTargetZoom = clamp(baseZoom * factor, 0.08, 4.00);
+    const worldUnderCursor = renderer.screenToWorld(sx, sy, state.camera);
+
+    wz.anchorWx = worldUnderCursor.x;
+    wz.anchorWy = worldUnderCursor.y;
+    wz.anchorSx = sx;
+    wz.anchorSy = sy;
+    wz.targetZoom = nextTargetZoom;
+    wz.active = Math.abs(Math.log(nextTargetZoom / state.camera.zoom)) > 0.0007;
+    if (!wz.active) {
+      state.camera.zoom = nextTargetZoom;
+      state.camera.x = wz.anchorWx - (sx - renderer.width * 0.5) / nextTargetZoom;
+      state.camera.y = wz.anchorWy - (sy - renderer.height * 0.5) / nextTargetZoom;
+    }
   }, { passive: false });
 
   canvasStage.addEventListener('dblclick', (e) => {
-    if (isStageChromeTarget(e.target)) return;
+    if (isStageChromeTarget(e.target) || e.target?.closest?.('.v-board-note')) return;
     if (!state.scene) return;
     hidePopoverSafe(nodeContextMenu);
     const rect = canvasStage.getBoundingClientRect();
@@ -2492,27 +2618,70 @@ function wireCanvasInteractions() {
     }
   });
 
-  const NOTE_COLOR_CYCLE = ['mint', 'amber', 'sky'];
   const supportsFieldSizing = typeof CSS !== 'undefined' && CSS.supports?.('field-sizing', 'content');
-  let activeNoteEdit = null;
+
+  domOverlay.addEventListener('pointerdown', (e) => {
+    if (
+      e.button === 0 &&
+      e.target.closest('[data-action="set-note-color"], [data-action="del-note"]')
+    ) {
+      e.preventDefault();
+    }
+  });
 
   domOverlay.addEventListener('click', (e) => {
+    const targetBtn = e.target.closest('[data-note-target]');
+    if (targetBtn && e.detail === 0) {
+      e.stopPropagation();
+      const sceneNt = state.scene?.notes?.find((n) => n.id === targetBtn.dataset.noteTarget);
+      if (sceneNt?.resolvedAnchorId) {
+        selectNode(sceneNt.resolvedAnchorId, false);
+        const targetNode = state.scene?.nodesById.get(sceneNt.resolvedAnchorId);
+        if (targetNode) ensureNodeVisibleInStage(targetNode, { minZoom: 0.72 });
+        setPaneVisibility({ inspectorOpen: true });
+      }
+      return;
+    }
+
+    const portBtn = e.target.closest('[data-note-port]');
+    if (portBtn && e.detail === 0) {
+      e.stopPropagation();
+      const noteId = portBtn.dataset.notePort;
+      const nt = state.layout.notes?.find((n) => n.id === noteId);
+      const sceneNt = state.scene?.notes?.find((n) => n.id === noteId);
+      if (sceneNt?.resolvedAnchorId) {
+        selectNode(sceneNt.resolvedAnchorId, false);
+        const targetNode = state.scene?.nodesById.get(sceneNt.resolvedAnchorId);
+        if (targetNode) ensureNodeVisibleInStage(targetNode, { minZoom: 0.72 });
+        setPaneVisibility({ inspectorOpen: true });
+      } else if (nt && sceneNt) {
+        const nearest = findNearestVisibleSequent(sceneNt.x + sceneNt.w * 0.5, sceneNt.y + 24);
+        if (nearest) {
+          pushCurrentStateToUndo('Anchor note to sequent');
+          nt.anchorNodeId = nearest.id;
+          nt.offsetX = Math.round(sceneNt.x - nearest.cx);
+          nt.offsetY = Math.round(sceneNt.y - nearest.cy);
+          rebuildScene();
+          ws.scheduleLayoutAutoSave(state.layout);
+          selectNode(nearest.id, false);
+          announceStatus(`Anchored note to ⊢ ${nearest.goal}`);
+        }
+      }
+      return;
+    }
+
     const actionBtn = e.target.closest('[data-action]');
     if (!actionBtn) return;
     if (actionBtn.dataset.action === 'del-note') {
       e.stopPropagation();
       deleteBoardNote(actionBtn.dataset.noteId);
-    } else if (actionBtn.dataset.action === 'cycle-note-color') {
+    } else if (actionBtn.dataset.action === 'set-note-color') {
       e.stopPropagation();
-      const nt = state.layout.notes.find((n) => n.id === actionBtn.dataset.noteId);
-      if (!nt) return;
-      pushCurrentStateToUndo('Change note color');
-      const curIdx = NOTE_COLOR_CYCLE.indexOf(nt.color || 'mint');
-      nt.color = NOTE_COLOR_CYCLE[(curIdx + 1) % NOTE_COLOR_CYCLE.length];
-      const card = actionBtn.closest('.v-board-note');
-      if (card) card.dataset.color = nt.color;
-      rebuildScene();
-      ws.scheduleLayoutAutoSave(state.layout);
+      setBoardNoteColor(
+        actionBtn.dataset.noteId,
+        actionBtn.dataset.noteColor,
+        actionBtn.closest('.v-board-note'),
+      );
     }
   });
 
@@ -2520,18 +2689,40 @@ function wireCanvasInteractions() {
     if (state.drag) return;
     const sub = e.target.closest('.subexpr');
     state.ui.hoveredSymbol = sub ? sub.dataset.subexpr || '' : '';
+
+    const noteCard = e.target.closest('.v-board-note');
+    if (noteCard && state.scene?.notes) {
+      const sNt = state.scene.notes.find((n) => n.id === noteCard.dataset.noteId);
+      state.ui.hoveredNoteId = sNt ? sNt.id : null;
+      state.ui.hoveredNoteAnchorNodeId = sNt?.resolvedAnchorId || null;
+    }
   });
   domOverlay.addEventListener('mouseout', (e) => {
     if (state.drag) return;
     if (e.target.closest('.subexpr')) {
       state.ui.hoveredSymbol = '';
     }
+    const noteCard = e.target.closest('.v-board-note');
+    if (noteCard && (!e.relatedTarget || !noteCard.contains(e.relatedTarget))) {
+      state.ui.hoveredNoteId = null;
+      const focusedNt = state.ui.focusedNoteId
+        ? state.scene?.notes?.find((n) => n.id === state.ui.focusedNoteId)
+        : null;
+      state.ui.hoveredNoteAnchorNodeId = focusedNt?.resolvedAnchorId || null;
+    }
   });
 
   domOverlay.addEventListener('focusin', (e) => {
     const card = e.target.closest('.v-board-note');
     if (!card || !state.layout.notes) return;
+    if (!e.target.closest('.v-note-body, .v-note-foot')) return;
+    card.classList.add('is-editing');
     const noteId = card.dataset.noteId;
+    state.ui.focusedNoteId = noteId;
+    const sNt = state.scene?.notes?.find((n) => n.id === noteId);
+    if (sNt?.resolvedAnchorId) {
+      state.ui.hoveredNoteAnchorNodeId = sNt.resolvedAnchorId;
+    }
     if (activeNoteEdit && activeNoteEdit.noteId === noteId) return;
     const nt = state.layout.notes.find((n) => n.id === noteId);
     if (!nt) return;
@@ -2545,15 +2736,31 @@ function wireCanvasInteractions() {
   domOverlay.addEventListener('focusout', (e) => {
     const card = e.target.closest('.v-board-note');
     if (!card) return;
-    if (e.relatedTarget && card.contains(e.relatedTarget)) return;
+    if (
+      e.relatedTarget &&
+      card.contains(e.relatedTarget) &&
+      e.relatedTarget.closest('.v-note-body, .v-note-foot')
+    ) {
+      return;
+    }
+    card.classList.remove('is-editing');
+    if (state.ui.focusedNoteId === card.dataset.noteId) {
+      state.ui.focusedNoteId = null;
+      const hovNt = state.ui.hoveredNoteId
+        ? state.scene?.notes?.find((n) => n.id === state.ui.hoveredNoteId)
+        : null;
+      state.ui.hoveredNoteAnchorNodeId = hovNt?.resolvedAnchorId || null;
+    }
     const nt = state.layout.notes?.find((n) => n.id === card.dataset.noteId);
     if (nt && activeNoteEdit && activeNoteEdit.noteId === nt.id) {
       if ((nt.body ?? '') !== activeNoteEdit.origBody) {
         commitUndoSnapshot(activeNoteEdit.snap);
         ws.scheduleLayoutAutoSave(state.layout);
       }
-      if (card.offsetHeight > 0) {
-        nt._worldH = Math.round(card.offsetHeight / state.camera.zoom);
+      const footH = card.querySelector('.v-note-foot')?.offsetHeight || 0;
+      const restingPx = Math.max(0, card.offsetHeight - footH);
+      if (restingPx > 0) {
+        nt._worldH = Math.round(restingPx / state.camera.zoom);
       }
       rebuildScene();
     }
@@ -2590,9 +2797,13 @@ function wireCanvasInteractions() {
         }
         const card = noteBody.closest('.v-board-note');
         if (card) {
-          card.dataset.contentSig = `${nt.color || 'mint'}|${nt.body}`;
+          card.dataset.contentSig = `${nt.color || 'slate'}|${nt.body}`;
           if (card.offsetHeight > 0) {
-            nt._worldH = Math.round(card.offsetHeight / state.camera.zoom);
+            const nextWorldH = Math.round(card.offsetHeight / state.camera.zoom);
+            if (nextWorldH !== nt._worldH) {
+              nt._worldH = nextWorldH;
+              rebuildScene();
+            }
           }
         }
       }
@@ -2607,11 +2818,22 @@ function wireCanvasInteractions() {
   // 3. Empty Canvas -> Whiteboard Creation & View Menu (places new theorem/note right at cursor!)
   const openStageContextMenuAt = (clientX, clientY, { fromKeyboard = false } = {}) => {
     if (!state.scene) return;
+    const domHitNote = document.elementFromPoint(clientX, clientY)?.closest?.('.v-board-note');
+    if (domHitNote?.dataset?.noteId) {
+      openNoteContextMenu(domHitNote.dataset.noteId, clientX, clientY, { focusFirst: fromKeyboard });
+      return;
+    }
+
     const rect = canvasStage.getBoundingClientRect();
     const world = renderer.screenToWorld(clientX - rect.left, clientY - rect.top, state.camera);
     const hit = state.scene.rtree.hitTest(world.x, world.y, (it) =>
-      it.kind === 'node' || it.kind === 'bar' || it.kind === 'stub' || it.kind === 'caption'
+      it.kind === 'node' || it.kind === 'bar' || it.kind === 'stub' || it.kind === 'caption' || it.kind === 'note'
     );
+
+    if (hit && hit.kind === 'note') {
+      openNoteContextMenu(hit.ref.id, clientX, clientY, { focusFirst: fromKeyboard });
+      return;
+    }
 
     if (hit && hit.kind === 'caption') {
       const layoutTree = state.scene.treesById.get(hit.ref.treeId);
@@ -2646,13 +2868,19 @@ function wireCanvasInteractions() {
       closeAllOpenPopovers();
 
       const rect = canvasStage.getBoundingClientRect();
+      const startSx = e.clientX - rect.left;
+      const startSy = e.clientY - rect.top;
       state.camera.animating = false;
+      state.camera.wheelZoom.active = false;
+      state.camera.panSmooth.active = false;
+      resetPanVelocityBuffer(panVelocityBuf);
+      recordPanSample(panVelocityBuf, startSx, startSy, performance.now());
       state.drag = {
         kind: 'pan',
         pointerId: e.pointerId,
         isSecondary: true,
-        startSx: e.clientX - rect.left,
-        startSy: e.clientY - rect.top,
+        startSx,
+        startSy,
         origX: state.camera.x,
         origY: state.camera.y,
         moved: false,
@@ -2662,7 +2890,9 @@ function wireCanvasInteractions() {
     }
 
     if (e.button !== 0 && e.button !== 1) return;
-    if (e.button === 0 && (e.target.closest('[data-action]') || activeTextEl)) return;
+    const forcePan = state.toolMode === 'pan' || state.spaceHeld || e.button === 1;
+    if (!forcePan && e.button === 0 && (e.target.closest('[data-action]') || activeTextEl)) return;
+    if (forcePan) e.preventDefault();
 
     const prevMenuKey = isContextMenuOpen() ? activeContextMenuKey : '';
     closeAllOpenPopovers();
@@ -2672,24 +2902,66 @@ function wireCanvasInteractions() {
     const sy = e.clientY - rect.top;
     const world = renderer.screenToWorld(sx, sy, state.camera);
     state.camera.animating = false;
-
-    const forcePan = state.toolMode === 'pan' || state.spaceHeld || e.button === 1;
+    state.camera.wheelZoom.active = false;
+    state.camera.panSmooth.active = false;
+    resetPanVelocityBuffer(panVelocityBuf);
+    recordPanSample(panVelocityBuf, sx, sy, performance.now());
 
     const preDragSnap = captureSnapshot('Move on canvas');
 
     if (!forcePan && state.scene) {
+      const portBtn = e.target.closest('[data-note-port]');
+      if (portBtn) {
+        const nt = state.layout.notes?.find((x) => x.id === portBtn.dataset.notePort);
+        const sceneNt = state.scene.notes?.find((x) => x.id === nt?.id);
+        if (nt && sceneNt) {
+          if (state.ui.noteSprings.delete(nt.id)) noteSpringEpoch++;
+          const btnRect = portBtn.getBoundingClientRect();
+          const btnWorld = renderer.screenToWorld(
+            (btnRect.left + btnRect.right) * 0.5 - rect.left,
+            (btnRect.top + btnRect.bottom) * 0.5 - rect.top,
+            state.camera,
+          );
+          state.drag = {
+            kind: 'reanchor-note',
+            pointerId: e.pointerId,
+            noteRef: nt,
+            sceneNote: sceneNt,
+            startSx: sx,
+            startSy: sy,
+            wireStartX: Math.round(btnWorld.x),
+            wireStartY: Math.round(btnWorld.y),
+            targetNodeId: null,
+            moved: false,
+            preSnap: preDragSnap,
+          };
+          try { canvasStage.setPointerCapture(e.pointerId); } catch {}
+          return;
+        }
+      }
+
       const noteCard = e.target.closest('.v-board-note');
       if (noteCard) {
-        const nt = state.layout.notes.find((x) => x.id === noteCard.dataset.noteId);
-        if (nt) {
+        const nt = state.layout.notes?.find((x) => x.id === noteCard.dataset.noteId);
+        const sceneNt = state.scene.notes?.find((x) => x.id === nt?.id);
+        if (nt && sceneNt) {
+          if (state.ui.noteSprings.delete(nt.id)) noteSpringEpoch++;
+          const clickedTargetChip = Boolean(e.target.closest('[data-note-target]'));
+          const anchorNode = sceneNt.resolvedAnchorId
+            ? state.scene.nodesById.get(sceneNt.resolvedAnchorId) || null
+            : null;
           state.drag = {
             kind: 'note',
             pointerId: e.pointerId,
             noteRef: nt,
+            resolvedAnchorId: anchorNode ? anchorNode.id : '',
+            clickInspectNodeId: clickedTargetChip && anchorNode ? anchorNode.id : '',
             startSx: sx,
             startSy: sy,
-            origX: nt.x,
-            origY: nt.y,
+            origX: sceneNt.x,
+            origY: sceneNt.y,
+            origOffsetX: anchorNode ? sceneNt.x - anchorNode.cx : 0,
+            origOffsetY: anchorNode ? sceneNt.y - anchorNode.cy : 0,
             moved: false,
             preSnap: preDragSnap,
           };
@@ -2873,6 +3145,45 @@ function wireCanvasInteractions() {
 
     if (state.drag.pointerId != null && e.pointerId !== state.drag.pointerId) return;
 
+    if (state.drag.kind === 'reanchor-note') {
+      const dxScreen = sx - state.drag.startSx;
+      const dyScreen = sy - state.drag.startSy;
+      if (!state.drag.moved && Math.hypot(dxScreen, dyScreen) <= PRIMARY_DRAG_SLOP_PX) {
+        return;
+      }
+      if (!state.drag.moved) {
+        state.drag.moved = true;
+        canvasStage.classList.add('is-dragging');
+        canvasStage.style.cursor = '';
+      }
+      const world = renderer.screenToWorld(sx, sy, state.camera);
+      let matchedNode = null;
+      if (state.scene) {
+        const hit = state.scene.rtree.hitTest(world.x, world.y, (it) =>
+          it.kind === 'node' || it.kind === 'bar' || it.kind === 'stub'
+        );
+        if (hit) {
+          matchedNode = hit.kind === 'node'
+            ? hit.ref
+            : hit.kind === 'bar'
+              ? state.scene.nodesById.get(hit.ref.nodeId)
+              : state.scene.nodesById.get(hit.ref.targetNodeId);
+        }
+      }
+      state.drag.targetNodeId = matchedNode ? matchedNode.id : null;
+      state.ui.connectTargetNodeId = state.drag.targetNodeId;
+      state.ui.activeNoteAnchorDrag = {
+        noteId: state.drag.noteRef.id,
+        color: state.drag.noteRef.color || 'slate',
+        x1: state.drag.wireStartX,
+        y1: state.drag.wireStartY,
+        x2: matchedNode ? matchedNode.cx : world.x,
+        y2: matchedNode ? matchedNode.cy : world.y,
+        hasTarget: Boolean(matchedNode),
+      };
+      return;
+    }
+
     if (state.drag.kind === 'connect-lemma') {
       const world = renderer.screenToWorld(sx, sy, state.camera);
       let matchedTarget = null;
@@ -2925,6 +3236,8 @@ function wireCanvasInteractions() {
         setTreeOffset(state.layout, state.drag.treeRef, { ...curOff });
         state.drag.origX = curOff.x;
         state.drag.origY = curOff.y;
+        state.ui.passiveMoveTreeId = state.drag.treeRef.id || null;
+        seedNoteSpringsForActiveDrag();
       } else if (state.drag.kind === 'branch') {
         materializeAllAutoTreeOffsets();
         const nid = state.drag.nodeRef.id;
@@ -2932,6 +3245,8 @@ function wireCanvasInteractions() {
         state.layout.nodeOffsets[nid] = { ...curPin };
         state.drag.origX = curPin.x;
         state.drag.origY = curPin.y;
+        state.ui.passiveMoveBranchId = nid;
+        seedNoteSpringsForActiveDrag();
       }
     }
     if (!state.drag.moved) return;
@@ -2940,8 +3255,20 @@ function wireCanvasInteractions() {
     const dyWorld = dyScreen / state.camera.zoom;
 
     if (state.drag.kind === 'pan') {
-      state.camera.x = state.drag.origX - dxWorld;
-      state.camera.y = state.drag.origY - dyWorld;
+      const desiredX = state.drag.origX - dxWorld;
+      const desiredY = state.drag.origY - dyWorld;
+      recordPanSample(panVelocityBuf, sx, sy, performance.now());
+      if (state.reducedMotion) {
+        state.camera.panSmooth.active = false;
+        state.camera.x = desiredX;
+        state.camera.y = desiredY;
+      } else {
+        const ps = state.camera.panSmooth;
+        ps.targetX = desiredX;
+        ps.targetY = desiredY;
+        ps.tau = PAN_DRAG_TAU;
+        ps.active = true;
+      }
     } else if (state.drag.kind === 'tree') {
       setTreeOffset(state.layout, state.drag.treeRef, {
         x: Math.round(state.drag.origX + dxWorld),
@@ -2975,8 +3302,21 @@ function wireCanvasInteractions() {
         }
       }
     } else if (state.drag.kind === 'note') {
-      state.drag.noteRef.x = Math.round(state.drag.origX + dxWorld);
-      state.drag.noteRef.y = Math.round(state.drag.origY + dyWorld);
+      if (state.drag.resolvedAnchorId) {
+        const anchorNode = state.scene?.nodesById.get(state.drag.resolvedAnchorId);
+        const nextOx = Math.round(state.drag.origOffsetX + dxWorld);
+        const nextOy = Math.round(state.drag.origOffsetY + dyWorld);
+        state.drag.noteRef.anchorNodeId = state.drag.resolvedAnchorId;
+        state.drag.noteRef.offsetX = nextOx;
+        state.drag.noteRef.offsetY = nextOy;
+        if (anchorNode) {
+          state.drag.noteRef.x = Math.round(anchorNode.cx + nextOx);
+          state.drag.noteRef.y = Math.round(anchorNode.cy + nextOy);
+        }
+      } else {
+        state.drag.noteRef.x = Math.round(state.drag.origX + dxWorld);
+        state.drag.noteRef.y = Math.round(state.drag.origY + dyWorld);
+      }
       rebuildScene();
     }
   });
@@ -2990,12 +3330,18 @@ function wireCanvasInteractions() {
     const isSecondary = Boolean(state.drag.isSecondary);
     const clickAction = state.drag.clickAction || null;
     const draggedNodeRef = state.drag.nodeRef;
+    const draggedNoteRef = state.drag.noteRef;
+    const draggedSceneNote = state.drag.sceneNote;
+    const clickInspectNodeId = state.drag.clickInspectNodeId || '';
     const connectFromName = state.drag.fromTreeName;
     const connectTargetId = state.drag.targetNodeId;
     const preSnap = state.drag.preSnap;
     const releasePtrId = state.drag.pointerId;
     state.draggingPinnedId = null;
+    state.ui.passiveMoveTreeId = null;
+    state.ui.passiveMoveBranchId = null;
     state.ui.activeConnectDrag = null;
+    state.ui.activeNoteAnchorDrag = null;
     state.ui.connectTargetNodeId = null;
     canvasStage.classList.remove('is-dragging');
     if (releasePtrId != null) {
@@ -3009,10 +3355,59 @@ function wireCanvasInteractions() {
       state.ui.hoveredSymbol = '';
     }
 
+    if (dragKind === 'pan') {
+      if (wasMoved && e?.type === 'pointerup' && !state.reducedMotion) {
+        const relVel = computePanReleaseScreenVelocity(panVelocityBuf, performance.now(), panRelVelScratch);
+        if (relVel.vx !== 0 || relVel.vy !== 0) {
+          const z = Math.max(0.08, state.camera.zoom || 1);
+          const ps = state.camera.panSmooth;
+          ps.targetX = state.camera.x - (relVel.vx / z) * PAN_GLIDE_TAU;
+          ps.targetY = state.camera.y - (relVel.vy / z) * PAN_GLIDE_TAU;
+          ps.tau = PAN_GLIDE_TAU;
+          ps.active = true;
+        }
+      } else if (e?.type === 'pointercancel') {
+        state.camera.panSmooth.active = false;
+      }
+      resetPanVelocityBuffer(panVelocityBuf);
+    }
+
     if (isSecondary) {
       suppressNextContextMenuUntil = performance.now() + 350;
       if (!wasMoved && e?.type === 'pointerup') {
         openStageContextMenuAt(e.clientX, e.clientY);
+      }
+      return;
+    }
+
+    if (dragKind === 'reanchor-note') {
+      if (!wasMoved && e?.type === 'pointerup') {
+        const resolvedId = draggedSceneNote?.resolvedAnchorId;
+        if (resolvedId) {
+          selectNode(resolvedId, false);
+          const targetNode = state.scene?.nodesById.get(resolvedId);
+          if (targetNode) ensureNodeVisibleInStage(targetNode, { minZoom: 0.72 });
+          setPaneVisibility({ inspectorOpen: true });
+          announceStatus(`Focused anchored sequent ⊢ ${targetNode?.goal || ''}`);
+        } else {
+          announceStatus('Drag ○ port onto any sequent to anchor this note');
+        }
+        return;
+      }
+      if (wasMoved && connectTargetId && draggedNoteRef && draggedSceneNote) {
+        const targetNode = state.scene?.nodesById.get(connectTargetId);
+        if (targetNode) {
+          draggedNoteRef.anchorNodeId = targetNode.id;
+          draggedNoteRef.offsetX = Math.round(draggedSceneNote.x - targetNode.cx);
+          draggedNoteRef.offsetY = Math.round(draggedSceneNote.y - targetNode.cy);
+          draggedNoteRef.x = Math.round(draggedSceneNote.x);
+          draggedNoteRef.y = Math.round(draggedSceneNote.y);
+          if (preSnap) commitUndoSnapshot(preSnap);
+          rebuildScene();
+          ws.scheduleLayoutAutoSave(state.layout);
+          selectNode(targetNode.id, false);
+          announceStatus(`Anchored note to ⊢ ${targetNode.goal}`);
+        }
       }
       return;
     }
@@ -3027,6 +3422,15 @@ function wireCanvasInteractions() {
           nodeId: connectTargetId,
         }).catch(() => {});
       }
+      return;
+    }
+
+    if (!wasMoved && dragKind === 'note' && clickInspectNodeId && e?.type === 'pointerup') {
+      selectNode(clickInspectNodeId, false);
+      const targetNode = state.scene?.nodesById.get(clickInspectNodeId);
+      if (targetNode) ensureNodeVisibleInStage(targetNode, { minZoom: 0.72 });
+      setPaneVisibility({ inspectorOpen: true });
+      announceStatus(`Focused anchored sequent ⊢ ${targetNode?.goal || ''}`);
       return;
     }
 
@@ -3130,6 +3534,8 @@ function wireCanvasInteractions() {
     const mx = (e.clientX - rect.left) * renderer.dpr;
     const my = (e.clientY - rect.top) * renderer.dpr;
     state.camera.animating = false;
+    state.camera.wheelZoom.active = false;
+    state.camera.panSmooth.active = false;
     state.camera.x = (mx - t.mw * 0.5) / t.scale + t.cx;
     state.camera.y = (my - t.mh * 0.5) / t.scale + t.cy;
   };
@@ -3191,6 +3597,7 @@ function toggleFoldNode(nodeId) {
       pushCurrentStateToUndo(nextFolded ? 'Fold subtree' : 'Unfold subtree');
       if (nextFolded) state.layout.foldedNodes[nodeId] = true;
       else delete state.layout.foldedNodes[nodeId];
+      clearNoteSprings();
       rebuildScene();
       ws.scheduleLayoutAutoSave(state.layout);
       const placed = state.scene?.nodesById.get(nodeId);
@@ -3211,10 +3618,60 @@ function resetNodePin(nodeId) {
   announceStatus('Branch snapped back to tree');
 }
 
+const NOTE_COLOR_OPTIONS = [
+  { id: 'slate', label: 'Slate' },
+  { id: 'mint', label: 'Mint' },
+  { id: 'amber', label: 'Amber' },
+  { id: 'sky', label: 'Sky' },
+  { id: 'violet', label: 'Violet' },
+];
+
+let activeNoteEdit = null;
+
+function setBoardNoteColor(noteId, nextColor, card = null) {
+  if (!state.layout.notes || !nextColor) return;
+  const nt = state.layout.notes.find((n) => n.id === noteId);
+  if (!nt) return;
+  const normalizedCur = (nt.color || 'slate') === 'cyan' ? 'sky' : (nt.color || 'slate');
+  if (normalizedCur === nextColor) return;
+
+  if (activeNoteEdit && activeNoteEdit.noteId === noteId) {
+    if ((nt.body ?? '') !== activeNoteEdit.origBody) {
+      commitUndoSnapshot(activeNoteEdit.snap);
+    }
+  }
+  pushCurrentStateToUndo('Change note color');
+  nt.color = nextColor;
+  if (activeNoteEdit && activeNoteEdit.noteId === noteId) {
+    activeNoteEdit = {
+      noteId,
+      snap: captureSnapshot('Edit note'),
+      origBody: nt.body ?? '',
+    };
+  }
+  if (card) {
+    card.dataset.color = nextColor;
+    card.querySelectorAll('.v-note-swatch').forEach((sw) => {
+      sw.setAttribute('aria-pressed', String(sw.dataset.noteColor === nextColor));
+    });
+  }
+  rebuildScene();
+  ws.scheduleLayoutAutoSave(state.layout);
+}
+
 function deleteBoardNote(noteId) {
   if (!state.layout.notes) return;
   pushCurrentStateToUndo('Remove note');
   state.layout.notes = state.layout.notes.filter((n) => n.id !== noteId);
+  if (state.ui.noteSprings.delete(noteId)) noteSpringEpoch++;
+  if (state.ui.hoveredNoteId === noteId) {
+    state.ui.hoveredNoteId = null;
+    state.ui.hoveredNoteAnchorNodeId = null;
+  }
+  if (state.ui.focusedNoteId === noteId) {
+    state.ui.focusedNoteId = null;
+    state.ui.hoveredNoteAnchorNodeId = null;
+  }
   rebuildScene();
   ws.scheduleLayoutAutoSave(state.layout);
   announceStatus('Note removed');
@@ -3298,6 +3755,10 @@ function wireInspectorActions() {
     const nid = btn.dataset.nodeId;
     if (act === 'elaborate-now') {
       await elaborateEditorSource();
+      return;
+    }
+    if (act === 'add-note') {
+      addNoteForNode(nid, { autoZoom: true });
       return;
     }
     if (btn.getAttribute('aria-disabled') === 'true') {
@@ -3413,9 +3874,11 @@ function renderInspector(node) {
          <span>Extract Theorem…</span>
        </button>`
     : '';
-  const actionsRow = (foldBtn || unpinBtn || pruneBtn || extractBtn)
-    ? `<div class="insp-actions">${foldBtn}${unpinBtn}${extractBtn}${pruneBtn}</div>`
-    : '';
+  const addNoteBtn = `<button type="button" class="flat-btn compact" data-insp-action="add-note" data-node-id="${escapeHTML(node.id)}" title="Attach a comment note to this sequent (${SHORTCUTS.shiftPrefix}N)">
+       <svg class="ui-icon" width="12" height="12" aria-hidden="true"><use href="#ico-note"></use></svg>
+       <span>Add Note</span>
+     </button>`;
+  const actionsRow = `<div class="insp-actions">${foldBtn}${unpinBtn}${extractBtn}${addNoteBtn}${pruneBtn}</div>`;
 
   let errorBoxHtml = '';
   if (hasErr) {
@@ -3566,11 +4029,8 @@ function renderInspector(node) {
 }
 
 function syncPlatformShortcutLabels() {
-  const elabSpan = document.querySelector('#btn-elaborate > span');
-  if (elabSpan) elabSpan.textContent = `Elaborate ${SHORTCUTS.mod}↵`;
   const btnElab = document.getElementById('btn-elaborate');
-  if (btnElab) btnElab.title = `Re-elaborate proof source (${SHORTCUTS.mod}Enter)`;
-  if (btnSaveCloud) btnSaveCloud.title = `Save file to cloud workspace (${SHORTCUTS.mod}S)`;
+  if (btnElab) btnElab.title = `Elaborate & save proof source (${SHORTCUTS.mod}Enter / ${SHORTCUTS.mod}S)`;
   if (btnUndo) btnUndo.title = `Undo (${SHORTCUTS.mod}Z)`;
   if (btnRedo) btnRedo.title = `Redo (${SHORTCUTS.modShift}Z)`;
   if (btnLayoutBoard) btnLayoutBoard.title = `Board-first view: Derivation whiteboard in center (${SHORTCUTS.mod}\\)`;
@@ -3591,6 +4051,9 @@ function syncPlatformShortcutLabels() {
       case 'shift-z':
         kbd.textContent = `${SHORTCUTS.shiftPrefix}Z`;
         break;
+      case 'shift-n':
+        kbd.textContent = `${SHORTCUTS.shiftPrefix}N`;
+        break;
       case 'shift-tab':
         kbd.textContent = `${SHORTCUTS.shiftPrefix}Tab`;
         break;
@@ -3599,8 +4062,10 @@ function syncPlatformShortcutLabels() {
 }
 
 function wireToolbarAndShortcuts() {
-  btnSaveCloud?.addEventListener('click', () => {
-    saveAndElaborateCloud();
+  statZoom?.addEventListener('click', () => {
+    if (Math.abs(state.camera.zoom - 1.0) < 0.005) return;
+    setCameraTarget(state.camera.x, state.camera.y, 1.0);
+    announceStatus('Reset zoom to 100%');
   });
 
   // Font Size Setting Controls (`85%` – `150%` across UI, Editor, and Derivation Trees)
@@ -3670,6 +4135,7 @@ function wireToolbarAndShortcuts() {
     state.orientation = orient;
     syncOrientationButtons(orient);
     state.layout.treeOffsets = {};
+    clearNoteSprings();
     rebuildScene();
     ws.scheduleLayoutAutoSave(state.layout);
     fitForestToScreen(false);
@@ -3684,6 +4150,7 @@ function wireToolbarAndShortcuts() {
     state.ui.compactGamma = !state.ui.compactGamma;
     btnGamma.setAttribute('aria-pressed', String(state.ui.compactGamma));
     state.layout.treeOffsets = {};
+    clearNoteSprings();
     rebuildScene();
     ws.scheduleLayoutAutoSave(state.layout);
     fitForestToScreen(false);
@@ -3704,7 +4171,7 @@ function wireToolbarAndShortcuts() {
   btnUndo.addEventListener('click', () => performUndo());
   btnRedo.addEventListener('click', () => performRedo());
 
-  // Add Freeform Whiteboard Note (staggered at viewport center & focused immediately)
+  // Add Standalone Whiteboard Note (independent world coordinates, focused immediately)
   document.getElementById('btn-add-note').addEventListener('click', () => {
     addBoardNoteAt(state.camera.x - 134, state.camera.y - 54, { autoZoom: true, stagger: true });
   });
@@ -3722,6 +4189,7 @@ function wireToolbarAndShortcuts() {
         }
       }
     }
+    clearNoteSprings();
     rebuildScene();
     ws.scheduleLayoutAutoSave(state.layout);
     if (state.ui.selectedNodeId) {
@@ -3736,6 +4204,7 @@ function wireToolbarAndShortcuts() {
     if (!state.forest || btnResetLayout.getAttribute('aria-disabled') === 'true') return;
     pushCurrentStateToUndo('Arrange trees');
     state.layout.treeOffsets = {};
+    clearNoteSprings();
     rebuildScene();
     ws.scheduleLayoutAutoSave(state.layout);
     fitForestToScreen(false);
@@ -3825,8 +4294,14 @@ function wireToolbarAndShortcuts() {
       setPaneVisibility({ inspectorOpen: open });
     } else if (boardKey === 'v') modeBtns[0].click();
     else if (boardKey === 'h') modeBtns[1].click();
-    else if (boardKey === 'n') document.getElementById('btn-add-note').click();
-    else if (boardKey === 't') openNewTheoremModal();
+    else if (boardKey === 'n') {
+      e.preventDefault();
+      if (e.shiftKey) addSequentNoteFromShortcut();
+      else document.getElementById('btn-add-note').click();
+    } else if (boardKey === 't') {
+      e.preventDefault();
+      openNewTheoremModal();
+    }
   });
   window.addEventListener('keyup', (e) => {
     if (e.code === 'Space') {
@@ -4368,6 +4843,7 @@ async function restoreSnapshot(snap) {
     ws.activeFile.pendingLayoutMigrations = [];
   }
   state.layout = normalizeLayout(snap.layout);
+  clearNoteSprings();
   syncOrientationButtons(state.orientation);
 
   if (Array.isArray(snap.extraFiles) && snap.extraFiles.length > 0 && targetWsId) {
@@ -4704,7 +5180,41 @@ async function mutateProof(payload) {
     commitUndoSnapshot(preSnap);
 
     if (payload.operation === 'prune_node' && payload.nodeId) {
-      delete state.layout.foldedNodes[payload.nodeId];
+      const prunedId = payload.nodeId;
+      const prunedPrefix = `${prunedId}_`;
+      delete state.layout.foldedNodes[prunedId];
+      for (const k of Object.keys(state.layout.foldedNodes || {})) {
+        if (k.startsWith(prunedPrefix)) delete state.layout.foldedNodes[k];
+      }
+      for (const k of Object.keys(state.layout.nodeOffsets || {})) {
+        if (k.startsWith(prunedPrefix)) delete state.layout.nodeOffsets[k];
+      }
+      if (Array.isArray(state.layout.notes)) {
+        const rebasedOffsets = [];
+        for (const nt of state.layout.notes) {
+          if (nt?.anchorNodeId === prunedId) {
+            rebasedOffsets.push({ ox: Number(nt.offsetX) || 0, oy: Number(nt.offsetY) || 0 });
+          }
+        }
+        for (const nt of state.layout.notes) {
+          if (nt && typeof nt.anchorNodeId === 'string' && nt.anchorNodeId.startsWith(prunedPrefix)) {
+            let ox = Number.isFinite(Number(nt.offsetX)) ? Math.round(Number(nt.offsetX)) : 160;
+            let oy = Number.isFinite(Number(nt.offsetY)) ? Math.round(Number(nt.offsetY)) : -36;
+            for (let step = 0; step < 8; step++) {
+              const hit = rebasedOffsets.some(
+                (prev) => Math.abs(prev.ox - ox) < 18 && Math.abs(prev.oy - oy) < 18,
+              );
+              if (!hit) break;
+              ox += 20;
+              oy += 24;
+            }
+            nt.anchorNodeId = prunedId;
+            nt.offsetX = ox;
+            nt.offsetY = oy;
+            rebasedOffsets.push({ ox, oy });
+          }
+        }
+      }
     }
 
     if (desiredPosition && data.forest?.trees) {
@@ -4869,6 +5379,82 @@ function wireTheoremModalAndContextMenu() {
       addBoardNoteAt(nx, ny, { autoZoom: false, stagger: false });
       return;
     }
+
+    // 2b. Note Context Actions
+    const ctxNoteId = btn.dataset.noteId;
+    if (op === 'note-focus-anchor') {
+      const sceneNt = state.scene?.notes?.find((n) => n.id === ctxNoteId);
+      if (sceneNt?.resolvedAnchorId) {
+        selectNode(sceneNt.resolvedAnchorId, false);
+        const targetNode = state.scene?.nodesById.get(sceneNt.resolvedAnchorId);
+        if (targetNode) ensureNodeVisibleInStage(targetNode, { minZoom: 0.72 });
+        setPaneVisibility({ inspectorOpen: true });
+      }
+      return;
+    }
+    if (op === 'note-reset-offset') {
+      const nt = state.layout.notes?.find((n) => n.id === ctxNoteId);
+      const sceneNt = state.scene?.notes?.find((n) => n.id === ctxNoteId);
+      const anchorNode = sceneNt?.resolvedAnchorId ? state.scene?.nodesById.get(sceneNt.resolvedAnchorId) : null;
+      if (nt && anchorNode) {
+        pushCurrentStateToUndo('Reset note position');
+        const auto = computeAutoNoteOffsetForNode(anchorNode, { ignoreNoteId: nt.id });
+        nt.anchorNodeId = anchorNode.id;
+        nt.offsetX = auto.offsetX;
+        nt.offsetY = auto.offsetY;
+        nt.x = auto.worldX;
+        nt.y = auto.worldY;
+        rebuildScene();
+        ws.scheduleLayoutAutoSave(state.layout);
+        announceStatus('Snapped note beside anchored sequent');
+      }
+      return;
+    }
+    if (op === 'note-anchor-nearest') {
+      const nt = state.layout.notes?.find((n) => n.id === ctxNoteId);
+      const sceneNt = state.scene?.notes?.find((n) => n.id === ctxNoteId);
+      if (nt && sceneNt) {
+        const nearest = findNearestVisibleSequent(sceneNt.x + sceneNt.w * 0.5, sceneNt.y + 24);
+        if (nearest) {
+          pushCurrentStateToUndo('Anchor note to sequent');
+          nt.anchorNodeId = nearest.id;
+          nt.offsetX = Math.round(sceneNt.x - nearest.cx);
+          nt.offsetY = Math.round(sceneNt.y - nearest.cy);
+          rebuildScene();
+          ws.scheduleLayoutAutoSave(state.layout);
+          selectNode(nearest.id, false);
+          announceStatus(`Anchored note to ⊢ ${nearest.goal}`);
+        }
+      }
+      return;
+    }
+    if (op === 'note-detach') {
+      const nt = state.layout.notes?.find((n) => n.id === ctxNoteId);
+      const sceneNt = state.scene?.notes?.find((n) => n.id === ctxNoteId);
+      if (nt && sceneNt) {
+        pushCurrentStateToUndo('Detach note from sequent');
+        nt.x = Math.round(sceneNt.x);
+        nt.y = Math.round(sceneNt.y);
+        delete nt.anchorNodeId;
+        delete nt.offsetX;
+        delete nt.offsetY;
+        if (state.ui.hoveredNoteId === ctxNoteId || state.ui.focusedNoteId === ctxNoteId) {
+          state.ui.hoveredNoteAnchorNodeId = null;
+        }
+        rebuildScene();
+        ws.scheduleLayoutAutoSave(state.layout);
+        announceStatus('Detached note into standalone whiteboard note');
+      }
+      return;
+    }
+    if (op === 'note-set-color') {
+      setBoardNoteColor(ctxNoteId, btn.dataset.noteColor);
+      return;
+    }
+    if (op === 'note-delete') {
+      deleteBoardNote(ctxNoteId);
+      return;
+    }
     if (op === 'arrange-board') {
       document.getElementById('btn-reset-layout')?.click();
       return;
@@ -4884,6 +5470,14 @@ function wireTheoremModalAndContextMenu() {
     }
 
     // 3. Theorem-Level Actions (from Caption Pill right-click)
+    if (op === 'thm-add-note') {
+      const rawTree = state.forest?.trees?.find((t) => t.id === treeId);
+      if (rawTree?.rootId) {
+        selectNode(rawTree.rootId, false);
+        addNoteForNode(rawTree.rootId, { autoZoom: true });
+      }
+      return;
+    }
     if (op === 'thm-focus-source') {
       const rawTree = state.forest?.trees?.find((t) => t.id === treeId);
       if (rawTree) {
@@ -4952,6 +5546,8 @@ function wireTheoremModalAndContextMenu() {
       resetNodePin(nid);
     } else if (op === 'jump-detached') {
       selectNode(nid, true);
+    } else if (op === 'node-add-note') {
+      addNoteForNode(nid, { autoZoom: true });
     } else if (op === 'node-focus-source') {
       setPaneVisibility({ inspectorOpen: true });
       state.ui.activeSourceLine = node.sourceLine || 1;
@@ -5030,19 +5626,205 @@ function focusNoteBody(noteId) {
   return false;
 }
 
+function findNearestVisibleSequent(worldX, worldY) {
+  const vis = state.scene?.visibleNodes;
+  if (!Array.isArray(vis) || vis.length === 0) return null;
+  let best = null;
+  let bestDistSq = Infinity;
+  for (let i = 0; i < vis.length; i++) {
+    const n = vis[i];
+    const clampedX = clamp(worldX, n.x, n.x + n.w);
+    const clampedY = clamp(worldY, n.y, n.y + n.h);
+    const dx = worldX - clampedX;
+    const dy = worldY - clampedY;
+    const d2 = dx * dx + dy * dy;
+    if (d2 < bestDistSq) {
+      bestDistSq = d2;
+      best = n;
+    }
+  }
+  return best;
+}
+
+function computeAutoNoteOffsetForNode(node, { ignoreNoteId = '' } = {}) {
+  const typo = getTypographyMetrics();
+  const noteW = Math.round(256 * typo.scale);
+  const noteH = Math.round(78 * typo.scale);
+  const gapX = Math.round(28 * typo.scale);
+  const baseOffsetY = Math.round(-19.5 * typo.scale);
+  const bar = state.scene?.bars?.find((b) => b.nodeId === node.id) || null;
+
+  const rightEdge = Math.max(node.x + node.w, bar ? bar.x2 + 8 + bar.ruleW : node.x + node.w);
+  const leftEdge = Math.min(node.x, bar ? bar.x1 : node.x);
+
+  const rightCandX = Math.round(rightEdge + gapX);
+  const leftCandX = Math.round(leftEdge - gapX - noteW);
+  const candY = Math.round(node.cy + baseOffsetY);
+
+  let chosenX = rightCandX;
+  if (state.scene?.rtree) {
+    const scratchR = [];
+    state.scene.rtree.search(
+      { minX: rightCandX, minY: candY, maxX: rightCandX + noteW, maxY: candY + noteH },
+      scratchR,
+    );
+    const rightHitsOtherTree = scratchR.some(
+      (it) => (it.kind === 'node' || it.kind === 'bar' || it.kind === 'caption') && it.ref.treeId !== node.treeId,
+    );
+    if (rightHitsOtherTree) {
+      const scratchL = [];
+      state.scene.rtree.search(
+        { minX: leftCandX, minY: candY, maxX: leftCandX + noteW, maxY: candY + noteH },
+        scratchL,
+      );
+      const leftHitsAny = scratchL.some(
+        (it) => it.kind === 'node' || it.kind === 'bar' || it.kind === 'caption',
+      );
+      if (!leftHitsAny) {
+        chosenX = leftCandX;
+      }
+    }
+  }
+
+  let wx = chosenX;
+  let wy = candY;
+  const existingVisNotes = state.scene?.notes || [];
+  for (let step = 0; step < 8; step++) {
+    const collided = existingVisNotes.some(
+      (existing) => existing.id !== ignoreNoteId && Math.abs(existing.x - wx) < 22 && Math.abs(existing.y - wy) < 22,
+    );
+    if (!collided) break;
+    wx += Math.round(22 * typo.scale);
+    wy += Math.round(26 * typo.scale);
+  }
+
+  return {
+    offsetX: Math.round(wx - node.cx),
+    offsetY: Math.round(wy - node.cy),
+    worldX: wx,
+    worldY: wy,
+  };
+}
+
+function ensureNoteVisibleForEditing(worldX, worldY, autoZoom = true) {
+  const typo = getTypographyMetrics();
+  const noteW = Math.round(256 * typo.scale);
+  const noteH = Math.round(84 * typo.scale);
+  const noteCenterX = worldX + Math.round(noteW * 0.5);
+  const noteCenterY = worldY + Math.round(noteH * 0.5);
+
+  if (state.camera.zoom < 0.30) {
+    state.camera.zoom = state.camera.targetZoom = 0.82;
+    state.camera.x = state.camera.targetX = noteCenterX;
+    state.camera.y = state.camera.targetY = noteCenterY;
+    state.camera.animating = false;
+    return;
+  }
+
+  const viewBox = renderer.getViewportWorldBox(state.camera, 60);
+  const completelyOffscreen =
+    worldX + noteW < viewBox.minX ||
+    worldX > viewBox.maxX ||
+    worldY + noteH < viewBox.minY ||
+    worldY > viewBox.maxY;
+
+  const minZ = autoZoom ? 0.72 : state.camera.zoom;
+  if (completelyOffscreen) {
+    const targetZoom = Math.max(state.camera.zoom, minZ);
+    const { padTop, padBottom } = getStageSafeMargins();
+    const offsetY = ((padBottom - padTop) * 0.5) / targetZoom;
+    setCameraTarget(noteCenterX, noteCenterY + offsetY, targetZoom, { instant: true });
+    return;
+  }
+
+  ensureNodeVisibleInStage({ cx: noteCenterX, cy: noteCenterY }, { minZoom: minZ });
+}
+
+function addNoteForNode(nodeId, { customWorldPos = null, autoZoom = true } = {}) {
+  if (!state.forest || !state.scene) return;
+  const node = state.scene.nodesById.get(nodeId);
+  if (!node) return;
+
+  pushCurrentStateToUndo('Add note');
+  if (!Array.isArray(state.layout.notes)) state.layout.notes = [];
+
+  let offsetX;
+  let offsetY;
+  let wx;
+  let wy;
+  if (customWorldPos && Number.isFinite(customWorldPos.x) && Number.isFinite(customWorldPos.y)) {
+    wx = Math.round(customWorldPos.x);
+    wy = Math.round(customWorldPos.y);
+    offsetX = Math.round(wx - node.cx);
+    offsetY = Math.round(wy - node.cy);
+  } else {
+    const auto = computeAutoNoteOffsetForNode(node);
+    offsetX = auto.offsetX;
+    offsetY = auto.offsetY;
+    wx = auto.worldX;
+    wy = auto.worldY;
+  }
+
+  const noteId = `note_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+  state.layout.notes.push({
+    id: noteId,
+    title: '',
+    body: '',
+    color: 'slate',
+    anchorNodeId: node.id,
+    offsetX,
+    offsetY,
+    x: wx,
+    y: wy,
+  });
+
+  ensureNoteVisibleForEditing(wx, wy, autoZoom);
+  rebuildScene();
+  ws.scheduleLayoutAutoSave(state.layout);
+  renderer.render(state.scene, state.camera, state.ui);
+  if (!focusNoteBody(noteId)) {
+    requestAnimationFrame(() => focusNoteBody(noteId));
+  }
+  announceStatus(`Added note on ⊢ ${node.goal} — type comment or press Esc to finish`);
+}
+
+function addSequentNoteFromShortcut() {
+  if (!state.forest) return;
+  if (state.scene && state.scene.visibleNodes.length > 0) {
+    const viewBox = renderer.getViewportWorldBox(state.camera, 160);
+    const selNode = state.ui.selectedNodeId ? state.scene.nodesById.get(state.ui.selectedNodeId) : null;
+    const selInView = selNode &&
+      selNode.cx >= viewBox.minX &&
+      selNode.cx <= viewBox.maxX &&
+      selNode.cy >= viewBox.minY &&
+      selNode.cy <= viewBox.maxY;
+
+    if (selInView) {
+      addNoteForNode(selNode.id, { autoZoom: true });
+      return;
+    }
+
+    const nearestInView = findNearestVisibleSequent(state.camera.x, state.camera.y);
+    const chosen = nearestInView || selNode;
+    if (chosen) {
+      selectNode(chosen.id, false);
+      addNoteForNode(chosen.id, { autoZoom: true });
+      return;
+    }
+  }
+  addBoardNoteAt(state.camera.x - 134, state.camera.y - 54, { autoZoom: true, stagger: true });
+}
+
 function addBoardNoteAt(worldX, worldY, opts = {}) {
   if (!state.forest) return;
   const autoZoom = typeof opts === 'boolean' ? opts : Boolean(opts.autoZoom);
   const stagger = typeof opts === 'object' && Boolean(opts.stagger);
 
-  pushCurrentStateToUndo('Add note');
-  if (!Array.isArray(state.layout.notes)) state.layout.notes = [];
-
   let nx = Math.round(worldX);
   let ny = Math.round(worldY);
-  if (stagger) {
+  if (stagger && state.scene?.notes) {
     for (let step = 0; step < 8; step++) {
-      const collided = state.layout.notes.some(
+      const collided = state.scene.notes.some(
         (existing) => Math.abs(existing.x - nx) < 20 && Math.abs(existing.y - ny) < 20
       );
       if (!collided) break;
@@ -5051,34 +5833,27 @@ function addBoardNoteAt(worldX, worldY, opts = {}) {
     }
   }
 
+  pushCurrentStateToUndo('Add note');
+  if (!Array.isArray(state.layout.notes)) state.layout.notes = [];
+
   const noteId = `note_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
   state.layout.notes.push({
     id: noteId,
     title: '',
     body: '',
-    color: 'mint',
+    color: 'slate',
     x: nx,
     y: ny,
   });
 
-  // Ensure readable zoom for immediate typing; if zoomed out below DOM note threshold, lift zoom immediately
-  if (state.camera.zoom < 0.30) {
-    state.camera.zoom = state.camera.targetZoom = 0.80;
-    state.camera.x = state.camera.targetX = nx + 134;
-    state.camera.y = state.camera.targetY = ny + 52;
-    state.camera.animating = false;
-  } else if (autoZoom && state.camera.zoom < 0.70) {
-    flyToWorld(nx + 134, ny + 52, 0.85);
-  }
-
+  ensureNoteVisibleForEditing(nx, ny, autoZoom);
   rebuildScene();
   ws.scheduleLayoutAutoSave(state.layout);
-  // Mount the new note synchronously inside the user gesture so `.focus()` succeeds immediately
   renderer.render(state.scene, state.camera, state.ui);
   if (!focusNoteBody(noteId)) {
     requestAnimationFrame(() => focusNoteBody(noteId));
   }
-  announceStatus('Added note — type memo or press Esc to finish');
+  announceStatus('Added standalone note — type memo or drag ○ port onto a sequent');
 }
 
 function openNewTheoremModal(customPos = null) {
@@ -5219,6 +5994,101 @@ function openCanvasContextMenu(worldX, worldY, clientX, clientY, { focusFirst = 
   presentContextMenuAt(html, clientX, clientY, { focusFirst, menuKey: 'canvas', nodeId: null });
 }
 
+function openNoteContextMenu(noteId, clientX, clientY, { focusFirst = false } = {}) {
+  const sceneNt = state.scene?.notes?.find((n) => n.id === noteId);
+  if (!sceneNt) return;
+  const hasSequents = Boolean(state.scene?.visibleNodes?.length);
+
+  let listHtml = '';
+  if (sceneNt.resolvedAnchorId) {
+    const anchorNode = state.scene?.nodesById.get(sceneNt.resolvedAnchorId);
+    const autoOff = anchorNode ? computeAutoNoteOffsetForNode(anchorNode, { ignoreNoteId: noteId }) : null;
+    const curOx = sceneNt.x - (anchorNode?.cx || 0);
+    const curOy = sceneNt.y - (anchorNode?.cy || 0);
+    const canSnapBeside = Boolean(
+      autoOff && Math.hypot(curOx - autoOff.offsetX, curOy - autoOff.offsetY) > 4
+    );
+
+    listHtml += `
+      <button type="button" class="popover-item" data-ctx-op="note-focus-anchor" data-note-id="${escapeHTML(noteId)}">
+        <span>Inspect Anchored Sequent</span>
+      </button>
+    `;
+    if (canSnapBeside) {
+      listHtml += `
+        <button type="button" class="popover-item" data-ctx-op="note-reset-offset" data-note-id="${escapeHTML(noteId)}">
+          <span>Snap Beside Sequent</span>
+        </button>
+      `;
+    }
+    listHtml += `
+      <button type="button" class="popover-item" data-ctx-op="note-detach" data-note-id="${escapeHTML(noteId)}">
+        <span>Detach from Sequent</span>
+      </button>
+    `;
+  } else {
+    if (hasSequents) {
+      listHtml += `
+        <button type="button" class="popover-item is-recommended" data-ctx-op="note-anchor-nearest" data-note-id="${escapeHTML(noteId)}">
+          <span>Anchor to Nearest Sequent</span>
+        </button>
+      `;
+    }
+    if (sceneNt.isOrphanAnchor) {
+      listHtml += `
+        <button type="button" class="popover-item" data-ctx-op="note-detach" data-note-id="${escapeHTML(noteId)}">
+          <span>Detach from Missing Sequent</span>
+        </button>
+      `;
+    }
+  }
+
+  const curColor = (sceneNt.color || 'slate') === 'cyan' ? 'sky' : (sceneNt.color || 'slate');
+  const swatchesHtml = NOTE_COLOR_OPTIONS.map((opt) => `
+    <button
+      type="button"
+      role="menuitemradio"
+      aria-checked="${String(curColor === opt.id)}"
+      class="popover-color-swatch"
+      data-ctx-op="note-set-color"
+      data-note-id="${escapeHTML(noteId)}"
+      data-note-color="${opt.id}"
+      aria-label="Color: ${opt.label}"
+      title="${opt.label}"
+    ></button>
+  `).join('');
+
+  if (listHtml) {
+    listHtml += `<hr class="popover-sep">`;
+  }
+  listHtml += `
+    <div class="popover-color-bar" role="group" aria-label="Note color">
+      <span class="popover-color-label" aria-hidden="true">Color</span>
+      <div class="popover-color-swatches">${swatchesHtml}</div>
+    </div>
+    <hr class="popover-sep">
+    <button type="button" class="popover-item is-danger" data-ctx-op="note-delete" data-note-id="${escapeHTML(noteId)}">
+      <span>Delete Note</span>
+    </button>
+  `;
+
+  const headHtml = sceneNt.resolvedAnchorId
+    ? `<div class="popover-head">Note · ⊢ ${formatFormulaHTML(sceneNt.resolvedAnchorGoal)}</div>`
+    : `<div class="popover-head is-sans">Note</div>`;
+
+  const html = `
+    ${headHtml}
+    <div focusgroup="menu nomemory" class="popover-menu-list" aria-label="Note actions">${listHtml}</div>
+    ${buildPopoverHistoryBarHTML()}
+  `;
+
+  presentContextMenuAt(html, clientX, clientY, {
+    focusFirst,
+    menuKey: `note:${noteId}`,
+    nodeId: sceneNt.resolvedAnchorId || null,
+  });
+}
+
 function openTheoremContextMenu(treeId, clientX, clientY, { focusFirst = false } = {}) {
   const rawTree = state.forest?.trees?.find((t) => t.id === treeId);
   const rootNode = rawTree ? state.scene?.nodesById.get(rawTree.rootId) : null;
@@ -5230,6 +6100,13 @@ function openTheoremContextMenu(treeId, clientX, clientY, { focusFirst = false }
   const hasTreeOffset = Boolean(getTreeOffset(state.layout, rawTree));
 
   let listHtml = `
+    <button type="button" class="popover-item" data-ctx-op="thm-add-note" data-tree-id="${escapeHTML(rawTree.id)}">
+      <span class="popover-item-main">
+        <svg class="ui-icon popover-item-icon" width="13" height="13" aria-hidden="true"><use href="#ico-note"></use></svg>
+        <span>Add Note</span>
+      </span>
+      <span class="popover-item-code" aria-hidden="true">${SHORTCUTS.shiftPrefix}N</span>
+    </button>
     <button type="button" class="popover-item" data-ctx-op="thm-focus-source" data-tree-id="${escapeHTML(rawTree.id)}">
       <span class="popover-item-main">
         <svg class="ui-icon popover-item-icon" width="13" height="13" aria-hidden="true"><use href="#ico-code"></use></svg>
@@ -5338,12 +6215,6 @@ function openNodeContextMenu(nodeId, clientX, clientY, fromStub = false, { focus
         </button>
       `;
     }
-    listHtml += `
-      <button type="button" class="popover-item" data-ctx-op="node-focus-source" data-node-id="${escapeHTML(node.id)}">
-        <span>Focus in Source</span>
-        <span class="popover-item-code" aria-hidden="true">L${node.sourceLine || 1}</span>
-      </button>
-    `;
   } else {
     if (node.premiseIds?.length > 0) {
       listHtml += `
@@ -5385,13 +6256,22 @@ function openNodeContextMenu(nodeId, clientX, clientY, fromStub = false, { focus
         `;
       }
     }
+  }
+
+  if (!fromStub) {
     listHtml += `
-      <button type="button" class="popover-item" data-ctx-op="node-focus-source" data-node-id="${escapeHTML(node.id)}">
-        <span>Focus in Source</span>
-        <span class="popover-item-code" aria-hidden="true">L${node.sourceLine || 1}</span>
+      <button type="button" class="popover-item" data-ctx-op="node-add-note" data-node-id="${escapeHTML(node.id)}">
+        <span>Add Note</span>
+        <span class="popover-item-code" aria-hidden="true">${SHORTCUTS.shiftPrefix}N</span>
       </button>
     `;
   }
+  listHtml += `
+    <button type="button" class="popover-item" data-ctx-op="node-focus-source" data-node-id="${escapeHTML(node.id)}">
+      <span>Focus in Source</span>
+      <span class="popover-item-code" aria-hidden="true">L${node.sourceLine || 1}</span>
+    </button>
+  `;
 
   const html = `
     <div class="popover-head">⊢ ${formatFormulaHTML(node.goal)}</div>
@@ -5654,7 +6534,9 @@ function computeRenderSignature() {
   const u = state.ui;
   const wire = u.activeConnectDrag;
   const wireKey = wire ? `${wire.x1},${wire.y1},${wire.x2},${wire.y2},${wire.hasTarget}` : '';
-  return `${sceneEpoch}|${renderer.resizeEpoch}|${c.x.toFixed(3)}|${c.y.toFixed(3)}|${c.zoom.toFixed(4)}|${u.theme}|${u.fontScalePct}|${u.compactGamma}|${u.showLinks}|${u.minimapOpen}|${u.selectedNodeId}|${u.openMenuNodeId}|${u.hoveredNodeId}|${u.hoveredBarNodeId}|${u.hoveredStubTargetId}|${u.hoveredCapPortTreeId}|${u.connectTargetNodeId}|${wireKey}|${u.hoveredSymbol}|${u.activeSourceLine}`;
+  const nWire = u.activeNoteAnchorDrag;
+  const nWireKey = nWire ? `${nWire.noteId},${nWire.x1},${nWire.y1},${nWire.x2},${nWire.y2},${nWire.hasTarget}` : '';
+  return `${sceneEpoch}|${noteSpringEpoch}|${renderer.resizeEpoch}|${c.x.toFixed(3)}|${c.y.toFixed(3)}|${c.zoom.toFixed(4)}|${u.theme}|${u.fontScalePct}|${u.compactGamma}|${u.showLinks}|${u.minimapOpen}|${u.selectedNodeId}|${u.openMenuNodeId}|${u.hoveredNodeId}|${u.hoveredBarNodeId}|${u.hoveredStubTargetId}|${u.hoveredCapPortTreeId}|${u.connectTargetNodeId}|${wireKey}|${nWireKey}|${u.passiveMoveTreeId}|${u.passiveMoveBranchId}|${u.hoveredNoteId}|${u.focusedNoteId}|${u.hoveredNoteAnchorNodeId}|${u.hoveredSymbol}|${u.activeSourceLine}`;
 }
 
 function renderSceneNow() {
@@ -5673,6 +6555,7 @@ function renderSceneNow() {
 function startRenderLoop() {
   let lastHudStamp = performance.now();
   let lastRenderTimestamp = 0;
+  let lastTickStamp = 0;
   let smoothedRenderMs = 0;
   const recentFrameDts = [];
 
@@ -5704,6 +6587,9 @@ function startRenderLoop() {
   });
 
   function tick(now) {
+    const dtSec = lastTickStamp > 0 ? clamp((now - lastTickStamp) * 0.001, 0.0005, 0.034) : 1 / 60;
+    lastTickStamp = now;
+
     if (state.camera.animating) {
       const lerp = 0.18;
       state.camera.x += (state.camera.targetX - state.camera.x) * lerp;
@@ -5719,6 +6605,32 @@ function startRenderLoop() {
         state.camera.y = state.camera.targetY;
         state.camera.zoom = state.camera.targetZoom;
         state.camera.animating = false;
+      }
+    } else if (state.camera.wheelZoom.active) {
+      if (state.reducedMotion) {
+        const wz = state.camera.wheelZoom;
+        state.camera.zoom = wz.targetZoom;
+        state.camera.x = wz.anchorWx - (wz.anchorSx - renderer.width * 0.5) / wz.targetZoom;
+        state.camera.y = wz.anchorWy - (wz.anchorSy - renderer.height * 0.5) / wz.targetZoom;
+        wz.active = false;
+      } else {
+        stepCursorPinnedWheelZoom(state.camera, state.camera.wheelZoom, renderer.width, renderer.height, dtSec);
+      }
+    } else if (state.camera.panSmooth.active) {
+      if (state.reducedMotion) {
+        state.camera.x = state.camera.panSmooth.targetX;
+        state.camera.y = state.camera.panSmooth.targetY;
+        state.camera.panSmooth.active = false;
+      } else {
+        stepExponentialPan(state.camera, state.camera.panSmooth, dtSec);
+      }
+    }
+
+    if (state.ui.noteSprings.size > 0) {
+      if (state.reducedMotion || !state.scene?.notesById) {
+        clearNoteSprings();
+      } else if (stepNoteSpringsMap(state.ui.noteSprings, state.scene.notesById, dtSec, isNoteFollowingActiveDrag)) {
+        noteSpringEpoch++;
       }
     }
 

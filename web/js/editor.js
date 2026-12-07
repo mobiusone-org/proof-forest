@@ -442,7 +442,6 @@ export class SourceStudio {
     outlineListEl,
     nextIssueBtn,
     issueLabelEl,
-    renameBtn,
     caretAnchorEl,
     suggestPopover,
     suggestListEl,
@@ -483,7 +482,6 @@ export class SourceStudio {
     this.outlineListEl = outlineListEl;
     this.nextIssueBtn = nextIssueBtn;
     this.issueLabelEl = issueLabelEl;
-    this.renameBtn = renameBtn;
     this.caretAnchorEl = caretAnchorEl;
     this.suggestPopover = suggestPopover;
     this.suggestListEl = suggestListEl;
@@ -905,11 +903,6 @@ export class SourceStudio {
     // Next open goal / diagnostic button
     this.nextIssueBtn?.addEventListener('click', () => {
       this.stepToIssue(1);
-    });
-
-    // Source bar Rename button (`F2`)
-    this.renameBtn?.addEventListener('click', () => {
-      this.openRenameAtCaret();
     });
 
     this._bindIdeOverlayEvents();
@@ -1945,11 +1938,7 @@ export class SourceStudio {
         if (this._isSuggestOpen() && !this.suggestPopover?.contains(e.target) && e.target !== this.textarea) {
           this._closeSuggestPopover();
         }
-        if (
-          this._isRenameOpen() &&
-          !this.renamePopover?.contains(e.target) &&
-          !this.renameBtn?.contains?.(e.target)
-        ) {
+        if (this._isRenameOpen() && !this.renamePopover?.contains(e.target)) {
           this._closeRenamePopover({ restoreFocus: false });
         }
       });

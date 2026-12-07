@@ -42,6 +42,7 @@ export function computeForestLayout(forest, layout = null, options = {}) {
   const captions = [];
   const lemmaArcs = [];
   const metaArcs = [];
+  const noteConnectors = [];
 
   if (!forest || !forest.trees) {
     return {
@@ -55,6 +56,8 @@ export function computeForestLayout(forest, layout = null, options = {}) {
       lemmaArcs,
       metaArcs,
       notes: [],
+      notesById: new Map(),
+      noteConnectors,
       bounds: { minX: -500, minY: -350, maxX: 500, maxY: 350 },
       rtree: new SpatialRTree(),
     };
@@ -62,12 +65,16 @@ export function computeForestLayout(forest, layout = null, options = {}) {
 
   // Pass 1: Build local relative `bussproofs` geometry for every tree around local origin (0, 0)
   const builtTrees = [];
+  const rawNodesById = new Map();
+  const rawTreesById = new Map();
 
   for (let tIdx = 0; tIdx < forest.trees.length; tIdx++) {
     const tree = forest.trees[tIdx];
+    rawTreesById.set(tree.id, tree);
     const localMap = new Map();
     for (const n of tree.nodes) {
       localMap.set(n.id, n);
+      rawNodesById.set(n.id, n);
     }
 
     const rootRaw = localMap.get(tree.rootId) || tree.nodes[0];
@@ -593,17 +600,159 @@ export function computeForestLayout(forest, layout = null, options = {}) {
     }
   }
 
+  function resolveSequentAnchor(anchorNodeId) {
+    if (!anchorNodeId) return { status: 'unanchored', node: null, isFallback: false };
+    if (rawNodesById.has(anchorNodeId)) {
+      const vis = nodesById.get(anchorNodeId);
+      return vis
+        ? { status: 'resolved', node: vis, isFallback: false }
+        : { status: 'folded', node: null, isFallback: false };
+    }
+
+    // Non-destructive ancestor fallback: walk up `<treeId>_r_0_1` -> `<treeId>_r_0` -> `<treeId>_r`
+    let cand = anchorNodeId;
+    while (/_r(?:_\d+)+$/.test(cand)) {
+      cand = cand.replace(/_\d+$/, '');
+      if (rawNodesById.has(cand)) {
+        const vis = nodesById.get(cand);
+        return vis
+          ? { status: 'resolved', node: vis, isFallback: true }
+          : { status: 'folded', node: null, isFallback: true };
+      }
+    }
+
+    const m = anchorNodeId.match(/^(.*)_r(?:_\d+)*$/);
+    const treeId = m ? m[1] : anchorNodeId;
+    const rawTree = rawTreesById.get(treeId);
+    if (rawTree?.rootId && rawNodesById.has(rawTree.rootId)) {
+      const vis = nodesById.get(rawTree.rootId);
+      return vis
+        ? { status: 'resolved', node: vis, isFallback: true }
+        : { status: 'folded', node: null, isFallback: true };
+    }
+
+    return { status: 'orphan', node: null, isFallback: false };
+  }
+
+  function buildNoteConnector(noteObj, anchorNode) {
+    const ep = computeNoteConnectorEndpoints(
+      noteObj.x,
+      noteObj.y,
+      noteObj.w,
+      noteObj.h,
+      anchorNode,
+      typo.scale,
+    );
+    if (!ep) return null;
+
+    return {
+      id: `note_conn_${noteObj.id}`,
+      noteId: noteObj.id,
+      anchorNodeId: anchorNode.id,
+      treeId: anchorNode.treeId || '',
+      color: noteObj.color || 'slate',
+      noteRef: noteObj,
+      anchorRef: anchorNode,
+      x1: ep.x1,
+      y1: ep.y1,
+      x2: ep.x2,
+      y2: ep.y2,
+      orient: ep.orient,
+    };
+  }
+
   const baseNoteW = Math.round(256 * typo.scale);
   const baseNoteH = Math.round(78 * typo.scale);
-  const notes = (layout?.notes || []).map((nt) => {
+  const notes = [];
+  const notesById = new Map();
+  for (const nt of layout?.notes || []) {
+    if (!nt) continue;
     const lineCount = Math.max(2, String(nt.body || '').split('\n').length);
     const estH = Math.round((40 + Math.min(lineCount, 14) * 20) * typo.scale);
-    return {
+    const w = baseNoteW;
+    const h = Math.max(baseNoteH, nt._worldH || 0, estH);
+    const rawAnchorId = typeof nt.anchorNodeId === 'string' ? nt.anchorNodeId.trim() : '';
+
+    if (rawAnchorId) {
+      const res = resolveSequentAnchor(rawAnchorId);
+      if (res.status === 'folded') {
+        continue; // Tuck note away cleanly while its owning subtree is folded
+      }
+      if (res.status === 'resolved' && res.node) {
+        const ox = Number.isFinite(Number(nt.offsetX)) ? Number(nt.offsetX) : 0;
+        const oy = Number.isFinite(Number(nt.offsetY)) ? Number(nt.offsetY) : 0;
+        let wx = Math.round(res.node.cx + ox);
+        let wy = Math.round(res.node.cy + oy);
+        if (res.isFallback) {
+          for (let step = 0; step < 8; step++) {
+            const collided = notes.some(
+              (existing) => Math.abs(existing.x - wx) < 18 && Math.abs(existing.y - wy) < 18,
+            );
+            if (!collided) break;
+            wx += Math.round(20 * typo.scale);
+            wy += Math.round(24 * typo.scale);
+          }
+        }
+        if (!Object.isFrozen(nt)) {
+          nt.x = wx;
+          nt.y = wy;
+        }
+        const placedNote = {
+          ...nt,
+          x: wx,
+          y: wy,
+          w,
+          h,
+          resolvedAnchorId: res.node.id,
+          resolvedAnchorGoal: res.node.goal || '⊤',
+          resolvedTreeId: res.node.treeId || '',
+          isFallbackAnchor: res.isFallback,
+          isOrphanAnchor: false,
+          connRef: null,
+        };
+        notes.push(placedNote);
+        notesById.set(placedNote.id, placedNote);
+        const nc = buildNoteConnector(placedNote, res.node);
+        if (nc) {
+          placedNote.connRef = nc;
+          noteConnectors.push(nc);
+        }
+        continue;
+      }
+      const orphanNote = {
+        ...nt,
+        x: Math.round(Number(nt.x) || 0),
+        y: Math.round(Number(nt.y) || 0),
+        w,
+        h,
+        resolvedAnchorId: '',
+        resolvedAnchorGoal: '',
+        resolvedTreeId: '',
+        isFallbackAnchor: false,
+        isOrphanAnchor: true,
+        connRef: null,
+      };
+      notes.push(orphanNote);
+      notesById.set(orphanNote.id, orphanNote);
+      continue;
+    }
+
+    const standaloneNote = {
       ...nt,
-      w: baseNoteW,
-      h: Math.max(baseNoteH, nt._worldH || 0, estH),
+      x: Math.round(Number(nt.x) || 0),
+      y: Math.round(Number(nt.y) || 0),
+      w,
+      h,
+      resolvedAnchorId: '',
+      resolvedAnchorGoal: '',
+      resolvedTreeId: '',
+      isFallbackAnchor: false,
+      isOrphanAnchor: false,
+      connRef: null,
     };
-  });
+    notes.push(standaloneNote);
+    notesById.set(standaloneNote.id, standaloneNote);
+  }
 
   // Build Spatial R-Tree over all interactive & renderable elements
   const spatialItems = [];
@@ -614,6 +763,18 @@ export function computeForestLayout(forest, layout = null, options = {}) {
     if (maxX > gMaxX) gMaxX = maxX;
     if (maxY > gMaxY) gMaxY = maxY;
   };
+
+  for (const nc of noteConnectors) {
+    spatialItems.push({
+      minX: Math.min(nc.x1, nc.x2) - 16,
+      minY: Math.min(nc.y1, nc.y2) - 16,
+      maxX: Math.max(nc.x1, nc.x2) + 16,
+      maxY: Math.max(nc.y1, nc.y2) + 16,
+      kind: 'noteConnector',
+      priority: 1,
+      ref: nc,
+    });
+  }
 
   for (const conn of connectors) {
     spatialItems.push({
@@ -710,9 +871,303 @@ export function computeForestLayout(forest, layout = null, options = {}) {
     lemmaArcs,
     metaArcs,
     notes,
+    notesById,
+    noteConnectors,
     bounds: { minX: gMinX, minY: gMinY, maxX: gMaxX, maxY: gMaxY },
     rtree,
   };
+}
+
+/**
+ * Computes attachment endpoints for a note's Bezier tether without heap allocation when `out` is supplied.
+ */
+export function computeNoteConnectorEndpoints(noteX, noteY, noteW, noteH, anchorNode, typoScale = 1, out = null) {
+  const portOffsetY = Math.min(noteH * 0.5, Math.round(19.5 * typoScale));
+  const headY = noteY + portOffsetY;
+  const portCenterX = noteX + Math.round(20 * typoScale);
+  let x1, y1, x2, y2, orient;
+
+  if (noteX >= anchorNode.x + anchorNode.w + 6) {
+    x1 = anchorNode.x + anchorNode.w + 4;
+    y1 = anchorNode.cy;
+    x2 = noteX - 1;
+    y2 = headY;
+    orient = 'horizontal';
+  } else if (noteX + noteW <= anchorNode.x - 6) {
+    const leftPad = (anchorNode.status === 'open' || anchorNode.hasError) ? 11 : 4;
+    x1 = anchorNode.x - leftPad;
+    y1 = anchorNode.cy;
+    x2 = noteX + noteW + 2;
+    y2 = headY;
+    orient = 'horizontal';
+  } else if (noteY + noteH < anchorNode.y - 4) {
+    x1 = anchorNode.cx;
+    y1 = anchorNode.y - 3;
+    x2 = Math.max(portCenterX, Math.min(noteX + noteW - 18, anchorNode.cx));
+    y2 = noteY + noteH + 2;
+    orient = 'vertical';
+  } else if (noteY > anchorNode.y + anchorNode.h + 4) {
+    x1 = anchorNode.cx;
+    y1 = anchorNode.y + anchorNode.h + 3;
+    x2 = Math.max(portCenterX, Math.min(noteX + noteW - 18, anchorNode.cx));
+    y2 = noteY - 2;
+    orient = 'vertical';
+  } else {
+    return null;
+  }
+
+  if (out) {
+    out.x1 = x1;
+    out.y1 = y1;
+    out.x2 = x2;
+    out.y2 = y2;
+    out.orient = orient;
+    return out;
+  }
+  return { x1, y1, x2, y2, orient };
+}
+
+const NOTE_SPRING_OMEGA = 21.0;
+const NOTE_SPRING_ZETA = 0.76;
+const NOTE_SPRING_OMEGA_SQ = NOTE_SPRING_OMEGA * NOTE_SPRING_OMEGA;
+const NOTE_SPRING_ALPHA = NOTE_SPRING_ZETA * NOTE_SPRING_OMEGA;
+const NOTE_SPRING_OMEGA_D = NOTE_SPRING_OMEGA * Math.sqrt(1 - NOTE_SPRING_ZETA * NOTE_SPRING_ZETA);
+const NOTE_SPRING_MAX_LAG = 240;
+const NOTE_SPRING_POS_EPS_SQ = 0.22 * 0.22;
+const NOTE_SPRING_VEL_EPS_SQ = 2.5 * 2.5;
+
+/**
+ * Advances active 2nd-order damped note springs analytically (`O(k)` over moving notes, zero allocations).
+ * Frame-rate invariant across 60Hz/120Hz displays and self-terminating to 0 entries once settled.
+ * Returns `true` iff any visual coordinate changed in this step.
+ */
+export function stepNoteSpringsMap(springs, notesById, dtSec, keepActivePredicate = null) {
+  if (!springs || springs.size === 0) return false;
+  if (!notesById || notesById.size === 0) {
+    springs.clear();
+    return true;
+  }
+
+  const dt = Math.min(0.05, Math.max(0.0005, dtSec));
+  const expTerm = Math.exp(-NOTE_SPRING_ALPHA * dt);
+  const cosTerm = Math.cos(NOTE_SPRING_OMEGA_D * dt);
+  const sinTerm = Math.sin(NOTE_SPRING_OMEGA_D * dt);
+
+  let changed = false;
+  for (const [noteId, sp] of springs) {
+    const target = notesById.get(noteId);
+    if (!target || !target.resolvedAnchorId) {
+      springs.delete(noteId);
+      changed = true;
+      continue;
+    }
+
+    let e0x = sp.x - target.x;
+    let e0y = sp.y - target.y;
+    const keepAlive = Boolean(keepActivePredicate && keepActivePredicate(target));
+
+    if (e0x === 0 && e0y === 0 && sp.vx === 0 && sp.vy === 0) {
+      if (!keepAlive) {
+        springs.delete(noteId);
+      }
+      continue;
+    }
+
+    const lagSq = e0x * e0x + e0y * e0y;
+    if (lagSq > NOTE_SPRING_MAX_LAG * NOTE_SPRING_MAX_LAG) {
+      const scale = NOTE_SPRING_MAX_LAG / Math.sqrt(lagSq);
+      e0x *= scale;
+      e0y *= scale;
+    }
+
+    const v0x = sp.vx;
+    const v0y = sp.vy;
+    const c2x = (v0x + NOTE_SPRING_ALPHA * e0x) / NOTE_SPRING_OMEGA_D;
+    const c2y = (v0y + NOTE_SPRING_ALPHA * e0y) / NOTE_SPRING_OMEGA_D;
+
+    const nextEx = expTerm * (e0x * cosTerm + c2x * sinTerm);
+    const nextEy = expTerm * (e0y * cosTerm + c2y * sinTerm);
+    const nextVx = expTerm * (v0x * cosTerm - ((NOTE_SPRING_OMEGA_SQ * e0x + NOTE_SPRING_ALPHA * v0x) / NOTE_SPRING_OMEGA_D) * sinTerm);
+    const nextVy = expTerm * (v0y * cosTerm - ((NOTE_SPRING_OMEGA_SQ * e0y + NOTE_SPRING_ALPHA * v0y) / NOTE_SPRING_OMEGA_D) * sinTerm);
+
+    if (
+      nextEx * nextEx + nextEy * nextEy <= NOTE_SPRING_POS_EPS_SQ &&
+      nextVx * nextVx + nextVy * nextVy <= NOTE_SPRING_VEL_EPS_SQ
+    ) {
+      sp.x = target.x;
+      sp.y = target.y;
+      sp.vx = 0;
+      sp.vy = 0;
+      if (!keepAlive) {
+        springs.delete(noteId);
+      }
+      changed = true;
+    } else {
+      sp.x = target.x + nextEx;
+      sp.y = target.y + nextEy;
+      sp.vx = nextVx;
+      sp.vy = nextVy;
+      changed = true;
+    }
+  }
+
+  return changed;
+}
+
+const WHEEL_ZOOM_TAU = 0.034;
+const WHEEL_ZOOM_LOG_EPS = 0.0007;
+
+/**
+ * Advances cursor-pinned logarithmic wheel-zoom interpolation (`O(1)`, zero allocations).
+ * Keeps `(wz.anchorWx, wz.anchorWy)` invariant at screen `(wz.anchorSx, wz.anchorSy)`
+ * on every intermediate frame, and self-terminates (`wz.active = false`) once converged.
+ * Returns `true` iff camera state changed.
+ */
+export function stepCursorPinnedWheelZoom(camera, wz, viewWidth, viewHeight, dtSec) {
+  if (!wz || !wz.active) return false;
+
+  const curZ = camera.zoom;
+  const targetZ = wz.targetZoom;
+  const logDiff = Math.log(targetZ / curZ);
+  const ox = wz.anchorSx - viewWidth * 0.5;
+  const oy = wz.anchorSy - viewHeight * 0.5;
+
+  if (Math.abs(logDiff) <= WHEEL_ZOOM_LOG_EPS) {
+    camera.zoom = targetZ;
+    camera.x = wz.anchorWx - ox / targetZ;
+    camera.y = wz.anchorWy - oy / targetZ;
+    wz.active = false;
+    return true;
+  }
+
+  const dt = Math.min(0.05, Math.max(0.0005, dtSec));
+  const decay = Math.exp(-dt / WHEEL_ZOOM_TAU);
+  const nextZ = targetZ * Math.exp(-logDiff * decay);
+
+  camera.zoom = nextZ;
+  camera.x = wz.anchorWx - ox / nextZ;
+  camera.y = wz.anchorWy - oy / nextZ;
+  return true;
+}
+
+export const PAN_DRAG_TAU = 0.014;
+export const PAN_GLIDE_TAU = 0.040;
+const PAN_SETTLE_SCREEN_PX = 0.35;
+const PAN_RELEASE_STOP_MS = 48;
+const PAN_VEL_WINDOW_MAX_MS = 68;
+const PAN_VEL_WINDOW_MIN_MS = 10;
+const PAN_MIN_FLICK_DIST_PX = 8;
+const PAN_MIN_FLICK_SPEED_PX = 180;
+const PAN_MAX_FLICK_SPEED_PX = 1400;
+
+export function createPanVelocityBuffer(capacity = 8) {
+  const buf = [];
+  for (let i = 0; i < capacity; i++) {
+    buf.push({ sx: 0, sy: 0, t: 0 });
+  }
+  return { buf, head: 0, count: 0 };
+}
+
+export function resetPanVelocityBuffer(vb) {
+  if (!vb) return;
+  vb.head = 0;
+  vb.count = 0;
+}
+
+export function recordPanSample(vb, sx, sy, tMs) {
+  if (!vb) return;
+  const cap = vb.buf.length;
+  const slot = vb.buf[vb.head];
+  slot.sx = sx;
+  slot.sy = sy;
+  slot.t = tMs;
+  vb.head = (vb.head + 1) % cap;
+  if (vb.count < cap) vb.count++;
+}
+
+/**
+ * Estimates intentional pan release velocity in screen px/s while rejecting
+ * stationary releases (>48ms pause), slow drags (<180px/s), and 1ms USB jitter spikes.
+ */
+export function computePanReleaseScreenVelocity(vb, nowMs, out = null) {
+  const write = (vx, vy) => {
+    if (out) {
+      out.vx = vx;
+      out.vy = vy;
+      return out;
+    }
+    return { vx, vy };
+  };
+
+  if (!vb || vb.count < 2) return write(0, 0);
+  const cap = vb.buf.length;
+  const latest = vb.buf[(vb.head - 1 + cap) % cap];
+  if (nowMs - latest.t > PAN_RELEASE_STOP_MS) {
+    return write(0, 0);
+  }
+
+  let anchor = null;
+  for (let k = 2; k <= vb.count; k++) {
+    const cand = vb.buf[(vb.head - k + cap) % cap];
+    const dtMs = latest.t - cand.t;
+    if (dtMs <= 0) continue;
+    if (dtMs <= PAN_VEL_WINDOW_MAX_MS) {
+      anchor = cand;
+    } else {
+      if (!anchor && dtMs <= 110) anchor = cand;
+      break;
+    }
+  }
+
+  if (!anchor) return write(0, 0);
+  const dtMs = latest.t - anchor.t;
+  if (dtMs < PAN_VEL_WINDOW_MIN_MS) return write(0, 0);
+
+  const dsx = latest.sx - anchor.sx;
+  const dsy = latest.sy - anchor.sy;
+  if (Math.hypot(dsx, dsy) < PAN_MIN_FLICK_DIST_PX) return write(0, 0);
+
+  const invDt = 1000 / dtMs;
+  let vx = dsx * invDt;
+  let vy = dsy * invDt;
+  const speed = Math.hypot(vx, vy);
+  if (speed < PAN_MIN_FLICK_SPEED_PX) return write(0, 0);
+
+  if (speed > PAN_MAX_FLICK_SPEED_PX) {
+    const scale = PAN_MAX_FLICK_SPEED_PX / speed;
+    vx *= scale;
+    vy *= scale;
+  }
+  return write(vx, vy);
+}
+
+/**
+ * Advances exponential pan smoothing / post-release micro-cushion (`O(1)`, zero allocations).
+ * Self-terminates (`ps.active = false`) once within `0.35` screen pixels of `(ps.targetX, ps.targetY)`.
+ * Returns `true` iff camera coordinates changed.
+ */
+export function stepExponentialPan(camera, ps, dtSec) {
+  if (!ps || !ps.active) return false;
+
+  const dx = ps.targetX - camera.x;
+  const dy = ps.targetY - camera.y;
+  const z = Math.max(0.08, camera.zoom || 1);
+  const errScreenSq = (dx * dx + dy * dy) * z * z;
+
+  if (errScreenSq <= PAN_SETTLE_SCREEN_PX * PAN_SETTLE_SCREEN_PX) {
+    camera.x = ps.targetX;
+    camera.y = ps.targetY;
+    ps.active = false;
+    return true;
+  }
+
+  const tau = Math.max(0.004, ps.tau || PAN_DRAG_TAU);
+  const dt = Math.min(0.05, Math.max(0.0005, dtSec));
+  const decay = Math.exp(-dt / tau);
+
+  camera.x = ps.targetX - dx * decay;
+  camera.y = ps.targetY - dy * decay;
+  return true;
 }
 
 /**

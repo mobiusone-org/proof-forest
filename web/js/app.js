@@ -18,6 +18,12 @@ import {
 import {
   computeForestLayout,
   resolveStageClickTarget,
+  normalizeMarqueeBox,
+  queryMarqueeSelection,
+  resolveHitBoardEntity,
+  materializeAutoTreeOffsets,
+  captureMultiMoveOrigins,
+  applyMultiMoveDelta,
   stepNoteSpringsMap,
   stepCursorPinnedWheelZoom,
   PAN_DRAG_TAU,
@@ -116,6 +122,9 @@ const state = {
     minimapOpen: true,
     boardStale: false,
     selectedNodeId: null,
+    selectedTreeIds: new Set(),
+    selectedNoteIds: new Set(),
+    activeMarquee: null,
     openMenuNodeId: null,
     hoveredNodeId: null,
     hoveredBarNodeId: null,
@@ -124,7 +133,7 @@ const state = {
     connectTargetNodeId: null,
     activeConnectDrag: null,
     activeNoteAnchorDrag: null,
-    passiveMoveTreeId: null,
+    passiveMoveTreeIds: null,
     passiveMoveBranchId: null,
     noteSprings: new Map(),
     hoveredNoteId: null,
@@ -355,6 +364,7 @@ const ws = new WorkspaceController({
     syncOrientationButtons(state.orientation);
     state.camera.wheelZoom.active = false;
     state.camera.panSmooth.active = false;
+    clearBoardSelection();
 
     if (rec.camera && !fitAfter) {
       state.camera.x = state.camera.targetX = rec.camera.x;
@@ -2245,6 +2255,7 @@ function syncEngineBadge({ engineMode = '', leanVersion = '', language = '' } = 
 function applyUnverifiedSource(filename, source, reason = '') {
   hidePopoverSafe(nodeContextMenu);
   clearNoteSprings();
+  clearBoardSelection();
   state.forest = null;
   state.scene = null;
   state.ui.selectedNodeId = null;
@@ -2321,9 +2332,225 @@ function applyForest(forest, fitAfter = false, preferredNodeId = null) {
 
 let sceneEpoch = 0;
 let noteSpringEpoch = 0;
+let boardSelectionEpoch = 0;
 let prevFoldPressed = null;
 let prevFoldDisabled = null;
 let prevArrangeDisabled = null;
+
+function isPanModeActive() {
+  return state.toolMode === 'pan' || state.spaceHeld;
+}
+
+function hasBoardSelection() {
+  return state.ui.selectedTreeIds.size > 0 || state.ui.selectedNoteIds.size > 0;
+}
+
+function boardSelectionCount() {
+  return state.ui.selectedTreeIds.size + state.ui.selectedNoteIds.size;
+}
+
+function setsEqual(a, b) {
+  if (a.size !== b.size) return false;
+  for (const v of a) {
+    if (!b.has(v)) return false;
+  }
+  return true;
+}
+
+function setBoardSelection(nextTreeIds, nextNoteIds) {
+  const sameTrees = setsEqual(state.ui.selectedTreeIds, nextTreeIds);
+  const sameNotes = setsEqual(state.ui.selectedNoteIds, nextNoteIds);
+  if (sameTrees && sameNotes) return false;
+  state.ui.selectedTreeIds = new Set(nextTreeIds);
+  state.ui.selectedNoteIds = new Set(nextNoteIds);
+  boardSelectionEpoch++;
+  return true;
+}
+
+function clearBoardSelection({ silent = true } = {}) {
+  const had = hasBoardSelection();
+  if (!had && !state.ui.activeMarquee) return false;
+  state.ui.selectedTreeIds.clear();
+  state.ui.selectedNoteIds.clear();
+  state.ui.activeMarquee = null;
+  boardSelectionEpoch++;
+  if (had && !silent) {
+    announceStatus('Cleared board selection');
+  }
+  return had;
+}
+
+function pruneStaleBoardSelection() {
+  if (!hasBoardSelection()) return;
+  let changed = false;
+  const treesMap = state.scene?.treesById;
+  const notesMap = state.scene?.notesById;
+  for (const tid of state.ui.selectedTreeIds) {
+    if (!treesMap?.has(tid)) {
+      state.ui.selectedTreeIds.delete(tid);
+      changed = true;
+    }
+  }
+  for (const nid of state.ui.selectedNoteIds) {
+    const sNt = notesMap?.get(nid);
+    if (!sNt || sNt.resolvedAnchorId) {
+      state.ui.selectedNoteIds.delete(nid);
+      changed = true;
+    }
+  }
+  if (changed) boardSelectionEpoch++;
+}
+
+function describeBoardSelection() {
+  const tc = state.ui.selectedTreeIds.size;
+  const nc = state.ui.selectedNoteIds.size;
+  const parts = [];
+  if (tc > 0) parts.push(`${tc} ${tc === 1 ? 'theorem' : 'theorems'}`);
+  if (nc > 0) parts.push(`${nc} ${nc === 1 ? 'note' : 'notes'}`);
+  return parts.length > 0 ? `Selected ${parts.join(' and ')}` : 'Cleared board selection';
+}
+
+function seedInspectedTreeIntoSelection(entity) {
+  if (hasBoardSelection() || !state.ui.selectedNodeId) return false;
+  const curNode = state.scene?.nodesById.get(state.ui.selectedNodeId);
+  if (curNode?.treeId && (entity.kind !== 'tree' || entity.treeId !== curNode.treeId)) {
+    state.ui.selectedTreeIds.add(curNode.treeId);
+    return true;
+  }
+  return false;
+}
+
+function ensureBoardEntitySelected(entity, { seedCurrentInspectedTree = true } = {}) {
+  if (!entity) return false;
+  let changed = seedCurrentInspectedTree ? seedInspectedTreeIntoSelection(entity) : false;
+  if (entity.kind === 'tree' && entity.treeId && state.scene?.treesById?.has(entity.treeId)) {
+    if (!state.ui.selectedTreeIds.has(entity.treeId)) {
+      state.ui.selectedTreeIds.add(entity.treeId);
+      changed = true;
+    }
+  } else if (entity.kind === 'note' && entity.noteId) {
+    const sNt = state.scene?.notesById?.get(entity.noteId);
+    if (sNt && !sNt.resolvedAnchorId && !state.ui.selectedNoteIds.has(entity.noteId)) {
+      state.ui.selectedNoteIds.add(entity.noteId);
+      changed = true;
+    }
+  }
+  if (changed) boardSelectionEpoch++;
+  return changed;
+}
+
+function toggleBoardEntitySelection(entity) {
+  if (!entity) return;
+  seedInspectedTreeIntoSelection(entity);
+  if (entity.kind === 'tree' && entity.treeId) {
+    if (state.ui.selectedTreeIds.has(entity.treeId)) {
+      state.ui.selectedTreeIds.delete(entity.treeId);
+    } else if (state.scene?.treesById?.has(entity.treeId)) {
+      state.ui.selectedTreeIds.add(entity.treeId);
+    }
+  } else if (entity.kind === 'note' && entity.noteId) {
+    const sNt = state.scene?.notesById?.get(entity.noteId);
+    if (state.ui.selectedNoteIds.has(entity.noteId)) {
+      state.ui.selectedNoteIds.delete(entity.noteId);
+    } else if (sNt && !sNt.resolvedAnchorId) {
+      state.ui.selectedNoteIds.add(entity.noteId);
+    }
+  }
+  boardSelectionEpoch++;
+  if (state.ui.selectedTreeIds.size === 1 && state.ui.selectedNoteIds.size === 0) {
+    const [onlyTid] = state.ui.selectedTreeIds;
+    const lt = state.scene?.treesById?.get(onlyTid);
+    if (lt?.rootPlaced) selectNode(lt.rootPlaced.id, false, false);
+  }
+  announceStatus(describeBoardSelection());
+}
+
+function selectAllBoardItems() {
+  if (!state.scene) return;
+  const nextTrees = new Set(state.scene.treesById.keys());
+  const nextNotes = new Set();
+  for (const nt of state.scene.notes || []) {
+    if (nt?.id && !nt.resolvedAnchorId) {
+      nextNotes.add(nt.id);
+    }
+  }
+  if (nextTrees.size === 0 && nextNotes.size === 0) return;
+  setBoardSelection(nextTrees, nextNotes);
+  announceStatus(describeBoardSelection());
+}
+
+function hasAnySelectedTreeOffsets() {
+  if (!state.forest?.trees || state.ui.selectedTreeIds.size === 0) return false;
+  for (const t of state.forest.trees) {
+    if (state.ui.selectedTreeIds.has(t.id) && getTreeOffset(state.layout, t)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function resetSelectedTreesLayout() {
+  if (!state.forest?.trees || state.ui.selectedTreeIds.size === 0) return;
+  const targets = state.forest.trees.filter(
+    (t) => state.ui.selectedTreeIds.has(t.id) && Boolean(getTreeOffset(state.layout, t)),
+  );
+  if (targets.length === 0) return;
+  pushCurrentStateToUndo('Reset selected trees position');
+  for (const t of targets) {
+    delete state.layout.treeOffsets[t.name];
+    delete state.layout.treeOffsets[t.id];
+  }
+  clearNoteSprings();
+  rebuildScene();
+  ws.scheduleLayoutAutoSave(state.layout);
+  announceStatus(
+    targets.length === 1
+      ? `Snapped ${targets[0].name} back to auto-layout`
+      : `Snapped ${targets.length} selected theorems back to auto-layout`,
+  );
+}
+
+function deleteSelectedBoardNotes() {
+  if (!Array.isArray(state.layout.notes) || state.ui.selectedNoteIds.size === 0) return;
+  const delSet = new Set();
+  for (const nid of state.ui.selectedNoteIds) {
+    const sNt = state.scene?.notesById?.get(nid);
+    if (!sNt?.resolvedAnchorId) delSet.add(nid);
+  }
+  if (delSet.size === 0) return;
+  pushCurrentStateToUndo(delSet.size === 1 ? 'Remove note' : 'Remove selected notes');
+  state.layout.notes = state.layout.notes.filter((n) => !delSet.has(n.id));
+  for (const nid of delSet) {
+    state.ui.selectedNoteIds.delete(nid);
+    if (state.ui.noteSprings.delete(nid)) noteSpringEpoch++;
+    if (state.ui.hoveredNoteId === nid) {
+      state.ui.hoveredNoteId = null;
+      state.ui.hoveredNoteAnchorNodeId = null;
+    }
+    if (state.ui.focusedNoteId === nid) {
+      state.ui.focusedNoteId = null;
+      state.ui.hoveredNoteAnchorNodeId = null;
+    }
+  }
+  boardSelectionEpoch++;
+  rebuildScene();
+  ws.scheduleLayoutAutoSave(state.layout);
+  announceStatus(delSet.size === 1 ? 'Note removed' : `Removed ${delSet.size} selected notes`);
+}
+
+function clearCanvasHoverState() {
+  state.ui.hoveredNodeId = null;
+  state.ui.hoveredBarNodeId = null;
+  state.ui.hoveredStubTargetId = null;
+  state.ui.hoveredCapPortTreeId = null;
+  state.ui.hoveredNoteId = null;
+  const focusedNt = state.ui.focusedNoteId
+    ? state.scene?.notes?.find((n) => n.id === state.ui.focusedNoteId)
+    : null;
+  state.ui.hoveredNoteAnchorNodeId = focusedNt?.resolvedAnchorId || null;
+  state.ui.hoveredSymbol = '';
+  if (canvasStage) canvasStage.style.cursor = '';
+}
 
 function clearNoteSprings() {
   if (state.ui.noteSprings.size > 0) {
@@ -2335,7 +2562,7 @@ function clearNoteSprings() {
 function isNoteFollowingActiveDrag(nt) {
   const anchorId = nt?.resolvedAnchorId || '';
   if (!anchorId) return false;
-  if (state.ui.passiveMoveTreeId && nt.resolvedTreeId === state.ui.passiveMoveTreeId) {
+  if (nt.resolvedTreeId && state.ui.passiveMoveTreeIds?.has(nt.resolvedTreeId)) {
     return true;
   }
   const br = state.ui.passiveMoveBranchId;
@@ -2417,6 +2644,7 @@ function rebuildScene() {
     compactGamma: state.ui.compactGamma,
     draggingPinnedId: state.draggingPinnedId,
   });
+  pruneStaleBoardSelection();
   syncToolbarState();
 }
 
@@ -2478,7 +2706,11 @@ function isStageChromeTarget(target) {
 }
 
 function syncCanvasCursorMode() {
-  canvasStage?.classList.toggle('is-pan-mode', state.toolMode === 'pan' || state.spaceHeld);
+  const panActive = isPanModeActive();
+  canvasStage?.classList.toggle('is-pan-mode', panActive);
+  if (panActive) {
+    clearCanvasHoverState();
+  }
 }
 
 function wireCanvasInteractions() {
@@ -2598,7 +2830,10 @@ function wireCanvasInteractions() {
     }
   }, { passive: false });
 
+  const marqueeQueryScratch = [];
+
   canvasStage.addEventListener('dblclick', (e) => {
+    if (isPanModeActive()) return;
     if (isStageChromeTarget(e.target) || e.target?.closest?.('.v-board-note')) return;
     if (!state.scene) return;
     hidePopoverSafe(nodeContextMenu);
@@ -2621,15 +2856,23 @@ function wireCanvasInteractions() {
   const supportsFieldSizing = typeof CSS !== 'undefined' && CSS.supports?.('field-sizing', 'content');
 
   domOverlay.addEventListener('pointerdown', (e) => {
-    if (
-      e.button === 0 &&
-      e.target.closest('[data-action="set-note-color"], [data-action="del-note"]')
-    ) {
+    if (isPanModeActive()) return;
+    if (e.button === 0 && e.target.closest('[data-action="set-note-color"], [data-action="del-note"]')) {
       e.preventDefault();
     }
   });
 
   domOverlay.addEventListener('click', (e) => {
+    if (isPanModeActive()) {
+      e.preventDefault();
+      e.stopPropagation();
+      return;
+    }
+    if (e.shiftKey && e.target.closest('.v-board-note')) {
+      e.preventDefault();
+      e.stopPropagation();
+      return;
+    }
     const targetBtn = e.target.closest('[data-note-target]');
     if (targetBtn && e.detail === 0) {
       e.stopPropagation();
@@ -2686,7 +2929,7 @@ function wireCanvasInteractions() {
   });
 
   domOverlay.addEventListener('mouseover', (e) => {
-    if (state.drag) return;
+    if (state.drag || isPanModeActive()) return;
     const sub = e.target.closest('.subexpr');
     state.ui.hoveredSymbol = sub ? sub.dataset.subexpr || '' : '';
 
@@ -2716,8 +2959,9 @@ function wireCanvasInteractions() {
     const card = e.target.closest('.v-board-note');
     if (!card || !state.layout.notes) return;
     if (!e.target.closest('.v-note-body, .v-note-foot')) return;
-    card.classList.add('is-editing');
     const noteId = card.dataset.noteId;
+    clearBoardSelection();
+    card.classList.add('is-editing');
     state.ui.focusedNoteId = noteId;
     const sNt = state.scene?.notes?.find((n) => n.id === noteId);
     if (sNt?.resolvedAnchorId) {
@@ -2812,6 +3056,17 @@ function wireCanvasInteractions() {
 
   let suppressNextContextMenuUntil = 0;
 
+  const syncContextMenuSelection = (entity) => {
+    if (!hasBoardSelection()) return;
+    if (!entity) return;
+    const inSelection =
+      (entity.kind === 'tree' && state.ui.selectedTreeIds.has(entity.treeId)) ||
+      (entity.kind === 'note' && state.ui.selectedNoteIds.has(entity.noteId));
+    if (!inSelection) {
+      clearBoardSelection();
+    }
+  };
+
   // Contextual menu dispatcher across the entire whiteboard:
   // 1. Sequent / Inference Bar / Stub -> Node Proof Menu
   // 2. Theorem Caption Pill -> Theorem Menu
@@ -2820,6 +3075,8 @@ function wireCanvasInteractions() {
     if (!state.scene) return;
     const domHitNote = document.elementFromPoint(clientX, clientY)?.closest?.('.v-board-note');
     if (domHitNote?.dataset?.noteId) {
+      const sNt = state.scene.notesById?.get(domHitNote.dataset.noteId);
+      if (sNt) syncContextMenuSelection(resolveHitBoardEntity(state.scene, { kind: 'note', ref: sNt }));
       openNoteContextMenu(domHitNote.dataset.noteId, clientX, clientY, { focusFirst: fromKeyboard });
       return;
     }
@@ -2831,11 +3088,13 @@ function wireCanvasInteractions() {
     );
 
     if (hit && hit.kind === 'note') {
+      syncContextMenuSelection(resolveHitBoardEntity(state.scene, hit));
       openNoteContextMenu(hit.ref.id, clientX, clientY, { focusFirst: fromKeyboard });
       return;
     }
 
     if (hit && hit.kind === 'caption') {
+      syncContextMenuSelection({ kind: 'tree', treeId: hit.ref.treeId });
       const layoutTree = state.scene.treesById.get(hit.ref.treeId);
       if (layoutTree?.rootPlaced) selectNode(layoutTree.rootPlaced.id, false);
       openTheoremContextMenu(hit.ref.treeId, clientX, clientY, { focusFirst: fromKeyboard });
@@ -2843,6 +3102,7 @@ function wireCanvasInteractions() {
     }
 
     if (hit) {
+      syncContextMenuSelection(resolveHitBoardEntity(state.scene, hit));
       const nid = hit.kind === 'stub'
         ? hit.ref.targetNodeId
         : (hit.kind === 'bar' ? hit.ref.nodeId : hit.ref.id);
@@ -2890,9 +3150,9 @@ function wireCanvasInteractions() {
     }
 
     if (e.button !== 0 && e.button !== 1) return;
-    const forcePan = state.toolMode === 'pan' || state.spaceHeld || e.button === 1;
-    if (!forcePan && e.button === 0 && (e.target.closest('[data-action]') || activeTextEl)) return;
-    if (forcePan) e.preventDefault();
+    const forcePan = isPanModeActive() || e.button === 1;
+    if (!forcePan && e.button === 0 && !e.shiftKey && (e.target.closest('[data-action]') || activeTextEl)) return;
+    if (forcePan || (e.button === 0 && e.shiftKey)) e.preventDefault();
 
     const prevMenuKey = isContextMenuOpen() ? activeContextMenuKey : '';
     closeAllOpenPopovers();
@@ -2907,14 +3167,50 @@ function wireCanvasInteractions() {
     resetPanVelocityBuffer(panVelocityBuf);
     recordPanSample(panVelocityBuf, sx, sy, performance.now());
 
-    const preDragSnap = captureSnapshot('Move on canvas');
-
     if (!forcePan && state.scene) {
+      const noteCard = e.target.closest('.v-board-note');
+      const hit = !noteCard
+        ? state.scene.rtree.hitTest(world.x, world.y, (item) =>
+            item.kind === 'node' || item.kind === 'caption' || item.kind === 'bar' || item.kind === 'stub' || item.kind === 'note'
+          )
+        : null;
+      const onCapPort =
+        hit &&
+        hit.kind === 'caption' &&
+        hit.ref.canConnect &&
+        Math.hypot(world.x - hit.ref.portX, world.y - hit.ref.portY) <= 13;
+
+      // Shift+Click / Shift+Drag on any tree or note toggles / adds to board multi-selection
+      if (e.shiftKey && !onCapPort) {
+        let shiftEntity = null;
+        if (noteCard) {
+          const sNt = state.scene.notesById?.get(noteCard.dataset.noteId);
+          if (sNt) shiftEntity = resolveHitBoardEntity(state.scene, { kind: 'note', ref: sNt });
+        } else if (hit) {
+          shiftEntity = resolveHitBoardEntity(state.scene, hit);
+        }
+        if (shiftEntity) {
+          state.drag = {
+            kind: 'shift-select',
+            pointerId: e.pointerId,
+            entity: shiftEntity,
+            startSx: sx,
+            startSy: sy,
+            moved: false,
+            origins: null,
+            preSnap: captureSnapshot('Move selection'),
+          };
+          try { canvasStage.setPointerCapture(e.pointerId); } catch {}
+          return;
+        }
+      }
+
       const portBtn = e.target.closest('[data-note-port]');
       if (portBtn) {
         const nt = state.layout.notes?.find((x) => x.id === portBtn.dataset.notePort);
         const sceneNt = state.scene.notes?.find((x) => x.id === nt?.id);
         if (nt && sceneNt) {
+          clearBoardSelection();
           if (state.ui.noteSprings.delete(nt.id)) noteSpringEpoch++;
           const btnRect = portBtn.getBoundingClientRect();
           const btnWorld = renderer.screenToWorld(
@@ -2933,20 +3229,39 @@ function wireCanvasInteractions() {
             wireStartY: Math.round(btnWorld.y),
             targetNodeId: null,
             moved: false,
-            preSnap: preDragSnap,
+            preSnap: captureSnapshot('Anchor note'),
           };
           try { canvasStage.setPointerCapture(e.pointerId); } catch {}
           return;
         }
       }
 
-      const noteCard = e.target.closest('.v-board-note');
-      if (noteCard) {
-        const nt = state.layout.notes?.find((x) => x.id === noteCard.dataset.noteId);
+      if (noteCard || (hit && hit.kind === 'note')) {
+        const targetNoteId = noteCard ? noteCard.dataset.noteId : hit.ref.id;
+        const nt = state.layout.notes?.find((x) => x.id === targetNoteId);
         const sceneNt = state.scene.notes?.find((x) => x.id === nt?.id);
         if (nt && sceneNt) {
+          if (!sceneNt.resolvedAnchorId && state.ui.selectedNoteIds.has(nt.id)) {
+            if (state.ui.noteSprings.delete(nt.id)) noteSpringEpoch++;
+            state.drag = {
+              kind: 'multi-move',
+              pointerId: e.pointerId,
+              startSx: sx,
+              startSy: sy,
+              moved: false,
+              origins: null,
+              clearSelectionOnClick: true,
+              preSnap: captureSnapshot('Move selection'),
+            };
+            try { canvasStage.setPointerCapture(e.pointerId); } catch {}
+            return;
+          }
+          const inAnchoredTreeSel = Boolean(sceneNt.resolvedAnchorId && state.ui.selectedTreeIds.has(sceneNt.resolvedTreeId));
+          if (!inAnchoredTreeSel) {
+            clearBoardSelection();
+          }
           if (state.ui.noteSprings.delete(nt.id)) noteSpringEpoch++;
-          const clickedTargetChip = Boolean(e.target.closest('[data-note-target]'));
+          const clickedTargetChip = Boolean(noteCard && e.target.closest('[data-note-target]'));
           const anchorNode = sceneNt.resolvedAnchorId
             ? state.scene.nodesById.get(sceneNt.resolvedAnchorId) || null
             : null;
@@ -2956,6 +3271,7 @@ function wireCanvasInteractions() {
             noteRef: nt,
             resolvedAnchorId: anchorNode ? anchorNode.id : '',
             clickInspectNodeId: clickedTargetChip && anchorNode ? anchorNode.id : '',
+            clearSelectionOnClick: clickedTargetChip && inAnchoredTreeSel,
             startSx: sx,
             startSy: sy,
             origX: sceneNt.x,
@@ -2963,28 +3279,26 @@ function wireCanvasInteractions() {
             origOffsetX: anchorNode ? sceneNt.x - anchorNode.cx : 0,
             origOffsetY: anchorNode ? sceneNt.y - anchorNode.cy : 0,
             moved: false,
-            preSnap: preDragSnap,
+            preSnap: captureSnapshot('Move note'),
           };
           try { canvasStage.setPointerCapture(e.pointerId); } catch {}
           return;
         }
       }
 
-      const hit = state.scene.rtree.hitTest(world.x, world.y, (item) =>
-        item.kind === 'node' || item.kind === 'caption' || item.kind === 'bar' || item.kind === 'stub' || item.kind === 'note'
-      );
       const clickAction = resolveStageClickTarget(hit, world.x, prevMenuKey);
 
       if (hit && hit.kind === 'stub') {
+        const inSel = Boolean(hit.ref.treeId && state.ui.selectedTreeIds.has(hit.ref.treeId));
+        if (!inSel) clearBoardSelection();
         selectNode(hit.ref.targetNodeId, false);
         state.drag = {
-          kind: 'pan',
+          kind: 'click-target',
           pointerId: e.pointerId,
           startSx: sx,
           startSy: sy,
-          origX: state.camera.x,
-          origY: state.camera.y,
           moved: false,
+          clearSelectionOnClick: inSel,
           clickAction,
         };
         try { canvasStage.setPointerCapture(e.pointerId); } catch {}
@@ -2992,16 +3306,32 @@ function wireCanvasInteractions() {
       }
 
       if (hit && hit.kind === 'bar' && (hit.ref.status === 'open' || world.x >= hit.ref.x2 + 2)) {
+        const inSel = Boolean(hit.ref.treeId && state.ui.selectedTreeIds.has(hit.ref.treeId));
+        if (inSel && boardSelectionCount() > 1) {
+          state.drag = {
+            kind: 'multi-move',
+            pointerId: e.pointerId,
+            startSx: sx,
+            startSy: sy,
+            moved: false,
+            origins: null,
+            clearSelectionOnClick: true,
+            clickSelectNodeId: hit.ref.status === 'open' ? hit.ref.nodeId : '',
+            clickAction,
+            preSnap: captureSnapshot('Move selection'),
+          };
+          try { canvasStage.setPointerCapture(e.pointerId); } catch {}
+          return;
+        }
+        clearBoardSelection();
         if (hit.ref.status === 'open') {
           selectNode(hit.ref.nodeId, false);
         }
         state.drag = {
-          kind: 'pan',
+          kind: 'click-target',
           pointerId: e.pointerId,
           startSx: sx,
           startSy: sy,
-          origX: state.camera.x,
-          origY: state.camera.y,
           moved: false,
           clickAction,
         };
@@ -3013,9 +3343,9 @@ function wireCanvasInteractions() {
         const cap = hit.ref;
         const rawTree = state.forest.trees.find((t) => t.id === cap.treeId);
         const layoutTree = state.scene.treesById.get(cap.treeId);
-        const onPort = cap.canConnect && Math.hypot(world.x - cap.portX, world.y - cap.portY) <= 13;
 
-        if (rawTree && layoutTree && (onPort || (e.shiftKey && cap.canConnect))) {
+        if (rawTree && layoutTree && onCapPort) {
+          clearBoardSelection();
           beginConnectLemmaDrag(
             e,
             rawTree,
@@ -3030,6 +3360,22 @@ function wireCanvasInteractions() {
         }
 
         if (rawTree && layoutTree) {
+          if (state.ui.selectedTreeIds.has(cap.treeId)) {
+            state.drag = {
+              kind: 'multi-move',
+              pointerId: e.pointerId,
+              startSx: sx,
+              startSy: sy,
+              moved: false,
+              origins: null,
+              clearSelectionOnClick: true,
+              clickSelectNodeId: layoutTree.rootPlaced?.id || '',
+              preSnap: captureSnapshot('Move selection'),
+            };
+            try { canvasStage.setPointerCapture(e.pointerId); } catch {}
+            return;
+          }
+          clearBoardSelection();
           if (layoutTree.rootPlaced) selectNode(layoutTree.rootPlaced.id, false);
           state.drag = {
             kind: 'tree',
@@ -3040,7 +3386,7 @@ function wireCanvasInteractions() {
             origX: 0,
             origY: 0,
             moved: false,
-            preSnap: preDragSnap,
+            preSnap: captureSnapshot('Move theorem'),
           };
           try { canvasStage.setPointerCapture(e.pointerId); } catch {}
           return;
@@ -3049,13 +3395,27 @@ function wireCanvasInteractions() {
 
       if (hit && hit.kind === 'node') {
         const placedNode = hit.ref;
-        selectNode(placedNode.id, false);
         const rawTree = state.forest.trees.find((t) => t.id === placedNode.treeId);
 
-        if (placedNode.isRoot && rawTree && e.shiftKey && rawTree.declKind !== 'example') {
-          beginConnectLemmaDrag(e, rawTree, placedNode.cx, placedNode.cy, sx, sy, world);
+        if (rawTree && state.ui.selectedTreeIds.has(placedNode.treeId)) {
+          state.drag = {
+            kind: 'multi-move',
+            pointerId: e.pointerId,
+            startSx: sx,
+            startSy: sy,
+            moved: false,
+            origins: null,
+            clearSelectionOnClick: true,
+            clickSelectNodeId: placedNode.id,
+            clickAction: boardSelectionCount() === 1 ? clickAction : null,
+            preSnap: captureSnapshot('Move selection'),
+          };
+          try { canvasStage.setPointerCapture(e.pointerId); } catch {}
           return;
         }
+
+        clearBoardSelection();
+        selectNode(placedNode.id, false);
 
         if (placedNode.isRoot && rawTree) {
           state.drag = {
@@ -3067,7 +3427,7 @@ function wireCanvasInteractions() {
             origX: 0,
             origY: 0,
             moved: false,
-            preSnap: preDragSnap,
+            preSnap: captureSnapshot('Move theorem'),
             clickAction,
           };
         } else if (rawTree) {
@@ -3084,7 +3444,7 @@ function wireCanvasInteractions() {
               origWorldCx: placedNode.cx,
               origWorldCy: placedNode.cy,
               moved: false,
-              preSnap: preDragSnap,
+              preSnap: captureSnapshot('Detach branch'),
               clickAction,
             };
           }
@@ -3092,6 +3452,26 @@ function wireCanvasInteractions() {
         if (state.drag) {
           try { canvasStage.setPointerCapture(e.pointerId); } catch {}
         }
+        return;
+      }
+
+      // Empty Canvas in Select & Move mode:
+      // - Touch 1-finger drag keeps panning for natural tablet navigation (tap clears multi-selection).
+      // - Mouse / pen drag performs rubber-band marquee selection.
+      if (e.pointerType !== 'touch') {
+        state.drag = {
+          kind: 'marquee',
+          pointerId: e.pointerId,
+          additive: Boolean(e.shiftKey),
+          baseTreeIds: e.shiftKey ? new Set(state.ui.selectedTreeIds) : new Set(),
+          baseNoteIds: e.shiftKey ? new Set(state.ui.selectedNoteIds) : new Set(),
+          startSx: sx,
+          startSy: sy,
+          startWx: world.x,
+          startWy: world.y,
+          moved: false,
+        };
+        try { canvasStage.setPointerCapture(e.pointerId); } catch {}
         return;
       }
     }
@@ -3104,6 +3484,7 @@ function wireCanvasInteractions() {
       origX: state.camera.x,
       origY: state.camera.y,
       moved: false,
+      clearSelectionOnClick: !forcePan && !e.shiftKey,
     };
     if (forcePan) {
       canvasStage.classList.add('is-dragging');
@@ -3117,6 +3498,10 @@ function wireCanvasInteractions() {
     const sy = e.clientY - rect.top;
 
     if (!state.drag) {
+      if (isPanModeActive()) {
+        if (canvasStage.style.cursor) canvasStage.style.cursor = '';
+        return;
+      }
       if (isContextMenuOpen()) return;
       if (state.scene) {
         const world = renderer.screenToWorld(sx, sy, state.camera);
@@ -3132,8 +3517,13 @@ function wireCanvasInteractions() {
           Math.hypot(world.x - hit.ref.portX, world.y - hit.ref.portY) <= 13;
         state.ui.hoveredCapPortTreeId = onPort ? hit.ref.treeId : null;
 
+        const onCaptionBody = hit && hit.kind === 'caption' && !onPort;
+        const onSelectedTreeNode = hit && hit.kind === 'node' && state.ui.selectedTreeIds.has(hit.ref.treeId);
+
         if (onPort) {
           canvasStage.style.cursor = 'crosshair';
+        } else if (onCaptionBody || onSelectedTreeNode) {
+          canvasStage.style.cursor = 'grab';
         } else if (state.ui.hoveredBarNodeId || state.ui.hoveredStubTargetId) {
           canvasStage.style.cursor = 'pointer';
         } else {
@@ -3220,7 +3610,37 @@ function wireCanvasInteractions() {
       ? Math.hypot(dxScreen, dyScreen) > RIGHT_DRAG_SLOP_PX
       : Math.hypot(dxScreen, dyScreen) > PRIMARY_DRAG_SLOP_PX;
 
+    if (state.drag.kind === 'click-target') {
+      if (exceededSlop && !state.drag.moved) {
+        state.drag.moved = true;
+      }
+      return;
+    }
+
+    if (state.drag.kind === 'marquee') {
+      if (!state.drag.moved && !exceededSlop) return;
+      if (!state.drag.moved) {
+        state.drag.moved = true;
+        canvasStage.classList.add('is-marquee');
+        clearCanvasHoverState();
+      }
+      const curWorld = renderer.screenToWorld(sx, sy, state.camera);
+      const box = normalizeMarqueeBox(state.drag.startWx, state.drag.startWy, curWorld.x, curWorld.y);
+      state.ui.activeMarquee = box;
+      const { treeIds, noteIds } = queryMarqueeSelection(state.scene, box, {
+        baseTreeIds: state.drag.baseTreeIds,
+        baseNoteIds: state.drag.baseNoteIds,
+        scratch: marqueeQueryScratch,
+      });
+      setBoardSelection(treeIds, noteIds);
+      return;
+    }
+
     if (exceededSlop && !state.drag.moved) {
+      if (state.drag.kind === 'shift-select') {
+        ensureBoardEntitySelected(state.drag.entity);
+        state.drag.kind = 'multi-move';
+      }
       state.drag.moved = true;
       canvasStage.classList.add('is-dragging');
       canvasStage.style.cursor = '';
@@ -3230,13 +3650,28 @@ function wireCanvasInteractions() {
         state.ui.hoveredStubTargetId = null;
         state.ui.hoveredCapPortTreeId = null;
         state.ui.hoveredSymbol = '';
+      } else if (state.drag.kind === 'multi-move') {
+        state.drag.origins = captureMultiMoveOrigins(
+          state.forest,
+          state.scene,
+          state.layout,
+          state.ui.selectedTreeIds,
+          state.ui.selectedNoteIds,
+        );
+        for (const nid of state.ui.selectedNoteIds) {
+          if (state.ui.noteSprings.delete(nid)) noteSpringEpoch++;
+        }
+        state.ui.passiveMoveTreeIds = state.ui.selectedTreeIds.size > 0
+          ? new Set(state.ui.selectedTreeIds)
+          : null;
+        seedNoteSpringsForActiveDrag();
       } else if (state.drag.kind === 'tree') {
         materializeAllAutoTreeOffsets();
         const curOff = getTreeOffset(state.layout, state.drag.treeRef) || { x: 0, y: 0 };
         setTreeOffset(state.layout, state.drag.treeRef, { ...curOff });
         state.drag.origX = curOff.x;
         state.drag.origY = curOff.y;
-        state.ui.passiveMoveTreeId = state.drag.treeRef.id || null;
+        state.ui.passiveMoveTreeIds = state.drag.treeRef.id ? new Set([state.drag.treeRef.id]) : null;
         seedNoteSpringsForActiveDrag();
       } else if (state.drag.kind === 'branch') {
         materializeAllAutoTreeOffsets();
@@ -3269,6 +3704,9 @@ function wireCanvasInteractions() {
         ps.tau = PAN_DRAG_TAU;
         ps.active = true;
       }
+    } else if (state.drag.kind === 'multi-move') {
+      applyMultiMoveDelta(state.layout, state.drag.origins, dxWorld, dyWorld);
+      rebuildScene();
     } else if (state.drag.kind === 'tree') {
       setTreeOffset(state.layout, state.drag.treeRef, {
         x: Math.round(state.drag.origX + dxWorld),
@@ -3329,6 +3767,12 @@ function wireCanvasInteractions() {
     const dragKind = state.drag.kind;
     const isSecondary = Boolean(state.drag.isSecondary);
     const clickAction = state.drag.clickAction || null;
+    const clickSelectNodeId = state.drag.clickSelectNodeId || '';
+    const clearSelectionOnClick = Boolean(state.drag.clearSelectionOnClick);
+    const shiftEntity = state.drag.entity || null;
+    const marqueeAdditive = Boolean(state.drag.additive);
+    const marqueeBaseTrees = state.drag.baseTreeIds || null;
+    const marqueeBaseNotes = state.drag.baseNoteIds || null;
     const draggedNodeRef = state.drag.nodeRef;
     const draggedNoteRef = state.drag.noteRef;
     const draggedSceneNote = state.drag.sceneNote;
@@ -3337,25 +3781,61 @@ function wireCanvasInteractions() {
     const connectTargetId = state.drag.targetNodeId;
     const preSnap = state.drag.preSnap;
     const releasePtrId = state.drag.pointerId;
+    const isCanceled = e?.type === 'pointercancel';
     state.draggingPinnedId = null;
-    state.ui.passiveMoveTreeId = null;
+    state.ui.passiveMoveTreeIds = null;
     state.ui.passiveMoveBranchId = null;
     state.ui.activeConnectDrag = null;
     state.ui.activeNoteAnchorDrag = null;
+    state.ui.activeMarquee = null;
     state.ui.connectTargetNodeId = null;
-    canvasStage.classList.remove('is-dragging');
+    canvasStage.classList.remove('is-dragging', 'is-marquee');
+    state.drag = null;
     if (releasePtrId != null) {
       try { canvasStage.releasePointerCapture(releasePtrId); } catch {}
     }
-    state.drag = null;
-    if (e?.type === 'pointerup' && Number.isFinite(e.clientX) && Number.isFinite(e.clientY)) {
+    if (e?.type === 'pointerup' && !isPanModeActive() && Number.isFinite(e.clientX) && Number.isFinite(e.clientY)) {
       const elUnder = document.elementFromPoint(e.clientX, e.clientY);
       state.ui.hoveredSymbol = elUnder?.closest?.('.subexpr')?.dataset?.subexpr || '';
-    } else if (e?.type === 'pointercancel') {
+    } else if (isCanceled || isPanModeActive()) {
       state.ui.hoveredSymbol = '';
     }
 
+    if (dragKind === 'marquee') {
+      if (isCanceled) {
+        if (marqueeBaseTrees && marqueeBaseNotes) {
+          setBoardSelection(marqueeBaseTrees, marqueeBaseNotes);
+        }
+        return;
+      }
+      if (!wasMoved) {
+        if (e?.type === 'pointerup' && !marqueeAdditive) {
+          clearBoardSelection({ silent: false });
+        }
+        return;
+      }
+      if (state.ui.selectedTreeIds.size === 1 && state.ui.selectedNoteIds.size === 0) {
+        const [onlyTid] = state.ui.selectedTreeIds;
+        const lt = state.scene?.treesById?.get(onlyTid);
+        if (lt?.rootPlaced) selectNode(lt.rootPlaced.id, false, false);
+      }
+      if (hasBoardSelection()) {
+        announceStatus(describeBoardSelection());
+      }
+      return;
+    }
+
+    if (dragKind === 'shift-select') {
+      if (!wasMoved && e?.type === 'pointerup' && shiftEntity) {
+        toggleBoardEntitySelection(shiftEntity);
+      }
+      return;
+    }
+
     if (dragKind === 'pan') {
+      if (!wasMoved && clearSelectionOnClick && e?.type === 'pointerup') {
+        clearBoardSelection({ silent: false });
+      }
       if (wasMoved && e?.type === 'pointerup' && !state.reducedMotion) {
         const relVel = computePanReleaseScreenVelocity(panVelocityBuf, performance.now(), panRelVelScratch);
         if (relVel.vx !== 0 || relVel.vy !== 0) {
@@ -3376,6 +3856,15 @@ function wireCanvasInteractions() {
       suppressNextContextMenuUntil = performance.now() + 350;
       if (!wasMoved && e?.type === 'pointerup') {
         openStageContextMenuAt(e.clientX, e.clientY);
+      }
+      return;
+    }
+
+    if (isCanceled) {
+      if (wasMoved && preSnap?.layout && ['multi-move', 'tree', 'branch', 'note'].includes(dragKind)) {
+        state.layout = normalizeLayout(preSnap.layout, state.orientation);
+        clearNoteSprings();
+        rebuildScene();
       }
       return;
     }
@@ -3425,6 +3914,15 @@ function wireCanvasInteractions() {
       return;
     }
 
+    if (!wasMoved && e?.type === 'pointerup') {
+      if (clearSelectionOnClick) {
+        clearBoardSelection();
+      }
+      if (clickSelectNodeId) {
+        selectNode(clickSelectNodeId, false);
+      }
+    }
+
     if (!wasMoved && dragKind === 'note' && clickInspectNodeId && e?.type === 'pointerup') {
       selectNode(clickInspectNodeId, false);
       const targetNode = state.scene?.nodesById.get(clickInspectNodeId);
@@ -3464,9 +3962,12 @@ function wireCanvasInteractions() {
       }
     }
 
-    if (wasMoved && dragKind !== 'pan' && preSnap) {
+    if (wasMoved && dragKind !== 'pan' && dragKind !== 'click-target' && preSnap) {
       commitUndoSnapshot(preSnap);
       ws.scheduleLayoutAutoSave(state.layout);
+      if (dragKind === 'multi-move') {
+        announceStatus(`Moved ${describeBoardSelection().replace(/^Selected /, '')}`);
+      }
     }
     if (wasMoved && dragKind === 'branch' && state.ui.selectedNodeId) {
       const updated = state.scene?.nodesById.get(state.ui.selectedNodeId);
@@ -3574,18 +4075,7 @@ function wireCanvasInteractions() {
 }
 
 function materializeAllAutoTreeOffsets() {
-  if (!state.forest || !state.scene) return;
-  for (const t of state.forest.trees) {
-    if (!getTreeOffset(state.layout, t)) {
-      const placed = state.scene.treesById.get(t.id);
-      if (placed && (t.name || t.id)) {
-        setTreeOffset(state.layout, t, {
-          x: Math.round(placed.baseX),
-          y: Math.round(placed.baseY),
-        });
-      }
-    }
-  }
+  materializeAutoTreeOffsets(state.forest, state.scene, state.layout);
 }
 
 function toggleFoldNode(nodeId) {
@@ -4120,7 +4610,16 @@ function wireToolbarAndShortcuts() {
   const modeBtns = document.querySelectorAll('[data-tool]');
   modeBtns.forEach((btn) => {
     btn.addEventListener('click', () => {
-      state.toolMode = btn.dataset.tool;
+      const nextTool = btn.dataset.tool;
+      if (nextTool === 'pan') {
+        if (state.drag?.kind === 'marquee') {
+          canvasStage.dispatchEvent(new PointerEvent('pointercancel', { pointerId: state.drag.pointerId }));
+        }
+        if (document.activeElement?.closest?.('.v-board-note')) {
+          document.activeElement.blur();
+        }
+      }
+      state.toolMode = nextTool;
       modeBtns.forEach((b) => b.setAttribute('aria-pressed', String(b === btn)));
       syncCanvasCursorMode();
     });
@@ -4259,6 +4758,25 @@ function wireToolbarAndShortcuts() {
         performRedo();
         return;
       }
+      if (
+        !isEditingText(e.target) &&
+        !isAnyDialogOpen() &&
+        !isContextMenuOpen() &&
+        !isPanModeActive() &&
+        !e.shiftKey &&
+        modLetter === 'a' &&
+        !e.target?.closest?.('#inspector-pane, #source-pane, dialog, [popover]')
+      ) {
+        const domSel = window.getSelection?.();
+        const hasInspectorTextSel = Boolean(
+          domSel && !domSel.isCollapsed && domSel.anchorNode && inspectorPane?.contains(domSel.anchorNode),
+        );
+        if (!hasInspectorTextSel) {
+          e.preventDefault();
+          selectAllBoardItems();
+          return;
+        }
+      }
       if (e.key === 'Enter') {
         e.preventDefault();
         elaborateEditorSource();
@@ -4274,6 +4792,33 @@ function wireToolbarAndShortcuts() {
     }
 
     if (isEditingText(e.target) || isAnyDialogOpen() || isContextMenuOpen()) return;
+
+    if (e.key === 'Escape') {
+      if (state.drag) {
+        e.preventDefault();
+        canvasStage.dispatchEvent(new PointerEvent('pointercancel', { pointerId: state.drag.pointerId }));
+        announceStatus('Drag cancelled');
+        return;
+      }
+      if (hasBoardSelection()) {
+        e.preventDefault();
+        clearBoardSelection({ silent: false });
+        return;
+      }
+    }
+
+    if (
+      !isPanModeActive() &&
+      !e.metaKey &&
+      !e.ctrlKey &&
+      !e.altKey &&
+      (e.key === 'Backspace' || e.key === 'Delete') &&
+      state.ui.selectedNoteIds.size > 0
+    ) {
+      e.preventDefault();
+      deleteSelectedBoardNotes();
+      return;
+    }
 
     const boardKey = resolveBoardShortcutKey(e);
     if (!boardKey) return;
@@ -5047,14 +5592,20 @@ async function executeWorkspaceSymbolRename(edits) {
             const drained = drainPendingLayoutMigrations(nextActiveLayout, nextPending, data.forest);
             targetRec.pendingLayoutMigrations = drained.remaining;
             if (drained.changed) {
-              if (oldTree?.id && nextSelectedId && (nextSelectedId === oldTree.id || nextSelectedId.startsWith(`${oldTree.id}_r`))) {
+              if (oldTree?.id) {
                 const newTree = findTreeForDeclaration(data.forest, {
                   declLine: edits.declLine,
                   qualifiedName: edits.newQualifiedName || edits.newName,
                   shortName: edits.newName,
                 });
                 if (newTree?.id) {
-                  nextSelectedId = `${newTree.id}${nextSelectedId.slice(oldTree.id.length)}`;
+                  if (nextSelectedId && (nextSelectedId === oldTree.id || nextSelectedId.startsWith(`${oldTree.id}_r`))) {
+                    nextSelectedId = `${newTree.id}${nextSelectedId.slice(oldTree.id.length)}`;
+                  }
+                  if (state.ui.selectedTreeIds.delete(oldTree.id)) {
+                    state.ui.selectedTreeIds.add(newTree.id);
+                    boardSelectionEpoch++;
+                  }
                 }
               }
               targetRec.layout = normalizeLayout(nextActiveLayout);
@@ -5453,6 +6004,18 @@ function wireTheoremModalAndContextMenu() {
     }
     if (op === 'note-delete') {
       deleteBoardNote(ctxNoteId);
+      return;
+    }
+    if (op === 'reset-selected-trees') {
+      resetSelectedTreesLayout();
+      return;
+    }
+    if (op === 'delete-selected-notes') {
+      deleteSelectedBoardNotes();
+      return;
+    }
+    if (op === 'clear-selection') {
+      clearBoardSelection({ silent: false });
       return;
     }
     if (op === 'arrange-board') {
@@ -5942,15 +6505,54 @@ function buildPopoverHistoryBarHTML() {
   `;
 }
 
+function buildMultiSelectionMenuSectionHTML({
+  includeLeadingSep = true,
+  omitSingleNoteDelete = false,
+  omitSingleTreeReset = false,
+} = {}) {
+  if (!hasBoardSelection()) return '';
+  const canResetSelectedTrees = hasAnySelectedTreeOffsets();
+  const tc = state.ui.selectedTreeIds.size;
+  const noteCount = state.ui.selectedNoteIds.size;
+  let items = '';
+
+  if (canResetSelectedTrees && (!omitSingleTreeReset || tc > 1)) {
+    items += `
+      <button type="button" class="popover-item" data-ctx-op="reset-selected-trees">
+        <span class="popover-item-main">
+          <svg class="ui-icon popover-item-icon" width="13" height="13" aria-hidden="true"><use href="#ico-arrange"></use></svg>
+          <span>${tc === 1 ? 'Snap Selected Tree to Auto-Grid' : `Reset ${tc} Selected Trees Position`}</span>
+        </span>
+      </button>
+    `;
+  }
+  if (noteCount > 0 && (!omitSingleNoteDelete || noteCount > 1)) {
+    items += `
+      <button type="button" class="popover-item is-danger" data-ctx-op="delete-selected-notes">
+        <span>${noteCount === 1 ? 'Delete Selected Note' : `Delete ${noteCount} Selected Notes`}</span>
+        <span class="popover-item-code" aria-hidden="true">⌫</span>
+      </button>
+    `;
+  }
+  items += `
+    <button type="button" class="popover-item" data-ctx-op="clear-selection">
+      <span>Clear Selection</span>
+      <span class="popover-item-code" aria-hidden="true">Esc</span>
+    </button>
+  `;
+  return `${includeLeadingSep ? '<hr class="popover-sep">' : ''}${items}`;
+}
+
 function openCanvasContextMenu(worldX, worldY, clientX, clientY, { focusFirst = false } = {}) {
   const wx = Math.round(worldX);
   const wy = Math.round(worldY);
   const linksChecked = Boolean(state.ui.showLinks);
   const canArrange = hasAnyTreeOffsets(state.layout, state.forest?.trees || []);
   const stale = isBoardStale();
+  const selSection = buildMultiSelectionMenuSectionHTML({ includeLeadingSep: true });
 
   const html = `
-    <div class="popover-head is-sans">Whiteboard</div>
+    <div class="popover-head is-sans">${hasBoardSelection() ? describeBoardSelection() : 'Whiteboard'}</div>
     <div focusgroup="menu nomemory" class="popover-menu-list" aria-label="Whiteboard actions">
       <button type="button" class="popover-item is-recommended" data-ctx-op="new-theorem-here" data-wx="${wx}" data-wy="${wy}" ${stale ? 'disabled' : ''}>
         <span class="popover-item-main">
@@ -5966,6 +6568,7 @@ function openCanvasContextMenu(worldX, worldY, clientX, clientY, { focusFirst = 
         </span>
         <span class="popover-item-code" aria-hidden="true">N</span>
       </button>
+      ${selSection}
       <hr class="popover-sep">
       <button type="button" class="popover-item" data-ctx-op="arrange-board" ${canArrange ? '' : 'disabled'}>
         <span class="popover-item-main">
@@ -6058,6 +6661,7 @@ function openNoteContextMenu(noteId, clientX, clientY, { focusFirst = false } = 
     ></button>
   `).join('');
 
+  const isInGroupNoteSel = Boolean(!sceneNt.resolvedAnchorId && state.ui.selectedNoteIds.has(noteId) && boardSelectionCount() > 1);
   if (listHtml) {
     listHtml += `<hr class="popover-sep">`;
   }
@@ -6070,6 +6674,7 @@ function openNoteContextMenu(noteId, clientX, clientY, { focusFirst = false } = 
     <button type="button" class="popover-item is-danger" data-ctx-op="note-delete" data-note-id="${escapeHTML(noteId)}">
       <span>Delete Note</span>
     </button>
+    ${isInGroupNoteSel ? buildMultiSelectionMenuSectionHTML({ includeLeadingSep: true, omitSingleNoteDelete: true }) : ''}
   `;
 
   const headHtml = sceneNt.resolvedAnchorId
@@ -6136,6 +6741,13 @@ function openTheoremContextMenu(treeId, clientX, clientY, { focusFirst = false }
         </span>
       </button>
     `;
+  }
+
+  if (state.ui.selectedTreeIds.has(rawTree.id) && boardSelectionCount() > 1) {
+    listHtml += buildMultiSelectionMenuSectionHTML({
+      includeLeadingSep: true,
+      omitSingleTreeReset: hasTreeOffset,
+    });
   }
 
   if (rootNode?.canPrune) {
@@ -6272,6 +6884,9 @@ function openNodeContextMenu(nodeId, clientX, clientY, fromStub = false, { focus
       <span class="popover-item-code" aria-hidden="true">L${node.sourceLine || 1}</span>
     </button>
   `;
+  if (node.treeId && state.ui.selectedTreeIds.has(node.treeId) && boardSelectionCount() > 1) {
+    listHtml += buildMultiSelectionMenuSectionHTML({ includeLeadingSep: true });
+  }
 
   const html = `
     <div class="popover-head">⊢ ${formatFormulaHTML(node.goal)}</div>
@@ -6536,7 +7151,10 @@ function computeRenderSignature() {
   const wireKey = wire ? `${wire.x1},${wire.y1},${wire.x2},${wire.y2},${wire.hasTarget}` : '';
   const nWire = u.activeNoteAnchorDrag;
   const nWireKey = nWire ? `${nWire.noteId},${nWire.x1},${nWire.y1},${nWire.x2},${nWire.y2},${nWire.hasTarget}` : '';
-  return `${sceneEpoch}|${noteSpringEpoch}|${renderer.resizeEpoch}|${c.x.toFixed(3)}|${c.y.toFixed(3)}|${c.zoom.toFixed(4)}|${u.theme}|${u.fontScalePct}|${u.compactGamma}|${u.showLinks}|${u.minimapOpen}|${u.selectedNodeId}|${u.openMenuNodeId}|${u.hoveredNodeId}|${u.hoveredBarNodeId}|${u.hoveredStubTargetId}|${u.hoveredCapPortTreeId}|${u.connectTargetNodeId}|${wireKey}|${nWireKey}|${u.passiveMoveTreeId}|${u.passiveMoveBranchId}|${u.hoveredNoteId}|${u.focusedNoteId}|${u.hoveredNoteAnchorNodeId}|${u.hoveredSymbol}|${u.activeSourceLine}`;
+  const mq = u.activeMarquee;
+  const mqKey = mq ? `${mq.minX.toFixed(1)},${mq.minY.toFixed(1)},${mq.maxX.toFixed(1)},${mq.maxY.toFixed(1)}` : '';
+  const passiveDragCount = u.passiveMoveTreeIds ? u.passiveMoveTreeIds.size : 0;
+  return `${sceneEpoch}|${noteSpringEpoch}|${boardSelectionEpoch}|${renderer.resizeEpoch}|${c.x.toFixed(3)}|${c.y.toFixed(3)}|${c.zoom.toFixed(4)}|${u.theme}|${u.fontScalePct}|${u.compactGamma}|${u.showLinks}|${u.minimapOpen}|${u.selectedNodeId}|${u.openMenuNodeId}|${u.hoveredNodeId}|${u.hoveredBarNodeId}|${u.hoveredStubTargetId}|${u.hoveredCapPortTreeId}|${u.connectTargetNodeId}|${wireKey}|${nWireKey}|${mqKey}|${passiveDragCount}|${u.passiveMoveBranchId}|${u.hoveredNoteId}|${u.focusedNoteId}|${u.hoveredNoteAnchorNodeId}|${u.hoveredSymbol}|${u.activeSourceLine}`;
 }
 
 function renderSceneNow() {

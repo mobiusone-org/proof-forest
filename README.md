@@ -78,10 +78,11 @@ When running `AUTH_MODE=proxy` (trusting `X-Forwarded-User` from peers in `TRUST
 
 | Input | Action |
 | :--- | :--- |
-| **Right-drag / Background drag / Two-finger scroll** | Pan canvas from anywhere (direct right-drag, or `Space` + drag) |
+| **`Select & Move` (`V`): Empty-space drag / `Shift` + click** | Marquee-select or toggle multiple theorem trees & standalone notes, then drag any selected item to move together (`Esc` clears) |
+| **Right-drag / `Pan` (`H`) / `Space` + drag / Two-finger scroll** | Pan canvas from anywhere (`Pan` mode suppresses element hover, drag, and accidental clicks) |
 | **Pinch / Scroll wheel** | Smooth cursor-anchored zoom |
-| **Drag bottom caption / root conclusion** | Move entire theorem derivation tree |
-| **Drag caption `○` port (or `Shift` + drag)** | Connect proven theorem onto an open `sorry` goal (auto-reorders `.lean` declarations if needed) |
+| **Drag bottom caption / root conclusion** | Move entire theorem derivation tree (sequent-anchored notes follow automatically) |
+| **Drag caption `○` port** | Connect proven theorem onto an open `sorry` goal (auto-reorders `.lean` declarations if needed) |
 | **Drag premise sequent** | Detach subtree onto free canvas space (leaves `◦ ⊢ φ` stub + dashed leader; double-click to snap back) |
 | **Right-click empty canvas** | Create new theorem at cursor (`New Theorem Here…`), add note, auto-arrange, or Undo/Redo |
 | **Click open goal (`sorry`) / Right-click sequent / Inspector** | Apply inference rule, extract standalone theorem, fold/unfold premises, or `Reset to sorry` |

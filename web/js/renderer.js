@@ -24,6 +24,10 @@ const PALETTES = {
     rule: '#8b949e',
     ruleFolded: '#18e299',
     selectFill: 'rgba(24, 226, 153, 0.10)',
+    treeSelectFill: 'rgba(24, 226, 153, 0.032)',
+    treeSelectStroke: 'rgba(24, 226, 153, 0.48)',
+    marqueeFill: 'rgba(24, 226, 153, 0.075)',
+    marqueeStroke: 'rgba(24, 226, 153, 0.72)',
     hoverFill: 'rgba(255, 255, 255, 0.045)',
     captionBg: '#12161c',
     captionBorder: '#222831',
@@ -52,6 +56,10 @@ const PALETTES = {
     rule: '#475569',
     ruleFolded: '#047857',
     selectFill: 'rgba(4, 120, 87, 0.10)',
+    treeSelectFill: 'rgba(4, 120, 87, 0.032)',
+    treeSelectStroke: 'rgba(4, 120, 87, 0.45)',
+    marqueeFill: 'rgba(4, 120, 87, 0.065)',
+    marqueeStroke: 'rgba(4, 120, 87, 0.68)',
     hoverFill: 'rgba(15, 23, 42, 0.045)',
     captionBg: '#ffffff',
     captionBorder: '#e2e8f0',
@@ -262,6 +270,22 @@ export class ForestRenderer {
       }
     }
 
+    // 3b. Board Multi-Selection Tree Enclosures (underneath derivation ink so math stays sharp)
+    if (uiState.selectedTreeIds?.size > 0 && scene.treesById) {
+      for (const tid of uiState.selectedTreeIds) {
+        const tree = scene.treesById.get(tid);
+        if (!tree) continue;
+        if (
+          tree.maxX + 18 >= viewBox.minX &&
+          tree.minX - 18 <= viewBox.maxX &&
+          tree.maxY + 14 >= viewBox.minY &&
+          tree.minY - 14 <= viewBox.maxY
+        ) {
+          this._drawSelectedTreeFrame(ctx, tree, z, pal);
+        }
+      }
+    }
+
     // 4. Detached-Pin & Sequent-Note Leader Lines + Reference Stubs
     for (let i = 0; i < noteConnsInView.length; i++) {
       this._drawNoteConnector(ctx, noteConnsInView[i], z, uiState, pal);
@@ -337,6 +361,11 @@ export class ForestRenderer {
 
     // 8b. Draw Screen-Space Crisp Vector Labels & LOD-1 Sequents (avoids WebKit/Blink scaled-ctx glyph blur)
     this._drawScreenSpaceTypography(ctx, barsInView, stubsInView, capsInView, canvasTextQueue, scene.metaArcs, camera, uiState, pal);
+
+    // 8c. Crisp 1px Screen-Space Rubber-Band Marquee Selection Box
+    if (uiState.activeMarquee) {
+      this._drawMarqueeBox(ctx, uiState.activeMarquee, camera, pal);
+    }
 
     ctx.restore();
 
@@ -486,9 +515,49 @@ export class ForestRenderer {
     ctx.restore();
   }
 
+  _drawSelectedTreeFrame(ctx, tree, z, pal) {
+    const padX = 14;
+    const padY = 10;
+    const x = tree.minX - padX;
+    const y = tree.minY - padY;
+    const w = Math.max(24, tree.maxX - tree.minX + padX * 2);
+    const h = Math.max(24, tree.maxY - tree.minY + padY * 2);
+    const zClamp = clamp(z, 0.35, 1.25);
+
+    ctx.save();
+    ctx.beginPath();
+    ctx.roundRect(x, y, w, h, 10);
+    ctx.fillStyle = pal.treeSelectFill;
+    ctx.fill();
+    ctx.setLineDash([5 / zClamp, 3.5 / zClamp]);
+    ctx.strokeStyle = pal.treeSelectStroke;
+    ctx.lineWidth = 1.2 / zClamp;
+    ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.restore();
+  }
+
+  _drawMarqueeBox(ctx, marquee, camera, pal) {
+    const p1 = this.worldToScreen(marquee.minX, marquee.minY, camera);
+    const p2 = this.worldToScreen(marquee.maxX, marquee.maxY, camera);
+    const x = Math.round(Math.min(p1.x, p2.x)) + 0.5;
+    const y = Math.round(Math.min(p1.y, p2.y)) + 0.5;
+    const w = Math.max(1, Math.round(Math.abs(p2.x - p1.x)));
+    const h = Math.max(1, Math.round(Math.abs(p2.y - p1.y)));
+
+    ctx.save();
+    ctx.fillStyle = pal.marqueeFill;
+    ctx.fillRect(x, y, w, h);
+    ctx.strokeStyle = pal.marqueeStroke;
+    ctx.lineWidth = 1;
+    ctx.strokeRect(x, y, w, h);
+    ctx.restore();
+  }
+
   _drawCaption(ctx, cap, z, uiState, pal) {
     if (z < 0.20) return;
     ctx.save();
+    const isTreeSelected = Boolean(uiState.selectedTreeIds?.has(cap.treeId));
     const isPortHot =
       uiState.hoveredCapPortTreeId === cap.treeId ||
       uiState.activeConnectDrag?.fromTreeId === cap.treeId;
@@ -497,8 +566,8 @@ export class ForestRenderer {
     ctx.roundRect(cap.x, cap.y, cap.w, cap.h, 6);
     ctx.fillStyle = pal.captionBg;
     ctx.fill();
-    ctx.strokeStyle = isPortHot ? pal.mint : pal.captionBorder;
-    ctx.lineWidth = 1 / Math.min(1.2, Math.max(0.5, z));
+    ctx.strokeStyle = (isTreeSelected || isPortHot) ? pal.mint : pal.captionBorder;
+    ctx.lineWidth = (isTreeSelected ? 1.3 : 1) / Math.min(1.2, Math.max(0.5, z));
     ctx.stroke();
 
     // Declaration verdict indicator (`verified` | `axiomatic` | `incomplete` | `error` | `unchecked`)
@@ -574,7 +643,7 @@ export class ForestRenderer {
     const anchorId = ntOrConn?.resolvedAnchorId || ntOrConn?.anchorNodeId || '';
     if (!anchorId) return false;
     const treeId = ntOrConn?.resolvedTreeId || ntOrConn?.treeId || '';
-    if (uiState.passiveMoveTreeId && treeId === uiState.passiveMoveTreeId) {
+    if (treeId && uiState.passiveMoveTreeIds?.has?.(treeId)) {
       return true;
     }
     const br = uiState.passiveMoveBranchId;
@@ -750,7 +819,7 @@ export class ForestRenderer {
       // 2. Theorem Captions
       for (let i = 0; i < capsInView.length; i++) {
         const cap = capsInView[i];
-        ctx.fillStyle = pal.captionText;
+        ctx.fillStyle = uiState.selectedTreeIds?.has(cap.treeId) ? pal.ink : pal.captionText;
         const p = toScreen(cap.x + 20, cap.cy + 0.5);
         ctx.fillText(cap.text, p.x, p.y);
       }
@@ -883,13 +952,14 @@ export class ForestRenderer {
     if (this._isNoteFollowingDrag(nt, uiState)) {
       ctx.globalAlpha = 0.42;
     }
+    const isNoteSelected = Boolean(!nt.resolvedAnchorId && uiState.selectedNoteIds?.has(nt.id));
     const vis = this._getNoteVisualPos(nt, uiState);
     ctx.beginPath();
     ctx.roundRect(vis.x, vis.y, nt.w, nt.h, 10);
     ctx.fillStyle = pal.captionBg;
     ctx.fill();
-    ctx.strokeStyle = pal.captionBorder;
-    ctx.lineWidth = 1;
+    ctx.strokeStyle = isNoteSelected ? pal.mint : pal.captionBorder;
+    ctx.lineWidth = isNoteSelected ? 1.5 / Math.max(0.15, z) : 1;
     ctx.stroke();
     ctx.restore();
   }
@@ -1066,6 +1136,7 @@ export class ForestRenderer {
         }
       }
 
+      el.classList.toggle('is-selected', Boolean(!nt.resolvedAnchorId && uiState.selectedNoteIds?.has(nt.id)));
       el.classList.toggle('is-port-dragging', uiState.activeNoteAnchorDrag?.noteId === nt.id);
       el.classList.toggle('is-following-drag', this._isNoteFollowingDrag(nt, uiState));
 
@@ -1121,7 +1192,7 @@ export class ForestRenderer {
         ? pal.error
         : bar.status === 'open'
           ? pal.amber
-          : bar.nodeId === uiState.selectedNodeId
+          : (bar.nodeId === uiState.selectedNodeId || uiState.selectedTreeIds?.has(bar.treeId))
             ? pal.mint
             : pal.miniNode;
       const x = toMiniX(bar.x1);
@@ -1135,8 +1206,11 @@ export class ForestRenderer {
       for (let i = 0; i < scene.notes.length; i++) {
         const nt = scene.notes[i];
         const vis = this._getNoteVisualPos(nt, uiState);
-        mctx.fillStyle = this._noteAccentColor(nt.color, pal, { forMinimap: true });
-        mctx.globalAlpha = 0.55;
+        const isSelNote = Boolean(!nt.resolvedAnchorId && uiState.selectedNoteIds?.has(nt.id));
+        mctx.fillStyle = isSelNote
+          ? pal.mint
+          : this._noteAccentColor(nt.color, pal, { forMinimap: true });
+        mctx.globalAlpha = isSelNote ? 0.9 : 0.55;
         mctx.fillRect(
           toMiniX(vis.x),
           toMiniY(vis.y),

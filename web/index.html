@@ -407,11 +407,11 @@
             <span id="explorer-file-count" class="section-meta">1</span>
           </span>
           <div class="section-bar-right file-drawer-tools">
-            <button type="button" id="btn-explorer-new-file" class="flat-btn icon-btn compact" aria-label="New Lean file" title="New .lean file in this workspace">
-              <svg class="ui-icon" width="12" height="12" aria-hidden="true"><use href="#ico-plus"></use></svg>
-            </button>
             <button type="button" id="btn-explorer-import" class="flat-btn icon-btn compact" aria-label="Import files into current workspace" title="Import .lean / .proof-forest.json files into this workspace">
               <svg class="ui-icon" width="12" height="12" aria-hidden="true"><use href="#ico-import"></use></svg>
+            </button>
+            <button type="button" id="btn-explorer-new-file" class="flat-btn icon-btn compact" aria-label="New Lean file" title="New .lean file in this workspace">
+              <svg class="ui-icon" width="12" height="12" aria-hidden="true"><use href="#ico-plus"></use></svg>
             </button>
           </div>
         </div>
@@ -512,9 +512,9 @@
 
         <!-- Accessible Large Floating Whiteboard Dock (9 generous targets + View Popover):
              1. Pointer Mode (Select / Pan)
-             2. Display Switches (1-click Compact Γ & Links + View Options popover trigger)
-             3. Layout & Viewport (Arrange / Fit)
-             4. Create on Whiteboard (New Theorem / Add Note) -->
+             2. Viewport & Layout (Fit / Arrange)
+             3. Display Switches (1-click Compact Γ & Links + View Options popover trigger)
+             4. Create on Whiteboard (Add Note / New Theorem) -->
         <div role="toolbar" focusgroup="toolbar wrap" aria-label="Whiteboard controls" aria-controls="canvas-stage" id="board-toolbar" class="floating-toolbar">
           <div role="group" aria-label="Pointer mode" class="toolbar-island toolbar-segmented">
             <button type="button" class="seg-btn" data-tool="select" aria-pressed="true" aria-label="Select and move">
@@ -524,6 +524,17 @@
             <button type="button" class="seg-btn" data-tool="pan" aria-pressed="false" aria-label="Pan canvas">
               <svg class="ui-icon" width="18" height="18" aria-hidden="true"><use href="#ico-pan"></use></svg>
               <span class="tool-tip" aria-hidden="true">Pan · H / Right-Drag</span>
+            </button>
+          </div>
+
+          <div role="group" aria-label="Viewport and layout" class="toolbar-island">
+            <button type="button" class="tool-action" id="btn-fit" aria-label="Fit all trees in view">
+              <svg class="ui-icon" width="18" height="18" aria-hidden="true"><use href="#ico-fit"></use></svg>
+              <span class="tool-tip" aria-hidden="true">Fit View · F</span>
+            </button>
+            <button type="button" class="tool-action" id="btn-reset-layout" aria-disabled="true" aria-label="Arrange moved trees without overlap">
+              <svg class="ui-icon" width="18" height="18" aria-hidden="true"><use href="#ico-arrange"></use></svg>
+              <span id="arrange-tip" class="tool-tip" aria-hidden="true">All Trees Arranged</span>
             </button>
           </div>
 
@@ -546,25 +557,14 @@
             </button>
           </div>
 
-          <div role="group" aria-label="Layout and viewport" class="toolbar-island">
-            <button type="button" class="tool-action" id="btn-reset-layout" aria-disabled="true" aria-label="Arrange moved trees without overlap">
-              <svg class="ui-icon" width="18" height="18" aria-hidden="true"><use href="#ico-arrange"></use></svg>
-              <span id="arrange-tip" class="tool-tip" aria-hidden="true">All Trees Arranged</span>
-            </button>
-            <button type="button" class="tool-action" id="btn-fit" aria-label="Fit all trees in view">
-              <svg class="ui-icon" width="18" height="18" aria-hidden="true"><use href="#ico-fit"></use></svg>
-              <span class="tool-tip" aria-hidden="true">Fit View · F</span>
-            </button>
-          </div>
-
           <div role="group" aria-label="Create on whiteboard" class="toolbar-island">
-            <button type="button" class="tool-action" id="btn-new-theorem" aria-label="Add new theorem tree">
-              <svg class="ui-icon" width="18" height="18" aria-hidden="true"><use href="#ico-theorem-add"></use></svg>
-              <span class="tool-tip" aria-hidden="true">New Theorem · T</span>
-            </button>
             <button type="button" class="tool-action" id="btn-add-note" aria-label="Add note">
               <svg class="ui-icon" width="18" height="18" aria-hidden="true"><use href="#ico-note"></use></svg>
-              <span class="tool-tip is-edge-end" aria-hidden="true">Add Note · N</span>
+              <span class="tool-tip" aria-hidden="true">Add Note · N</span>
+            </button>
+            <button type="button" class="tool-action" id="btn-new-theorem" aria-label="Add new theorem tree">
+              <svg class="ui-icon" width="18" height="18" aria-hidden="true"><use href="#ico-theorem-add"></use></svg>
+              <span class="tool-tip is-edge-end" aria-hidden="true">New Theorem · T</span>
             </button>
           </div>
         </div>

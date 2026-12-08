@@ -160,6 +160,7 @@ const fileResizer = document.getElementById('file-resizer');
 const drawerResizer = document.getElementById('drawer-resizer');
 const paneResizer = document.getElementById('pane-resizer');
 const inspectorPane = document.getElementById('inspector-pane');
+const sourcePane = document.getElementById('source-pane');
 const layoutSwitch = document.getElementById('layout-switch');
 const btnLayoutBoard = document.getElementById('btn-layout-board');
 const btnLayoutCode = document.getElementById('btn-layout-code');
@@ -279,6 +280,7 @@ const confirmDialogNote = document.getElementById('confirm-dialog-note');
 const btnConfirmAccept = document.getElementById('btn-confirm-accept');
 
 const helpDialog = document.getElementById('help-dialog');
+const btnTheme = document.getElementById('btn-theme');
 const btnOpenHelp = document.getElementById('btn-open-help');
 const helpMathGrid = document.getElementById('help-math-grid');
 const helpMathNote = document.getElementById('help-math-note');
@@ -744,7 +746,6 @@ function applyTheme(next, persist = true) {
   const metaScheme = document.querySelector('meta[name="color-scheme"]');
   if (metaScheme) metaScheme.content = scheme;
 
-  const btnTheme = document.getElementById('btn-theme');
   if (btnTheme) {
     btnTheme.title = scheme === 'light'
       ? 'Theme: Paper Light · Click for Dark Graphite'
@@ -762,6 +763,149 @@ function applyTheme(next, persist = true) {
   requestAnimationFrame(() => {
     root.classList.remove('theme-switching');
   });
+}
+
+let uiVtSeq = 0;
+let lastPointerIsMouse = true;
+let hasVtPointerCoords = false;
+let lastVtPointerX = -1;
+let lastVtPointerY = -1;
+
+function isUiVtActive() {
+  const root = document.documentElement;
+  return root.classList.contains('theme-vt-active') || root.classList.contains('layout-vt-active');
+}
+
+function isPointInsideElement(x, y, el) {
+  if (!el) return false;
+  const r = el.getBoundingClientRect();
+  return r.width > 0 && r.height > 0 && x >= r.left && x <= r.right && y >= r.top && y <= r.bottom;
+}
+
+function recordVtPointerEvent(e) {
+  if (!e) return;
+  if (e.pointerType) {
+    lastPointerIsMouse = e.pointerType === 'mouse';
+  }
+  if (!lastPointerIsMouse) {
+    hasVtPointerCoords = false;
+    return;
+  }
+  if (typeof e.clientX === 'number' && typeof e.clientY === 'number') {
+    lastVtPointerX = e.clientX;
+    lastVtPointerY = e.clientY;
+    hasVtPointerCoords = true;
+  }
+}
+
+function syncVtPointerState() {
+  const root = document.documentElement;
+  const active = hasVtPointerCoords && isUiVtActive();
+  const x = lastVtPointerX;
+  const y = lastVtPointerY;
+  const overLayout = active && isPointInsideElement(x, y, layoutSwitch);
+  const overTheme = active && isPointInsideElement(x, y, btnTheme);
+  const keepPointer =
+    overLayout ||
+    overTheme ||
+    (active &&
+      (isPointInsideElement(x, y, btnFontSize) || isPointInsideElement(x, y, btnOpenHelp)));
+
+  root.classList.toggle('vt-keep-pointer', keepPointer);
+  layoutSwitch?.classList.toggle('is-vt-hover', overLayout);
+  btnLayoutBoard?.classList.toggle('is-vt-hover', overLayout && isPointInsideElement(x, y, btnLayoutBoard));
+  btnLayoutCode?.classList.toggle('is-vt-hover', overLayout && isPointInsideElement(x, y, btnLayoutCode));
+  btnTheme?.classList.toggle('is-vt-hover', overTheme);
+}
+
+const UI_VT_CLASSES = ['theme-vt-active', 'layout-vt-active', 'layout-vt-slots'];
+
+function clearUiVtClasses() {
+  document.documentElement.classList.remove(...UI_VT_CLASSES);
+  syncVtPointerState();
+}
+
+function clearVtPointerCoords() {
+  hasVtPointerCoords = false;
+  if (isUiVtActive()) {
+    syncVtPointerState();
+  }
+}
+
+window.addEventListener('pointerdown', recordVtPointerEvent, { passive: true });
+
+window.addEventListener(
+  'pointermove',
+  (e) => {
+    recordVtPointerEvent(e);
+    if (isUiVtActive()) {
+      syncVtPointerState();
+    }
+  },
+  { passive: true },
+);
+
+document.documentElement.addEventListener('pointerleave', clearVtPointerCoords);
+window.addEventListener('blur', clearVtPointerCoords);
+
+document.addEventListener('click', (e) => {
+  if (
+    !uiVtSeq ||
+    e.button !== 0 ||
+    (e.target !== document.documentElement && e.target !== document.body) ||
+    !isUiVtActive()
+  ) {
+    return;
+  }
+  recordVtPointerEvent(e);
+  if (isPointInsideElement(e.clientX, e.clientY, btnTheme)) {
+    const next = state.ui.theme === 'dark' ? 'light' : 'dark';
+    toggleThemeWithTransition(next);
+  } else if (isPointInsideElement(e.clientX, e.clientY, layoutSwitch)) {
+    toggleLayoutMode();
+  }
+});
+
+function runUiViewTransition(updateFn, classes = []) {
+  if (
+    state.reducedMotion ||
+    document.hidden ||
+    typeof document.startViewTransition !== 'function'
+  ) {
+    updateFn();
+    return;
+  }
+
+  const root = document.documentElement;
+  const seq = ++uiVtSeq;
+  root.classList.remove(...UI_VT_CLASSES);
+  if (classes.length > 0) {
+    root.classList.add(...classes);
+  }
+  syncVtPointerState();
+
+  let vt;
+  try {
+    vt = document.startViewTransition(() => {
+      updateFn();
+      syncVtPointerState();
+    });
+  } catch {
+    if (seq === uiVtSeq) clearUiVtClasses();
+    updateFn();
+    return;
+  }
+
+  const clearVtClass = () => {
+    if (seq === uiVtSeq) {
+      clearUiVtClasses();
+    }
+  };
+  vt.finished.then(clearVtClass, clearVtClass);
+}
+
+function toggleThemeWithTransition(next) {
+  runUiViewTransition(() => applyTheme(next, true), ['theme-vt-active']);
 }
 
 function syncDocumentTitle(forest) {
@@ -1451,7 +1595,7 @@ function focusTheoremTreeOnBoard(treeId, focusNode = null, { preferStep = false,
   setCameraTarget(targetX, targetY, fitZoom, { instant });
 }
 
-function ensureNodeVisibleInStage(placedNode, { minZoom = 0 } = {}) {
+function ensureNodeVisibleInStage(placedNode, { minZoom = 0, instant = false } = {}) {
   if (!placedNode || !renderer || renderer.width <= 4 || renderer.height <= 4) return;
   const curX = state.camera.animating ? state.camera.targetX : state.camera.x;
   const curY = state.camera.animating ? state.camera.targetY : state.camera.y;
@@ -1467,7 +1611,7 @@ function ensureNodeVisibleInStage(placedNode, { minZoom = 0 } = {}) {
   const outY = dy < -topLim || dy > botLim;
   if (outX || outY || targetZoom > curZoom + 0.01) {
     const offsetY = ((padBottom - padTop) * 0.5) / targetZoom;
-    setCameraTarget(placedNode.cx, placedNode.cy + offsetY, targetZoom);
+    setCameraTarget(placedNode.cx, placedNode.cy + offsetY, targetZoom, { instant });
   }
 }
 
@@ -1506,7 +1650,7 @@ function setLayoutMode(mode, { persist = true } = {}) {
         if (selTree && !isTreeFocusedInStage(selTree)) {
           focusTheoremTreeOnBoard(selNode.treeId, selNode, { preferStep: true, instant: true });
         } else {
-          ensureNodeVisibleInStage(selNode);
+          ensureNodeVisibleInStage(selNode, { instant: true });
         }
       } else if (!isCode && prevMode === 'code') {
         if (savedBoardCamera && savedBoardCamera.selectedNodeId === state.ui.selectedNodeId) {
@@ -1529,23 +1673,44 @@ function setLayoutMode(mode, { persist = true } = {}) {
 
 function selectLayoutMode(mode) {
   const targetMode = mode === 'code' ? 'code' : 'board';
-  if (preFullscreenPanes.active) {
-    const restoreFiles = preFullscreenPanes.filesOpen;
-    const restoreInsp = targetMode === 'code' ? true : preFullscreenPanes.inspectorOpen;
-    preFullscreenPanes.active = false;
-    setLayoutMode(targetMode, { persist: true });
-    setPaneVisibility({
-      filesOpen: restoreFiles,
-      inspectorOpen: restoreInsp,
-      persist: true,
-    });
-    announceStatus(targetMode === 'code' ? 'Switched to Code First layout' : 'Switched to Whiteboard First layout');
-    return;
-  }
+  const wasFullscreen = preFullscreenPanes.active;
+  if (!wasFullscreen && state.ui.layoutMode === targetMode) return;
 
-  if (state.ui.layoutMode === targetMode) return;
-  setLayoutMode(targetMode, { persist: true });
-  announceStatus(targetMode === 'code' ? 'Switched to Code First layout' : 'Switched to Whiteboard First layout');
+  const isCode = targetMode === 'code';
+  const activeEl = document.activeElement;
+  const focusWasInHiddenTarget =
+    workspaceLayout.classList.contains('drawer-collapsed') &&
+    !wasFullscreen &&
+    Boolean(
+      activeEl &&
+        ((isCode && canvasStage?.contains(activeEl)) ||
+          (!isCode && sourcePane?.contains(activeEl))),
+    );
+
+  const commitLayoutChange = () => {
+    if (wasFullscreen) {
+      const restoreFiles = preFullscreenPanes.filesOpen;
+      const restoreInsp = isCode ? true : preFullscreenPanes.inspectorOpen;
+      preFullscreenPanes.active = false;
+      setLayoutMode(targetMode, { persist: true });
+      setPaneVisibility({
+        filesOpen: restoreFiles,
+        inspectorOpen: restoreInsp,
+        persist: true,
+      });
+    } else {
+      setLayoutMode(targetMode, { persist: true });
+    }
+    if (focusWasInHiddenTarget) {
+      (isCode ? btnLayoutCode : btnLayoutBoard)?.focus({ preventScroll: true });
+    }
+    announceStatus(isCode ? 'Switched to Code First layout' : 'Switched to Whiteboard First layout');
+  };
+
+  runUiViewTransition(
+    commitLayoutChange,
+    wasFullscreen ? ['layout-vt-active'] : ['layout-vt-active', 'layout-vt-slots'],
+  );
 }
 
 function toggleLayoutMode() {
@@ -1925,12 +2090,9 @@ function renderFileExplorerTree() {
 function wireFileExplorerAndCloudMenu() {
   wirePopoverFallback(btnWorkspaceMenu, workspacePopover);
 
-  btnLayoutBoard?.addEventListener('click', () => {
-    selectLayoutMode('board');
-  });
-
-  btnLayoutCode?.addEventListener('click', () => {
-    selectLayoutMode('code');
+  layoutSwitch?.addEventListener('click', (e) => {
+    if (e.detail > 0) recordVtPointerEvent(e);
+    toggleLayoutMode();
   });
 
   layoutSwitch?.addEventListener('keydown', (e) => {
@@ -4599,11 +4761,11 @@ function wireToolbarAndShortcuts() {
   });
   wirePopoverFallback(btnBoardView, boardViewPopover, positionBoardViewPopoverFallback);
 
-  // Theme toggle (Dark Graphite vs Paper Light) with atomic single-frame switch
-  const btnTheme = document.getElementById('btn-theme');
-  btnTheme.addEventListener('click', () => {
+  // Theme toggle (Dark Graphite vs Paper Light) with fast GPU view-transition blend
+  btnTheme?.addEventListener('click', (e) => {
+    if (e.detail > 0) recordVtPointerEvent(e);
     const next = state.ui.theme === 'dark' ? 'light' : 'dark';
-    applyTheme(next, true);
+    toggleThemeWithTransition(next);
   });
 
   // Pointer mode buttons

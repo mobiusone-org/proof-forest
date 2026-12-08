@@ -100,10 +100,72 @@
   --band-line-active: rgba(15, 23, 42, 0.045);
 }
 
-html.theme-switching *,
-html.theme-switching *::before,
-html.theme-switching *::after {
+html.theme-switching *:not(.theme-switch, .theme-switch *),
+html.theme-switching *:not(.theme-switch, .theme-switch *)::before,
+html.theme-switching *:not(.theme-switch, .theme-switch *)::after {
   transition: none !important;
+}
+
+/* Fast yet smooth GPU-composited theme & layout cross-fades across Canvas2D + DOM */
+::view-transition,
+::view-transition-group(*),
+::view-transition-image-pair(*),
+::view-transition-old(*),
+::view-transition-new(*) {
+  pointer-events: none;
+}
+
+/* Participating elements skip DOM hit-testing during View Transitions; keep root cursor locked */
+html.vt-keep-pointer,
+html.vt-keep-pointer *,
+html.vt-keep-pointer::view-transition {
+  cursor: pointer !important;
+}
+
+::view-transition-old(root),
+::view-transition-new(root),
+::view-transition-old(vt-main-stage),
+::view-transition-new(vt-main-stage),
+::view-transition-old(vt-sub-stage),
+::view-transition-new(vt-sub-stage) {
+  animation-duration: 0.26s;
+  animation-timing-function: cubic-bezier(0.37, 0, 0.2, 1);
+}
+
+html.theme-vt-active .theme-switch {
+  view-transition-name: theme-toggle;
+}
+
+html.layout-vt-active .layout-switch {
+  view-transition-name: vt-layout-switch;
+}
+
+::view-transition-old(theme-toggle),
+::view-transition-old(vt-layout-switch) {
+  display: none;
+}
+
+::view-transition-new(theme-toggle),
+::view-transition-new(vt-layout-switch) {
+  animation: none;
+}
+
+html.layout-vt-slots .workspace-layout:not(.is-code-first) #canvas-stage,
+html.layout-vt-slots .workspace-layout.is-code-first #source-pane {
+  view-transition-name: vt-main-stage;
+}
+
+html.layout-vt-slots .workspace-layout:not(.is-code-first):not(.drawer-collapsed) #source-pane,
+html.layout-vt-slots .workspace-layout.is-code-first:not(.drawer-collapsed) #canvas-stage {
+  view-transition-name: vt-sub-stage;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  ::view-transition-group(*),
+  ::view-transition-old(*),
+  ::view-transition-new(*) {
+    animation: none !important;
+  }
 }
 
 :root {
@@ -299,7 +361,14 @@ svg[hidden] {
   border: 1px solid var(--border-subtle);
   background: var(--bg-code);
   overflow: clip;
+  cursor: pointer;
   flex: none;
+
+  @media (hover: hover) {
+    &:is(:hover, .is-vt-hover) {
+      border-color: var(--border-mid);
+    }
+  }
 }
 
 .layout-switch::before {
@@ -361,7 +430,7 @@ svg[hidden] {
   }
 
   @media (hover: hover) {
-    &:hover:not([aria-pressed="true"]) {
+    &:is(:hover, .is-vt-hover):not([aria-pressed="true"]) {
       color: var(--text-primary);
       background: var(--bg-elevated);
     }
@@ -394,7 +463,7 @@ svg[hidden] {
   }
 
   @media (hover: hover) {
-    &:hover {
+    &:is(:hover, .is-vt-hover) {
       border-color: var(--border-mid);
     }
   }
@@ -430,7 +499,7 @@ svg[hidden] {
 }
 
 @media (hover: hover) {
-  .theme-switch:hover .theme-switch-slot.is-light {
+  .theme-switch:is(:hover, .is-vt-hover) .theme-switch-slot.is-light {
     color: var(--text-primary);
   }
 }
@@ -469,11 +538,11 @@ svg[hidden] {
   }
 
   @media (hover: hover) {
-    .theme-switch:hover .theme-switch-slot.is-dark {
+    .theme-switch:is(:hover, .is-vt-hover) .theme-switch-slot.is-dark {
       color: var(--text-primary);
     }
 
-    .layout-switch-btn:hover:not([aria-pressed="true"]),
+    .layout-switch-btn:is(:hover, .is-vt-hover):not([aria-pressed="true"]),
     .seg-btn:hover:not(:disabled):not([aria-pressed="true"]) {
       background: var(--bg-hover);
     }
@@ -4661,10 +4730,34 @@ dialog::backdrop {
     transition: opacity 0.12s ease, translate 0.12s ease;
   }
 
-  .layout-switch::before,
-  .theme-switch::before,
-  html.theme-switching .theme-switch::before {
-    transition: translate 0.16s cubic-bezier(0.22, 1, 0.36, 1) !important;
+  .layout-switch::before {
+    transition: translate 0.2s cubic-bezier(0.22, 1, 0.36, 1);
+  }
+
+  .layout-switch-btn {
+    transition:
+      color 0.2s ease,
+      background-color 0.16s ease;
+  }
+
+  .theme-switch {
+    transition:
+      background-color 0.26s cubic-bezier(0.37, 0, 0.2, 1),
+      border-color 0.26s cubic-bezier(0.37, 0, 0.2, 1);
+  }
+
+  .theme-switch::before {
+    transition:
+      translate 0.2s cubic-bezier(0.22, 1, 0.36, 1),
+      background-color 0.26s cubic-bezier(0.37, 0, 0.2, 1);
+  }
+
+  .theme-switch::after {
+    transition: border-color 0.26s cubic-bezier(0.37, 0, 0.2, 1);
+  }
+
+  .theme-switch-slot {
+    transition: color 0.22s ease;
   }
 
   .minimap-card::details-content,

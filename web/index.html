@@ -356,6 +356,17 @@
 
         <span class="v-divider" aria-hidden="true"></span>
 
+        <button type="button" id="btn-theme" class="theme-switch" title="Theme: Dark Graphite · Click for Paper Light">
+          <span class="visually-hidden theme-label-to-light">Switch to Paper Light theme</span>
+          <span class="visually-hidden theme-label-to-dark">Switch to Dark Graphite theme</span>
+          <span class="theme-switch-slot is-dark" aria-hidden="true">
+            <svg class="ui-icon" width="13" height="13" aria-hidden="true"><use href="#ico-moon"></use></svg>
+          </span>
+          <span class="theme-switch-slot is-light" aria-hidden="true">
+            <svg class="ui-icon" width="13" height="13" aria-hidden="true"><use href="#ico-sun"></use></svg>
+          </span>
+        </button>
+
         <button type="button" id="btn-font-size" class="flat-btn icon-btn" popovertarget="font-size-popover" aria-label="Text size" title="Adjust UI and derivation font size (100%)">
           <svg class="ui-icon" width="14" height="14" aria-hidden="true"><use href="#ico-text-size"></use></svg>
           <span id="font-btn-label" hidden>100%</span>
@@ -378,17 +389,6 @@
           </div>
           <p class="settings-pop-note">Scales UI panels, code editor, and derivation sequents together.</p>
         </div>
-
-        <button type="button" id="btn-theme" class="theme-switch" title="Theme: Dark Graphite · Click for Paper Light">
-          <span class="visually-hidden theme-label-to-light">Switch to Paper Light theme</span>
-          <span class="visually-hidden theme-label-to-dark">Switch to Dark Graphite theme</span>
-          <span class="theme-switch-slot is-dark" aria-hidden="true">
-            <svg class="ui-icon" width="13" height="13" aria-hidden="true"><use href="#ico-moon"></use></svg>
-          </span>
-          <span class="theme-switch-slot is-light" aria-hidden="true">
-            <svg class="ui-icon" width="13" height="13" aria-hidden="true"><use href="#ico-sun"></use></svg>
-          </span>
-        </button>
 
         <button type="button" id="btn-open-help" class="flat-btn icon-btn" aria-label="Shortcuts and math input reference" title="Shortcuts &amp; Math Input (?)">
           <svg class="ui-icon" width="14" height="14" aria-hidden="true"><use href="#ico-help"></use></svg>

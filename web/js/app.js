@@ -2040,7 +2040,7 @@ function wireFileExplorerAndCloudMenu() {
     }
   });
 
-  document.getElementById('btn-ws-new-blank')?.addEventListener('click', async () => {
+  btnWsNewBlank?.addEventListener('click', async () => {
     const snap = await ws.createWorkspace({ title: 'Untitled Proof' }).catch((err) => {
       announceStatus(err.message);
       return null;
@@ -2092,7 +2092,7 @@ function wireFileExplorerAndCloudMenu() {
     folderOpenInput.click();
   });
 
-  document.getElementById('btn-explorer-new-file')?.addEventListener('click', () => {
+  btnExplorerNewFile?.addEventListener('click', () => {
     const activeDir = ws.current.activePath.includes('/')
       ? ws.current.activePath.slice(0, ws.current.activePath.lastIndexOf('/') + 1)
       : '';
@@ -2100,7 +2100,7 @@ function wireFileExplorerAndCloudMenu() {
     openExplorerInlineForm('new-file', { initialValue: `${activeDir}Lemma${ext}` });
   });
 
-  document.getElementById('btn-explorer-import')?.addEventListener('click', () => {
+  btnExplorerImport?.addEventListener('click', () => {
     wsAddFilesInput.value = '';
     wsAddFilesInput.click();
   });
@@ -4608,6 +4608,8 @@ function wireToolbarAndShortcuts() {
 
   // Pointer mode buttons
   const modeBtns = document.querySelectorAll('[data-tool]');
+  const btnToolSelect = document.querySelector('[data-tool="select"]');
+  const btnToolPan = document.querySelector('[data-tool="pan"]');
   modeBtns.forEach((btn) => {
     btn.addEventListener('click', () => {
       const nextTool = btn.dataset.tool;
@@ -4837,8 +4839,8 @@ function wireToolbarAndShortcuts() {
       preFullscreenPanes.active = false;
       const open = workspaceLayout.classList.contains('drawer-collapsed');
       setPaneVisibility({ inspectorOpen: open });
-    } else if (boardKey === 'v') modeBtns[0].click();
-    else if (boardKey === 'h') modeBtns[1].click();
+    } else if (boardKey === 'v') btnToolSelect?.click();
+    else if (boardKey === 'h') btnToolPan?.click();
     else if (boardKey === 'n') {
       e.preventDefault();
       if (e.shiftKey) addSequentNoteFromShortcut();
@@ -6526,6 +6528,12 @@ function buildMultiSelectionMenuSectionHTML({
       </button>
     `;
   }
+  items += `
+    <button type="button" class="popover-item" data-ctx-op="clear-selection">
+      <span>Clear Selection</span>
+      <span class="popover-item-code" aria-hidden="true">Esc</span>
+    </button>
+  `;
   if (noteCount > 0 && (!omitSingleNoteDelete || noteCount > 1)) {
     items += `
       <button type="button" class="popover-item is-danger" data-ctx-op="delete-selected-notes">
@@ -6534,12 +6542,6 @@ function buildMultiSelectionMenuSectionHTML({
       </button>
     `;
   }
-  items += `
-    <button type="button" class="popover-item" data-ctx-op="clear-selection">
-      <span>Clear Selection</span>
-      <span class="popover-item-code" aria-hidden="true">Esc</span>
-    </button>
-  `;
   return `${includeLeadingSep ? '<hr class="popover-sep">' : ''}${items}`;
 }
 
@@ -6570,18 +6572,18 @@ function openCanvasContextMenu(worldX, worldY, clientX, clientY, { focusFirst = 
       </button>
       ${selSection}
       <hr class="popover-sep">
-      <button type="button" class="popover-item" data-ctx-op="arrange-board" ${canArrange ? '' : 'disabled'}>
-        <span class="popover-item-main">
-          <svg class="ui-icon popover-item-icon" width="13" height="13" aria-hidden="true"><use href="#ico-arrange"></use></svg>
-          <span>Auto-Arrange Trees</span>
-        </span>
-      </button>
       <button type="button" class="popover-item" data-ctx-op="fit-board">
         <span class="popover-item-main">
           <svg class="ui-icon popover-item-icon" width="13" height="13" aria-hidden="true"><use href="#ico-fit"></use></svg>
           <span>Fit All in View</span>
         </span>
         <span class="popover-item-code" aria-hidden="true">F</span>
+      </button>
+      <button type="button" class="popover-item" data-ctx-op="arrange-board" ${canArrange ? '' : 'disabled'}>
+        <span class="popover-item-main">
+          <svg class="ui-icon popover-item-icon" width="13" height="13" aria-hidden="true"><use href="#ico-arrange"></use></svg>
+          <span>Auto-Arrange Trees</span>
+        </span>
       </button>
       <button type="button" role="menuitemcheckbox" aria-checked="${linksChecked}" class="popover-item" data-ctx-op="toggle-links">
         <span class="popover-item-main">
@@ -6670,11 +6672,11 @@ function openNoteContextMenu(noteId, clientX, clientY, { focusFirst = false } = 
       <span class="popover-color-label" aria-hidden="true">Color</span>
       <div class="popover-color-swatches">${swatchesHtml}</div>
     </div>
+    ${isInGroupNoteSel ? buildMultiSelectionMenuSectionHTML({ includeLeadingSep: true, omitSingleNoteDelete: true }) : ''}
     <hr class="popover-sep">
     <button type="button" class="popover-item is-danger" data-ctx-op="note-delete" data-note-id="${escapeHTML(noteId)}">
       <span>Delete Note</span>
     </button>
-    ${isInGroupNoteSel ? buildMultiSelectionMenuSectionHTML({ includeLeadingSep: true, omitSingleNoteDelete: true }) : ''}
   `;
 
   const headHtml = sceneNt.resolvedAnchorId
@@ -6783,6 +6785,9 @@ function openNodeContextMenu(nodeId, clientX, clientY, fromStub = false, { focus
 
   let listHtml = '';
 
+  const hasRuleList = Boolean(node.canEdit && node.actions?.length);
+  const showPrune = Boolean(node.canPrune && (!hasRuleList || node.hasError));
+
   if (fromStub) {
     listHtml += `
       <button type="button" class="popover-item" data-ctx-op="jump-detached" data-node-id="${escapeHTML(node.id)}">
@@ -6791,13 +6796,11 @@ function openNodeContextMenu(nodeId, clientX, clientY, fromStub = false, { focus
       <button type="button" class="popover-item is-recommended" data-ctx-op="unpin" data-node-id="${escapeHTML(node.id)}">
         <span>Snap Branch Back Here</span>
       </button>
+      <hr class="popover-sep">
     `;
-    if (node.canEdit || node.canPrune) {
-      listHtml += `<hr class="popover-sep">`;
-    }
   }
 
-  if (node.canEdit && node.actions?.length) {
+  if (hasRuleList) {
     const topActions = node.actions.slice(0, 8);
     listHtml += topActions.map((act, idx) => `
       <button type="button" class="popover-item${act.recommended ? ' is-recommended' : ''}" data-ctx-op="rule" data-node-id="${escapeHTML(node.id)}" data-rule-idx="${idx}"${disAttr}>
@@ -6820,13 +6823,6 @@ function openNodeContextMenu(nodeId, clientX, clientY, fromStub = false, { focus
         </button>
       `;
     }
-    if (node.hasError && node.canPrune) {
-      listHtml += `
-        <button type="button" class="popover-item is-danger" data-ctx-op="prune" data-node-id="${escapeHTML(node.id)}"${disAttr}>
-          <span>Reset Subtree to sorry</span>
-        </button>
-      `;
-    }
   } else {
     if (node.premiseIds?.length > 0) {
       listHtml += `
@@ -6839,13 +6835,6 @@ function openNodeContextMenu(nodeId, clientX, clientY, fromStub = false, { focus
       listHtml += `
         <button type="button" class="popover-item" data-ctx-op="unpin" data-node-id="${escapeHTML(node.id)}">
           <span>Snap Branch Back to Tree</span>
-        </button>
-      `;
-    }
-    if (node.canPrune) {
-      listHtml += `
-        <button type="button" class="popover-item is-danger" data-ctx-op="prune" data-node-id="${escapeHTML(node.id)}"${disAttr}>
-          <span>Reset Subtree to sorry</span>
         </button>
       `;
     }
@@ -6886,6 +6875,14 @@ function openNodeContextMenu(nodeId, clientX, clientY, fromStub = false, { focus
   `;
   if (node.treeId && state.ui.selectedTreeIds.has(node.treeId) && boardSelectionCount() > 1) {
     listHtml += buildMultiSelectionMenuSectionHTML({ includeLeadingSep: true });
+  }
+  if (showPrune) {
+    listHtml += `
+      <hr class="popover-sep">
+      <button type="button" class="popover-item is-danger" data-ctx-op="prune" data-node-id="${escapeHTML(node.id)}"${disAttr}>
+        <span>Reset Subtree to sorry</span>
+      </button>
+    `;
   }
 
   const html = `

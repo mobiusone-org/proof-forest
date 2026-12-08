@@ -3011,15 +3011,23 @@ hr.popover-sep {
   width: 100%;
   height: 100%;
   overflow: hidden;
+  -webkit-user-select: none;
   user-select: none;
   touch-action: none;
+  cursor: default;
+}
+
+.canvas-stage.is-pan-mode {
   cursor: grab;
 }
 
-.canvas-stage.is-pan-mode .v-sequent-row,
-.canvas-stage.is-pan-mode .v-board-note,
-.canvas-stage.is-pan-mode .v-board-note * {
-  cursor: grab;
+.canvas-stage.is-pan-mode .dom-overlay * {
+  pointer-events: none;
+}
+
+.canvas-stage.is-marquee,
+.canvas-stage.is-marquee * {
+  cursor: crosshair !important;
 }
 
 .canvas-stage.is-dragging,
@@ -3163,6 +3171,14 @@ hr.popover-sep {
 
 .v-board-note[data-color="violet"] {
   --note-accent: var(--axiomatic);
+}
+
+.v-board-note.is-selected {
+  z-index: 4;
+  border-color: var(--mint);
+  box-shadow:
+    0 0 0 2px var(--mint-tint),
+    var(--shadow-float);
 }
 
 .v-board-note.is-editing {
@@ -4188,26 +4204,26 @@ hr.popover-sep {
   translate: 0 2px;
 }
 
-.canvas-stage:not(.is-dragging) .floating-toolbar :is(.seg-btn, .tool-switch, .tool-action):not([aria-expanded="true"]):focus-visible > .tool-tip {
+.canvas-stage:not(.is-dragging, .is-marquee) .floating-toolbar :is(.seg-btn, .tool-switch, .tool-action):not([aria-expanded="true"]):focus-visible > .tool-tip {
   opacity: 1;
   visibility: visible;
   translate: -50% 0;
 }
 
-.canvas-stage:not(.is-dragging) .floating-toolbar :is(.seg-btn, .tool-switch, .tool-action):not([aria-expanded="true"]):focus-visible > .tool-tip.is-edge-start,
-.canvas-stage:not(.is-dragging) .floating-toolbar :is(.seg-btn, .tool-switch, .tool-action):not([aria-expanded="true"]):focus-visible > .tool-tip.is-edge-end {
+.canvas-stage:not(.is-dragging, .is-marquee) .floating-toolbar :is(.seg-btn, .tool-switch, .tool-action):not([aria-expanded="true"]):focus-visible > .tool-tip.is-edge-start,
+.canvas-stage:not(.is-dragging, .is-marquee) .floating-toolbar :is(.seg-btn, .tool-switch, .tool-action):not([aria-expanded="true"]):focus-visible > .tool-tip.is-edge-end {
   translate: 0 0;
 }
 
 @media (hover: hover) {
-  .canvas-stage:not(.is-dragging) .floating-toolbar :is(.seg-btn, .tool-switch, .tool-action):not([aria-expanded="true"]):hover > .tool-tip {
+  .canvas-stage:not(.is-dragging, .is-marquee) .floating-toolbar :is(.seg-btn, .tool-switch, .tool-action):not([aria-expanded="true"]):hover > .tool-tip {
     opacity: 1;
     visibility: visible;
     translate: -50% 0;
   }
 
-  .canvas-stage:not(.is-dragging) .floating-toolbar :is(.seg-btn, .tool-switch, .tool-action):not([aria-expanded="true"]):hover > .tool-tip.is-edge-start,
-  .canvas-stage:not(.is-dragging) .floating-toolbar :is(.seg-btn, .tool-switch, .tool-action):not([aria-expanded="true"]):hover > .tool-tip.is-edge-end {
+  .canvas-stage:not(.is-dragging, .is-marquee) .floating-toolbar :is(.seg-btn, .tool-switch, .tool-action):not([aria-expanded="true"]):hover > .tool-tip.is-edge-start,
+  .canvas-stage:not(.is-dragging, .is-marquee) .floating-toolbar :is(.seg-btn, .tool-switch, .tool-action):not([aria-expanded="true"]):hover > .tool-tip.is-edge-end {
     translate: 0 0;
   }
 }

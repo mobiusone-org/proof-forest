@@ -4,7 +4,7 @@
 // 3. Automatic 2D shelf packing with guaranteed clearance so separate trees NEVER overlap by default.
 
 import { SpatialRTree } from './rtree.js';
-import { getTreeOffset } from './history.js';
+import { getTreeOffset, setTreeOffset } from './history.js';
 import { buildSequentParts, measureSequentPx, measureRulePx, getTypographyMetrics } from './math.js';
 
 const RULE_GAP_X = 8;       // Gap between right end of inference bar and rule label
@@ -374,8 +374,8 @@ export function computeForestLayout(forest, layout = null, options = {}) {
     let cursorLeftX = 0;
 
     for (const bt of row) {
-      bt.baseX = cursorLeftX - bt.localMinX;
-      bt.baseY = baselineY;
+      bt.baseX = Math.round(cursorLeftX - bt.localMinX);
+      bt.baseY = Math.round(baselineY);
       cursorLeftX += bt.width + TREE_GAP_X;
     }
     rowTopY = baselineY + maxLocalBottom + TREE_GAP_Y;
@@ -430,6 +430,7 @@ export function computeForestLayout(forest, layout = null, options = {}) {
       const barWorld = {
         id: lb.id,
         nodeId: owner.id,
+        treeId: bt.tree.id,
         x1,
         x2,
         y,
@@ -1212,4 +1213,191 @@ export function resolveStageClickTarget(hit, worldX, prevMenuKey = '') {
   }
 
   return null;
+}
+
+/**
+ * Normalizes two arbitrary world-space corners into `{ minX, minY, maxX, maxY }`.
+ */
+export function normalizeMarqueeBox(x1, y1, x2, y2, out = null) {
+  const minX = Math.min(x1, x2);
+  const minY = Math.min(y1, y2);
+  const maxX = Math.max(x1, x2);
+  const maxY = Math.max(y1, y2);
+  if (out) {
+    out.minX = minX;
+    out.minY = minY;
+    out.maxX = maxX;
+    out.maxY = maxY;
+    return out;
+  }
+  return { minX, minY, maxX, maxY };
+}
+
+/**
+ * Queries the spatial R-Tree for all derivation trees and standalone notes intersecting `marqueeBox`.
+ * - A derivation tree is selected only when at least one of its actual visual components
+ *   (`node`, `bar`, `caption`, or `stub`) intersects `marqueeBox` (avoiding false hits in empty corners).
+ * - Only standalone / unanchored notes (`!resolvedAnchorId`) are added to `noteIds`; sequent-anchored
+ *   notes follow their owning tree automatically and are never independently bulk-translated.
+ */
+export function queryMarqueeSelection(
+  scene,
+  marqueeBox,
+  { baseTreeIds = null, baseNoteIds = null, scratch = [] } = {},
+) {
+  const treeIds = new Set(baseTreeIds || []);
+  const noteIds = new Set(baseNoteIds || []);
+  if (!scene?.rtree || !marqueeBox) {
+    return { treeIds, noteIds };
+  }
+
+  scratch.length = 0;
+  scene.rtree.search(marqueeBox, scratch);
+
+  for (let i = 0; i < scratch.length; i++) {
+    const item = scratch[i];
+    if (
+      item.kind === 'node' ||
+      item.kind === 'bar' ||
+      item.kind === 'caption' ||
+      item.kind === 'stub'
+    ) {
+      const tid =
+        item.ref.treeId ||
+        scene.nodesById?.get(item.ref.nodeId || item.ref.targetNodeId)?.treeId ||
+        '';
+      if (tid && scene.treesById?.has(tid)) {
+        treeIds.add(tid);
+      }
+    } else if (item.kind === 'note') {
+      if (item.ref?.id && !item.ref.resolvedAnchorId) {
+        noteIds.add(item.ref.id);
+      }
+    }
+  }
+
+  return { treeIds, noteIds };
+}
+
+/**
+ * Maps an R-Tree hit target to its selectable board-level entity (`tree` or standalone `note`).
+ * Sequent-anchored notes resolve to their owning `tree` so `Shift+Click` maintains the invariant
+ * that board multi-selection holds only trees and standalone notes.
+ */
+export function resolveHitBoardEntity(scene, hit) {
+  if (!scene || !hit) return null;
+  if (hit.kind === 'note') {
+    if (hit.ref?.resolvedAnchorId && hit.ref?.resolvedTreeId) {
+      return { kind: 'tree', treeId: hit.ref.resolvedTreeId };
+    }
+    return hit.ref?.id ? { kind: 'note', noteId: hit.ref.id } : null;
+  }
+  if (
+    hit.kind === 'node' ||
+    hit.kind === 'bar' ||
+    hit.kind === 'caption' ||
+    hit.kind === 'stub'
+  ) {
+    const tid =
+      hit.ref?.treeId ||
+      scene.nodesById?.get(hit.ref?.nodeId || hit.ref?.targetNodeId)?.treeId ||
+      '';
+    return tid ? { kind: 'tree', treeId: tid } : null;
+  }
+  return null;
+}
+
+/**
+ * Materializes current shelf-packed `(baseX, baseY)` into `layout.treeOffsets` for all unpinned trees
+ * so unselected trees remain stationary when a subset of trees or branches is moved.
+ */
+export function materializeAutoTreeOffsets(forest, scene, layout) {
+  if (!forest || !scene || !layout || !Array.isArray(forest.trees)) return;
+  if (!layout.treeOffsets || typeof layout.treeOffsets !== 'object') {
+    layout.treeOffsets = {};
+  }
+  for (let i = 0; i < forest.trees.length; i++) {
+    const t = forest.trees[i];
+    if (!getTreeOffset(layout, t)) {
+      const placed = scene.treesById?.get(t.id);
+      if (placed && (t.name || t.id)) {
+        setTreeOffset(layout, t, {
+          x: Math.round(placed.baseX),
+          y: Math.round(placed.baseY),
+        });
+      }
+    }
+  }
+}
+
+/**
+ * Materializes all auto-placed tree coordinates in `layout.treeOffsets` so unselected trees stay stationary,
+ * and captures the initial `(origX, origY)` of every selected tree and standalone note for a group drag.
+ */
+export function captureMultiMoveOrigins(forest, scene, layout, selectedTreeIds, selectedNoteIds) {
+  const treeMoves = [];
+  const noteMoves = [];
+  if (!forest || !scene || !layout) return { treeMoves, noteMoves };
+
+  if (!layout.treeOffsets || typeof layout.treeOffsets !== 'object') {
+    layout.treeOffsets = {};
+  }
+
+  if (selectedTreeIds && selectedTreeIds.size > 0 && Array.isArray(forest.trees)) {
+    materializeAutoTreeOffsets(forest, scene, layout);
+    for (let i = 0; i < forest.trees.length; i++) {
+      const t = forest.trees[i];
+      if (!selectedTreeIds.has(t.id)) continue;
+      const curOff = getTreeOffset(layout, t) || { x: 0, y: 0 };
+      setTreeOffset(layout, t, { x: curOff.x, y: curOff.y });
+      treeMoves.push({
+        treeRef: t,
+        origX: curOff.x,
+        origY: curOff.y,
+      });
+    }
+  }
+
+  if (selectedNoteIds && selectedNoteIds.size > 0 && Array.isArray(layout.notes)) {
+    for (let i = 0; i < layout.notes.length; i++) {
+      const nt = layout.notes[i];
+      if (!nt || !selectedNoteIds.has(nt.id)) continue;
+      const sceneNt = scene.notesById?.get(nt.id);
+      // Never directly translate a currently resolved sequent-anchored note (avoids double-offsetting)
+      if (sceneNt?.resolvedAnchorId) continue;
+      const ox = Number.isFinite(sceneNt?.x) ? sceneNt.x : (Number(nt.x) || 0);
+      const oy = Number.isFinite(sceneNt?.y) ? sceneNt.y : (Number(nt.y) || 0);
+      noteMoves.push({
+        noteRef: nt,
+        origX: ox,
+        origY: oy,
+      });
+    }
+  }
+
+  return { treeMoves, noteMoves };
+}
+
+/**
+ * Applies a world-space translation `(dxWorld, dyWorld)` to captured group-drag origins.
+ */
+export function applyMultiMoveDelta(layout, origins, dxWorld, dyWorld) {
+  if (!layout || !origins) return;
+  const { treeMoves, noteMoves } = origins;
+  if (Array.isArray(treeMoves)) {
+    for (let i = 0; i < treeMoves.length; i++) {
+      const tm = treeMoves[i];
+      setTreeOffset(layout, tm.treeRef, {
+        x: Math.round(tm.origX + dxWorld),
+        y: Math.round(tm.origY + dyWorld),
+      });
+    }
+  }
+  if (Array.isArray(noteMoves)) {
+    for (let i = 0; i < noteMoves.length; i++) {
+      const nm = noteMoves[i];
+      nm.noteRef.x = Math.round(nm.origX + dxWorld);
+      nm.noteRef.y = Math.round(nm.origY + dyWorld);
+    }
+  }
 }

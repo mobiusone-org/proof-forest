@@ -304,7 +304,7 @@ export function computeForestLayout(forest, layout = null, options = {}) {
       ? `${tree.declKind} ${tree.name} · axiom`
       : `${tree.declKind} ${tree.name}`;
     const canConnect = tree.declKind !== 'example' && Boolean(tree.name);
-    const captionW = measureRulePx(captionText) + (canConnect ? 48 : 34);
+    const captionW = measureRulePx(captionText) + Math.round((canConnect ? 48 : 34) * typo.scale);
     const finalMinX = Math.min(builtRoot.minX, -captionW * 0.5);
     const finalMaxX = Math.max(builtRoot.maxX, captionW * 0.5);
     const finalMinY = orientation === 'gentzen' ? builtRoot.minY : builtRoot.minY - CAPTION_SPACE_Y;
@@ -542,7 +542,10 @@ export function computeForestLayout(forest, layout = null, options = {}) {
         verdict: bt.tree.verdict || 'verified',
         text: bt.captionText,
         canConnect: bt.canConnect,
-        portX: capX + bt.captionW - 12,
+        dotX: capX + Math.round(11 * typo.scale),
+        textX: capX + Math.round(20 * typo.scale),
+        portSepX: capX + bt.captionW - Math.round(22 * typo.scale),
+        portX: capX + bt.captionW - Math.round(12 * typo.scale),
         portY: capY,
         cx: rootPlaced.cx,
         cy: capY,

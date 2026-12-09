@@ -562,8 +562,10 @@ export class ForestRenderer {
       uiState.hoveredCapPortTreeId === cap.treeId ||
       uiState.activeConnectDrag?.fromTreeId === cap.treeId;
 
+    const capScale = Math.max(1, cap.h / 25);
+    const pillRadius = Math.min(8, Math.round(5.5 * capScale));
     ctx.beginPath();
-    ctx.roundRect(cap.x, cap.y, cap.w, cap.h, 6);
+    ctx.roundRect(cap.x, cap.y, cap.w, cap.h, pillRadius);
     ctx.fillStyle = pal.captionBg;
     ctx.fill();
     ctx.strokeStyle = (isTreeSelected || isPortHot) ? pal.mint : pal.captionBorder;
@@ -571,11 +573,12 @@ export class ForestRenderer {
     ctx.stroke();
 
     // Declaration verdict indicator (`verified` | `axiomatic` | `incomplete` | `error` | `unchecked`)
-    const dotX = cap.x + 11;
+    const glyphScale = Math.min(1.45, capScale);
+    const dotX = cap.dotX ?? (cap.x + 11);
     const dotY = cap.cy;
     ctx.beginPath();
     if (cap.verdict === 'axiomatic') {
-      const r = 3.6;
+      const r = 3.5 * glyphScale;
       ctx.moveTo(dotX, dotY - r);
       ctx.lineTo(dotX + r, dotY);
       ctx.lineTo(dotX, dotY + r);
@@ -583,7 +586,7 @@ export class ForestRenderer {
       ctx.closePath();
       ctx.fillStyle = pal.axiomatic;
     } else {
-      ctx.arc(dotX, dotY, 3, 0, Math.PI * 2);
+      ctx.arc(dotX, dotY, 2.9 * glyphScale, 0, Math.PI * 2);
       ctx.fillStyle = cap.verdict === 'error'
         ? pal.error
         : cap.verdict === 'incomplete'
@@ -596,21 +599,23 @@ export class ForestRenderer {
 
     // Right-side Link Output Port (drag onto another tree's `sorry` goal to apply this theorem)
     if (cap.canConnect) {
+      const sepX = cap.portSepX ?? (cap.portX - 10);
+      const sepPadY = Math.round(4.5 * capScale);
       ctx.beginPath();
-      ctx.moveTo(cap.portX - 10, cap.y + 5);
-      ctx.lineTo(cap.portX - 10, cap.y + cap.h - 5);
+      ctx.moveTo(sepX, cap.y + sepPadY);
+      ctx.lineTo(sepX, cap.y + cap.h - sepPadY);
       ctx.strokeStyle = pal.captionBorder;
       ctx.lineWidth = 1 / Math.min(1.2, Math.max(0.5, z));
       ctx.stroke();
 
       if (isPortHot) {
         ctx.beginPath();
-        ctx.arc(cap.portX, cap.portY, 6.5, 0, Math.PI * 2);
+        ctx.arc(cap.portX, cap.portY, 6.4 * glyphScale, 0, Math.PI * 2);
         ctx.fillStyle = pal.selectFill;
         ctx.fill();
       }
       ctx.beginPath();
-      ctx.arc(cap.portX, cap.portY, 3.2, 0, Math.PI * 2);
+      ctx.arc(cap.portX, cap.portY, 3.2 * glyphScale, 0, Math.PI * 2);
       if (isPortHot) {
         ctx.fillStyle = pal.mint;
         ctx.fill();
@@ -820,7 +825,7 @@ export class ForestRenderer {
       for (let i = 0; i < capsInView.length; i++) {
         const cap = capsInView[i];
         ctx.fillStyle = uiState.selectedTreeIds?.has(cap.treeId) ? pal.ink : pal.captionText;
-        const p = toScreen(cap.x + 20, cap.cy + 0.5);
+        const p = toScreen(cap.textX ?? (cap.x + 20), cap.cy + 0.5);
         ctx.fillText(cap.text, p.x, p.y);
       }
 

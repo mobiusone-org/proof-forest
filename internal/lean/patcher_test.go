@@ -3,6 +3,7 @@ package lean
 import (
 	"context"
 	"errors"
+	"os"
 	"strings"
 	"testing"
 )
@@ -562,5 +563,472 @@ end S
 	}
 	if fQual.Trees[1].Name != "bar" || fQual.Trees[1].QualifiedName != "Ns.bar" {
 		t.Fatalf("expected namespaced tree Name=bar QualifiedName=Ns.bar, got %+v", fQual.Trees[1])
+	}
+}
+
+func findRuleAction(actions []RuleAction, id string) *RuleAction {
+	for i := range actions {
+		if actions[i].ID == id {
+			return &actions[i]
+		}
+	}
+	return nil
+}
+
+func TestSynthesizeLeanActionsPrecedenceAndCompleteness(t *testing.T) {
+	dummyTree := &DerivationTree{ID: "tree_cur", Name: "cur"}
+
+	// 1. Negation (`¬R`) & inequality (`a ≠ b`) on `False` goal + prior `¬`-concluding theorems
+	priorNegThms := []DerivationTree{
+		{ID: "tree_dni", Name: "dni", Statement: "¬¬P", ConclusionHead: "Not"},
+		{
+			ID:             "tree_cp",
+			Name:           "contrapositive",
+			Statement:      "¬P",
+			ConclusionHead: "Not",
+			RootID:         "tree_cp_r",
+			Nodes: []*DerivationNode{{
+				ID: "tree_cp_r",
+				Hypotheses: []Hypothesis{
+					{Name: "hpq", Type: "P → Q"},
+					{Name: "hnq", Type: "¬Q"},
+				},
+			}},
+		},
+	}
+	falseNode := &DerivationNode{
+		ID:       "n_false",
+		Goal:     "False",
+		GoalHead: "False",
+		Hypotheses: []Hypothesis{
+			{Name: "hqr", Type: "Q → R", TypeHead: "→", ConclusionHead: "fvar:R"},
+			{Name: "hnr", Type: "¬R", TypeHead: "Not", ConclusionHead: "Not"},
+			{Name: "hne", Type: "a ≠ b", TypeHead: "Ne", ConclusionHead: "Ne"},
+			{Name: "heq", Type: "x = a", TypeHead: "Eq", ConclusionHead: "Eq"},
+			{Name: "P", Type: "α → Prop", TypeHead: "→", ConclusionHead: "Sort"},
+			{Name: "hq", Type: "Q", TypeHead: "fvar:Q", ConclusionHead: "fvar:Q"},
+		},
+	}
+	actsFalse := synthesizeLeanActions(dummyTree, falseNode, priorNegThms)
+	if a := findRuleAction(actsFalse, "apply_hnr"); a == nil || !a.Recommended || a.Tactic != "apply hnr" {
+		t.Fatalf("expected recommended App(hnr) on False goal, got %+v (all=%+v)", a, actsFalse)
+	}
+	if a := findRuleAction(actsFalse, "apply_hne"); a == nil || !a.Recommended || a.Tactic != "apply hne" {
+		t.Fatalf("expected recommended App(hne) on False goal, got %+v", a)
+	}
+	if a := findRuleAction(actsFalse, "apply_hqr"); a != nil {
+		t.Fatalf("expected `hqr : Q → R` NOT to be offered on False goal, got %+v", a)
+	}
+	if a := findRuleAction(actsFalse, "apply_P"); a != nil {
+		t.Fatalf("expected predicate variable `P : α → Prop` NOT to be offered via App, got %+v", a)
+	}
+	if a := findRuleAction(actsFalse, "rw_rev_heq"); a != nil {
+		t.Fatalf("expected `heq : x = a` NOT to match letter 'a' inside 'False' for rw, got %+v", a)
+	}
+	if a := findRuleAction(actsFalse, "assumption"); a != nil {
+		t.Fatalf("expected `assumption` NOT to be offered when no metavars or inaccessible hyps exist, got %+v", a)
+	}
+	if a := findRuleAction(actsFalse, "lemma_contrapositive"); a == nil || a.Recommended || a.Tactic != "apply contrapositive" {
+		t.Fatalf("expected non-recommended Lem(contrapositive) via `apply contrapositive` on False goal, got %+v", a)
+	}
+	if a := findRuleAction(actsFalse, "lemma_dni"); a == nil || a.Recommended || a.Tactic != "apply dni" {
+		t.Fatalf("expected non-recommended Lem(dni) via `apply dni` on False goal, got %+v", a)
+	}
+
+	// 2. Inequality goal `a ≠ b` offers `¬I (intro heq)` and NOT `rfl`
+	neGoalNode := &DerivationNode{ID: "n_ne", Goal: "a ≠ b", GoalHead: "Ne"}
+	actsNe := synthesizeLeanActions(dummyTree, neGoalNode, nil)
+	if a := findRuleAction(actsNe, "intro_neg"); a == nil || !a.Recommended || a.Tactic != "intro heq" {
+		t.Fatalf("expected recommended ¬I (intro heq) on `a ≠ b` goal, got %+v", a)
+	}
+	if a := findRuleAction(actsNe, "rfl"); a != nil {
+		t.Fatalf("expected `rfl` NOT to be offered on `a ≠ b` goal, got %+v", a)
+	}
+
+	// 3. Universal quantifier `∀` without `→` offers `App(hall)` and `apply` (never `exact`) for `Lem`
+	allPrior := []DerivationTree{{
+		ID:             "tree_all_refl",
+		Name:           "all_refl",
+		Statement:      "∀ n : Nat, n = n",
+		ConclusionHead: "Eq",
+	}}
+	allNode := &DerivationNode{
+		ID:       "n_all_app",
+		Goal:     "0 = 0",
+		GoalHead: "Eq",
+		Hypotheses: []Hypothesis{
+			{Name: "hall", Type: "∀ x : Nat, x = x", TypeHead: "∀", ConclusionHead: "Eq"},
+		},
+	}
+	actsAll := synthesizeLeanActions(dummyTree, allNode, allPrior)
+	if a := findRuleAction(actsAll, "apply_hall"); a == nil || a.Tactic != "apply hall" {
+		t.Fatalf("expected App(hall) for universal hypothesis `∀ x : Nat, x = x`, got %+v (all=%+v)", a, actsAll)
+	}
+	if a := findRuleAction(actsAll, "lemma_all_refl"); a == nil || a.Tactic != "apply all_refl" {
+		t.Fatalf("expected Lem(all_refl) to emit `apply all_refl` (not exact), got %+v", a)
+	}
+
+	// 4. Bi-implication `↔` (`Iff`) backward `.mp`/`.mpr` and `rw`
+	iffMpNode := &DerivationNode{
+		ID:         "n_iff_mp",
+		Goal:       "Q",
+		Hypotheses: []Hypothesis{{Name: "hiff", Type: "P ↔ Q", TypeHead: "Iff"}},
+	}
+	if a := findRuleAction(synthesizeLeanActions(dummyTree, iffMpNode, nil), "apply_mp_hiff"); a == nil || !a.Recommended || a.Tactic != "apply hiff.mp" {
+		t.Fatalf("expected recommended `apply hiff.mp` for goal Q from `P ↔ Q`, got %+v", a)
+	}
+	iffMprNode := &DerivationNode{
+		ID:         "n_iff_mpr",
+		Goal:       "P",
+		Hypotheses: []Hypothesis{{Name: "hiff", Type: "P ↔ Q", TypeHead: "Iff"}},
+	}
+	if a := findRuleAction(synthesizeLeanActions(dummyTree, iffMprNode, nil), "apply_mpr_hiff"); a == nil || !a.Recommended || a.Tactic != "apply hiff.mpr" {
+		t.Fatalf("expected recommended `apply hiff.mpr` for goal P from `P ↔ Q`, got %+v", a)
+	}
+	iffRwNode := &DerivationNode{
+		ID:         "n_iff_rw",
+		Goal:       "P ∧ R",
+		GoalHead:   "And",
+		Hypotheses: []Hypothesis{{Name: "hiff", Type: "P ↔ Q", TypeHead: "Iff"}},
+	}
+	if a := findRuleAction(synthesizeLeanActions(dummyTree, iffRwNode, nil), "rw_iff_hiff"); a == nil || !a.Recommended || a.Tactic != "rw [hiff]" {
+		t.Fatalf("expected recommended `rw [hiff]` on goal containing P, got %+v", a)
+	}
+
+	// 5. Context contradiction (`contradiction`) and `exfalso`
+	contraNode := &DerivationNode{
+		ID:   "n_contra",
+		Goal: "R",
+		Hypotheses: []Hypothesis{
+			{Name: "hp", Type: "P"},
+			{Name: "hnp", Type: "¬P", TypeHead: "Not", ConclusionHead: "Not"},
+		},
+	}
+	if a := findRuleAction(synthesizeLeanActions(dummyTree, contraNode, nil), "contradiction"); a == nil || !a.Recommended {
+		t.Fatalf("expected recommended `contradiction` when P and ¬P are in Γ, got %+v", a)
+	}
+	reflNeNode := &DerivationNode{
+		ID:         "n_refl_ne",
+		Goal:       "R",
+		Hypotheses: []Hypothesis{{Name: "hne", Type: "x ≠ x", TypeHead: "Ne", ConclusionHead: "Ne"}},
+	}
+	if a := findRuleAction(synthesizeLeanActions(dummyTree, reflNeNode, nil), "contradiction"); a == nil || !a.Recommended {
+		t.Fatalf("expected recommended `contradiction` when `x ≠ x` is in Γ, got %+v", a)
+	}
+	exfalsoNode := &DerivationNode{
+		ID:         "n_exfalso",
+		Goal:       "Q",
+		Hypotheses: []Hypothesis{{Name: "hnr", Type: "¬R", TypeHead: "Not", ConclusionHead: "Not"}},
+	}
+	if a := findRuleAction(synthesizeLeanActions(dummyTree, exfalsoNode, nil), "exfalso"); a == nil || a.Recommended {
+		t.Fatalf("expected non-recommended `exfalso` on non-False goal when ¬R is in Γ, got %+v", a)
+	}
+
+	// 6. Operator precedence guards (prevent misfiring rules on compound formulas)
+	exConjActs := synthesizeLeanActions(dummyTree, &DerivationNode{ID: "g1", Goal: "∃ x : α, P x ∧ Q x"}, nil)
+	if findRuleAction(exConjActs, "exists_meta") == nil || findRuleAction(exConjActs, "constructor_and") != nil {
+		t.Fatalf("expected ∃I without ∧I on `∃ x : α, P x ∧ Q x`, got %+v", exConjActs)
+	}
+	exImpActs := synthesizeLeanActions(dummyTree, &DerivationNode{ID: "g2", Goal: "∃ x : α, P x → Q x"}, nil)
+	if findRuleAction(exImpActs, "exists_meta") == nil || findRuleAction(exImpActs, "intro") != nil {
+		t.Fatalf("expected ∃I without →I on `∃ x : α, P x → Q x`, got %+v", exImpActs)
+	}
+	iffImpActs := synthesizeLeanActions(dummyTree, &DerivationNode{ID: "g3", Goal: "¬P ↔ P → False"}, nil)
+	if findRuleAction(iffImpActs, "constructor_iff") == nil || findRuleAction(iffImpActs, "intro") != nil || findRuleAction(iffImpActs, "intro_neg") != nil {
+		t.Fatalf("expected ↔I without →I/¬I on `¬P ↔ P → False`, got %+v", iffImpActs)
+	}
+	impConjActs := synthesizeLeanActions(dummyTree, &DerivationNode{ID: "g4", Goal: "P → Q ∧ R"}, nil)
+	if findRuleAction(impConjActs, "intro") == nil || findRuleAction(impConjActs, "constructor_and") != nil {
+		t.Fatalf("expected →I without ∧I on `P → Q ∧ R`, got %+v", impConjActs)
+	}
+	disjConjActs := synthesizeLeanActions(dummyTree, &DerivationNode{ID: "g5", Goal: "P ∧ Q ∨ R"}, nil)
+	if findRuleAction(disjConjActs, "left") == nil || findRuleAction(disjConjActs, "constructor_and") != nil {
+		t.Fatalf("expected ∨I without ∧I on `P ∧ Q ∨ R`, got %+v", disjConjActs)
+	}
+	negConjActs := synthesizeLeanActions(dummyTree, &DerivationNode{ID: "g6", Goal: "¬P ∧ Q"}, nil)
+	if findRuleAction(negConjActs, "constructor_and") == nil || findRuleAction(negConjActs, "intro_neg") != nil {
+		t.Fatalf("expected ∧I without ¬I on `¬P ∧ Q`, got %+v", negConjActs)
+	}
+	hypPrecNode := &DerivationNode{
+		ID:   "h_prec",
+		Goal: "R",
+		Hypotheses: []Hypothesis{
+			{Name: "himp", Type: "P → Q ∨ R"},
+			{Name: "hex", Type: "∃ x : α, P x ∨ Q x"},
+			{Name: "heq_imp", Type: "P → a = b"},
+		},
+	}
+	hypPrecActs := synthesizeLeanActions(dummyTree, hypPrecNode, nil)
+	if findRuleAction(hypPrecActs, "cases_or_himp") != nil || findRuleAction(hypPrecActs, "cases_or_hex") != nil {
+		t.Fatalf("expected ∨E NOT to misfire on `P → Q ∨ R` or `∃ x, P x ∨ Q x`, got %+v", hypPrecActs)
+	}
+	if findRuleAction(hypPrecActs, "cases_ex_hex") == nil {
+		t.Fatalf("expected ∃E on `∃ x : α, P x ∨ Q x`, got %+v", hypPrecActs)
+	}
+	if findRuleAction(hypPrecActs, "rw_heq_imp") != nil {
+		t.Fatalf("expected =E (`rw`) NOT to misfire on implication `P → a = b`, got %+v", hypPrecActs)
+	}
+
+	// 7. Standard inductive elimination (`List`, `Bool`, `Option`)
+	indActs := synthesizeLeanActions(dummyTree, &DerivationNode{
+		ID:   "n_ind",
+		Goal: "True",
+		Hypotheses: []Hypothesis{
+			{Name: "xs", Type: "List Nat"},
+			{Name: "b", Type: "Bool"},
+			{Name: "opt", Type: "Option Nat"},
+		},
+	}, nil)
+	if findRuleAction(indActs, "ind_list_xs") == nil || findRuleAction(indActs, "cases_bool_b") == nil || findRuleAction(indActs, "cases_option_opt") == nil {
+		t.Fatalf("expected List/Bool/Option elimination actions, got %+v", indActs)
+	}
+}
+
+func TestKernelRuleActionsIntuitionisticAndNewRules(t *testing.T) {
+	// 1. Solve `examples/IntuitionisticLogic.lean` open `sorry` strictly using synthesized Inspector RuleActions
+	demoBytes, err := os.ReadFile("../../examples/IntuitionisticLogic.lean")
+	if err != nil {
+		t.Fatalf("read examples/IntuitionisticLogic.lean: %v", err)
+	}
+	f0 := mustElaborateLean(t, "IntuitionisticLogic.lean", string(demoBytes), nil)
+	var openNode *DerivationNode
+	for _, tr := range f0.Trees {
+		if tr.Name == "contrapositive_or" {
+			for _, n := range tr.Nodes {
+				if n.Status == "open" {
+					openNode = n
+					break
+				}
+			}
+		}
+	}
+	if openNode == nil {
+		t.Fatalf("expected open sorry node in contrapositive_or")
+	}
+	actHnr := findRuleAction(openNode.Actions, "apply_hnr")
+	if actHnr == nil || !actHnr.Recommended {
+		t.Fatalf("expected recommended `apply_hnr` on contrapositive_or sorry node, got actions=%+v", openNode.Actions)
+	}
+	if actCp := findRuleAction(openNode.Actions, "lemma_contrapositive"); actCp == nil {
+		t.Fatalf("expected `lemma_contrapositive` offered on contrapositive_or sorry node, got actions=%+v", openNode.Actions)
+	}
+
+	s1 := mustMutateLean(t, MutateRequest{
+		Filename:   f0.Filename,
+		Source:     f0.Source,
+		SourceHash: f0.SourceHash,
+		Operation:  "apply_tactic",
+		NodeID:     openNode.ID,
+		ActionID:   actHnr.ID,
+		Tactic:     actHnr.Tactic,
+	})
+	_, n1 := s1.Forest.FindNode(s1.SelectedNodeID)
+	if n1 == nil {
+		t.Fatalf("missing focused node after apply_hnr")
+	}
+	actHqr := findRuleAction(n1.Actions, "apply_hqr")
+	if actHqr == nil || !actHqr.Recommended {
+		t.Fatalf("expected recommended `apply_hqr` after `apply hnr`, got actions=%+v", n1.Actions)
+	}
+
+	s2 := mustMutateLean(t, MutateRequest{
+		Filename:   s1.Forest.Filename,
+		Source:     s1.Forest.Source,
+		SourceHash: s1.Forest.SourceHash,
+		Operation:  "apply_tactic",
+		NodeID:     n1.ID,
+		ActionID:   actHqr.ID,
+		Tactic:     actHqr.Tactic,
+	})
+	_, n2 := s2.Forest.FindNode(s2.SelectedNodeID)
+	if n2 == nil {
+		t.Fatalf("missing focused node after apply_hqr")
+	}
+	actHq := findRuleAction(n2.Actions, "exact_hq")
+	if actHq == nil || !actHq.Recommended {
+		t.Fatalf("expected recommended `exact_hq` after `apply hqr`, got actions=%+v", n2.Actions)
+	}
+
+	s3 := mustMutateLean(t, MutateRequest{
+		Filename:   s2.Forest.Filename,
+		Source:     s2.Forest.Source,
+		SourceHash: s2.Forest.SourceHash,
+		Operation:  "apply_tactic",
+		NodeID:     n2.ID,
+		ActionID:   actHq.ID,
+		Tactic:     actHq.Tactic,
+	})
+	if s3.Forest.Stats.OpenGoals != 0 {
+		t.Fatalf("expected 0 open goals in completed IntuitionisticLogic.lean, got %d\nsource:\n%s", s3.Forest.Stats.OpenGoals, s3.Forest.Source)
+	}
+
+	// 2. Verify new kernel-backed rules (`intro_neg` on `≠`, `contradiction`, `exfalso`, `∀` apply, `↔` mp, `List`/`Bool`/`Option`)
+	suiteSrc := `theorem ne_intro_demo (n : Nat) (h : n = 0 → False) : n ≠ 0 := by
+  sorry
+
+theorem contra_demo (P Q : Prop) (hp : P) (hnp : ¬P) : Q := by
+  sorry
+
+theorem exfalso_demo (P Q R : Prop) (hp : P) (hpr : P → R) (hnr : ¬R) : Q := by
+  sorry
+
+theorem forall_apply_demo (α : Type) (P : α → Prop) (a : α) (hall : ∀ x : α, P x) : P a := by
+  sorry
+
+theorem iff_mp_demo (P Q : Prop) (hp : P) (hiff : P ↔ Q) : Q := by
+  sorry
+
+theorem std_elim_demo (xs : List Nat) (b : Bool) (o : Option Nat) : True := by
+  sorry
+`
+	fSuite := mustElaborateLean(t, "RuleSuite.lean", suiteSrc, nil)
+	applySynthesized := func(cur *ProofForest, nodeID, actionID string) *MutateResponse {
+		t.Helper()
+		_, nd := cur.FindNode(nodeID)
+		if nd == nil {
+			t.Fatalf("node %s not found", nodeID)
+		}
+		act := findRuleAction(nd.Actions, actionID)
+		if act == nil {
+			t.Fatalf("expected action %q on node %s (goal=%q), got %+v", actionID, nodeID, nd.Goal, nd.Actions)
+		}
+		res := mustMutateLean(t, MutateRequest{
+			Filename:   cur.Filename,
+			Source:     cur.Source,
+			SourceHash: cur.SourceHash,
+			Operation:  "apply_tactic",
+			NodeID:     nodeID,
+			ActionID:   act.ID,
+			Tactic:     act.Tactic,
+		})
+		for _, d := range res.Forest.Diagnostics {
+			if d.Severity == "error" {
+				t.Fatalf("unexpected kernel error after %s (%s): %+v\nsource:\n%s", actionID, act.Tactic, d, res.Forest.Source)
+			}
+		}
+		return res
+	}
+
+	r1 := applySynthesized(fSuite, "tree_ne_intro_demo_r", "intro_neg")
+	r2 := applySynthesized(r1.Forest, r1.SelectedNodeID, "apply_h")
+	r3 := applySynthesized(r2.Forest, r2.SelectedNodeID, "exact_heq")
+
+	r4 := applySynthesized(r3.Forest, "tree_contra_demo_r", "contradiction")
+
+	r5 := applySynthesized(r4.Forest, "tree_exfalso_demo_r", "exfalso")
+	r6 := applySynthesized(r5.Forest, r5.SelectedNodeID, "apply_hnr")
+	r6b := applySynthesized(r6.Forest, r6.SelectedNodeID, "apply_hpr")
+	r7 := applySynthesized(r6b.Forest, r6b.SelectedNodeID, "exact_hp")
+
+	r8 := applySynthesized(r7.Forest, "tree_forall_apply_demo_r", "apply_hall")
+
+	r9 := applySynthesized(r8.Forest, "tree_iff_mp_demo_r", "apply_mp_hiff")
+	r10 := applySynthesized(r9.Forest, r9.SelectedNodeID, "exact_hp")
+
+	r11 := applySynthesized(r10.Forest, "tree_std_elim_demo_r", "ind_list_xs")
+	r12 := applySynthesized(r11.Forest, r11.SelectedNodeID, "cases_bool_b")
+	_ = applySynthesized(r12.Forest, r12.SelectedNodeID, "cases_option_o")
+
+	// 3. Coupled existential witness `?w` (`apply Exists.intro`), `∃E` vs `∃I` recommendation priority,
+	//    0-arity `Prop`-parameterized `Lem` (`apply nn_em`), quantified `∀` equation `rw [h]`,
+	//    non-Prop witness goal `∨E`/`∃E` suppression, and `omega` recommendation precision.
+	reviewSrc := `theorem nn_em (P : Prop) : ¬¬(P ∨ ¬P) := by
+  intro hnem
+  apply hnem
+  right
+  intro hp
+  apply hnem
+  left
+  exact hp
+
+theorem use_nn_em (Q : Prop) : ¬¬(Q ∨ ¬Q) := by
+  sorry
+
+theorem ex_simple (α : Type) (P : α → Prop) (a : α) (h : P a) : ∃ x : α, P x := by
+  sorry
+
+theorem ex_prop_order (α : Type) (P Q : α → Prop) (hex : ∃ x : α, P x) (himp : ∀ x : α, P x → Q x) : ∃ x : α, P x ∧ Q x := by
+  sorry
+
+theorem ex_const_true (α : Type) (P Q : Prop) (hor : P ∨ Q) (a : α) : ∃ _ : α, True := by
+  sorry
+
+theorem quant_rw_demo (f g : Nat → Nat) (a : Nat) (hfg : ∀ x : Nat, f x = g x) : f a + 1 = g a + 1 := by
+  sorry
+
+theorem omega_non_linear (f : Nat → Nat) (a : Nat) : f a = f a := by
+  sorry
+
+theorem omega_linear (a c : Nat) (h1 : a < c) : a + 1 ≤ c := by
+  sorry
+`
+	fRev := mustElaborateLean(t, "ReviewRegression.lean", reviewSrc, nil)
+
+	// 3a. `Lem (nn_em)` emits `apply nn_em` (not `exact nn_em`) and closes cleanly
+	rev1 := applySynthesized(fRev, "tree_use_nn_em_r", "lemma_nn_em")
+
+	// 3b. `∃I (Exists.intro ?m)` scaffolds only 1 primary `sorry` (no orphaned bullet!) and offers `exact h` on `⊢ P ?w`
+	rev2 := applySynthesized(rev1.Forest, "tree_ex_simple_r", "exists_meta")
+	rev3 := applySynthesized(rev2.Forest, rev2.SelectedNodeID, "exact_h")
+
+	// 3c. In `ex_prop_order`, `∃E (cases hex)` is ★ Recommended BEFORE `∃I`, then `∃I` becomes ★ Recommended
+	_, exOrderRoot := rev3.Forest.FindNode("tree_ex_prop_order_r")
+	if exOrderRoot == nil {
+		t.Fatalf("missing tree_ex_prop_order_r")
+	}
+	if actExI := findRuleAction(exOrderRoot.Actions, "exists_meta"); actExI == nil || actExI.Recommended {
+		t.Fatalf("expected `exists_meta` NOT to be recommended while `hex : ∃ x, P x` is uneliminated, got %+v", actExI)
+	}
+	if actExE := findRuleAction(exOrderRoot.Actions, "cases_ex_hex"); actExE == nil || !actExE.Recommended {
+		t.Fatalf("expected `cases_ex_hex` to be recommended first, got %+v", actExE)
+	}
+	rev4 := applySynthesized(rev3.Forest, "tree_ex_prop_order_r", "cases_ex_hex")
+	_, afterExE := rev4.Forest.FindNode(rev4.SelectedNodeID)
+	if actExI2 := findRuleAction(afterExE.Actions, "exists_meta"); actExI2 == nil || !actExI2.Recommended {
+		t.Fatalf("expected `exists_meta` to become recommended after eliminating `hex`, got %+v", actExI2)
+	}
+	rev5 := applySynthesized(rev4.Forest, rev4.SelectedNodeID, "exists_meta")
+	rev6 := applySynthesized(rev5.Forest, rev5.SelectedNodeID, "constructor_and")
+	rev7 := applySynthesized(rev6.Forest, rev6.SelectedNodeID, "exact_hx")
+	rev8 := applySynthesized(rev7.Forest, rev7.SelectedNodeID, "apply_himp")
+	rev9 := applySynthesized(rev8.Forest, rev8.SelectedNodeID, "exact_hx")
+
+	// 3d. Degenerate `∃ _ : α, True`: after `trivial`, witness goal `⊢ α` scaffolds cleanly AND suppresses `∨E (cases hor)` on non-Prop goal
+	rev10 := applySynthesized(rev9.Forest, "tree_ex_const_true_r", "exists_meta")
+	rev11 := applySynthesized(rev10.Forest, rev10.SelectedNodeID, "trivial")
+	_, witnessGoalNode := rev11.Forest.FindNode(rev11.SelectedNodeID)
+	if witnessGoalNode == nil || !witnessGoalNode.NonPropGoal {
+		t.Fatalf("expected remaining witness goal `⊢ α` to be marked NonPropGoal, got %+v", witnessGoalNode)
+	}
+	if badOr := findRuleAction(witnessGoalNode.Actions, "cases_or_hor"); badOr != nil {
+		t.Fatalf("expected `cases hor` (∨E) NOT to be offered on non-Prop witness goal `⊢ α`, got %+v", badOr)
+	}
+	rev12 := applySynthesized(rev11.Forest, rev11.SelectedNodeID, "exact_a")
+
+	// 3e. `hfg : ∀ x, f x = g x` on `⊢ f a + 1 = g a + 1`: does NOT offer `apply_hfg`, DOES offer `rw_hfg` (`rw [hfg]`)
+	_, qRwRoot := rev12.Forest.FindNode("tree_quant_rw_demo_r")
+	if badApp := findRuleAction(qRwRoot.Actions, "apply_hfg"); badApp != nil {
+		t.Fatalf("expected `apply hfg` NOT to be offered on `f a + 1 = g a + 1`, got %+v", badApp)
+	}
+	rev13 := applySynthesized(rev12.Forest, "tree_quant_rw_demo_r", "rw_hfg")
+	if rev13.Forest.Trees[5].Verdict != "verified" {
+		t.Fatalf("expected `rw [hfg]` to close `f a + 1 = g a + 1` (via rw's built-in rfl), got verdict=%s", rev13.Forest.Trees[5].Verdict)
+	}
+
+	// 3f. `omega` is NOT ★ Recommended on `f a = f a` (function app), and IS ★ Recommended on `a + 1 ≤ c`
+	_, nonLinNode := rev13.Forest.FindNode("tree_omega_non_linear_r")
+	if om := findRuleAction(nonLinNode.Actions, "omega"); om != nil && om.Recommended {
+		t.Fatalf("expected `omega` NOT to be recommended on function equality `f a = f a`, got %+v", om)
+	}
+	rev14 := applySynthesized(rev13.Forest, "tree_omega_non_linear_r", "rfl")
+
+	_, linNode := rev14.Forest.FindNode("tree_omega_linear_r")
+	if om := findRuleAction(linNode.Actions, "omega"); om == nil || !om.Recommended {
+		t.Fatalf("expected `omega` to be ★ Recommended on linear inequality `a + 1 ≤ c`, got %+v", om)
+	}
+	rev15 := applySynthesized(rev14.Forest, "tree_omega_linear_r", "omega")
+	if rev15.Forest.Stats.OpenGoals != 0 {
+		t.Fatalf("expected all 8 theorems in ReviewRegression.lean verified with 0 open goals, got %d\nsource:\n%s",
+			rev15.Forest.Stats.OpenGoals, rev15.Forest.Source)
 	}
 }

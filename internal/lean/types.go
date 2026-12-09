@@ -166,6 +166,7 @@ type DerivationTree struct {
 type Hypothesis struct {
 	Name           string `json:"name"`
 	Type           string `json:"type"`
+	TypeHead       string `json:"typeHead,omitempty"`
 	ConclusionHead string `json:"conclusionHead,omitempty"`
 	IsNew          bool   `json:"isNew,omitempty"`
 }
@@ -188,8 +189,9 @@ type DerivationNode struct {
 	TreeID     string             `json:"treeId"`
 	ParentID   string             `json:"parentId,omitempty"`
 	PremiseIDs []string           `json:"premiseIds"`
-	Goal       string             `json:"goal"`
-	GoalHead   string             `json:"goalHead,omitempty"`
+	Goal        string             `json:"goal"`
+	GoalHead    string             `json:"goalHead,omitempty"`
+	NonPropGoal bool               `json:"nonPropGoal,omitempty"`
 	Tactic     string             `json:"tactic"`
 	RawTactic  string             `json:"rawTactic"`
 	RuleName   string             `json:"ruleName"`

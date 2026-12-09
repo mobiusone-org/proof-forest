@@ -61,7 +61,7 @@ const SHORTCUTS = formatPlatformShortcuts();
 
 const STORAGE_KEYS = {
   layoutMode: 'proof-forest.layoutMode',
-  fileDrawerWidth: 'proof-forest.fileDrawerWidth.v2',
+  fileDrawerWidth: 'proof-forest.fileDrawerWidth.v3',
   filesOpen: 'proof-forest.filesOpen',
   inspectorOpen: 'proof-forest.inspectorOpen',
   drawerWidth: 'proof-forest.drawerWidth.v2',
@@ -590,6 +590,10 @@ async function init() {
   });
 
   window.addEventListener('resize', () => {
+    const curRemPx = parseFloat(getComputedStyle(document.documentElement).fontSize) || 16;
+    if (Math.abs(curRemPx - lastRootRemPx) > 0.05) {
+      applyFontScale(state.ui.fontScalePct, false);
+    }
     clampDrawerWidthToViewport();
     syncCanvasViewport();
   });
@@ -600,6 +604,11 @@ async function init() {
     } else if (e.key === STORAGE_KEYS.layoutMode && (e.newValue === 'board' || e.newValue === 'code')) {
       preFullscreenPanes.active = false;
       setLayoutMode(e.newValue, { persist: false });
+    } else if (e.key === STORAGE_KEYS.fontScale && e.newValue) {
+      const pct = Number(e.newValue);
+      if (Number.isFinite(pct) && pct >= 80 && pct <= 150) {
+        applyFontScale(pct, false);
+      }
     }
   });
 
@@ -648,12 +657,13 @@ async function init() {
 function restoreWorkspacePreferences() {
   try {
     localStorage.removeItem('proof-forest.fileDrawerWidth');
+    localStorage.removeItem('proof-forest.fileDrawerWidth.v2');
     localStorage.removeItem('proof-forest.drawerWidth');
     localStorage.removeItem('proof-forest.fontScale');
     localStorage.removeItem('proof-forest.fontScale.v2');
 
     const savedFilesW = Number(localStorage.getItem(STORAGE_KEYS.fileDrawerWidth));
-    if (Number.isFinite(savedFilesW) && savedFilesW >= 180 && savedFilesW <= 400) {
+    if (Number.isFinite(savedFilesW) && savedFilesW >= 190 && savedFilesW <= 460) {
       setFileDrawerWidth(savedFilesW, false);
     }
     const savedFilesOpen = localStorage.getItem(STORAGE_KEYS.filesOpen);
@@ -697,6 +707,8 @@ function restoreWorkspacePreferences() {
 }
 
 const BASE_BOARD_TYPO_SCALE = 1.25;
+let lastRootRemPx = 16;
+let fontScaleMeasureRaf = 0;
 
 function applyFontScale(pct, persist = true) {
   const clamped = clamp(Math.round(Number(pct) || 100), 80, 150);
@@ -705,6 +717,7 @@ function applyFontScale(pct, persist = true) {
   document.documentElement.style.setProperty('--ui-scale', uiMultiplier.toFixed(3));
 
   const rootRemPx = parseFloat(getComputedStyle(document.documentElement).fontSize) || 16;
+  lastRootRemPx = rootRemPx;
   setTypographyScale(uiMultiplier * BASE_BOARD_TYPO_SCALE * (rootRemPx / 16));
 
   const isDefaultScale = clamped === 100;
@@ -726,14 +739,64 @@ function applyFontScale(pct, persist = true) {
     try { localStorage.setItem(STORAGE_KEYS.fontScale, String(clamped)); } catch {}
   }
 
+  // Invalidate cached DOM-measured note heights (`_worldH`) so note bounds & tethers rescale cleanly
+  const clearCachedNoteHeights = (notes) => {
+    if (!Array.isArray(notes)) return;
+    for (let i = 0; i < notes.length; i++) {
+      if (notes[i] && '_worldH' in notes[i]) {
+        delete notes[i]._worldH;
+      }
+    }
+  };
+  clearCachedNoteHeights(state.layout?.notes);
+  if (ws.current?.files) {
+    for (const rec of ws.current.files.values()) {
+      clearCachedNoteHeights(rec?.layout?.notes);
+    }
+  }
+
   if (state.forest) {
     rebuildScene();
-    sourceStudio?.refreshMetrics();
+    sourceStudio.refreshMetrics();
   }
-  if (typeof renderer !== 'undefined' && renderer) {
+  if (!syncCanvasViewport() && state.scene && renderer.stageVisible) {
+    renderSceneNow();
+  }
+  if (fontScaleMeasureRaf) {
+    cancelAnimationFrame(fontScaleMeasureRaf);
+  }
+  fontScaleMeasureRaf = requestAnimationFrame(() => {
+    fontScaleMeasureRaf = 0;
     syncCanvasViewport();
-    requestAnimationFrame(() => syncCanvasViewport());
-  }
+    if (
+      state.forest &&
+      renderer.stageVisible &&
+      renderer.mountedNotes.size > 0 &&
+      Array.isArray(state.layout?.notes)
+    ) {
+      let anyMeasured = false;
+      const z = state.camera.zoom || 1;
+      for (const [noteId, card] of renderer.mountedNotes.entries()) {
+        const nt = state.layout.notes.find((n) => n.id === noteId);
+        if (!nt || !card) continue;
+        const footH = card.classList.contains('is-editing')
+          ? (card.querySelector('.v-note-foot')?.offsetHeight || 0)
+          : 0;
+        const restingPx = Math.max(0, card.offsetHeight - footH);
+        if (restingPx > 0) {
+          const nextWorldH = Math.round(restingPx / z);
+          if (nextWorldH !== nt._worldH) {
+            nt._worldH = nextWorldH;
+            anyMeasured = true;
+          }
+        }
+      }
+      if (anyMeasured) {
+        rebuildScene();
+        renderSceneNow();
+      }
+    }
+  });
 }
 
 function formatShortLeanVersion(raw) {
@@ -764,7 +827,7 @@ function applyTheme(next, persist = true) {
   }
 
   // Paint Canvas2D synchronously in the exact same frame as the CSS scheme flip
-  if (typeof renderer !== 'undefined' && renderer && state.scene) {
+  if (state.scene && renderer.stageVisible) {
     renderSceneNow();
   }
   requestAnimationFrame(() => {
@@ -928,11 +991,11 @@ function setFileDrawerWidth(px, persist = true) {
     if (persist) {
       try { localStorage.removeItem(STORAGE_KEYS.fileDrawerWidth); } catch {}
     }
-    const actual = Math.round(fileDrawer?.getBoundingClientRect().width || 236);
+    const actual = Math.round(fileDrawer?.getBoundingClientRect().width || 276);
     fileResizer?.setAttribute('aria-valuenow', String(actual));
     return;
   }
-  const clamped = clamp(Math.round(px), 180, 400);
+  const clamped = clamp(Math.round(px), 190, 460);
   document.documentElement.style.setProperty('--file-drawer-width', `${clamped}px`);
   fileResizer?.setAttribute('aria-valuenow', String(clamped));
   if (persist) {
@@ -964,7 +1027,7 @@ let pendingFitOnReveal = false;
 let pendingFocusTreeIdOnReveal = null;
 
 function syncCanvasViewport() {
-  if (typeof renderer === 'undefined' || !renderer) return;
+  if (!renderer) return false;
   if (renderer.resize()) {
     if (pendingFocusTreeIdOnReveal && state.scene) {
       const targetId = pendingFocusTreeIdOnReveal;
@@ -976,7 +1039,9 @@ function syncCanvasViewport() {
       fitForestToScreen(true);
     }
     renderSceneNow();
+    return true;
   }
+  return false;
 }
 
 function clampDrawerWidthToViewport() {
@@ -1222,7 +1287,7 @@ function wireSplitResizers() {
     computeWidthFromClientX: (clientX, rect) => clientX - rect.left,
     applyWidth: setFileDrawerWidth,
     measureActualWidth: () => fileDrawer.getBoundingClientRect().width,
-    defaultWidth: 236,
+    defaultWidth: 276,
     resetMsg: 'Files explorer width reset to default',
     expandMsg: () => 'Expanded Files pane',
     collapseMsg: () => 'Collapsed Files pane',
@@ -1680,36 +1745,32 @@ function setLayoutMode(mode, { persist = true } = {}) {
 
   syncPaneLayoutControls();
   hidePopoverSafe(nodeContextMenu);
-  if (typeof sourceStudio !== 'undefined' && sourceStudio) {
-    sourceStudio.refreshAfterLayoutChange();
-  }
-  if (typeof renderer !== 'undefined' && renderer) {
-    syncCanvasViewport();
-    if (state.scene) {
-      if (isCode && state.ui.selectedNodeId && state.scene.nodesById.has(state.ui.selectedNodeId)) {
-        const selNode = state.scene.nodesById.get(state.ui.selectedNodeId);
-        const selTree = selNode?.treeId ? state.scene.treesById.get(selNode.treeId) : null;
-        if (selTree && !isTreeFocusedInStage(selTree)) {
-          focusTheoremTreeOnBoard(selNode.treeId, selNode, { preferStep: true, instant: true });
-        } else {
-          ensureNodeVisibleInStage(selNode, { instant: true });
-        }
-      } else if (!isCode && prevMode === 'code') {
-        if (savedBoardCamera && savedBoardCamera.selectedNodeId === state.ui.selectedNodeId) {
-          setCameraTarget(savedBoardCamera.x, savedBoardCamera.y, savedBoardCamera.zoom, { instant: true });
-        } else if (state.ui.selectedNodeId && state.scene.nodesById.has(state.ui.selectedNodeId)) {
-          const selNode = state.scene.nodesById.get(state.ui.selectedNodeId);
-          focusTheoremTreeOnBoard(selNode.treeId, selNode, { preferStep: false, instant: true });
-        }
-        savedBoardCamera = null;
+  sourceStudio.refreshAfterLayoutChange();
+  syncCanvasViewport();
+  if (state.scene) {
+    if (isCode && state.ui.selectedNodeId && state.scene.nodesById.has(state.ui.selectedNodeId)) {
+      const selNode = state.scene.nodesById.get(state.ui.selectedNodeId);
+      const selTree = selNode?.treeId ? state.scene.treesById.get(selNode.treeId) : null;
+      if (selTree && !isTreeFocusedInStage(selTree)) {
+        focusTheoremTreeOnBoard(selNode.treeId, selNode, { preferStep: true, instant: true });
+      } else {
+        ensureNodeVisibleInStage(selNode, { instant: true });
       }
-      lastRenderSig = '';
-      renderSceneNow();
-      requestAnimationFrame(() => {
-        syncCanvasViewport();
-        if (state.scene) renderSceneNow();
-      });
+    } else if (!isCode && prevMode === 'code') {
+      if (savedBoardCamera && savedBoardCamera.selectedNodeId === state.ui.selectedNodeId) {
+        setCameraTarget(savedBoardCamera.x, savedBoardCamera.y, savedBoardCamera.zoom, { instant: true });
+      } else if (state.ui.selectedNodeId && state.scene.nodesById.has(state.ui.selectedNodeId)) {
+        const selNode = state.scene.nodesById.get(state.ui.selectedNodeId);
+        focusTheoremTreeOnBoard(selNode.treeId, selNode, { preferStep: false, instant: true });
+      }
+      savedBoardCamera = null;
     }
+    lastRenderSig = '';
+    if (renderer.stageVisible) renderSceneNow();
+    requestAnimationFrame(() => {
+      syncCanvasViewport();
+      if (state.scene && renderer.stageVisible) renderSceneNow();
+    });
   }
 }
 
@@ -1775,7 +1836,7 @@ function setPaneVisibility({ filesOpen, inspectorOpen, persist = true } = {}) {
     if (persist) {
       try { localStorage.setItem(STORAGE_KEYS.inspectorOpen, String(inspectorOpen)); } catch {}
     }
-    if (inspectorOpen && typeof sourceStudio !== 'undefined' && sourceStudio) {
+    if (inspectorOpen) {
       sourceStudio.refreshAfterLayoutChange();
     }
   }
@@ -2034,12 +2095,12 @@ function renderWorkspacePopoverLists() {
         : (ws.isSharedAuthMode && item.visibility === 'unlisted' ? 'shared' : `${item.fileCount} ${item.fileCount === 1 ? 'file' : 'files'}`);
       const renBtn = itemWritable
         ? `<button type="button" class="ws-pop-icon-btn" data-ws-rename="${escapeHTML(item.id)}" data-ws-title="${escapeHTML(item.title)}" aria-label="Rename workspace ${escapeHTML(item.title)}" title="Rename workspace">
-             <svg class="ui-icon" width="11" height="11" aria-hidden="true"><use href="#ico-edit"></use></svg>
+             <svg class="ui-icon" width="12" height="12" aria-hidden="true"><use href="#ico-edit"></use></svg>
            </button>`
         : '';
       const delBtn = canDelete
         ? `<button type="button" class="ws-pop-icon-btn is-danger" data-ws-del="${escapeHTML(item.id)}" data-ws-title="${escapeHTML(item.title)}" aria-label="Delete workspace ${escapeHTML(item.title)}" title="Delete workspace">
-             <svg class="ui-icon" width="12" height="12" aria-hidden="true"><use href="#ico-trash"></use></svg>
+             <svg class="ui-icon" width="13" height="13" aria-hidden="true"><use href="#ico-trash"></use></svg>
            </button>`
         : '';
       return `
@@ -2076,8 +2137,8 @@ function renderFileExplorerTree() {
       html += `
         <details class="tree-folder" data-folder-path="${escapeHTML(sub.path)}" ${isOpen ? 'open' : ''}>
           <summary class="tree-folder-summary">
-            <svg class="ui-icon tree-folder-chevron" width="10" height="10" aria-hidden="true"><use href="#ico-chevron"></use></svg>
-            <svg class="ui-icon" width="13" height="13" aria-hidden="true"><use href="#ico-folder"></use></svg>
+            <svg class="ui-icon tree-folder-chevron" width="11" height="11" aria-hidden="true"><use href="#ico-chevron"></use></svg>
+            <svg class="ui-icon" width="15" height="15" aria-hidden="true"><use href="#ico-folder"></use></svg>
             <span class="file-tree-name">${escapeHTML(sub.name)}</span>
           </summary>
           <div class="tree-folder-children">
@@ -2097,10 +2158,10 @@ function renderFileExplorerTree() {
         const rowActions = ws.canWriteCurrent
           ? `<span class="file-row-actions">
               <button type="button" class="file-row-btn" data-file-rename="${escapeHTML(rec.path)}" aria-label="Rename ${escapeHTML(rec.path)}" title="Rename">
-                <svg class="ui-icon" width="11" height="11" aria-hidden="true"><use href="#ico-edit"></use></svg>
+                <svg class="ui-icon" width="13" height="13" aria-hidden="true"><use href="#ico-edit"></use></svg>
               </button>
               <button type="button" class="file-row-btn is-danger" data-file-delete="${escapeHTML(rec.path)}" aria-label="Delete ${escapeHTML(rec.path)}" title="Delete">
-                <svg class="ui-icon" width="11" height="11" aria-hidden="true"><use href="#ico-trash"></use></svg>
+                <svg class="ui-icon" width="13" height="13" aria-hidden="true"><use href="#ico-trash"></use></svg>
               </button>
             </span>`
           : '';
@@ -2113,7 +2174,7 @@ function renderFileExplorerTree() {
               aria-current="${isCurrent ? 'true' : 'false'}"
               title="${escapeHTML(rec.path)} (module ${escapeHTML(modName)})"
             >
-              <svg class="ui-icon" width="12" height="12" aria-hidden="true"><use href="#ico-file"></use></svg>
+              <svg class="ui-icon" width="15" height="15" aria-hidden="true"><use href="#ico-file"></use></svg>
               <span class="file-tree-name">${escapeHTML(baseName)}</span>
               ${dirtyDot}
             </button>
@@ -4767,7 +4828,7 @@ function wireToolbarAndShortcuts() {
     announceStatus('Reset zoom to 100%');
   });
 
-  // Font Size Setting Controls (`85%` – `150%` across UI, Editor, and Derivation Trees)
+  // Font Size Setting Controls (`80%` – `150%` across UI, Editor, and Derivation Trees)
   fontScaleRange?.addEventListener('input', () => {
     applyFontScale(Number(fontScaleRange.value), true);
   });
@@ -4883,7 +4944,8 @@ function wireToolbarAndShortcuts() {
 
   // Add Standalone Whiteboard Note (independent world coordinates, focused immediately)
   document.getElementById('btn-add-note').addEventListener('click', () => {
-    addBoardNoteAt(state.camera.x - 134, state.camera.y - 54, { autoZoom: true, stagger: true });
+    const pos = centeredCameraNotePos();
+    addBoardNoteAt(pos.x, pos.y, { autoZoom: true, stagger: true });
   });
 
   const btnFoldDepth = document.getElementById('btn-fold-depth');
@@ -6136,8 +6198,10 @@ function wireTheoremModalAndContextMenu() {
       return;
     }
     if (op === 'new-note-here') {
-      const nx = Number.isFinite(wx) ? wx - 24 : state.camera.x - 134;
-      const ny = Number.isFinite(wy) ? nyAnchor(wy) : state.camera.y - 54;
+      const typo = getTypographyMetrics();
+      const fallback = centeredCameraNotePos();
+      const nx = Number.isFinite(wx) ? wx - Math.round(20 * typo.scale) : fallback.x;
+      const ny = Number.isFinite(wy) ? wy - Math.round(19.5 * typo.scale) : fallback.y;
       addBoardNoteAt(nx, ny, { autoZoom: false, stagger: false });
       return;
     }
@@ -6384,8 +6448,12 @@ function computeFreeCanvasSpot() {
   };
 }
 
-function nyAnchor(wy) {
-  return wy - 18;
+function centeredCameraNotePos() {
+  const typo = getTypographyMetrics();
+  return {
+    x: Math.round(state.camera.x - 128 * typo.scale),
+    y: Math.round(state.camera.y - 48 * typo.scale),
+  };
 }
 
 function focusNoteBody(noteId) {
@@ -6423,12 +6491,12 @@ function findNearestVisibleSequent(worldX, worldY) {
 function computeAutoNoteOffsetForNode(node, { ignoreNoteId = '' } = {}) {
   const typo = getTypographyMetrics();
   const noteW = Math.round(256 * typo.scale);
-  const noteH = Math.round(78 * typo.scale);
+  const noteH = Math.round(96 * typo.scale);
   const gapX = Math.round(28 * typo.scale);
   const baseOffsetY = Math.round(-19.5 * typo.scale);
   const bar = state.scene?.bars?.find((b) => b.nodeId === node.id) || null;
 
-  const rightEdge = Math.max(node.x + node.w, bar ? bar.x2 + 8 + bar.ruleW : node.x + node.w);
+  const rightEdge = Math.max(node.x + node.w, bar ? (bar.ruleX ?? (bar.x2 + 8)) + bar.ruleW : node.x + node.w);
   const leftEdge = Math.min(node.x, bar ? bar.x1 : node.x);
 
   const rightCandX = Math.round(rightEdge + gapX);
@@ -6483,7 +6551,7 @@ function computeAutoNoteOffsetForNode(node, { ignoreNoteId = '' } = {}) {
 function ensureNoteVisibleForEditing(worldX, worldY, autoZoom = true) {
   const typo = getTypographyMetrics();
   const noteW = Math.round(256 * typo.scale);
-  const noteH = Math.round(84 * typo.scale);
+  const noteH = Math.round(96 * typo.scale);
   const noteCenterX = worldX + Math.round(noteW * 0.5);
   const noteCenterY = worldY + Math.round(noteH * 0.5);
 
@@ -6586,13 +6654,16 @@ function addSequentNoteFromShortcut() {
       return;
     }
   }
-  addBoardNoteAt(state.camera.x - 134, state.camera.y - 54, { autoZoom: true, stagger: true });
+  const fallback = centeredCameraNotePos();
+  addBoardNoteAt(fallback.x, fallback.y, { autoZoom: true, stagger: true });
 }
 
 function addBoardNoteAt(worldX, worldY, opts = {}) {
   if (!state.forest) return;
   const autoZoom = typeof opts === 'boolean' ? opts : Boolean(opts.autoZoom);
   const stagger = typeof opts === 'object' && Boolean(opts.stagger);
+  const typo = getTypographyMetrics();
+  const staggerStep = Math.round(24 * typo.scale);
 
   let nx = Math.round(worldX);
   let ny = Math.round(worldY);
@@ -6602,8 +6673,8 @@ function addBoardNoteAt(worldX, worldY, opts = {}) {
         (existing) => Math.abs(existing.x - nx) < 20 && Math.abs(existing.y - ny) < 20
       );
       if (!collided) break;
-      nx += 26;
-      ny += 26;
+      nx += staggerStep;
+      ny += staggerStep;
     }
   }
 

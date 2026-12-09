@@ -532,7 +532,7 @@ export class SourceStudio {
     this._cachedLineHeight = 0;
     this._cachedPadTop = 12;
     this._cachedPadLeft = 14;
-    this._cachedCharWidth = 7.8;
+    this._cachedCharWidth = 9.6;
 
     this._suggestState = null;
     this._suggestIndex = 0;
@@ -1962,7 +1962,7 @@ export class SourceStudio {
   }
 
   _measureCaretViewportAnchor(offset) {
-    if (!this.textarea) return { x: 24, y: 24, lineHeight: 20 };
+    if (!this.textarea) return { x: 24, y: 24, lineHeight: 24 };
     const { lineHeight, padTop, padLeft, charWidth } = this._measureMetrics();
     const taRect = this.textarea.getBoundingClientRect();
 

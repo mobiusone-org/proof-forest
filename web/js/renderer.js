@@ -501,8 +501,9 @@ export class ForestRenderer {
 
     // Small open-goal or kernel-error indicator dot to the left of conclusion
     if (hasError || isOpen) {
+      const dotScale = clamp(getTypographyMetrics().scale / 1.25, 0.85, 1.45);
       ctx.beginPath();
-      ctx.arc(n.x - 6, n.cy, 2.6, 0, Math.PI * 2);
+      ctx.arc(n.x - 6.5 * dotScale, n.cy, 2.8 * dotScale, 0, Math.PI * 2);
       ctx.fillStyle = hasError ? pal.error : pal.amber;
       ctx.fill();
     }
@@ -775,8 +776,9 @@ export class ForestRenderer {
     ctx.setLineDash([]);
 
     // Link port dot inside left edge of reference stub
+    const stubScale = clamp(getTypographyMetrics().scale / 1.25, 0.85, 1.45);
     ctx.beginPath();
-    ctx.arc(stub.x + 8, stub.cy, 2.3, 0, Math.PI * 2);
+    ctx.arc(stub.x + 8 * stubScale, stub.cy, 2.3 * stubScale, 0, Math.PI * 2);
     ctx.fillStyle = isErr ? pal.error : (isOpen ? pal.amber : pal.mint);
     ctx.fill();
 
@@ -817,7 +819,7 @@ export class ForestRenderer {
             : (bar.folded || isHoveredBar)
               ? pal.ruleFolded
               : pal.rule;
-        const p = toScreen(bar.x2 + 8, bar.y + 0.5);
+        const p = toScreen(bar.ruleX ?? (bar.x2 + 8), bar.y + 0.5);
         ctx.fillText(bar.ruleName, p.x, p.y);
       }
 
@@ -832,6 +834,7 @@ export class ForestRenderer {
       // 2b. Detached Premise Reference Stubs (`⊢ φ` above inference bar)
       if (stubsInView.length > 0) {
         const stubPx = (typo.stubPx * z).toFixed(2);
+        const stubScale = clamp(typo.scale / 1.25, 0.85, 1.45);
         ctx.font = `${stubPx}px ${MATH_FAMILY}`;
         ctx.textAlign = 'center';
         for (let i = 0; i < stubsInView.length; i++) {
@@ -847,7 +850,7 @@ export class ForestRenderer {
               : isHighlighted
                 ? pal.mint
                 : pal.inkCtx;
-          const p = toScreen(st.cx + 4, st.cy + 0.5);
+          const p = toScreen(st.cx + 4 * stubScale, st.cy + 0.5);
           ctx.fillText(st.text, p.x, p.y);
         }
         ctx.font = `500 ${rulePx}px ${RULE_FAMILY}`;

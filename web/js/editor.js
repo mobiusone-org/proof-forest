@@ -577,13 +577,13 @@ export class SourceStudio {
 
   _measureMetrics() {
     if (!this.textarea || typeof getComputedStyle !== 'function') {
-      return { lineHeight: 20, padTop: 12, padLeft: 14, charWidth: 7.8 };
+      return { lineHeight: 24, padTop: 12, padLeft: 14, charWidth: 9.6 };
     }
     const cs = getComputedStyle(this.textarea);
-    const lh = parseFloat(cs.lineHeight) || 20;
+    const lh = parseFloat(cs.lineHeight) || 24;
     const pt = parseFloat(cs.paddingTop) || 12;
     const pl = parseFloat(cs.paddingLeft) || 14;
-    const fs = parseFloat(cs.fontSize) || 13;
+    const fs = parseFloat(cs.fontSize) || 16;
     this._cachedLineHeight = lh;
     this._cachedPadTop = pt;
     this._cachedPadLeft = pl;

@@ -13,7 +13,7 @@ let typographyScale = 1;
 const italicOverhangCache = new Map();
 
 export function setTypographyScale(scale) {
-  const clamped = clamp(Number(scale) || 1, 0.75, 2.2);
+  const clamped = clamp(Number(scale) || 1, 0.75, 2.5);
   if (Math.abs(clamped - typographyScale) > 0.001) {
     typographyScale = clamped;
     mathWidthCache.clear();
@@ -25,8 +25,8 @@ export function setTypographyScale(scale) {
 export function getTypographyMetrics() {
   const s = typographyScale;
   const mathPx = 16 * s;
-  const stubPx = 14.2 * s;
-  const rulePx = 12.2 * s;
+  const stubPx = 14.4 * s;
+  const rulePx = 11.2 * s;
   return {
     scale: s,
     mathPx,

@@ -5,7 +5,7 @@
 
 import { SpatialRTree } from './rtree.js';
 import { getTreeOffset, setTreeOffset } from './history.js';
-import { buildSequentParts, measureSequentPx, measureRulePx, getTypographyMetrics } from './math.js';
+import { buildSequentParts, measureSequentPx, measureStubPx, measureRulePx, getTypographyMetrics } from './math.js';
 
 const RULE_GAP_X = 8;       // Gap between right end of inference bar and rule label
 const BAR_PAD_X = 5;        // Slight overhang of horizontal fraction line past text
@@ -32,6 +32,9 @@ export function computeForestLayout(forest, layout = null, options = {}) {
   const PREMISE_GAP_X = Math.round(34 * typo.scale);
   const CAPTION_SPACE_Y = Math.round(40 * typo.scale);
   const CAPTION_H = Math.round(25 * typo.scale);
+  const ruleGapX = Math.round(RULE_GAP_X * typo.scale);
+  const barPadX = Math.round(BAR_PAD_X * typo.scale);
+  const barOffsetY = Math.round(6.5 * typo.scale);
 
   const nodesById = new Map();
   const treesById = new Map();
@@ -126,7 +129,7 @@ export function computeForestLayout(forest, layout = null, options = {}) {
 
           if (sub.root.isPinned) {
             const stubText = formatStubText(sub.root.goal);
-            const stubW = Math.max(50, measureSequentPx(stubText) + 22);
+            const stubW = Math.max(Math.round(44 * typo.scale), measureStubPx(stubText) + Math.round(22 * typo.scale));
             const slotLeft = childSubtrees.length > 0 ? cursorX + PREMISE_GAP_X : 0;
             const slotCx = slotLeft + stubW * 0.5;
             shiftSubtreeX(sub, slotCx - sub.root.localCx);
@@ -190,12 +193,12 @@ export function computeForestLayout(forest, layout = null, options = {}) {
 
       // Inference bar spans strictly across the conclusion AND all immediate premise slots
       // (both inline sequents and detached-premise `⊢ φ` reference stubs!)
-      let barX1 = conclCx - cardW * 0.5 - BAR_PAD_X;
-      let barX2 = conclCx + cardW * 0.5 + BAR_PAD_X;
+      let barX1 = conclCx - cardW * 0.5 - barPadX;
+      let barX2 = conclCx + cardW * 0.5 + barPadX;
       for (const ch of childSubtrees) {
         const slotHalfW = (ch.root.isPinned ? ch.stubW : ch.root.w) * 0.5;
-        barX1 = Math.min(barX1, ch.root.localCx - slotHalfW - BAR_PAD_X);
-        barX2 = Math.max(barX2, ch.root.localCx + slotHalfW + BAR_PAD_X);
+        barX1 = Math.min(barX1, ch.root.localCx - slotHalfW - barPadX);
+        barX2 = Math.max(barX2, ch.root.localCx + slotHalfW + barPadX);
       }
 
       const barObj = {
@@ -204,8 +207,8 @@ export function computeForestLayout(forest, layout = null, options = {}) {
         localX1: barX1,
         localX2: barX2,
         localY: orientation === 'gentzen'
-          ? localY - cardH * 0.5 - 6.5
-          : localY + cardH * 0.5 + 6.5,
+          ? localY - cardH * 0.5 - barOffsetY
+          : localY + cardH * 0.5 + barOffsetY,
         ruleName: ruleLabel,
         ruleW,
         ruleKind: n.ruleKind,
@@ -219,7 +222,7 @@ export function computeForestLayout(forest, layout = null, options = {}) {
 
       // Compute exact subtree horizontal & vertical bounds (including right-hand rule label!)
       let minX = Math.min(conclCx - cardW * 0.5, barX1);
-      let maxX = Math.max(conclCx + cardW * 0.5, barX2 + (ruleLabel ? RULE_GAP_X + ruleW : 0));
+      let maxX = Math.max(conclCx + cardW * 0.5, barX2 + (ruleLabel ? ruleGapX + ruleW : 0));
       let minY = Math.min(localY - cardH * 0.5, barObj.localY - 8);
       let maxY = Math.max(localY + cardH * 0.5, barObj.localY + 8);
 
@@ -233,20 +236,19 @@ export function computeForestLayout(forest, layout = null, options = {}) {
           if (sMaxX > maxX) maxX = sMaxX;
           if (sMinY < minY) minY = sMinY;
           if (sMaxY > maxY) maxY = sMaxY;
+
+          localConns.push({
+            parentRef: nodeObj,
+            childRef: ch.root,
+            stubText: ch.stubText || formatStubText(ch.root.goal),
+            stubW: ch.stubW || ch.root.w,
+          });
         } else {
           if (ch.minX < minX) minX = ch.minX;
           if (ch.maxX > maxX) maxX = ch.maxX;
           if (ch.minY < minY) minY = ch.minY;
           if (ch.maxY > maxY) maxY = ch.maxY;
         }
-
-        localConns.push({
-          parentRef: nodeObj,
-          childRef: ch.root,
-          barRef: barObj,
-          stubText: ch.stubText || formatStubText(ch.root.goal),
-          stubW: ch.stubW || ch.root.w,
-        });
       }
 
       return {
@@ -433,6 +435,7 @@ export function computeForestLayout(forest, layout = null, options = {}) {
         treeId: bt.tree.id,
         x1,
         x2,
+        ruleX: x2 + ruleGapX,
         y,
         ruleName: lb.ruleName,
         ruleW: lb.ruleW,
@@ -445,7 +448,7 @@ export function computeForestLayout(forest, layout = null, options = {}) {
       bars.push(barWorld);
 
       if (x1 < tMinX) tMinX = x1;
-      if (x2 + RULE_GAP_X + lb.ruleW > tMaxX) tMaxX = x2 + RULE_GAP_X + lb.ruleW;
+      if (x2 + ruleGapX + lb.ruleW > tMaxX) tMaxX = x2 + ruleGapX + lb.ruleW;
       if (y - 8 < tMinY) tMinY = y - 8;
       if (y + 8 > tMaxY) tMaxY = y + 8;
     }
@@ -666,13 +669,13 @@ export function computeForestLayout(forest, layout = null, options = {}) {
   }
 
   const baseNoteW = Math.round(256 * typo.scale);
-  const baseNoteH = Math.round(78 * typo.scale);
+  const baseNoteH = Math.round(96 * typo.scale);
   const notes = [];
   const notesById = new Map();
   for (const nt of layout?.notes || []) {
     if (!nt) continue;
     const lineCount = Math.max(2, String(nt.body || '').split('\n').length);
-    const estH = Math.round((40 + Math.min(lineCount, 14) * 20) * typo.scale);
+    const estH = Math.round((58 + Math.min(lineCount, 14) * 19) * typo.scale);
     const w = baseNoteW;
     const h = Math.max(baseNoteH, nt._worldH || 0, estH);
     const rawAnchorId = typeof nt.anchorNodeId === 'string' ? nt.anchorNodeId.trim() : '';
@@ -793,16 +796,17 @@ export function computeForestLayout(forest, layout = null, options = {}) {
   }
 
   for (const bar of bars) {
+    const barRuleRight = (bar.ruleX ?? (bar.x2 + ruleGapX)) + bar.ruleW;
     spatialItems.push({
       minX: bar.x1 - 4,
       minY: bar.y - 10,
-      maxX: bar.x2 + RULE_GAP_X + bar.ruleW + 8,
+      maxX: barRuleRight + 8,
       maxY: bar.y + 10,
       kind: 'bar',
       priority: 8,
       ref: bar,
     });
-    expandGlobal(bar.x1 - 12, bar.y - 14, bar.x2 + RULE_GAP_X + bar.ruleW + 12, bar.y + 14);
+    expandGlobal(bar.x1 - 12, bar.y - 14, barRuleRight + 12, bar.y + 14);
   }
 
   for (const stub of stubs) {
@@ -898,7 +902,9 @@ export function computeNoteConnectorEndpoints(noteX, noteY, noteW, noteH, anchor
     y2 = headY;
     orient = 'horizontal';
   } else if (noteX + noteW <= anchorNode.x - 6) {
-    const leftPad = (anchorNode.status === 'open' || anchorNode.hasError) ? 11 : 4;
+    const leftPad = (anchorNode.status === 'open' || anchorNode.hasError)
+      ? Math.round(9 * typoScale)
+      : 4;
     x1 = anchorNode.x - leftPad;
     y1 = anchorNode.cy;
     x2 = noteX + noteW + 2;

@@ -17,6 +17,7 @@ export function setTypographyScale(scale) {
   if (Math.abs(clamped - typographyScale) > 0.001) {
     typographyScale = clamped;
     mathWidthCache.clear();
+    stubWidthCache.clear();
     ruleWidthCache.clear();
     italicOverhangCache.clear();
   }
@@ -35,6 +36,7 @@ export function getTypographyMetrics() {
     nodeH: Math.round(25 * s),
     levelStepY: Math.round(40 * s),
     mathFont: `${mathPx.toFixed(2)}px ${MATH_FAMILY_STR}`,
+    stubFont: `${stubPx.toFixed(2)}px ${MATH_FAMILY_STR}`,
     ruleFont: `500 ${rulePx.toFixed(2)}px ${RULE_FAMILY_STR}`,
   };
 }
@@ -172,6 +174,7 @@ export function formatSequentHTML(node, compactGamma = true, highlightedSymbol =
 }
 
 const mathWidthCache = new Map();
+const stubWidthCache = new Map();
 const ruleWidthCache = new Map();
 
 export function measureSequentPx(text) {
@@ -189,6 +192,25 @@ export function measureSequentPx(text) {
   }
   if (mathWidthCache.size > 6000) mathWidthCache.clear();
   mathWidthCache.set(text, w);
+  return w;
+}
+
+export function measureStubPx(text) {
+  if (!text) return 0;
+  const cached = stubWidthCache.get(text);
+  if (cached !== undefined) return cached;
+
+  const typo = getTypographyMetrics();
+  const ctx = getMeasureCtx();
+  let w;
+  if (ctx) {
+    ctx.font = typo.stubFont;
+    w = Math.ceil(ctx.measureText(text).width);
+  } else {
+    w = Math.ceil(String(text).length * 8.3 * typo.scale);
+  }
+  if (stubWidthCache.size > 3000) stubWidthCache.clear();
+  stubWidthCache.set(text, w);
   return w;
 }
 

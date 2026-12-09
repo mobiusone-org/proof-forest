@@ -61,13 +61,13 @@ const SHORTCUTS = formatPlatformShortcuts();
 
 const STORAGE_KEYS = {
   layoutMode: 'proof-forest.layoutMode',
-  fileDrawerWidth: 'proof-forest.fileDrawerWidth',
+  fileDrawerWidth: 'proof-forest.fileDrawerWidth.v2',
   filesOpen: 'proof-forest.filesOpen',
   inspectorOpen: 'proof-forest.inspectorOpen',
-  drawerWidth: 'proof-forest.drawerWidth',
+  drawerWidth: 'proof-forest.drawerWidth.v2',
   inspectorRatio: 'proof-forest.inspectorRatio',
   minimapOpen: 'proof-forest.minimapOpen',
-  fontScale: 'proof-forest.fontScale',
+  fontScale: 'proof-forest.fontScale.v3',
   theme: 'proof-forest.theme',
   lastWorkspaceId: 'proof-forest.lastWorkspaceId',
 };
@@ -647,8 +647,13 @@ async function init() {
 
 function restoreWorkspacePreferences() {
   try {
+    localStorage.removeItem('proof-forest.fileDrawerWidth');
+    localStorage.removeItem('proof-forest.drawerWidth');
+    localStorage.removeItem('proof-forest.fontScale');
+    localStorage.removeItem('proof-forest.fontScale.v2');
+
     const savedFilesW = Number(localStorage.getItem(STORAGE_KEYS.fileDrawerWidth));
-    if (Number.isFinite(savedFilesW) && savedFilesW >= 170 && savedFilesW <= 380) {
+    if (Number.isFinite(savedFilesW) && savedFilesW >= 180 && savedFilesW <= 400) {
       setFileDrawerWidth(savedFilesW, false);
     }
     const savedFilesOpen = localStorage.getItem(STORAGE_KEYS.filesOpen);
@@ -660,7 +665,7 @@ function restoreWorkspacePreferences() {
       workspaceLayout.classList.add('drawer-collapsed');
     }
     const savedWidth = Number(localStorage.getItem(STORAGE_KEYS.drawerWidth));
-    if (Number.isFinite(savedWidth) && savedWidth >= 250 && savedWidth <= 900) {
+    if (Number.isFinite(savedWidth) && savedWidth >= 280 && savedWidth <= 960) {
       setDrawerWidth(savedWidth, false);
     }
     const savedRatio = Number(localStorage.getItem(STORAGE_KEYS.inspectorRatio));
@@ -681,7 +686,7 @@ function restoreWorkspacePreferences() {
       setLayoutMode(savedLayoutMode, { persist: false });
     }
     const savedFontPct = Number(localStorage.getItem(STORAGE_KEYS.fontScale));
-    if (Number.isFinite(savedFontPct) && savedFontPct >= 85 && savedFontPct <= 150) {
+    if (Number.isFinite(savedFontPct) && savedFontPct >= 80 && savedFontPct <= 150) {
       applyFontScale(savedFontPct, false);
     } else {
       applyFontScale(100, false);
@@ -691,14 +696,16 @@ function restoreWorkspacePreferences() {
   }
 }
 
+const BASE_BOARD_TYPO_SCALE = 1.25;
+
 function applyFontScale(pct, persist = true) {
-  const clamped = clamp(Math.round(Number(pct) || 100), 85, 150);
+  const clamped = clamp(Math.round(Number(pct) || 100), 80, 150);
   state.ui.fontScalePct = clamped;
   const uiMultiplier = clamped / 100;
   document.documentElement.style.setProperty('--ui-scale', uiMultiplier.toFixed(3));
 
   const rootRemPx = parseFloat(getComputedStyle(document.documentElement).fontSize) || 16;
-  setTypographyScale(uiMultiplier * (rootRemPx / 16));
+  setTypographyScale(uiMultiplier * BASE_BOARD_TYPO_SCALE * (rootRemPx / 16));
 
   const isDefaultScale = clamped === 100;
   if (fontBtnLabel) {
@@ -916,7 +923,16 @@ function syncDocumentTitle(forest) {
 }
 
 function setFileDrawerWidth(px, persist = true) {
-  const clamped = clamp(Math.round(px), 170, 380);
+  if (px === null) {
+    document.documentElement.style.removeProperty('--file-drawer-width');
+    if (persist) {
+      try { localStorage.removeItem(STORAGE_KEYS.fileDrawerWidth); } catch {}
+    }
+    const actual = Math.round(fileDrawer?.getBoundingClientRect().width || 236);
+    fileResizer?.setAttribute('aria-valuenow', String(actual));
+    return;
+  }
+  const clamped = clamp(Math.round(px), 180, 400);
   document.documentElement.style.setProperty('--file-drawer-width', `${clamped}px`);
   fileResizer?.setAttribute('aria-valuenow', String(clamped));
   if (persist) {
@@ -925,11 +941,20 @@ function setFileDrawerWidth(px, persist = true) {
 }
 
 function setDrawerWidth(px, persist = true) {
-  const maxAllowed = Math.max(300, Math.floor(window.innerWidth * 0.6));
-  const clamped = clamp(Math.round(px), 250, maxAllowed);
+  const maxAllowed = Math.max(340, Math.floor(window.innerWidth * 0.6));
+  drawerResizer.setAttribute('aria-valuemax', String(maxAllowed));
+  if (px === null) {
+    document.documentElement.style.removeProperty('--drawer-width');
+    if (persist) {
+      try { localStorage.removeItem(STORAGE_KEYS.drawerWidth); } catch {}
+    }
+    const actual = Math.round(inspectorPane?.getBoundingClientRect().width || 460);
+    drawerResizer.setAttribute('aria-valuenow', String(actual));
+    return;
+  }
+  const clamped = clamp(Math.round(px), 280, maxAllowed);
   document.documentElement.style.setProperty('--drawer-width', `${clamped}px`);
   drawerResizer.setAttribute('aria-valuenow', String(clamped));
-  drawerResizer.setAttribute('aria-valuemax', String(maxAllowed));
   if (persist) {
     try { localStorage.setItem(STORAGE_KEYS.drawerWidth, String(clamped)); } catch {}
   }
@@ -955,8 +980,25 @@ function syncCanvasViewport() {
 }
 
 function clampDrawerWidthToViewport() {
+  const maxAllowed = Math.max(340, Math.floor(window.innerWidth * 0.6));
+  drawerResizer?.setAttribute('aria-valuemax', String(maxAllowed));
+  const inlineVal = document.documentElement.style.getPropertyValue('--drawer-width').trim();
   const cur = inspectorPane.getBoundingClientRect().width;
-  if (cur > 0) setDrawerWidth(cur, false);
+  if (inlineVal) {
+    const parsed = parseFloat(inlineVal);
+    if (Number.isFinite(parsed) && parsed > 0) {
+      setDrawerWidth(parsed, false);
+    }
+  } else if (cur > 0) {
+    drawerResizer?.setAttribute('aria-valuenow', String(Math.round(cur)));
+  }
+  const filesInline = document.documentElement.style.getPropertyValue('--file-drawer-width').trim();
+  if (!filesInline && fileDrawer) {
+    const filesW = fileDrawer.getBoundingClientRect().width;
+    if (filesW > 0) {
+      fileResizer?.setAttribute('aria-valuenow', String(Math.round(filesW)));
+    }
+  }
 }
 
 function wireSplitResizers() {
@@ -1058,7 +1100,7 @@ function wireSplitResizers() {
     resizerEl.addEventListener('lostpointercapture', finishResizerDrag);
 
     resizerEl.addEventListener('dblclick', () => {
-      applyWidth(defaultWidth, true);
+      applyWidth(null, true);
       syncCanvasViewport();
       announceStatus(resetMsg);
     });
@@ -1180,7 +1222,7 @@ function wireSplitResizers() {
     computeWidthFromClientX: (clientX, rect) => clientX - rect.left,
     applyWidth: setFileDrawerWidth,
     measureActualWidth: () => fileDrawer.getBoundingClientRect().width,
-    defaultWidth: 220,
+    defaultWidth: 236,
     resetMsg: 'Files explorer width reset to default',
     expandMsg: () => 'Expanded Files pane',
     collapseMsg: () => 'Collapsed Files pane',
@@ -1198,7 +1240,7 @@ function wireSplitResizers() {
     computeWidthFromClientX: (clientX, rect) => rect.right - clientX,
     applyWidth: setDrawerWidth,
     measureActualWidth: () => inspectorPane.getBoundingClientRect().width,
-    defaultWidth: 400,
+    defaultWidth: 460,
     resetMsg: 'Inspector width reset to default',
     expandMsg: () => 'Expanded Inspector pane',
     collapseMsg: () => 'Collapsed Inspector pane',
@@ -3218,6 +3260,16 @@ function wireCanvasInteractions() {
 
   let suppressNextContextMenuUntil = 0;
 
+  const isCaptionPortHit = (hit, world) =>
+    Boolean(
+      hit &&
+      hit.kind === 'caption' &&
+      hit.ref.canConnect &&
+      (typeof hit.ref.portSepX === 'number'
+        ? world.x >= hit.ref.portSepX
+        : Math.hypot(world.x - hit.ref.portX, world.y - hit.ref.portY) <= 13),
+    );
+
   const syncContextMenuSelection = (entity) => {
     if (!hasBoardSelection()) return;
     if (!entity) return;
@@ -3336,11 +3388,7 @@ function wireCanvasInteractions() {
             item.kind === 'node' || item.kind === 'caption' || item.kind === 'bar' || item.kind === 'stub' || item.kind === 'note'
           )
         : null;
-      const onCapPort =
-        hit &&
-        hit.kind === 'caption' &&
-        hit.ref.canConnect &&
-        Math.hypot(world.x - hit.ref.portX, world.y - hit.ref.portY) <= 13;
+      const onCapPort = isCaptionPortHit(hit, world);
 
       // Shift+Click / Shift+Drag on any tree or note toggles / adds to board multi-selection
       if (e.shiftKey && !onCapPort) {
@@ -3675,8 +3723,7 @@ function wireCanvasInteractions() {
           ? hit.ref.nodeId
           : null;
         state.ui.hoveredStubTargetId = hit && hit.kind === 'stub' ? hit.ref.targetNodeId : null;
-        const onPort = hit && hit.kind === 'caption' && hit.ref.canConnect &&
-          Math.hypot(world.x - hit.ref.portX, world.y - hit.ref.portY) <= 13;
+        const onPort = isCaptionPortHit(hit, world);
         state.ui.hoveredCapPortTreeId = onPort ? hit.ref.treeId : null;
 
         const onCaptionBody = hit && hit.kind === 'caption' && !onPort;

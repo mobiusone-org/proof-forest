@@ -2,7 +2,9 @@ package lean
 
 import (
 	"fmt"
+	"sort"
 	"strings"
+	"unicode/utf8"
 )
 
 // enrichForestForEditing annotates a ProofForest with editability flags,
@@ -374,47 +376,91 @@ func attachDiagnosticsToNodes(forest *ProofForest) {
 	}
 }
 
+type prepHyp struct {
+	h      Hypothesis
+	norm   string
+	head   string
+	usable bool
+}
+
 func synthesizeLeanActions(tree *DerivationTree, node *DerivationNode, priorTheorems []DerivationTree) []RuleAction {
-	actions := make([]RuleAction, 0, 12)
+	actions := make([]RuleAction, 0, 14)
 	goalNorm := normalizeFormula(node.Goal)
-	usedNames := map[string]bool{}
-	for _, h := range node.Hypotheses {
+	effGoalHead := effectiveFormulaHead(node.GoalHead, goalNorm)
+	isFalseGoal := effGoalHead == "False" || goalNorm == "False" || goalNorm == "⊥"
+	isPropGoal := isNodePropGoal(node, effGoalHead, goalNorm)
+	goalCanonKey := canonicalPropKey(goalNorm, effGoalHead)
+
+	usedNames := make(map[string]bool, len(node.Hypotheses))
+	hyps := make([]prepHyp, len(node.Hypotheses))
+	hasInaccessibleHyp := false
+	hasUneliminatedExists := false
+	for i, h := range node.Hypotheses {
 		usedNames[h.Name] = true
+		norm := normalizeFormula(h.Type)
+		head := effectiveFormulaHead(h.TypeHead, norm)
+		usable := isUsableIdent(h.Name)
+		hyps[i] = prepHyp{h: h, norm: norm, head: head, usable: usable}
+		if !usable {
+			hasInaccessibleHyp = true
+		} else if isPropGoal && head == "Exists" {
+			hasUneliminatedExists = true
+		}
 	}
 
-	// 1. Direct Axiom / Exact Hypothesis Closers
+	// 1. Direct Axiom / Exact Hypothesis Closers & Context Contradiction
 	exactMatched := false
-	for _, h := range node.Hypotheses {
-		if !isUsableIdent(h.Name) {
+	hasUsableFalse := false
+	for _, ph := range hyps {
+		if !ph.usable {
 			continue
 		}
-		hNorm := normalizeFormula(h.Type)
-		if hNorm == goalNorm {
-			exactMatched = true
+		directExact := ph.norm == goalNorm || (goalCanonKey != "" && canonicalPropKey(ph.norm, ph.head) == goalCanonKey)
+		metaExact := !directExact && len(node.MetaVars) > 0 && matchesMetaVarGoalPattern(goalNorm, ph.norm, node.MetaVars)
+		if directExact || metaExact {
+			if directExact {
+				exactMatched = true
+			}
 			actions = append(actions, RuleAction{
-				ID:          "exact_" + h.Name,
+				ID:          "exact_" + ph.h.Name,
 				RuleSymbol:  "Ax",
-				Label:       "exact " + h.Name,
+				Label:       "exact " + ph.h.Name,
 				Category:    "close",
-				Tactic:      "exact " + h.Name,
-				Description: fmt.Sprintf("Close goal directly using %s : %s", h.Name, h.Type),
+				Tactic:      "exact " + ph.h.Name,
+				Description: fmt.Sprintf("Close goal directly using %s : %s", ph.h.Name, ph.h.Type),
 				Recommended: true,
 			})
 		}
-		if hNorm == "False" || hNorm == "⊥" {
+		if ph.head == "False" || ph.norm == "False" || ph.norm == "⊥" {
+			hasUsableFalse = true
 			actions = append(actions, RuleAction{
-				ID:          "cases_false_" + h.Name,
+				ID:          "cases_false_" + ph.h.Name,
 				RuleSymbol:  "⊥E",
-				Label:       "cases " + h.Name,
+				Label:       "cases " + ph.h.Name,
 				Category:    "close",
-				Tactic:      "cases " + h.Name,
-				Description: "Ex falso elimination from False hypothesis " + h.Name,
+				Tactic:      "cases " + ph.h.Name,
+				Description: "Ex falso elimination from False hypothesis " + ph.h.Name,
 				Recommended: true,
 			})
 		}
 	}
 
-	if goalNorm == "True" || goalNorm == "⊤" {
+	contradictionMatched := false
+	if !hasUsableFalse && hasContextContradiction(hyps) {
+		contradictionMatched = true
+		actions = append(actions, RuleAction{
+			ID:          "contradiction",
+			RuleSymbol:  "⊥E",
+			Label:       "⊥E (contradiction)",
+			Category:    "close",
+			Tactic:      "contradiction",
+			Description: "Close goal from contradictory hypotheses in context Γ",
+			Recommended: true,
+		})
+	}
+	canRecommend := !exactMatched && !contradictionMatched
+
+	if effGoalHead == "True" || goalNorm == "True" || goalNorm == "⊤" {
 		actions = append(actions, RuleAction{
 			ID:          "trivial",
 			RuleSymbol:  "⊤I",
@@ -426,8 +472,8 @@ func synthesizeLeanActions(tree *DerivationTree, node *DerivationNode, priorTheo
 		})
 	}
 
-	if lhs, rhs := splitBinaryOp(goalNorm, "="); lhs != "" && rhs != "" {
-		isRefl := lhs == rhs
+	if effGoalHead == "Eq" {
+		lhs, rhs := splitBinaryOp(goalNorm, "=")
 		actions = append(actions, RuleAction{
 			ID:          "rfl",
 			RuleSymbol:  "=I",
@@ -435,12 +481,19 @@ func synthesizeLeanActions(tree *DerivationTree, node *DerivationNode, priorTheo
 			Category:    "close",
 			Tactic:      "rfl",
 			Description: "Prove definitional/reflexive equality",
-			Recommended: isRefl,
+			Recommended: lhs != "" && lhs == rhs,
 		})
 	}
 
-	// 2. Goal-Directed Introduction Rules (→I, ∀I, ¬I, ∧I, ↔I, ∨I₁/₂, ∃I)
-	if strings.HasPrefix(goalNorm, "∀ ") || strings.HasPrefix(goalNorm, "∀(") {
+	// 2. Goal-Directed Introduction Rules (∀I, →I, ¬I, ∧I, ↔I, ∨I₁/₂, ∃I)
+	introHead := effGoalHead
+	if introHead == "→" {
+		if _, _, isForall := peelForall(goalNorm); isForall {
+			introHead = "∀"
+		}
+	}
+	switch introHead {
+	case "∀":
 		vName := suggestBinderName(goalNorm, usedNames, "x")
 		actions = append(actions, RuleAction{
 			ID:          "intro",
@@ -451,41 +504,51 @@ func synthesizeLeanActions(tree *DerivationTree, node *DerivationNode, priorTheo
 			Description: "Introduce universal quantifier binder into context Γ",
 			Recommended: true,
 		})
-	} else if parts := splitTopLevelArrows(goalNorm); len(parts) >= 2 {
-		hName := suggestHypNameFromProp(parts[0], usedNames)
-		actions = append(actions, RuleAction{
-			ID:          "intro",
-			RuleSymbol:  "→I",
-			Label:       fmt.Sprintf("→I (intro %s)", hName),
-			Category:    "intro",
-			Tactic:      "intro " + hName,
-			Description: fmt.Sprintf("Assume %s : %s and prove %s", hName, parts[0], strings.Join(parts[1:], " → ")),
-			Recommended: true,
-		})
-	} else if strings.HasPrefix(goalNorm, "¬") {
-		hName := freshIdent("hn", usedNames)
+	case "→":
+		if parts := splitTopLevelArrows(goalNorm); len(parts) >= 2 {
+			hName := suggestArrowIntroName(parts[0], usedNames)
+			actions = append(actions, RuleAction{
+				ID:          "intro",
+				RuleSymbol:  "→I",
+				Label:       fmt.Sprintf("→I (intro %s)", hName),
+				Category:    "intro",
+				Tactic:      "intro " + hName,
+				Description: fmt.Sprintf("Assume %s : %s and prove %s", hName, parts[0], strings.Join(parts[1:], " → ")),
+				Recommended: true,
+			})
+		}
+	case "Not", "Ne":
+		hName := suggestNegIntroName(goalNorm, effGoalHead, usedNames)
+		desc := "Assume negated proposition and prove False"
+		if effGoalHead == "Ne" {
+			if lhs, rhs := splitBinaryOp(goalNorm, "≠"); lhs != "" && rhs != "" {
+				desc = fmt.Sprintf("Assume %s : %s = %s and prove False", hName, lhs, rhs)
+			}
+		}
 		actions = append(actions, RuleAction{
 			ID:          "intro_neg",
 			RuleSymbol:  "¬I",
 			Label:       fmt.Sprintf("¬I (intro %s)", hName),
 			Category:    "intro",
 			Tactic:      "intro " + hName,
-			Description: "Assume negated proposition and prove False",
+			Description: desc,
 			Recommended: true,
 		})
-	}
-
-	if lConj, rConj := splitBinaryOp(goalNorm, "∧"); lConj != "" && rConj != "" {
+	case "And":
+		desc := "Split conjunction into left and right subgoals"
+		if lConj, rConj := splitBinaryOp(goalNorm, "∧"); lConj != "" && rConj != "" {
+			desc = fmt.Sprintf("Split conjunction into ⊢ %s and ⊢ %s", lConj, rConj)
+		}
 		actions = append(actions, RuleAction{
 			ID:          "constructor_and",
 			RuleSymbol:  "∧I",
 			Label:       "∧I (constructor)",
 			Category:    "intro",
 			Tactic:      "constructor",
-			Description: fmt.Sprintf("Split conjunction into ⊢ %s and ⊢ %s", lConj, rConj),
+			Description: desc,
 			Recommended: true,
 		})
-	} else if lIff, rIff := splitBinaryOp(goalNorm, "↔"); lIff != "" && rIff != "" {
+	case "Iff":
 		actions = append(actions, RuleAction{
 			ID:          "constructor_iff",
 			RuleSymbol:  "↔I",
@@ -495,9 +558,13 @@ func synthesizeLeanActions(tree *DerivationTree, node *DerivationNode, priorTheo
 			Description: "Split bi-implication into forward and backward directions",
 			Recommended: true,
 		})
-	}
-
-	if lDisj, rDisj := splitBinaryOp(goalNorm, "∨"); lDisj != "" && rDisj != "" {
+	case "Or":
+		lDisj, rDisj := splitBinaryOp(goalNorm, "∨")
+		lDesc, rDesc := "Prove left disjunct", "Prove right disjunct"
+		if lDisj != "" && rDisj != "" {
+			lDesc += ": " + lDisj
+			rDesc += ": " + rDisj
+		}
 		actions = append(actions,
 			RuleAction{
 				ID:          "left",
@@ -505,7 +572,7 @@ func synthesizeLeanActions(tree *DerivationTree, node *DerivationNode, priorTheo
 				Label:       "∨I₁ (left)",
 				Category:    "intro",
 				Tactic:      "left",
-				Description: "Prove left disjunct: " + lDisj,
+				Description: lDesc,
 			},
 			RuleAction{
 				ID:          "right",
@@ -513,12 +580,10 @@ func synthesizeLeanActions(tree *DerivationTree, node *DerivationNode, priorTheo
 				Label:       "∨I₂ (right)",
 				Category:    "intro",
 				Tactic:      "right",
-				Description: "Prove right disjunct: " + rDisj,
+				Description: rDesc,
 			},
 		)
-	}
-
-	if _, _, isEx := peelExists(goalNorm); isEx {
+	case "Exists":
 		actions = append(actions,
 			RuleAction{
 				ID:          "exists_meta",
@@ -527,7 +592,7 @@ func synthesizeLeanActions(tree *DerivationTree, node *DerivationNode, priorTheo
 				Category:    "intro",
 				Tactic:      "apply Exists.intro",
 				Description: "Defer witness choice via coupled metavariable ?w",
-				Recommended: true,
+				Recommended: !hasUneliminatedExists && canRecommend,
 			},
 			RuleAction{
 				ID:          "exists_witness",
@@ -544,22 +609,65 @@ func synthesizeLeanActions(tree *DerivationTree, node *DerivationNode, priorTheo
 	}
 
 	// 3. Backward Chaining (`apply h` from Context Γ and reusable Forest Theorems)
-	for _, h := range node.Hypotheses {
-		if !isUsableIdent(h.Name) {
+	hasNegHyp := false
+	for _, ph := range hyps {
+		if !ph.usable {
 			continue
 		}
-		arity, concl := inspectArrowSignature(h.Type)
-		if arity > 0 && conclusionCompatible(h.ConclusionHead, node.GoalHead, concl, goalNorm) {
-			strict := normalizeFormula(concl) == goalNorm
+		arity, concl := inspectArrowSignature(ph.norm)
+		if effGoalHead != "Sort" && isSortConclusion(ph.h.ConclusionHead, concl) {
+			continue
+		}
+		if isNegOrNeConclusion(ph.h.ConclusionHead, concl) || ph.h.ConclusionHead == "False" || concl == "False" || concl == "⊥" {
+			hasNegHyp = true
+		}
+
+		quantVars, _ := peelAllForalls(ph.norm)
+		if arity > 0 && conclusionCompatibleWithScope(ph.h.ConclusionHead, effGoalHead, concl, goalNorm, quantVars, false) {
 			actions = append(actions, RuleAction{
-				ID:          "apply_" + h.Name,
+				ID:          "apply_" + ph.h.Name,
 				RuleSymbol:  "App",
-				Label:       fmt.Sprintf("App (%s)", h.Name),
+				Label:       fmt.Sprintf("App (%s)", ph.h.Name),
 				Category:    "apply",
-				Tactic:      "apply " + h.Name,
-				Description: fmt.Sprintf("Backward chaining via %s : %s", h.Name, h.Type),
-				Recommended: strict && !exactMatched,
+				Tactic:      "apply " + ph.h.Name,
+				Description: fmt.Sprintf("Backward chaining via %s : %s", ph.h.Name, ph.h.Type),
+				Recommended: concl == goalNorm && canRecommend,
 			})
+		} else if isFalseGoal && isNegOrNeConclusion(ph.h.ConclusionHead, concl) {
+			actions = append(actions, RuleAction{
+				ID:          "apply_" + ph.h.Name,
+				RuleSymbol:  "App",
+				Label:       fmt.Sprintf("App (%s)", ph.h.Name),
+				Category:    "apply",
+				Tactic:      "apply " + ph.h.Name,
+				Description: fmt.Sprintf("Eliminate negation via %s : %s", ph.h.Name, ph.h.Type),
+				Recommended: canRecommend,
+			})
+		} else if ph.head == "Iff" {
+			if lIff, rIff := splitBinaryOp(ph.norm, "↔"); lIff != "" && rIff != "" {
+				if normalizeFormula(rIff) == goalNorm {
+					actions = append(actions, RuleAction{
+						ID:          "apply_mp_" + ph.h.Name,
+						RuleSymbol:  "↔E₁",
+						Label:       fmt.Sprintf("App (%s.mp)", ph.h.Name),
+						Category:    "apply",
+						Tactic:      "apply " + ph.h.Name + ".mp",
+						Description: fmt.Sprintf("Prove %s from %s via %s : %s", rIff, lIff, ph.h.Name, ph.h.Type),
+						Recommended: canRecommend,
+					})
+				}
+				if normalizeFormula(lIff) == goalNorm {
+					actions = append(actions, RuleAction{
+						ID:          "apply_mpr_" + ph.h.Name,
+						RuleSymbol:  "↔E₂",
+						Label:       fmt.Sprintf("App (%s.mpr)", ph.h.Name),
+						Category:    "apply",
+						Tactic:      "apply " + ph.h.Name + ".mpr",
+						Description: fmt.Sprintf("Prove %s from %s via %s : %s", lIff, rIff, ph.h.Name, ph.h.Type),
+						Recommended: canRecommend,
+					})
+				}
+			}
 		}
 	}
 
@@ -567,36 +675,42 @@ func synthesizeLeanActions(tree *DerivationTree, node *DerivationNode, priorTheo
 		if thm.Name == "" || thm.Name == tree.Name || strings.HasPrefix(thm.Name, "example") {
 			continue
 		}
-		arity, concl := inspectTheoremForApply(thm)
-		if conclusionCompatible(thm.ConclusionHead, node.GoalHead, concl, goalNorm) {
-			strict := normalizeFormula(concl) == goalNorm
+		_, concl := inspectArrowSignature(thm.Statement)
+		if effGoalHead != "Sort" && isSortConclusion(thm.ConclusionHead, concl) {
+			continue
+		}
+		quantVars, _ := peelAllForalls(thm.Statement)
+		directMatch := conclusionCompatibleWithScope(thm.ConclusionHead, effGoalHead, concl, goalNorm, quantVars, true)
+		negFalseMatch := !directMatch && isFalseGoal && isNegOrNeConclusion(thm.ConclusionHead, concl)
+		if directMatch || negFalseMatch {
 			desc := fmt.Sprintf("Apply theorem %s : %s", thm.Name, thm.Statement)
 			if thm.OriginModule != "" {
 				desc = fmt.Sprintf("Apply imported theorem %s (from %s) : %s", thm.Name, thm.OriginModule, thm.Statement)
-			}
-			tac := "apply " + thm.Name
-			if arity == 0 {
-				tac = "exact " + thm.Name
 			}
 			actions = append(actions, RuleAction{
 				ID:          "lemma_" + thm.Name,
 				RuleSymbol:  "Lem",
 				Label:       fmt.Sprintf("Lem (%s)", truncateStr(thm.Name, 20)),
 				Category:    "apply",
-				Tactic:      tac,
+				Tactic:      "apply " + thm.Name,
 				Description: desc,
-				Recommended: strict && !exactMatched,
+				Recommended: directMatch && concl == goalNorm && canRecommend,
 			})
 		}
 	}
 
-	// 4. Context Elimination (`cases`, `induction`, `rw`)
-	for _, h := range node.Hypotheses {
-		if !isUsableIdent(h.Name) {
+	// 4. Context Elimination (`cases`, `induction`, `rw`, `exfalso`)
+	for _, ph := range hyps {
+		if !ph.usable {
 			continue
 		}
-		ht := normalizeFormula(h.Type)
-		if lD, rD := splitBinaryOp(ht, "∨"); lD != "" && rD != "" {
+		h := ph.h
+		switch ph.head {
+		case "Or":
+			if !isPropGoal {
+				continue
+			}
+			lD, rD := splitBinaryOp(ph.norm, "∨")
 			hl := suggestHypNameFromProp(lD, usedNames)
 			usedTmp := cloneBoolMap(usedNames)
 			usedTmp[hl] = true
@@ -608,9 +722,10 @@ func synthesizeLeanActions(tree *DerivationTree, node *DerivationNode, priorTheo
 				Category:    "elim",
 				Tactic:      fmt.Sprintf("cases %s with\n| inl %s =>\n  sorry\n| inr %s =>\n  sorry", h.Name, hl, hr),
 				Description: fmt.Sprintf("Case split on %s : %s", h.Name, h.Type),
-				Recommended: !exactMatched,
+				Recommended: canRecommend,
 			})
-		} else if lC, rC := splitBinaryOp(ht, "∧"); lC != "" && rC != "" {
+		case "And":
+			lC, rC := splitBinaryOp(ph.norm, "∧")
 			h1 := suggestHypNameFromProp(lC, usedNames)
 			usedTmp := cloneBoolMap(usedNames)
 			usedTmp[h1] = true
@@ -623,7 +738,14 @@ func synthesizeLeanActions(tree *DerivationTree, node *DerivationNode, priorTheo
 				Tactic:      fmt.Sprintf("cases %s with\n| intro %s %s =>\n  sorry", h.Name, h1, h2),
 				Description: fmt.Sprintf("Destructure conjunction %s : %s", h.Name, h.Type),
 			})
-		} else if exV, _, isEx := peelExists(ht); isEx {
+		case "Exists":
+			if !isPropGoal {
+				continue
+			}
+			exV, _, ok := peelExists(ph.norm)
+			if !ok || exV == "" {
+				exV = "w"
+			}
 			w := freshIdent(exV, usedNames)
 			usedTmp := cloneBoolMap(usedNames)
 			usedTmp[w] = true
@@ -635,8 +757,9 @@ func synthesizeLeanActions(tree *DerivationTree, node *DerivationNode, priorTheo
 				Category:    "elim",
 				Tactic:      fmt.Sprintf("cases %s with\n| intro %s %s =>\n  sorry", h.Name, w, hw),
 				Description: fmt.Sprintf("Obtain witness from %s : %s", h.Name, h.Type),
+				Recommended: canRecommend,
 			})
-		} else if ht == "Nat" || ht == "ℕ" {
+		case "Nat":
 			k := freshIdent("k", usedNames)
 			usedTmp := cloneBoolMap(usedNames)
 			usedTmp[k] = true
@@ -649,29 +772,58 @@ func synthesizeLeanActions(tree *DerivationTree, node *DerivationNode, priorTheo
 				Tactic:      fmt.Sprintf("induction %s with\n| zero =>\n  sorry\n| succ %s %s =>\n  sorry", h.Name, k, ih),
 				Description: fmt.Sprintf("Structural induction on %s : Nat", h.Name),
 			})
-		} else if lhs, rhs := splitBinaryOp(ht, "="); lhs != "" && rhs != "" {
-			if strings.Contains(goalNorm, lhs) {
-				actions = append(actions, RuleAction{
-					ID:          "rw_" + h.Name,
-					RuleSymbol:  "=E",
-					Label:       fmt.Sprintf("rw [%s]", h.Name),
-					Category:    "rewrite",
-					Tactic:      fmt.Sprintf("rw [%s]", h.Name),
-					Description: fmt.Sprintf("Rewrite %s → %s in goal", lhs, rhs),
-					Recommended: true,
-				})
-			}
-			if strings.Contains(goalNorm, rhs) {
-				actions = append(actions, RuleAction{
-					ID:          "rw_rev_" + h.Name,
-					RuleSymbol:  "=E",
-					Label:       fmt.Sprintf("rw [← %s]", h.Name),
-					Category:    "rewrite",
-					Tactic:      fmt.Sprintf("rw [← %s]", h.Name),
-					Description: fmt.Sprintf("Rewrite %s → %s in goal", rhs, lhs),
-				})
+		case "List":
+			hd := freshIdent("x", usedNames)
+			usedTmp := cloneBoolMap(usedNames)
+			usedTmp[hd] = true
+			tl := freshIdent("xs", usedTmp)
+			usedTmp[tl] = true
+			ih := freshIdent("ih", usedTmp)
+			actions = append(actions, RuleAction{
+				ID:          "ind_list_" + h.Name,
+				RuleSymbol:  "Ind",
+				Label:       fmt.Sprintf("Ind (induction %s)", h.Name),
+				Category:    "elim",
+				Tactic:      fmt.Sprintf("induction %s with\n| nil =>\n  sorry\n| cons %s %s %s =>\n  sorry", h.Name, hd, tl, ih),
+				Description: fmt.Sprintf("Structural induction on %s : %s", h.Name, h.Type),
+			})
+		case "Bool":
+			actions = append(actions, RuleAction{
+				ID:          "cases_bool_" + h.Name,
+				RuleSymbol:  "Cases",
+				Label:       fmt.Sprintf("Cases (cases %s)", h.Name),
+				Category:    "elim",
+				Tactic:      fmt.Sprintf("cases %s with\n| false =>\n  sorry\n| true =>\n  sorry", h.Name),
+				Description: fmt.Sprintf("Case split on %s : Bool", h.Name),
+			})
+		case "Option":
+			v := freshIdent("x", usedNames)
+			actions = append(actions, RuleAction{
+				ID:          "cases_option_" + h.Name,
+				RuleSymbol:  "Cases",
+				Label:       fmt.Sprintf("Cases (cases %s)", h.Name),
+				Category:    "elim",
+				Tactic:      fmt.Sprintf("cases %s with\n| none =>\n  sorry\n| some %s =>\n  sorry", h.Name, v),
+				Description: fmt.Sprintf("Case split on %s : %s", h.Name, h.Type),
+			})
+		case "Eq", "Iff":
+			actions = appendRewriteActions(actions, h.Name, ph.norm, ph.head, goalNorm, nil, canRecommend)
+		case "∀":
+			if quantVars, qBody := peelAllForalls(ph.norm); len(quantVars) > 0 {
+				actions = appendRewriteActions(actions, h.Name, qBody, inferFormulaHead(qBody), goalNorm, quantVars, canRecommend)
 			}
 		}
+	}
+
+	if !isFalseGoal && effGoalHead != "True" && hasNegHyp && canRecommend {
+		actions = append(actions, RuleAction{
+			ID:          "exfalso",
+			RuleSymbol:  "⊥E",
+			Label:       "⊥E (exfalso)",
+			Category:    "elim",
+			Tactic:      "exfalso",
+			Description: "Reduce goal to False (ex falso quodlibet) to apply negated hypotheses",
+		})
 	}
 
 	// 5. Forward Cut Rule (`have h : Prop := by`)
@@ -689,7 +841,7 @@ func synthesizeLeanActions(tree *DerivationTree, node *DerivationNode, priorTheo
 	})
 
 	// 6. Kernel Automation Macros
-	if isArithmeticContext(goalNorm, node.Hypotheses) {
+	if offerOmega, recommendOmega := evaluateOmegaCandidate(effGoalHead, goalNorm, node.Hypotheses); offerOmega {
 		actions = append(actions, RuleAction{
 			ID:          "omega",
 			RuleSymbol:  "Auto",
@@ -697,7 +849,7 @@ func synthesizeLeanActions(tree *DerivationTree, node *DerivationNode, priorTheo
 			Category:    "auto",
 			Tactic:      "omega",
 			Description: "Linear integer & natural number arithmetic solver",
-			Recommended: true,
+			Recommended: recommendOmega && canRecommend,
 		})
 	}
 	actions = append(actions, RuleAction{
@@ -708,7 +860,7 @@ func synthesizeLeanActions(tree *DerivationTree, node *DerivationNode, priorTheo
 		Tactic:      "simp",
 		Description: "Lean 4 simplifier tactic",
 	})
-	if !exactMatched && len(node.Hypotheses) > 0 {
+	if canRecommend && (len(node.MetaVars) > 0 || hasInaccessibleHyp) && len(node.Hypotheses) > 0 {
 		actions = append(actions, RuleAction{
 			ID:          "assumption",
 			RuleSymbol:  "Ax",
@@ -722,15 +874,233 @@ func synthesizeLeanActions(tree *DerivationTree, node *DerivationNode, priorTheo
 	return actions
 }
 
+func appendRewriteActions(actions []RuleAction, hypName, bodyNorm, bodyHead, goalNorm string, quantVars map[string]bool, canRecommend bool) []RuleAction {
+	var op, ruleSym, idPrefix, arrowSym string
+	switch bodyHead {
+	case "Eq":
+		op, ruleSym, idPrefix, arrowSym = "=", "=E", "rw_", "→"
+	case "Iff":
+		op, ruleSym, idPrefix, arrowSym = "↔", "↔E", "rw_iff_", "↔"
+	default:
+		return actions
+	}
+	lhs, rhs := splitBinaryOp(bodyNorm, op)
+	if lhs == "" || rhs == "" {
+		return actions
+	}
+	skipWholeIff := bodyHead == "Iff" && len(quantVars) == 0
+	if rewriteSideMatchesGoal(lhs, goalNorm, quantVars) && (!skipWholeIff || normalizeFormula(lhs) != goalNorm) {
+		actions = append(actions, RuleAction{
+			ID:          idPrefix + hypName,
+			RuleSymbol:  ruleSym,
+			Label:       fmt.Sprintf("rw [%s]", hypName),
+			Category:    "rewrite",
+			Tactic:      fmt.Sprintf("rw [%s]", hypName),
+			Description: fmt.Sprintf("Rewrite %s %s %s in goal", lhs, arrowSym, rhs),
+			Recommended: canRecommend,
+		})
+	}
+	if rewriteSideMatchesGoal(rhs, goalNorm, quantVars) && (!skipWholeIff || normalizeFormula(rhs) != goalNorm) {
+		actions = append(actions, RuleAction{
+			ID:          idPrefix + "rev_" + hypName,
+			RuleSymbol:  ruleSym,
+			Label:       fmt.Sprintf("rw [← %s]", hypName),
+			Category:    "rewrite",
+			Tactic:      fmt.Sprintf("rw [← %s]", hypName),
+			Description: fmt.Sprintf("Rewrite %s %s %s in goal", rhs, arrowSym, lhs),
+		})
+	}
+	return actions
+}
+
 func normalizeFormula(s string) string {
 	return stripOuterParens(normalizeLogicalOps(strings.TrimSpace(s)))
 }
 
-func isUsableIdent(name string) bool {
-	if strings.Contains(name, "✝") {
+// effectiveFormulaHead returns the Lean kernel AST head when available, falling back to
+// precedence-accurate syntactic head inference (`∀`/`∃` < `↔`(20) < `→`(25) < `∨`(30) < `∧`(35) < `¬`(40) < `=`/`≠`(50)).
+func effectiveFormulaHead(kernelHead, norm string) string {
+	if kh := strings.TrimSpace(kernelHead); kh != "" {
+		return kh
+	}
+	return inferFormulaHead(norm)
+}
+
+func inferFormulaHead(s string) string {
+	norm := normalizeFormula(s)
+	if norm == "" {
+		return ""
+	}
+	if norm == "True" || norm == "⊤" {
+		return "True"
+	}
+	if norm == "False" || norm == "⊥" {
+		return "False"
+	}
+	if _, _, ok := peelForall(norm); ok {
+		return "∀"
+	}
+	if _, _, ok := peelExists(norm); ok {
+		return "Exists"
+	}
+	if l, r := splitBinaryOp(norm, "↔"); l != "" && r != "" {
+		return "Iff"
+	}
+	if parts := splitTopLevelArrows(norm); len(parts) >= 2 {
+		return "→"
+	}
+	if l, r := splitBinaryOp(norm, "∨"); l != "" && r != "" {
+		return "Or"
+	}
+	if l, r := splitBinaryOp(norm, "∧"); l != "" && r != "" {
+		return "And"
+	}
+	if strings.HasPrefix(norm, "¬") || strings.HasPrefix(norm, "Not ") {
+		return "Not"
+	}
+	if l, r := splitBinaryOp(norm, "≠"); l != "" && r != "" {
+		return "Ne"
+	}
+	if l, r := splitBinaryOp(norm, "="); l != "" && r != "" {
+		return "Eq"
+	}
+	if norm == "Nat" || norm == "ℕ" {
+		return "Nat"
+	}
+	if norm == "Bool" {
+		return "Bool"
+	}
+	if norm == "List" || strings.HasPrefix(norm, "List ") {
+		return "List"
+	}
+	if norm == "Option" || strings.HasPrefix(norm, "Option ") {
+		return "Option"
+	}
+	return ""
+}
+
+func peelNegationTarget(norm string) string {
+	s := normalizeFormula(norm)
+	if strings.HasPrefix(s, "¬") {
+		return normalizeFormula(strings.TrimPrefix(s, "¬"))
+	}
+	if strings.HasPrefix(s, "Not ") {
+		return normalizeFormula(strings.TrimPrefix(s, "Not "))
+	}
+	return ""
+}
+
+func isNegOrNeConclusion(conclHead, conclNorm string) bool {
+	ch := strings.TrimSpace(conclHead)
+	if ch == "Not" || ch == "Ne" {
+		return true
+	}
+	if ch != "" && ch != "*" {
 		return false
 	}
-	return isValidLeanIdent(name)
+	inferred := inferFormulaHead(conclNorm)
+	return inferred == "Not" || inferred == "Ne"
+}
+
+func extractNegatedProp(norm, effHead string) (string, bool) {
+	switch effHead {
+	case "Not":
+		body := peelNegationTarget(norm)
+		return body, body != ""
+	case "Ne":
+		if l, r := splitBinaryOp(norm, "≠"); l != "" && r != "" {
+			return normalizeFormula(l) + " = " + normalizeFormula(r), true
+		}
+	case "→":
+		if parts := splitTopLevelArrows(norm); len(parts) == 2 {
+			if tail := normalizeFormula(parts[1]); tail == "False" || tail == "⊥" {
+				body := normalizeFormula(parts[0])
+				return body, body != ""
+			}
+		}
+	}
+	return "", false
+}
+
+// canonicalPropKey maps definitionally identical negation/inequality forms (`¬P`, `P → False`,
+// `a ≠ b`, `¬(a = b)`, `(a = b) → False`) to a shared key so `exact` and `contradiction` match across forms.
+func canonicalPropKey(norm, effHead string) string {
+	if norm == "" {
+		return ""
+	}
+	if effHead == "False" || norm == "False" || norm == "⊥" {
+		return "False"
+	}
+	if effHead == "True" || norm == "True" || norm == "⊤" {
+		return "True"
+	}
+	if body, ok := extractNegatedProp(norm, effHead); ok {
+		return "(" + body + ") → False"
+	}
+	return norm
+}
+
+func negatedTargetOf(norm, effHead string) (target string, immediate bool) {
+	if effHead == "False" || norm == "False" || norm == "⊥" {
+		return "", true
+	}
+	if effHead == "Eq" {
+		if l, r := splitBinaryOp(norm, "="); (l == "true" && r == "false") || (l == "false" && r == "true") {
+			return "", true
+		}
+		return "", false
+	}
+	body, ok := extractNegatedProp(norm, effHead)
+	if !ok {
+		return "", false
+	}
+	if body == "True" || body == "⊤" {
+		return "", true
+	}
+	if inferFormulaHead(body) == "Eq" {
+		if l, r := splitBinaryOp(body, "="); l != "" && l == r {
+			return "", true
+		}
+	}
+	return body, false
+}
+
+func hasContextContradiction(hyps []prepHyp) bool {
+	if len(hyps) == 0 {
+		return false
+	}
+	posProps := make(map[string]bool, len(hyps)*2)
+	negTargets := make([]string, 0, len(hyps))
+
+	for _, ph := range hyps {
+		if ph.norm == "" {
+			continue
+		}
+		posProps[ph.norm] = true
+		if canon := canonicalPropKey(ph.norm, ph.head); canon != "" {
+			posProps[canon] = true
+		}
+		target, immediate := negatedTargetOf(ph.norm, ph.head)
+		if immediate {
+			return true
+		}
+		if target != "" {
+			negTargets = append(negTargets, target)
+			if tCanon := canonicalPropKey(target, inferFormulaHead(target)); tCanon != "" {
+				negTargets = append(negTargets, tCanon)
+			}
+		}
+	}
+	for _, t := range negTargets {
+		if posProps[t] {
+			return true
+		}
+	}
+	return false
+}
+
+func isUsableIdent(name string) bool {
+	return !strings.Contains(name, "✝") && isValidLeanIdent(name)
 }
 
 func freshIdent(base string, used map[string]bool) string {
@@ -741,16 +1111,13 @@ func freshIdent(base string, used map[string]bool) string {
 	if !used[clean] {
 		return clean
 	}
-	subs := []string{"₁", "₂", "₃", "₄", "₅", "₆"}
-	for _, sub := range subs {
-		cand := clean + sub
-		if !used[cand] {
+	for _, sub := range []string{"₁", "₂", "₃", "₄", "₅", "₆"} {
+		if cand := clean + sub; !used[cand] {
 			return cand
 		}
 	}
 	for i := 2; i < 100; i++ {
-		cand := fmt.Sprintf("%s_%d", clean, i)
-		if !used[cand] {
+		if cand := fmt.Sprintf("%s_%d", clean, i); !used[cand] {
 			return cand
 		}
 	}
@@ -758,70 +1125,219 @@ func freshIdent(base string, used map[string]bool) string {
 }
 
 func suggestBinderName(forallGoal string, used map[string]bool, fallback string) string {
-	if comma := strings.Index(forallGoal, ","); comma > 0 {
-		head := strings.TrimSpace(strings.TrimPrefix(forallGoal[:comma], "∀"))
-		head = strings.Trim(head, "(){}")
-		if colon := strings.Index(head, ":"); colon > 0 {
-			head = strings.TrimSpace(head[:colon])
-		}
-		fields := strings.Fields(head)
-		if len(fields) > 0 && isUsableIdent(fields[0]) {
-			return freshIdent(fields[0], used)
+	if head, _, ok := peelForall(forallGoal); ok {
+		for _, v := range extractBinderVarNames(head) {
+			if isUsableIdent(v) {
+				return freshIdent(v, used)
+			}
 		}
 	}
 	return freshIdent(fallback, used)
 }
 
-func suggestHypNameFromProp(prop string, used map[string]bool) string {
-	p := stripOuterParens(strings.TrimSpace(prop))
-	fields := strings.FieldsFunc(p, func(r rune) bool {
+func suggestArrowIntroName(lhs string, used map[string]bool) string {
+	trimmed := strings.TrimSpace(lhs)
+	if strings.HasPrefix(trimmed, "(") && strings.HasSuffix(trimmed, ")") {
+		inner := strings.TrimSpace(trimmed[1 : len(trimmed)-1])
+		if colon := strings.Index(inner, ":"); colon > 0 {
+			fields := strings.Fields(strings.TrimSpace(inner[:colon]))
+			if len(fields) == 1 && isUsableIdent(fields[0]) {
+				return freshIdent(fields[0], used)
+			}
+		}
+	}
+	return suggestHypNameFromProp(lhs, used)
+}
+
+func alnumWords(s string) []string {
+	return strings.FieldsFunc(s, func(r rune) bool {
 		return !((r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9'))
 	})
-	if len(fields) > 0 && len(fields[0]) <= 4 {
-		cand := "h" + strings.ToLower(fields[0])
-		return freshIdent(cand, used)
+}
+
+func suggestNegIntroName(goalNorm, effGoalHead string, used map[string]bool) string {
+	if effGoalHead == "Ne" {
+		return freshIdent("heq", used)
+	}
+	body := peelNegationTarget(goalNorm)
+	if body == "" {
+		return freshIdent("hn", used)
+	}
+	if inner := peelNegationTarget(body); inner != "" {
+		if fields := alnumWords(inner); len(fields) == 1 && len(fields[0]) <= 4 {
+			return freshIdent("hn"+strings.ToLower(fields[0]), used)
+		}
+		return freshIdent("hn", used)
+	}
+	if fields := alnumWords(body); len(fields) == 1 && len(fields[0]) <= 4 {
+		return freshIdent("h"+strings.ToLower(fields[0]), used)
+	}
+	return freshIdent("hn", used)
+}
+
+func suggestHypNameFromProp(prop string, used map[string]bool) string {
+	p := stripOuterParens(strings.TrimSpace(prop))
+	if fields := alnumWords(p); len(fields) > 0 && len(fields[0]) <= 4 {
+		return freshIdent("h"+strings.ToLower(fields[0]), used)
 	}
 	return freshIdent("h", used)
 }
 
 func inspectArrowSignature(typ string) (arity int, conclusion string) {
 	work := normalizeFormula(typ)
-	for strings.HasPrefix(work, "∀ ") || strings.HasPrefix(work, "∀(") {
-		comma := strings.Index(work, ",")
-		if comma < 0 {
+	for {
+		if binderHead, body, ok := peelForall(work); ok {
+			if n := len(extractBinderVarNames(binderHead)); n > 0 {
+				arity += n
+			} else {
+				arity++
+			}
+			work = normalizeFormula(body)
+			continue
+		}
+		if _, _, isEx := peelExists(work); isEx {
 			break
 		}
-		work = normalizeFormula(work[comma+1:])
+		if lIff, rIff := splitBinaryOp(work, "↔"); lIff != "" && rIff != "" {
+			break
+		}
+		parts := splitTopLevelArrows(work)
+		if len(parts) <= 1 {
+			break
+		}
+		arity += len(parts) - 1
+		work = normalizeFormula(parts[len(parts)-1])
 	}
-	parts := splitTopLevelArrows(work)
-	if len(parts) <= 1 {
-		return 0, work
-	}
-	return len(parts) - 1, parts[len(parts)-1]
+	return arity, work
 }
 
-func inspectTheoremForApply(thm DerivationTree) (arity int, conclusion string) {
-	if len(thm.Nodes) > 0 {
-		root := thm.Nodes[0]
-		for _, n := range thm.Nodes {
-			if n.ID == thm.RootID {
-				root = n
-				break
-			}
-		}
-		explicitHyps := 0
-		for _, h := range root.Hypotheses {
-			if !h.IsNew {
-				explicitHyps++
-			}
-		}
-		subArity, concl := inspectArrowSignature(thm.Statement)
-		return explicitHyps + subArity, concl
+func isLogicalOrBuiltinHead(h string) bool {
+	switch h {
+	case "True", "False", "∀", "Exists", "Iff", "→", "Or", "And", "Not", "Ne", "Eq", "Nat", "Bool", "List", "Option", "Sort":
+		return true
 	}
-	return inspectArrowSignature(thm.Statement)
+	return false
 }
 
-func conclusionCompatible(conclHead, goalHead, concl, goal string) bool {
+func isSortConclusion(conclHead, conclNorm string) bool {
+	if strings.TrimSpace(conclHead) == "Sort" {
+		return true
+	}
+	return conclNorm == "Prop" || conclNorm == "Type" || conclNorm == "Sort" ||
+		strings.HasPrefix(conclNorm, "Type ") || strings.HasPrefix(conclNorm, "Sort ")
+}
+
+func isNodePropGoal(node *DerivationNode, effGoalHead, goalNorm string) bool {
+	if node == nil {
+		return true
+	}
+	if node.NonPropGoal || isSortConclusion(effGoalHead, goalNorm) {
+		return false
+	}
+	for _, tp := range node.TypeParams {
+		if tp.Name == goalNorm && tp.Type != "Prop" {
+			return false
+		}
+	}
+	return true
+}
+
+func extractBinderVarNames(binderHead string) []string {
+	var out []string
+	s := strings.TrimSpace(binderHead)
+	if s == "" {
+		return nil
+	}
+	depth := 0
+	groupStart := -1
+	hasGroups := false
+	for i, r := range s {
+		switch r {
+		case '(', '{', '[':
+			if depth == 0 {
+				groupStart = i + len(string(r))
+				hasGroups = true
+			}
+			depth++
+		case ')', '}', ']':
+			if depth > 0 {
+				depth--
+				if depth == 0 && groupStart >= 0 {
+					inner := s[groupStart:i]
+					if colon := strings.Index(inner, ":"); colon >= 0 {
+						inner = inner[:colon]
+					}
+					for _, f := range strings.Fields(inner) {
+						if isValidLeanIdent(f) {
+							out = append(out, f)
+						}
+					}
+					groupStart = -1
+				}
+			}
+		}
+	}
+	if hasGroups {
+		return out
+	}
+	if colon := strings.Index(s, ":"); colon >= 0 {
+		s = s[:colon]
+	}
+	for _, f := range strings.Fields(s) {
+		if isValidLeanIdent(f) {
+			out = append(out, f)
+		}
+	}
+	return out
+}
+
+func peelAllForalls(norm string) (quantVars map[string]bool, body string) {
+	work := normalizeFormula(norm)
+	for {
+		head, rest, ok := peelForall(work)
+		if !ok {
+			break
+		}
+		if quantVars == nil {
+			quantVars = map[string]bool{}
+		}
+		for _, v := range extractBinderVarNames(head) {
+			quantVars[v] = true
+		}
+		work = normalizeFormula(rest)
+	}
+	return quantVars, work
+}
+
+func eqSideHeadCompatible(conclSide, goalSide string, quantVars map[string]bool) bool {
+	cs := normalizeFormula(conclSide)
+	gs := normalizeFormula(goalSide)
+	if cs == "" || gs == "" || cs == gs || quantVars[cs] {
+		return true
+	}
+	// Check top-level arithmetic/list binary operator mismatch (`f x` cannot unify with `f a + 1`)
+	for _, op := range []string{"+", "-", "*", "++", "::"} {
+		cl, _ := splitBinaryOp(cs, op)
+		gl, _ := splitBinaryOp(gs, op)
+		if (cl != "") != (gl != "") {
+			return false
+		}
+	}
+	cFields := extractTacticIdentTokens(cs)
+	gFields := extractTacticIdentTokens(gs)
+	if len(cFields) == 0 || len(gFields) == 0 {
+		return true
+	}
+	if strings.Contains(cs, " ") && !strings.Contains(gs, " ") && !quantVars[cFields[0]] {
+		return false
+	}
+	if quantVars[cFields[0]] {
+		return true
+	}
+	return cFields[0] == gFields[0] || shortDeclName(cFields[0]) == shortDeclName(gFields[0])
+}
+
+func conclusionCompatibleWithScope(conclHead, goalHead, concl, goal string, quantVars map[string]bool, isPolymorphicTheorem bool) bool {
 	c := normalizeFormula(concl)
 	g := normalizeFormula(goal)
 	if c == "" || g == "" {
@@ -830,22 +1346,313 @@ func conclusionCompatible(conclHead, goalHead, concl, goal string) bool {
 	if c == g {
 		return true
 	}
-	if conclHead != "" && goalHead != "" {
-		return conclHead == "*" || goalHead == "*" ||
-			conclHead == goalHead ||
-			shortDeclName(conclHead) == shortDeclName(goalHead)
+
+	cInf := inferFormulaHead(c)
+	gInf := inferFormulaHead(g)
+	if (conclHead == "Eq" || cInf == "Eq") && (goalHead == "Eq" || gInf == "Eq") {
+		cl, cr := splitBinaryOp(c, "=")
+		gl, gr := splitBinaryOp(g, "=")
+		if cl != "" && cr != "" && gl != "" && gr != "" {
+			return eqSideHeadCompatible(cl, gl, quantVars) && eqSideHeadCompatible(cr, gr, quantVars)
+		}
 	}
+
+	if conclHead != "" && goalHead != "" {
+		if conclHead == "*" || goalHead == "*" {
+			return true
+		}
+		if strings.HasPrefix(conclHead, "fvar:") {
+			if isPolymorphicTheorem {
+				return goalHead != "Sort"
+			}
+			return conclHead == goalHead
+		}
+		if strings.HasPrefix(goalHead, "fvar:") {
+			return conclHead == goalHead
+		}
+		return conclHead == goalHead || shortDeclName(conclHead) == shortDeclName(goalHead)
+	}
+
+	// Syntactic fallback (when kernel AST heads are omitted)
+	if isLogicalOrBuiltinHead(cInf) || isLogicalOrBuiltinHead(gInf) {
+		if cInf != gInf {
+			if isPolymorphicTheorem && cInf == "" {
+				cToks := strings.Fields(c)
+				if len(cToks) == 1 && len(cToks[0]) <= 2 && cToks[0][0] >= 'A' && cToks[0][0] <= 'Z' {
+					return true
+				}
+			}
+			return cInf == "" && quantVars[c]
+		}
+		if cInf != "" {
+			return true
+		}
+	}
+
 	cHead := strings.Fields(c)
 	gHead := strings.Fields(g)
 	if len(cHead) > 0 && len(gHead) > 0 {
-		if cHead[0] == gHead[0] && len(cHead[0]) > 1 {
+		if cHead[0] == gHead[0] || shortDeclName(cHead[0]) == shortDeclName(gHead[0]) {
+			return len(cHead) > 1 || len(gHead) > 1
+		}
+		if quantVars[cHead[0]] {
 			return true
 		}
-		if len(cHead) == 1 && len(cHead[0]) <= 2 && cHead[0][0] >= 'A' && cHead[0][0] <= 'Z' {
+		if isPolymorphicTheorem && len(cHead) == 1 && len(cHead[0]) <= 2 && cHead[0][0] >= 'A' && cHead[0][0] <= 'Z' {
 			return true
 		}
 	}
 	return false
+}
+
+func rewriteSideMatchesGoal(side, goalNorm string, quantVars map[string]bool) bool {
+	s := normalizeFormula(side)
+	if s == "" || goalNorm == "" {
+		return false
+	}
+	if len(quantVars) == 0 {
+		if isValidLeanIdent(s) {
+			return containsIdentifier(goalNorm, s)
+		}
+		return strings.Contains(goalNorm, s)
+	}
+	idents := extractTacticIdentTokens(s)
+	if len(idents) == 0 || quantVars[idents[0]] {
+		return false
+	}
+	fixedCount := 0
+	for _, id := range idents {
+		if quantVars[id] || id == "True" || id == "False" || id == "Nat" || id == "Bool" || id == "List" || id == "Option" {
+			continue
+		}
+		fixedCount++
+		if !containsIdentifier(goalNorm, id) && !containsIdentifier(goalNorm, shortDeclName(id)) {
+			return false
+		}
+	}
+	return fixedCount > 0
+}
+
+func matchesMetaVarGoalPattern(goalNorm, hNorm string, metaVars []string) bool {
+	if len(metaVars) == 0 || goalNorm == "" || hNorm == "" {
+		return false
+	}
+	mvs := append([]string(nil), metaVars...)
+	sort.Slice(mvs, func(i, j int) bool { return len(mvs[i]) > len(mvs[j]) })
+
+	type seg struct {
+		isMeta bool
+		val    string
+	}
+	var segs []seg
+	hasMeta := false
+	for i := 0; i < len(goalNorm); {
+		matchedMV := ""
+		for _, mv := range mvs {
+			if mv != "" && strings.HasPrefix(goalNorm[i:], mv) {
+				nextIdx := i + len(mv)
+				nextRune, _ := utf8.DecodeRuneInString(goalNorm[nextIdx:])
+				if nextIdx == len(goalNorm) || !isLeanIdentPart(nextRune) {
+					matchedMV = mv
+					break
+				}
+			}
+		}
+		if matchedMV != "" {
+			hasMeta = true
+			segs = append(segs, seg{isMeta: true, val: matchedMV})
+			i += len(matchedMV)
+		} else {
+			start := i
+			i++
+			for i < len(goalNorm) {
+				hit := false
+				for _, mv := range mvs {
+					if mv != "" && strings.HasPrefix(goalNorm[i:], mv) {
+						hit = true
+						break
+					}
+				}
+				if hit {
+					break
+				}
+				i++
+			}
+			segs = append(segs, seg{isMeta: false, val: goalNorm[start:i]})
+		}
+	}
+	if !hasMeta {
+		return false
+	}
+
+	isBalancedSubterm := func(sub string) bool {
+		t := strings.TrimSpace(sub)
+		if t == "" {
+			return false
+		}
+		depth := 0
+		for _, r := range t {
+			switch r {
+			case '(', '{', '[', '⟨':
+				depth++
+			case ')', '}', ']', '⟩':
+				depth--
+				if depth < 0 {
+					return false
+				}
+			}
+		}
+		return depth == 0
+	}
+
+	var matchSegs func(si, pos int, bindings map[string]string) bool
+	matchSegs = func(si, pos int, bindings map[string]string) bool {
+		if si == len(segs) {
+			return pos == len(hNorm)
+		}
+		cur := segs[si]
+		if !cur.isMeta {
+			if !strings.HasPrefix(hNorm[pos:], cur.val) {
+				return false
+			}
+			return matchSegs(si+1, pos+len(cur.val), bindings)
+		}
+		if bound, ok := bindings[cur.val]; ok {
+			if !strings.HasPrefix(hNorm[pos:], bound) {
+				return false
+			}
+			return matchSegs(si+1, pos+len(bound), bindings)
+		}
+		if si == len(segs)-1 {
+			cand := hNorm[pos:]
+			if !isBalancedSubterm(cand) {
+				return false
+			}
+			bindings[cur.val] = cand
+			ok := matchSegs(si+1, len(hNorm), bindings)
+			delete(bindings, cur.val)
+			return ok
+		}
+		nextLit := ""
+		if !segs[si+1].isMeta {
+			nextLit = segs[si+1].val
+		}
+		for end := pos + 1; end <= len(hNorm); end++ {
+			if end < len(hNorm) && !utf8.RuneStart(hNorm[end]) {
+				continue
+			}
+			if nextLit != "" && !strings.HasPrefix(hNorm[end:], nextLit) {
+				continue
+			}
+			cand := hNorm[pos:end]
+			if !isBalancedSubterm(cand) {
+				continue
+			}
+			bindings[cur.val] = cand
+			if matchSegs(si+1, end, bindings) {
+				return true
+			}
+			delete(bindings, cur.val)
+		}
+		return false
+	}
+
+	return matchSegs(0, 0, map[string]string{})
+}
+
+func evaluateOmegaCandidate(effGoalHead, goalNorm string, hyps []Hypothesis) (offer bool, recommend bool) {
+	if !isArithmeticContext(goalNorm, hyps) {
+		return false, false
+	}
+	goalAllowsOmega := false
+	switch effGoalHead {
+	case "Eq", "Ne", "LE.le", "LT.lt", "GE.ge", "GT.gt", "False", "Not", "And", "Or", "Iff":
+		goalAllowsOmega = true
+	default:
+		if strings.ContainsAny(goalNorm, "≤≥<>=≠") || goalNorm == "False" || goalNorm == "⊥" {
+			goalAllowsOmega = true
+		}
+	}
+	if !goalAllowsOmega {
+		return false, false
+	}
+
+	// Recommend `omega` (★) only when the goal itself is a pure linear arithmetic relation
+	// over numeric variables/literals (no function applications `f a`, list ops `++`/`::`, projections `.length`, or `if`/`match`).
+	if strings.Contains(goalNorm, "++") || strings.Contains(goalNorm, "::") || strings.Contains(goalNorm, ".") {
+		return true, false
+	}
+	numVars := map[string]bool{}
+	for _, h := range hyps {
+		ht := normalizeFormula(h.Type)
+		if ht == "Nat" || ht == "ℕ" || ht == "Int" || ht == "ℤ" {
+			numVars[h.Name] = true
+		}
+	}
+
+	hasComparisonOrArith := strings.ContainsAny(goalNorm, "+-≤≥<>")
+	prevWasTermAtom := false
+	runes := []rune(goalNorm)
+	for i := 0; i < len(runes); {
+		r := runes[i]
+		if r == ' ' || r == '\t' {
+			i++
+			continue
+		}
+		if r == '(' || r == '{' || r == '[' {
+			// In linear arithmetic, `(` cannot directly follow an identifier/literal (`f (x + 1)` is function app)
+			if prevWasTermAtom {
+				return true, false
+			}
+			i++
+			continue
+		}
+		if r == ')' || r == '}' || r == ']' {
+			prevWasTermAtom = true
+			i++
+			continue
+		}
+		if r >= '0' && r <= '9' {
+			if prevWasTermAtom {
+				return true, false
+			}
+			hasComparisonOrArith = true
+			for i < len(runes) && runes[i] >= '0' && runes[i] <= '9' {
+				i++
+			}
+			prevWasTermAtom = true
+			continue
+		}
+		if isLeanIdentStart(r) {
+			if prevWasTermAtom {
+				// Two adjacent identifiers (`f a`, `size t`, `Even n`) indicate function/predicate application
+				return true, false
+			}
+			start := i
+			i++
+			for i < len(runes) && isLeanIdentPart(runes[i]) {
+				i++
+			}
+			tok := string(runes[start:i])
+			if tok == "if" || tok == "then" || tok == "else" || tok == "match" || tok == "with" || tok == "fun" {
+				return true, false
+			}
+			if tok == "True" || tok == "False" || tok == "Not" {
+				prevWasTermAtom = false
+				continue
+			}
+			if !numVars[tok] {
+				return true, false
+			}
+			prevWasTermAtom = true
+			continue
+		}
+		// Operator rune (`+`, `-`, `*`, `=`, `≠`, `≤`, `<`, `≥`, `>`, `∧`, `∨`, `¬`, `↔`, `→`)
+		prevWasTermAtom = false
+		i++
+	}
+
+	return true, hasComparisonOrArith
 }
 
 func isArithmeticContext(goal string, hyps []Hypothesis) bool {

@@ -367,8 +367,12 @@ func maybePreScaffoldSubgoals(srcWithHole string, span sorrySpan, node *Derivati
 	switch actID {
 	case "intro", "intro_forall", "intro_neg":
 		if strings.HasPrefix(tacticText, "intro ") &&
-			(head == "∀" || head == "→" || head == "Not") {
+			(head == "∀" || head == "→" || head == "Not" || head == "Ne") {
 			return tacticText + "\nsorry", true
+		}
+	case "exfalso":
+		if tacticText == "exfalso" && head != "False" {
+			return "exfalso\nsorry", true
 		}
 	case "left", "right":
 		if (tacticText == "left" || tacticText == "right") && head == "Or" {

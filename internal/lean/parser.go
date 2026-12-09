@@ -300,23 +300,60 @@ func stripLineComments(rawLine string, blockDepth *int) string {
 	return b.String()
 }
 
+func indexTopLevelComma(s string) int {
+	depth := 0
+	for i, r := range s {
+		switch r {
+		case '(', '{', '[', '⟨':
+			depth++
+		case ')', '}', ']', '⟩':
+			if depth > 0 {
+				depth--
+			}
+		case ',':
+			if depth == 0 {
+				return i
+			}
+		}
+	}
+	return -1
+}
+
+func peelForall(formula string) (binderHead, body string, ok bool) {
+	g := stripOuterParens(strings.TrimSpace(formula))
+	if !strings.HasPrefix(g, "∀") {
+		return "", "", false
+	}
+	comma := indexTopLevelComma(g)
+	if comma < 0 {
+		return "", "", false
+	}
+	head := strings.TrimSpace(strings.TrimPrefix(g[:comma], "∀"))
+	rest := strings.TrimSpace(g[comma+1:])
+	if head == "" || rest == "" {
+		return "", "", false
+	}
+	return head, rest, true
+}
+
 func peelExists(goal string) (varName, body string, ok bool) {
 	g := stripOuterParens(strings.TrimSpace(goal))
 	if !strings.HasPrefix(g, "∃") {
 		return "", "", false
 	}
-	comma := strings.Index(g, ",")
+	comma := indexTopLevelComma(g)
 	if comma < 0 {
 		return "", "", false
 	}
 	head := strings.TrimSpace(strings.TrimPrefix(g[:comma], "∃"))
-	head = strings.Trim(head, "(){}")
+	head = strings.TrimLeft(head, "({[ ")
 	v := head
 	if colon := strings.Index(head, ":"); colon > 0 {
 		v = strings.TrimSpace(head[:colon])
 	}
+	v = strings.Trim(v, "(){}[]")
 	fields := strings.Fields(v)
-	if len(fields) > 0 {
+	if len(fields) > 0 && isValidLeanIdent(fields[0]) {
 		v = fields[0]
 	} else {
 		v = "w"
@@ -350,11 +387,11 @@ func splitTopLevelArrows(s string) []string {
 func splitBinaryOp(s, op string) (string, string) {
 	g := stripOuterParens(strings.TrimSpace(s))
 	depth := 0
-	for i := 0; i < len(g); i++ {
-		switch g[i] {
-		case '(', '{', '[':
+	for i, r := range g {
+		switch r {
+		case '(', '{', '[', '⟨':
 			depth++
-		case ')', '}', ']':
+		case ')', '}', ']', '⟩':
 			if depth > 0 {
 				depth--
 			}

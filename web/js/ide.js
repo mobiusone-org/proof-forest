@@ -1013,24 +1013,91 @@ function findBestElaboratedNodeForLine(forest, decl, line1) {
   return tree.nodes.find((n) => n.id === tree.rootId) || tree.nodes[0] || null;
 }
 
-function normalizeFormulaLoose(s) {
-  return String(s || '')
-    .replace(/\s+/g, ' ')
-    .replace(/^\(+|\)+$/g, '')
-    .trim();
+function stripOuterParensLoose(s) {
+  let out = String(s || '').replace(/\s+/g, ' ').trim();
+  while (out.startsWith('(') && out.endsWith(')')) {
+    let depth = 0;
+    let wrapsAll = true;
+    for (let i = 0; i < out.length - 1; i++) {
+      const ch = out[i];
+      if (ch === '(') depth++;
+      else if (ch === ')') {
+        depth--;
+        if (depth === 0) {
+          wrapsAll = false;
+          break;
+        }
+      }
+    }
+    if (!wrapsAll || depth !== 1) break;
+    out = out.slice(1, -1).trim();
+  }
+  return out;
+}
+
+function findTopLevelOpLoose(clean, ops, { last = false } = {}) {
+  let depth = 0;
+  let found = null;
+  for (let i = 0; i < clean.length; i++) {
+    const ch = clean[i];
+    if (ch === '(' || ch === '{' || ch === '[' || ch === '⟨') depth++;
+    else if ((ch === ')' || ch === '}' || ch === ']' || ch === '⟩') && depth > 0) depth--;
+    else if (depth === 0) {
+      for (const op of ops) {
+        if (clean.startsWith(op, i)) {
+          const hit = { index: i, op };
+          if (!last) return hit;
+          found = hit;
+          i += op.length - 1;
+          break;
+        }
+      }
+    }
+  }
+  return found;
+}
+
+function hasTopLevelOpLoose(s, ops) {
+  return Boolean(findTopLevelOpLoose(stripOuterParensLoose(s), ops));
+}
+
+function peelForallLoose(s) {
+  let work = stripOuterParensLoose(s);
+  while (work.startsWith('∀')) {
+    const comma = findTopLevelOpLoose(work, [',']);
+    if (!comma) break;
+    work = stripOuterParensLoose(work.slice(comma.index + 1));
+  }
+  return work;
+}
+
+function isNegOrNeTailLoose(s) {
+  const clean = stripOuterParensLoose(s);
+  if (!clean || clean.startsWith('∃') || clean.startsWith('∀')) return false;
+  if (hasTopLevelOpLoose(clean, ['↔', '<->', '→', '->', '∨', '\\/', '∧', '/\\'])) return false;
+  if (clean.startsWith('¬') || /^Not\s+/.test(clean)) return true;
+  return hasTopLevelOpLoose(clean, ['≠', '!=']);
 }
 
 function conclusionMatchesGoal(typeOrStmt, goalStr) {
   if (!typeOrStmt || !goalStr) return { exact: false, conclusion: false };
-  const normGoal = normalizeFormulaLoose(goalStr);
-  const normType = normalizeFormulaLoose(typeOrStmt);
+  const normGoal = stripOuterParensLoose(goalStr);
+  const normType = stripOuterParensLoose(typeOrStmt);
   if (!normGoal || !normType) return { exact: false, conclusion: false };
   if (normType === normGoal) return { exact: true, conclusion: true };
 
-  // Check return type after last top-level `→` or `->`
-  const arrowParts = normType.split(/\s*(?:→|->)\s*/);
-  const tail = normalizeFormulaLoose(arrowParts[arrowParts.length - 1]);
+  // Peel top-level `∀` binders and `→` arrows (respecting looser `↔` / `∃`)
+  let work = peelForallLoose(normType);
+  while (!work.startsWith('∃') && !hasTopLevelOpLoose(work, ['↔', '<->'])) {
+    const arrow = findTopLevelOpLoose(work, ['→', '->'], { last: true });
+    if (!arrow) break;
+    work = peelForallLoose(work.slice(arrow.index + arrow.op.length));
+  }
+  const tail = stripOuterParensLoose(work);
   if (tail && (tail === normGoal || tail.split(/\s+/)[0] === normGoal.split(/\s+/)[0])) {
+    return { exact: false, conclusion: true };
+  }
+  if ((normGoal === 'False' || normGoal === '⊥') && isNegOrNeTailLoose(tail)) {
     return { exact: false, conclusion: true };
   }
   return { exact: false, conclusion: false };
@@ -1221,7 +1288,7 @@ export function computeCompletions({
     }
   }
 
-  const knownInductiveNames = new Set(['False', 'And', 'Or', 'Exists', 'Nat', 'List', 'Option', 'Sum', 'Prod']);
+  const knownInductiveNames = new Set(['False', 'And', 'Or', 'Exists', 'Nat', 'Bool', 'List', 'Option', 'Sum', 'Prod']);
   for (const srcAnalysis of [analysis, ...importedAnalyses]) {
     for (const d of srcAnalysis?.declarations || []) {
       if (d.category === 'ind' && d.shortName) {
@@ -1234,11 +1301,16 @@ export function computeCompletions({
   }
   const hasInductiveHead = (typeStr) => {
     if (!typeStr) return false;
-    if (/[∨∧∃↔⊥]/.test(typeStr)) return true;
-    for (const tok of typeStr.split(/[^A-Za-z0-9_'.α-ωΑ-Ω₀-₉ₐ-ₜ⁰-⁹]+/)) {
-      if (tok && knownInductiveNames.has(tok)) return true;
-    }
-    return false;
+    const clean = stripOuterParensLoose(typeStr);
+    if (!clean || clean.startsWith('∀')) return false;
+    if (clean.startsWith('∃')) return true;
+    if (hasTopLevelOpLoose(clean, ['↔', '<->'])) return true;
+    if (hasTopLevelOpLoose(clean, ['→', '->'])) return false;
+    if (hasTopLevelOpLoose(clean, ['∨', '\\/', '∧', '/\\'])) return true;
+    if (clean.startsWith('¬') || /^Not\s+/.test(clean) || hasTopLevelOpLoose(clean, ['≠', '!='])) return false;
+    if (clean === '⊥' || clean === 'ℕ') return true;
+    const headTok = clean.split(/[^A-Za-z0-9_'.α-ωΑ-Ω₀-₉ₐ-ₜ⁰-⁹]+/)[0];
+    return Boolean(headTok && knownInductiveNames.has(headTok));
   };
 
   for (const hyp of localMap.values()) {

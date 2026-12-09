@@ -32,6 +32,7 @@ structure GoalHoleOut where
 structure HypOut where
   name           : String
   type           : String
+  typeHead       : String := ""
   conclusionHead : String := ""
   isNew          : Bool := false
   deriving ToJson, FromJson
@@ -62,6 +63,7 @@ structure NodeOut where
   premiseIds  : List String
   goal        : String
   goalHead    : String := ""
+  nonPropGoal : Bool := false
   tactic      : String
   rawTactic   : String
   ruleName    : String
@@ -288,6 +290,8 @@ def classifyTactic (kind : Name) (raw : String) : String × String × Bool :=
     ("∨I₁", "structural", false)
   else if head == "right" then
     ("∨I₂", "structural", false)
+  else if head == "exfalso" then
+    ("⊥E", "structural", false)
   else if head == "apply" then
     let arg := truncateChars ((trimmed.drop 6).trimAscii.toString) 20
     (s!"App ({arg})", "apply", false)
@@ -342,45 +346,90 @@ def hasDirectCdotChild (children : PersistentArray InfoTree) : Bool :=
     | .context _ (.node (.ofTacticInfo cti) _) => cti.stx.getKind.toString.endsWith "cdot"
     | _ => false
 
+-- Collects unassigned expression metavariables (`?w`) appearing inside an expression in `mctx`,
+-- chasing any intermediate metavariable assignments already recorded in `mctx.eAssignment`.
+partial def collectUnassignedExprMVars (mctx : MetavarContext) (e : Expr) : List MVarId :=
+  let (_, st) := StateT.run (go e) []
+  st.reverse
+where
+  go (x : Expr) : StateM (List MVarId) Unit := do
+    match x with
+    | .mvar id =>
+      match mctx.eAssignment.find? id with
+      | some assigned =>
+        if assigned.hasSorry then
+          let cur ← get
+          if !cur.contains id then set (id :: cur)
+        else
+          go assigned
+      | none =>
+        let cur ← get
+        if !cur.contains id then set (id :: cur)
+    | .app f a => go f; go a
+    | .lam _ t b _ => go t; go b
+    | .forallE _ t b _ => go t; go b
+    | .letE _ t v b _ => go t; go v; go b
+    | .mdata _ b => go b
+    | .proj _ _ b => go b
+    | _ => pure ()
+
 -- Records the innermost enclosing tactic sequence (`tacticSeq1Indented` / `tacticSeqBracketed`)
 -- for each unsolved MVarId so `scaffold` knows the exact tail byte, visual indent, and goal index.
+-- Excludes coupled witness metavariables (e.g. `?w : α` from `apply Exists.intro`) that appear
+-- inside another unsolved sibling goal in the same block, preventing orphaned `· sorry` bullets
+-- once solving the primary premise unifies `?w`.
 partial def collectBlockHoles
     (fileMap : FileMap)
     (finalMCtx : MetavarContext)
     (tree : InfoTree)
     (holesRef : IO.Ref (List (MVarId × GoalHoleOut)))
+    (claimedRef : IO.Ref (List MVarId))
     : IO Unit := do
   match tree with
-  | .context _ ch => collectBlockHoles fileMap finalMCtx ch holesRef
+  | .context _ ch => collectBlockHoles fileMap finalMCtx ch holesRef claimedRef
   | .hole _ => pure ()
   | .node info children =>
     for ch in children.toList do
-      collectBlockHoles fileMap finalMCtx ch holesRef
+      collectBlockHoles fileMap finalMCtx ch holesRef claimedRef
     match info with
     | .ofTacticInfo ti =>
       let ks := ti.stx.getKind.toString
       if ks.endsWith "tacticSeq1Indented" || ks.endsWith "tacticSeqBracketed" then
         if let some rng := syntaxRangeOf fileMap ti.stx true then
           let inherited := ti.goalsBefore.drop 1
-          let curRecorded ← holesRef.get
+          let curClaimed ← claimedRef.get
           let unsolved := dedupMVars <| ti.goalsAfter.filter fun g =>
             !inherited.contains g &&
-            !(curRecorded.any (fun (k, _) => k == g)) &&
+            !curClaimed.contains g &&
             (match finalMCtx.eAssignment.find? g with
              | some e => e.hasSorry
              | none => true)
           if !unsolved.isEmpty then
-            let useBullets := unsolved.length >= 2 || hasDirectCdotChild children
+            claimedRef.modify (· ++ unsolved)
+            let mut coupledSet : List MVarId := []
+            for other in unsolved do
+              if let some d := ti.mctxAfter.findDecl? other then
+                for mid in collectUnassignedExprMVars ti.mctxAfter d.type do
+                  if mid != other && !coupledSet.contains mid then
+                    coupledSet := coupledSet ++ [mid]
+                for ldecl in d.lctx do
+                  if !ldecl.isImplementationDetail && !ldecl.isAuxDecl then
+                    for mid in collectUnassignedExprMVars ti.mctxAfter ldecl.type do
+                      if mid != other && !coupledSet.contains mid then
+                        coupledSet := coupledSet ++ [mid]
+            let primary := unsolved.filter fun g => !coupledSet.contains g
+            let targets := if primary.isEmpty then unsolved else primary
+            let useBullets := targets.length >= 2 || hasDirectCdotChild children
             let indent := rng.startCol - 1
             let mut idx := 0
-            for g in unsolved do
+            for g in targets do
               let hole : GoalHoleOut := {
                 kind       := "unsolved"
                 startByte  := rng.endByte
                 endByte    := rng.endByte
                 indent     := indent
                 goalIndex  := idx
-                goalCount  := unsolved.length
+                goalCount  := targets.length
                 useBullets := useBullets
               }
               holesRef.modify (· ++ [(g, hole)])
@@ -463,24 +512,6 @@ partial def collectSteps
         acc := acc ++ sub
       return acc
 
--- Collects unassigned expression metavariables (`?w`) appearing inside an expression
-def collectExprMVars (e : Expr) : List MVarId :=
-  let (_, st) := StateT.run (go e) []
-  st.reverse
-where
-  go (x : Expr) : StateM (List MVarId) Unit := do
-    match x with
-    | .mvar id =>
-      let cur ← get
-      if !cur.contains id then set (id :: cur)
-    | .app f a => go f; go a
-    | .lam _ t b _ => go t; go b
-    | .forallE _ t b _ => go t; go b
-    | .letE _ t v b _ => go t; go v; go b
-    | .mdata _ b => go b
-    | .proj _ _ b => go b
-    | _ => pure ()
-
 partial def exprGoalHead (e : Expr) : String :=
   match e.consumeMData with
   | .forallE _ _ b _ =>
@@ -490,7 +521,8 @@ partial def exprGoalHead (e : Expr) : String :=
   | other =>
     match other.getAppFn.consumeMData with
     | .const nm _ => nm.eraseMacroScopes.toString
-    | .bvar _ | .fvar _ | .mvar _ => "*"
+    | .fvar fid => s!"fvar:{fid.name}"
+    | .bvar _ | .mvar _ => "*"
     | .sort _ => "Sort"
     | _ => ""
 
@@ -506,9 +538,9 @@ def formatGoalState
     (mctx : MetavarContext)
     (mvarId : MVarId)
     (baseFVars : List FVarId)
-    : IO (List HypOut × List HypOut × String × String × String × List String) := do
+    : IO (List HypOut × List HypOut × String × String × String × List String × Bool) := do
   match mctx.findDecl? mvarId with
-  | none => pure ([], [], "⊤", "True", "True", [])
+  | none => pure ([], [], "⊤", "True", "True", [], false)
   | some decl =>
     let ctxWithM := { ctx with mctx := mctx }
     ctxWithM.runMetaM decl.lctx do
@@ -541,21 +573,23 @@ def formatGoalState
           hyps := hyps ++ [{
             name           := dispNm
             type           := tpFmt.pretty
+            typeHead       := exprGoalHead tp
             conclusionHead := exprConclusionHead tp
             isNew          := !baseFVars.contains ldecl.fvarId
           }]
         idx := idx + 1
       let targetInst ← instantiateMVars decl.type
+      let isProp ← Meta.isProp targetInst
       let goalFmt ← ppExpr targetInst
       let gHead := exprGoalHead targetInst
       let cHead := exprConclusionHead targetInst
-      let rawMVars := collectExprMVars targetInst
+      let rawMVars := collectUnassignedExprMVars mctx targetInst
       let mut mvarNames : List String := []
       for mid in rawMVars do
         if let some mdecl := mctx.findDecl? mid then
           let nm := if mdecl.userName.isAnonymous then s!"?m.{mid.name}" else s!"?{mdecl.userName}"
           if !mvarNames.contains nm then mvarNames := mvarNames ++ [nm]
-      pure (hyps, typeParams, goalFmt.pretty, gHead, cHead, mvarNames)
+      pure (hyps, typeParams, goalFmt.pretty, gHead, cHead, mvarNames, !isProp)
 
 partial def findRootByGoal (ctxOpt : Option ContextInfo) (tree : InfoTree) : Option (MVarId × ContextInfo × MetavarContext × MetavarContext) :=
   match tree with
@@ -1445,6 +1479,7 @@ def extractImportedTheoremsFromBundles
                     hyps := hyps ++ [{
                       name           := ld.userName.eraseMacroScopes.toString
                       type           := tpFmt.pretty
+                      typeHead       := exprGoalHead tp
                       conclusionHead := exprConclusionHead tp
                       isNew          := false
                     }]
@@ -1925,7 +1960,8 @@ unsafe def elaborateToJson
               | none => []
 
             let blockHolesRef ← IO.mkRef ([] : List (MVarId × GoalHoleOut))
-            collectBlockHoles inputCtx.fileMap finalMCtx infoTree blockHolesRef
+            let claimedHolesRef ← IO.mkRef ([] : List MVarId)
+            collectBlockHoles inputCtx.fileMap finalMCtx infoTree blockHolesRef claimedHolesRef
             let blockHoles ← blockHolesRef.get
 
             let steps ← collectSteps inputCtx.fileMap none infoTree
@@ -1941,7 +1977,9 @@ unsafe def elaborateToJson
             let appendNode
                 (nodeId parentId : String)
                 (premiseIds : List String)
-                (goalStr goalHead tactic rawTactic ruleName ruleKind statusStr : String)
+                (goalStr goalHead : String)
+                (nonPropGoal : Bool)
+                (tactic rawTactic ruleName ruleKind statusStr : String)
                 (rng : Option SyntaxRangeOut)
                 (hole : Option GoalHoleOut)
                 (hyps typeParams : List HypOut)
@@ -1955,6 +1993,7 @@ unsafe def elaborateToJson
                 premiseIds  := premiseIds
                 goal        := goalStr
                 goalHead    := goalHead
+                nonPropGoal := nonPropGoal
                 tactic      := tactic
                 rawTactic   := rawTactic
                 ruleName    := ruleName
@@ -1981,14 +2020,14 @@ unsafe def elaborateToJson
                 : IO String := do
               let nodeId := s!"{treeId}_{path}"
               if fuel == 0 then
-                let (hyps, tParams, goalStr, gHead, _, mvars) ← formatGoalState fallbackCtx fallbackMCtx mvar baseFVars
-                appendNode nodeId parentId [] goalStr gHead
+                let (hyps, tParams, goalStr, gHead, _, mvars, nonProp) ← formatGoalState fallbackCtx fallbackMCtx mvar baseFVars
+                appendNode nodeId parentId [] goalStr gHead nonProp
                   "…" "-- depth limit reached" "…" "macro" "closed" none none hyps tParams mvars depth fallbackLine
                 return nodeId
 
               match stepMap.find? (fun (k, _) => k == mvar) with
               | some (_, st) =>
-                let (hyps, tParams, goalStr, gHead, _, mvars) ← formatGoalState st.ctxBefore st.mctxBefore mvar baseFVars
+                let (hyps, tParams, goalStr, gHead, _, mvars, nonProp) ← formatGoalState st.ctxBefore st.mctxBefore mvar baseFVars
 
                 for mv in mvars do
                   metaOwnersRef.modify fun cur =>
@@ -2018,16 +2057,16 @@ unsafe def elaborateToJson
                   else none
 
                 let statusStr := if isOpenSelf then "open" else "closed"
-                appendNode nodeId parentId childNodeIds goalStr gHead st.tacticLabel st.rawTactic
+                appendNode nodeId parentId childNodeIds goalStr gHead nonProp st.tacticLabel st.rawTactic
                   st.ruleName st.ruleKind statusStr st.range holeOpt hyps tParams mvars depth st.sourceLine
                 pure nodeId
 
               | none =>
-                let (hyps, tParams, goalStr, gHead, _, mvars) ← formatGoalState fallbackCtx fallbackMCtx mvar baseFVars
+                let (hyps, tParams, goalStr, gHead, _, mvars, nonProp) ← formatGoalState fallbackCtx fallbackMCtx mvar baseFVars
                 let unsolvedHole := (blockHoles.find? (fun (k, _) => k == mvar)).map (·.2)
                 let emitUnsolved : IO String := do
                   treeHasOpenRef.set true
-                  appendNode nodeId parentId [] goalStr gHead
+                  appendNode nodeId parentId [] goalStr gHead nonProp
                     "unsolved" "-- unsolved goal" "open" "open" "open" none unsolvedHole hyps tParams mvars depth fallbackLine
                   pure nodeId
                 match finalMCtx.eAssignment.find? mvar with
@@ -2041,7 +2080,7 @@ unsafe def elaborateToJson
                           pure (← ppExpr inst).pretty
                       | none => pure "term"
                     let shortVal := truncateChars valPretty 16
-                    appendNode nodeId parentId [] goalStr gHead
+                    appendNode nodeId parentId [] goalStr gHead nonProp
                       s!"unified := {valPretty}" s!"-- unified metavariable := {valPretty}"
                       s!"unify ({shortVal})" "axiom" "closed" none none hyps tParams mvars depth fallbackLine
                     pure nodeId
@@ -2053,7 +2092,7 @@ unsafe def elaborateToJson
             let rootNodeId ← buildNode 512 rootMVar "" "r" startLine rootCtx rootMCtx 0
             let builtNodes ← nodesRef.get
             let treeHasOpen ← treeHasOpenRef.get
-            let (_, _, rootGoalStr, _, rootConclusionHead, _) ← formatGoalState rootCtx rootMCtx rootMVar baseFVars
+            let (_, _, rootGoalStr, _, rootConclusionHead, _, _) ← formatGoalState rootCtx rootMCtx rootMVar baseFVars
 
             for nd in builtNodes do
               totalNodes := totalNodes + 1

@@ -2103,14 +2103,16 @@ function renderWorkspacePopoverLists() {
              <svg class="ui-icon" width="13" height="13" aria-hidden="true"><use href="#ico-trash"></use></svg>
            </button>`
         : '';
+      const rowActions = (renBtn || delBtn)
+        ? `<span class="ws-row-actions">${renBtn}${delBtn}</span>`
+        : '';
       return `
         <li class="ws-pop-row">
           <button type="button" class="ws-pop-select" data-ws-open="${escapeHTML(item.id)}" aria-current="${isCurrent ? 'true' : 'false'}">
             <span class="ws-pop-name">${escapeHTML(item.title)}</span>
             <span class="ws-pop-badge">${escapeHTML(kindTag)}</span>
           </button>
-          ${renBtn}
-          ${delBtn}
+          ${rowActions}
         </li>
       `;
     }).join('');

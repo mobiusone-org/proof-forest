@@ -1032,3 +1032,344 @@ theorem omega_linear (a c : Nat) (h1 : a < c) : a + 1 ≤ c := by
 			rev15.Forest.Stats.OpenGoals, rev15.Forest.Source)
 	}
 }
+
+type mockFuncDispatcher func(ctx context.Context, meta DispatchContext, filename, cleanSource string, res WorkspaceResolution) (*ProofForest, error)
+
+func (f mockFuncDispatcher) Dispatch(ctx context.Context, meta DispatchContext, filename, cleanSource string, res WorkspaceResolution) (*ProofForest, error) {
+	return f(ctx, meta, filename, cleanSource, res)
+}
+
+func TestEmbeddedLayoutCodecCommentClosersAndLegacyScanner(t *testing.T) {
+	// 1. Lean notes/titles containing `-/` and `} -/` and `/-` never break outer `/-! ... -/` comment
+	leanSrc := "theorem safe_codec : True := by\n  trivial\n"
+	leanDrv := DriverForFilename("Codec.lean")
+	trickyLayout := &SidecarLayout{
+		Version:     1,
+		Title:       "Title with -/ and /- markers",
+		Orientation: "topdown",
+		TreeOffsets: map[string]Vec2{"safe_codec": {X: 140, Y: -80}},
+		Notes: []BoardNote{
+			{
+				ID:    "n_lean_1",
+				Title: "Closer } -/ inside JSON string",
+				Body:  "Check inline /- nested -/ and raw -/ and } -/ and /-/ sequences",
+				Color: "amber",
+				X:     42,
+				Y:     -18,
+			},
+		},
+	}
+
+	embeddedLean := leanDrv.EmbedLayoutComment(leanSrc, trickyLayout)
+	// Count occurrences of raw "-/" — only the single outer comment terminator at the end may exist.
+	if gotClosers := strings.Count(embeddedLean, "-/"); gotClosers != 1 {
+		t.Fatalf("expected exactly 1 raw '-/' in embedded Lean output, got %d:\n%s", gotClosers, embeddedLean)
+	}
+	if gotOpeners := strings.Count(embeddedLean, "/-"); gotOpeners != 1 {
+		t.Fatalf("expected exactly 1 raw '/-' (the outer '/-!') in embedded Lean output, got %d:\n%s", gotOpeners, embeddedLean)
+	}
+	if stripped := leanDrv.StripEmbeddedLayout(embeddedLean); stripped != leanSrc {
+		t.Fatalf("Lean StripEmbeddedLayout mismatch:\ngot:  %q\nwant: %q", stripped, leanSrc)
+	}
+	extractedLean := leanDrv.ExtractEmbeddedLayout(embeddedLean)
+	if extractedLean == nil || len(extractedLean.Notes) != 1 {
+		t.Fatalf("Lean ExtractEmbeddedLayout failed: %+v", extractedLean)
+	}
+	if extractedLean.Title != trickyLayout.Title ||
+		extractedLean.Notes[0].Title != trickyLayout.Notes[0].Title ||
+		extractedLean.Notes[0].Body != trickyLayout.Notes[0].Body {
+		t.Fatalf("Lean round-trip corrupted note strings: got %+v, want %+v", extractedLean, trickyLayout)
+	}
+
+	// 2. Rocq notes/titles containing `*)`, `} *)`, and `(*` never break outer `(* ... *)` comment
+	rocqSrc := "Theorem safe_rocq : True.\nProof. exact I. Qed.\n"
+	rocqDrv := DriverForFilename("Codec.v")
+	rocqLayout := &SidecarLayout{
+		Version: 1,
+		Title:   "Rocq *) and (* title",
+		Notes: []BoardNote{{
+			ID:    "n_rocq_1",
+			Title: "Tricky } *) title",
+			Body:  "Rocq comment (* nested *) and *) and (*)",
+			Color: "sky",
+		}},
+	}
+	embeddedRocq := rocqDrv.EmbedLayoutComment(rocqSrc, rocqLayout)
+	if gotClosers := strings.Count(embeddedRocq, "*)"); gotClosers != 1 {
+		t.Fatalf("expected exactly 1 raw '*)' in embedded Rocq output, got %d:\n%s", gotClosers, embeddedRocq)
+	}
+	if gotOpeners := strings.Count(embeddedRocq, "(*"); gotOpeners != 1 {
+		t.Fatalf("expected exactly 1 raw '(*' in embedded Rocq output, got %d:\n%s", gotOpeners, embeddedRocq)
+	}
+	if stripped := rocqDrv.StripEmbeddedLayout(embeddedRocq); stripped != rocqSrc {
+		t.Fatalf("Rocq StripEmbeddedLayout mismatch:\ngot:  %q\nwant: %q", stripped, rocqSrc)
+	}
+	extractedRocq := rocqDrv.ExtractEmbeddedLayout(embeddedRocq)
+	if extractedRocq == nil || len(extractedRocq.Notes) != 1 || extractedRocq.Notes[0].Body != rocqLayout.Notes[0].Body {
+		t.Fatalf("Rocq ExtractEmbeddedLayout mismatch: %+v", extractedRocq)
+	}
+
+	// 3. Legacy unescaped files containing `} -/` or `} *)` inside JSON string literals extract & strip cleanly
+	legacyLean := leanSrc + "\n/-! @proof-forest\n{\n  \"version\": 1,\n  \"notes\": [{\"id\": \"leg\", \"body\": \"legacy } -/ fragment\", \"color\": \"mint\"}]\n}\n-/\n"
+	if legExt := leanDrv.ExtractEmbeddedLayout(legacyLean); legExt == nil || len(legExt.Notes) != 1 || legExt.Notes[0].Body != "legacy } -/ fragment" {
+		t.Fatalf("legacy Lean `} -/` extraction failed: %+v", legExt)
+	}
+	if legStrip := leanDrv.StripEmbeddedLayout(legacyLean); legStrip != leanSrc {
+		t.Fatalf("legacy Lean `} -/` strip left residual fragment:\ngot:  %q\nwant: %q", legStrip, leanSrc)
+	}
+}
+
+func TestMutateLeanProofRejectsWorkerFailuresAndNoKernel(t *testing.T) {
+	openSrc := "theorem t_open : True := by\n  sorry\n"
+	mkOpenForest := func() *ProofForest {
+		return &ProofForest{
+			EngineMode: "lean4-proof-only",
+			Source:     openSrc,
+			Trees: []DerivationTree{{
+				ID:        "tree_t_open",
+				Name:      "t_open",
+				DeclKind:  "theorem",
+				Statement: "True",
+				Verdict:   "incomplete",
+				StartLine: 1,
+				EndLine:   2,
+				Range:     &SyntaxRange{StartByte: 0, EndByte: len(openSrc) - 1, StartLine: 1, StartCol: 1, EndLine: 2, EndCol: 8},
+				RootID:    "tree_t_open_r",
+				Nodes: []*DerivationNode{{
+					ID:       "tree_t_open_r",
+					TreeID:   "tree_t_open",
+					Goal:     "True",
+					GoalHead: "True",
+					Status:   "open",
+					Hole:     &GoalHole{Kind: "sorry", StartByte: strings.Index(openSrc, "sorry"), EndByte: strings.Index(openSrc, "sorry") + 5, Indent: 2},
+				}},
+			}},
+		}
+	}
+
+	// 1. Every infra error (including mid-mutation timeout on 2nd patched elaboration) propagates out of MutateLeanProof
+	for _, simErr := range []error{
+		ErrWorkerTimeout,
+		ErrWorkerMemoryLimit,
+		ErrLeanToolchainNotFound,
+		errors.New("connection reset by peer"),
+	} {
+		calls := 0
+		disp := mockFuncDispatcher(func(_ context.Context, _ DispatchContext, _, src string, _ WorkspaceResolution) (*ProofForest, error) {
+			calls++
+			if calls == 1 {
+				return mkOpenForest(), nil
+			}
+			return nil, simErr
+		})
+		res, err := MutateLeanProof(context.Background(), DispatchContext{}, disp, MutateRequest{
+			Filename:  "TimeoutMidFlight.lean",
+			Source:    openSrc,
+			Operation: "apply_tactic",
+			NodeID:    "tree_t_open_r",
+			Tactic:    "trivial",
+		}, nil)
+		if err == nil || res != nil {
+			t.Fatalf("expected error %v on 2nd patched elaboration, got res=%+v err=%v", simErr, res, err)
+		}
+		if simErr == ErrWorkerTimeout && !errors.Is(err, ErrWorkerTimeout) {
+			t.Fatalf("expected wrapped ErrWorkerTimeout, got %v", err)
+		}
+	}
+
+	// 2. `add_theorem` also rejects `no-kernel` and `ErrLeanToolchainNotFound`
+	noKernelDisp := mockFuncDispatcher(func(_ context.Context, _ DispatchContext, _, _ string, _ WorkspaceResolution) (*ProofForest, error) {
+		return &ProofForest{EngineMode: "no-kernel"}, nil
+	})
+	if res, err := MutateLeanProof(context.Background(), DispatchContext{}, noKernelDisp, MutateRequest{
+		Filename:  "NoKernel.lean",
+		Source:    "",
+		Operation: "add_theorem",
+		DeclKind:  "theorem",
+		DeclName:  "cant_verify",
+		Goal:      "True",
+	}, nil); err == nil || res != nil || !errors.Is(err, ErrLeanToolchainNotFound) {
+		t.Fatalf("expected add_theorem in no-kernel mode to fail with ErrLeanToolchainNotFound, got res=%+v err=%v", res, err)
+	}
+}
+
+func TestParserImportHeaderLogicalOpsAndPatcherEdgeCases(t *testing.T) {
+	// 1. Inline block comments & same-line subsequent `import` or declaration stop in ParseLeanImportHeader
+	hdrSrc := "import/- inline comment -/Std.Data\nimport Alpha.One import Beta.Two theorem stop_here : True := trivial\nimport NotInHeader\n"
+	imps := ParseLeanImportHeader(hdrSrc)
+	var gotMods []string
+	for _, imp := range imps {
+		gotMods = append(gotMods, imp.Module)
+	}
+	wantMods := "Std.Data,Alpha.One,Beta.Two"
+	if strings.Join(gotMods, ",") != wantMods {
+		t.Fatalf("ParseLeanImportHeader got %v, want [%s]", gotMods, wantMods)
+	}
+
+	// 2. normalizeLogicalOps preserves Boolean `!=` and monadic `>>=` / `>=>` while normalizing `>=` and `<=`
+	if got := normalizeLogicalOps("a != b"); got != "a != b" {
+		t.Fatalf("normalizeLogicalOps corrupted '!=': got %q", got)
+	}
+	if got := normalizeLogicalOps("mx >>= f >=> g"); got != "mx >>= f >=> g" {
+		t.Fatalf("normalizeLogicalOps corrupted '>>=' or '>=>': got %q", got)
+	}
+	if got := normalizeLogicalOps("a >= b /\\ c <= d -> e"); got != "a ≥ b ∧ c ≤ d → e" {
+		t.Fatalf("normalizeLogicalOps unexpected output: got %q", got)
+	}
+
+	// 3. `extractLemmaMutation`:
+	//    (a) steps back before `set_option ... in`
+	//    (b) checks `curForest.Commands` + open namespace for duplicate declarations
+	//    (c) rejects goals referencing inaccessible `✝` binders instead of emitting unparseable syntax
+	setOptSrc := "set_option pp.universes false in\ntheorem opt_thm (P : Prop) (hp : P) : P := by\n  sorry\n"
+	thmIdx := strings.Index(setOptSrc, "theorem opt_thm")
+	sorryIdx := strings.Index(setOptSrc, "sorry")
+	var capturedPatched string
+	setOptDisp := mockFuncDispatcher(func(_ context.Context, _ DispatchContext, _, src string, _ WorkspaceResolution) (*ProofForest, error) {
+		if src == setOptSrc {
+			return &ProofForest{
+				EngineMode: "lean4-proof-only",
+				Source:     src,
+				Commands: []CommandUnit{{
+					Range:      SyntaxRange{StartByte: 0, EndByte: len(src) - 1, StartLine: 1, EndLine: 3},
+					DeclNames:  []string{"opt_thm"},
+					ShortNames: []string{"opt_thm"},
+				}},
+				Trees: []DerivationTree{{
+					ID:            "tree_opt_thm",
+					Name:          "opt_thm",
+					QualifiedName: "opt_thm",
+					DeclKind:      "theorem",
+					Statement:     "P",
+					Verdict:       "incomplete",
+					Range:         &SyntaxRange{StartByte: thmIdx, EndByte: len(src) - 1, StartLine: 2, EndLine: 3},
+					RootID:        "n_root",
+					Nodes: []*DerivationNode{{
+						ID:         "n_root",
+						TreeID:     "tree_opt_thm",
+						Goal:       "P",
+						Status:     "open",
+						Hypotheses: []Hypothesis{{Name: "P", Type: "Prop"}, {Name: "hp", Type: "P"}},
+						Hole:       &GoalHole{Kind: "sorry", StartByte: sorryIdx, EndByte: sorryIdx + 5, Indent: 2},
+					}},
+				}},
+			}, nil
+		}
+		capturedPatched = src
+		return &ProofForest{
+			EngineMode: "lean4-proof-only",
+			Source:     src,
+			Trees: []DerivationTree{
+				{ID: "tree_opt_lem", Name: "opt_lem", QualifiedName: "opt_lem", RootID: "tree_opt_lem_r"},
+				{ID: "tree_opt_thm", Name: "opt_thm", QualifiedName: "opt_thm", RootID: "n_root"},
+			},
+		}, nil
+	})
+	if _, err := MutateLeanProof(context.Background(), DispatchContext{}, setOptDisp, MutateRequest{
+		Filename:  "SetOpt.lean",
+		Source:    setOptSrc,
+		Operation: "extract_lemma",
+		NodeID:    "n_root",
+		DeclName:  "opt_lem",
+	}, nil); err != nil {
+		t.Fatalf("extract_lemma before set_option failed: %v", err)
+	}
+	if strings.Index(capturedPatched, "theorem opt_lem") != 0 ||
+		strings.Index(capturedPatched, "set_option pp.universes false in\ntheorem opt_thm") < 0 {
+		t.Fatalf("expected extracted lemma placed before `set_option ... in`, got:\n%s", capturedPatched)
+	}
+
+	// 3b. Open namespace duplicate declaration check in `add_theorem`
+	openNsSrc := "namespace OpenNs\ndef taken_name : Nat := 1\n"
+	openNsDisp := mockFuncDispatcher(func(_ context.Context, _ DispatchContext, _, src string, _ WorkspaceResolution) (*ProofForest, error) {
+		return &ProofForest{
+			EngineMode: "lean4-proof-only",
+			Source:     src,
+			Commands: []CommandUnit{{
+				NsPrefix:   "OpenNs",
+				DeclNames:  []string{"OpenNs.taken_name"},
+				ShortNames: []string{"taken_name"},
+			}},
+		}, nil
+	})
+	if _, err := MutateLeanProof(context.Background(), DispatchContext{}, openNsDisp, MutateRequest{
+		Filename:  "OpenNs.lean",
+		Source:    openNsSrc,
+		Operation: "add_theorem",
+		DeclKind:  "theorem",
+		DeclName:  "taken_name",
+		Goal:      "True",
+	}, nil); err == nil || !strings.Contains(err.Error(), "already exists") {
+		t.Fatalf("expected duplicate check in open namespace to reject `taken_name`, got %v", err)
+	}
+
+	// 3c. Inaccessible `✝` binder in extracted goal is cleanly rejected
+	daggerDisp := mockFuncDispatcher(func(_ context.Context, _ DispatchContext, _, src string, _ WorkspaceResolution) (*ProofForest, error) {
+		return &ProofForest{
+			EngineMode: "lean4-proof-only",
+			Source:     src,
+			Trees: []DerivationTree{{
+				ID:     "tree_dag",
+				Name:   "dag",
+				RootID: "n_dag",
+				Nodes: []*DerivationNode{{
+					ID:         "n_dag",
+					TreeID:     "tree_dag",
+					Goal:       "x✝ = x✝",
+					Status:     "open",
+					Hypotheses: []Hypothesis{{Name: "x✝", Type: "Nat"}},
+					Hole:       &GoalHole{Kind: "sorry", StartByte: 0, EndByte: 5, Indent: 2},
+				}},
+			}},
+		}, nil
+	})
+	if _, err := MutateLeanProof(context.Background(), DispatchContext{}, daggerDisp, MutateRequest{
+		Filename:  "Dagger.lean",
+		Source:    "sorry\n",
+		Operation: "extract_lemma",
+		NodeID:    "n_dag",
+		DeclName:  "dag_lem",
+	}, nil); err == nil || !strings.Contains(err.Error(), "✝") {
+		t.Fatalf("expected inaccessible ✝ goal to be rejected cleanly, got %v", err)
+	}
+
+	// 4. `ensureReferencedTheoremsPrecede` sub-line byte-range hoisting when commands share lines
+	c0 := "def keep_pre : Nat := 1"
+	c1 := "theorem consumer : True := by sorry"
+	c2 := "theorem helper : True := by trivial"
+	c3 := "def keep_post : Nat := 2"
+	sameLineSrc := c0 + "  " + c1 + "\n" + c2 + "  " + c3 + "\n"
+	c0Start, c0End := 0, len(c0)
+	c1Start := strings.Index(sameLineSrc, c1)
+	c1End := c1Start + len(c1)
+	c2Start := strings.Index(sameLineSrc, c2)
+	c2End := c2Start + len(c2)
+	c3Start := strings.Index(sameLineSrc, c3)
+	c3End := c3Start + len(c3)
+
+	sameLineForest := &ProofForest{
+		Commands: []CommandUnit{
+			{Range: SyntaxRange{StartByte: c0Start, EndByte: c0End, StartLine: 1, EndLine: 1}, ScopeKey: "0@0", IsMovable: true, DeclNames: []string{"keep_pre"}, ShortNames: []string{"keep_pre"}},
+			{Range: SyntaxRange{StartByte: c1Start, EndByte: c1End, StartLine: 1, EndLine: 1}, ScopeKey: "0@0", IsMovable: true, DeclNames: []string{"consumer"}, ShortNames: []string{"consumer"}},
+			{Range: SyntaxRange{StartByte: c2Start, EndByte: c2End, StartLine: 2, EndLine: 2}, ScopeKey: "0@0", IsMovable: true, DeclNames: []string{"helper"}, ShortNames: []string{"helper"}},
+			{Range: SyntaxRange{StartByte: c3Start, EndByte: c3End, StartLine: 2, EndLine: 2}, ScopeKey: "0@0", IsMovable: true, DeclNames: []string{"keep_post"}, ShortNames: []string{"keep_post"}},
+		},
+	}
+	reordered, changed, hErr := ensureReferencedTheoremsPrecede(
+		sameLineForest,
+		sameLineSrc,
+		"consumer",
+		&SyntaxRange{StartByte: c1Start, EndByte: c1End, StartLine: 1, EndLine: 1},
+		1,
+		"apply helper",
+	)
+	if hErr != nil || !changed {
+		t.Fatalf("expected sub-line hoist to succeed, got changed=%v err=%v", changed, hErr)
+	}
+	if !strings.Contains(reordered, c0) || !strings.Contains(reordered, c3) {
+		t.Fatalf("sub-line hoist clobbered adjacent commands on shared lines:\n%s", reordered)
+	}
+	if strings.Index(reordered, c2) > strings.Index(reordered, c1) || strings.Count(reordered, "theorem helper") != 1 {
+		t.Fatalf("expected single `helper` placed before `consumer`, got:\n%s", reordered)
+	}
+}

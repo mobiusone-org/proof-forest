@@ -3,7 +3,15 @@
 // resolution, sequent-aware (Γ / φ) code completion, workspace-wide symbol rename planning,
 // caret occurrence highlighting, and smart proof structure editing.
 
-import { defaultIdentStart, resolveLanguageProfile, shortIdentName } from './languages/index.js';
+import {
+  defaultIdentStart,
+  resolveLanguageProfile,
+  shortIdentName,
+  pathToModuleName,
+  scanInertToken,
+  scanDottedIdentChain,
+  MATH_ABBREV_PREFIX_RE,
+} from './languages/index.js';
 
 const MAX_COMPLETION_ITEMS = 12;
 const MAX_OCCURRENCE_FILE_LENGTH = 150_000;
@@ -89,7 +97,7 @@ export function offsetToLine(lineStarts, offset) {
   return Math.max(0, hi) + 1;
 }
 
-export function isOffsetInsideInertSpan(inertSpans, offset) {
+function isOffsetInsideInertSpan(inertSpans, offset) {
   let lo = 0;
   let hi = inertSpans.length - 1;
   while (lo <= hi) {
@@ -107,10 +115,10 @@ export function isOffsetInsideInertSpan(inertSpans, offset) {
 }
 
 /**
- * Single-pass lexical scanner that skips nested block comments, line comments, and string literals,
- * emitting individual identifier segments with dotted-chain metadata.
+ * Single-pass lexical scanner that skips nested block comments, line comments, and string literals
+ * via shared `scanInertToken` / `scanDottedIdentChain`, emitting identifier segments with dotted-chain metadata.
  */
-export function scanCodeTokens(source, profile) {
+function scanCodeTokens(source, profile) {
   const text = String(source || '');
   const len = text.length;
   const lineStarts = buildLineStartOffsets(text);
@@ -119,89 +127,34 @@ export function scanCodeTokens(source, profile) {
 
   const isIdentStart = profile?.isIdentStart || defaultIdentStart;
   const isIdentPart = profile?.isIdentPart || ((ch) => defaultIdentStart(ch) || (ch >= '0' && ch <= '9'));
-  const lineComment = profile?.lineComment || null;
-  const blockComment = profile?.blockComment || null;
-  const doubleQuoteEscape = profile?.id === 'rocq' ? 'doubled' : 'backslash';
-
-  const bOpen0 = blockComment ? blockComment.open[0] : '';
-  const bOpen1 = blockComment ? blockComment.open[1] : '';
-  const bClose0 = blockComment ? blockComment.close[0] : '';
-  const bClose1 = blockComment ? blockComment.close[1] : '';
-  const lComm0 = lineComment ? lineComment[0] : '';
-  const lComm1 = lineComment ? lineComment[1] : '';
+  const inertOpts = {
+    lineComment: profile?.lineComment || null,
+    blockComment: profile?.blockComment || null,
+    doubleQuoteEscape: profile?.doubleQuoteEscape || (profile?.id === 'rocq' ? 'doubled' : 'backslash'),
+  };
 
   let i = 0;
   while (i < len) {
     const ch = text[i];
-    const next = text[i + 1];
 
     if (ch === ' ' || ch === '\t' || ch === '\r' || ch === '\n') {
       i++;
       continue;
     }
 
-    if (blockComment && ch === bOpen0 && next === bOpen1) {
-      const start = i;
-      i += 2;
-      let depth = 1;
-      while (i < len && depth > 0) {
-        if (text[i] === bOpen0 && text[i + 1] === bOpen1) {
-          depth++;
-          i += 2;
-        } else if (text[i] === bClose0 && text[i + 1] === bClose1) {
-          depth--;
-          i += 2;
-        } else {
-          i++;
-        }
-      }
-      inertSpans.push({ start, end: i, kind: 'comment' });
-      continue;
-    }
-
-    if (lineComment && ch === lComm0 && next === lComm1) {
-      const start = i;
-      i += 2;
-      while (i < len && text[i] !== '\n') i++;
-      inertSpans.push({ start, end: i, kind: 'comment' });
-      continue;
-    }
-
-    if (ch === '"') {
-      const start = i++;
-      while (i < len) {
-        if (doubleQuoteEscape === 'backslash' && text[i] === '\\') {
-          i += 2;
-          continue;
-        }
-        if (doubleQuoteEscape === 'doubled' && text[i] === '"' && text[i + 1] === '"') {
-          i += 2;
-          continue;
-        }
-        if (text[i] === '"') {
-          i++;
-          break;
-        }
-        i++;
-      }
-      inertSpans.push({ start, end: i, kind: 'string' });
+    const inert = scanInertToken(text, i, inertOpts);
+    if (inert) {
+      inertSpans.push(inert);
+      i = inert.end;
       continue;
     }
 
     if (isIdentStart(ch)) {
-      const chainStart = i;
-      const chainSegs = [];
-      while (i < len && isIdentStart(text[i])) {
-        const segStart = i++;
-        while (i < len && isIdentPart(text[i])) i++;
-        chainSegs.push({ start: segStart, end: i, text: text.slice(segStart, i) });
-        if (text[i] === '.' && isIdentStart(text[i + 1])) {
-          i++;
-        } else {
-          break;
-        }
-      }
-      const chainEnd = i;
+      const chain = scanDottedIdentChain(text, i, isIdentStart, isIdentPart);
+      const chainStart = chain.start;
+      const chainEnd = chain.end;
+      const chainSegs = chain.segments;
+      i = chainEnd;
       const fullChain = chainSegs.length > 1 ? text.slice(chainStart, chainEnd) : chainSegs[0].text;
       for (let sIdx = 0; sIdx < chainSegs.length; sIdx++) {
         const seg = chainSegs[sIdx];
@@ -382,7 +335,7 @@ export function extractFileSymbols(source, filePath = 'Main.lean', profile = nul
   const cleanLines = cleanText.split('\n');
   const moduleName = activeProfile.pathToModuleName
     ? activeProfile.pathToModuleName(filePath)
-    : filePath.replace(/\.[^.]+$/, '').replace(/\//g, '.');
+    : pathToModuleName(filePath);
 
   const declStarters = activeProfile.vocabulary?.declStarters || new Set(['theorem', 'lemma', 'def', 'inductive']);
   const topStopWords = activeProfile.vocabulary?.topStopWords || new Set();
@@ -638,6 +591,55 @@ export function extractFileSymbols(source, filePath = 'Main.lean', profile = nul
 }
 
 /**
+ * Scans proof/declaration spans using the comment-, namespace-, and Unicode-aware `extractFileSymbols`
+ * analyzer (sharing the `WorkspaceSymbolIndex` cache when provided).
+ */
+export function scanProofDeclarations(
+  source,
+  { filePath = 'Main.lean', profile = null, symbolIndex = null, allDeclarations = false } = {},
+) {
+  if (!source) return [];
+  const activeProfile = profile || resolveLanguageProfile({ filename: filePath });
+  const analysis = symbolIndex
+    ? symbolIndex.getFileAnalysis(filePath, source, activeProfile)
+    : extractFileSymbols(source, filePath, activeProfile);
+  const proofStarters = activeProfile.vocabulary?.proofDeclStarters || null;
+  const holes = activeProfile.vocabulary?.holes || new Set();
+
+  const out = [];
+  let tokCursor = 0;
+  const toks = analysis.identTokens;
+
+  for (const d of analysis.declarations) {
+    if (d.category === 'ctor') continue;
+    if (!allDeclarations && proofStarters && !proofStarters.has(d.declKind)) continue;
+
+    while (tokCursor < toks.length && toks[tokCursor].end <= d.startOffset) {
+      tokCursor++;
+    }
+    let hasHole = false;
+    for (let k = tokCursor; k < toks.length && toks[k].start <= d.endOffset; k++) {
+      if (toks[k].prevRawChar !== '.' && holes.has(toks[k].text)) {
+        hasHole = true;
+        break;
+      }
+    }
+
+    const kindLower = d.declKind.toLowerCase();
+    const fallbackName = `${kindLower}_${out.length + 1}`;
+    out.push({
+      declKind: kindLower,
+      name: d.shortName || fallbackName,
+      qualifiedName: d.qualifiedName || d.shortName || fallbackName,
+      startLine: d.startLine,
+      endLine: d.endLine,
+      verdict: hasHole ? 'incomplete' : 'unchecked',
+    });
+  }
+  return out;
+}
+
+/**
  * Memoized workspace-wide symbol & import index keyed by `(path, source)`.
  */
 export class WorkspaceSymbolIndex {
@@ -758,7 +760,7 @@ export class WorkspaceSymbolIndex {
  * Finds the top-level theorem/definition block containing `line1` (including trailing indented lines
  * while typing at the end of a proof before the next top-level command).
  */
-export function findEnclosingDeclaration(analysis, line1) {
+function findEnclosingDeclaration(analysis, line1) {
   const nonCtors = analysis.declarations.filter((d) => d.category !== 'ctor');
   for (let idx = 0; idx < nonCtors.length; idx++) {
     const d = nonCtors[idx];
@@ -819,7 +821,7 @@ function computeBlockScopeEnd(analysis, decl, startLine1, anchorIndent, kind) {
  * `[scopeStart, scopeEnd)`, merging header binders, tactic bindings, case-arm pattern variables,
  * and kernel-elaborated `DerivationNode` hypotheses.
  */
-export function collectDeclarationLocalBindings(analysis, decl, knownCtorOrDeclNames = new Set()) {
+function collectDeclarationLocalBindings(analysis, decl, knownCtorOrDeclNames = new Set()) {
   if (!decl) return [];
   const bindings = [];
   const reserved = analysis.profile.vocabulary?.reservedWords || new Set();
@@ -982,10 +984,18 @@ export function collectDeclarationLocalBindings(analysis, decl, knownCtorOrDeclN
   return bindings;
 }
 
-function findBestElaboratedNodeForLine(forest, decl, line1) {
+export function findBestElaboratedNodeForLine(forest, decl, line1) {
   if (!forest || !Array.isArray(forest.trees) || !forest.trees.length) return null;
   let tree = null;
-  if (decl?.shortName) {
+  if (decl?.treeId) {
+    tree = forest.trees.find((t) => t.id === decl.treeId) || null;
+  }
+  if (!tree && decl?.qualifiedName) {
+    tree = forest.trees.find(
+      (t) => t.qualifiedName === decl.qualifiedName || t.name === decl.qualifiedName,
+    ) || null;
+  }
+  if (!tree && decl?.shortName) {
     tree = forest.trees.find(
       (t) => shortIdentName(t.name) === decl.shortName || t.name === decl.qualifiedName,
     ) || null;
@@ -1159,9 +1169,9 @@ export function computeCompletions({
   const activeProfile = profile || resolveLanguageProfile({ filename: filePath });
   const caret = Math.max(0, Math.min(text.length, caretOffset ?? 0));
 
-  // Defer exclusively to backslash math input (`\to`, `\forall`, ...) whenever active before caret
+  // Defer exclusively to backslash math input (`\to`, `\forall`, `\{{`, ...) whenever active before caret
   const recentBefore = text.slice(Math.max(0, caret - 18), caret);
-  if (activeProfile.enableAbbreviations && /\\[A-Za-z.<>-]{0,14}$/.test(recentBefore)) {
+  if (activeProfile.enableAbbreviations && MATH_ABBREV_PREFIX_RE.test(recentBefore)) {
     return null;
   }
 
@@ -1946,7 +1956,7 @@ export function validateRenameTarget(plan, rawNewName) {
  * and a minimal single-span `{ replaceStart, replaceEnd, insertText, nextCaretOffset }` suitable for
  * atomic single-step Undo in `<textarea>` via `replaceControlRangeUndoable`.
  */
-export function applyRangesReplacement(source, ranges, newName, originalCaretOffset = 0) {
+function applyRangesReplacement(source, ranges, newName, originalCaretOffset = 0) {
   const sorted = [...(ranges || [])].sort((a, b) => a.start - b.start);
   if (sorted.length === 0) {
     return {
@@ -2132,7 +2142,7 @@ export function computeSmartBracketEdit(source, selStart, selEnd, typedKey, prof
 
   // Check if caret is inside a comment, string, or backslash abbreviation
   const beforeShort = text.slice(Math.max(0, selStart - 18), selStart);
-  if (/\\[A-Za-z.<>-]{0,14}$/.test(beforeShort)) return null;
+  if (MATH_ABBREV_PREFIX_RE.test(beforeShort)) return null;
 
   const analysis = symbolIndex
     ? symbolIndex.getFileAnalysis(filePath, text, profile)

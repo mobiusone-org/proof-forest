@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"proof-forest/internal/lean"
+	"proof-forest/internal/vcs"
 )
 
 const (
@@ -38,6 +39,7 @@ type serverBuildOptions struct {
 	auth       Authenticator
 	dispatcher lean.WorkerDispatcher
 	queueCfg   *QueueConfig
+	vcsCfg     *VCSConfig
 }
 
 // WithStore overrides the backing workspace `Store` implementation.
@@ -87,6 +89,8 @@ type Server struct {
 	auth             Authenticator
 	dispatcher       lean.WorkerDispatcher
 	leanDriver       lean.ProverDriver
+	vcsEngine        *vcs.Engine
+	vcsBroker        *vcs.CredentialBroker
 	allowedHosts     []string
 	registeredRoutes []apiRouteSpec
 }
@@ -111,17 +115,23 @@ func NewWithWorkspaces(examplesFS fs.FS, workspacesDir string, opts ...ServerOpt
 		auth = defaultAuth
 	}
 
+	sCfg := DefaultStoreConfig(auth.Mode())
+	if cfg.storeCfg != nil {
+		sCfg = *cfg.storeCfg
+	}
+
 	store := cfg.store
 	if store == nil {
-		sCfg := DefaultStoreConfig(auth.Mode())
-		if cfg.storeCfg != nil {
-			sCfg = *cfg.storeCfg
-		}
 		wsStore, err := NewWorkspaceStore(examplesFS, workspacesDir, sCfg)
 		if err != nil {
 			return nil, err
 		}
 		store = wsStore
+	}
+
+	vcsEngine, vcsBroker, vErr := initServerVCS(workspacesDir, auth.Mode(), sCfg.ReadOnlyDisk, cfg.vcsCfg)
+	if vErr != nil {
+		return nil, vErr
 	}
 
 	dispatcher := cfg.dispatcher
@@ -140,6 +150,8 @@ func NewWithWorkspaces(examplesFS fs.FS, workspacesDir string, opts ...ServerOpt
 		auth:       auth,
 		dispatcher: dispatcher,
 		leanDriver: &lean.LeanDriver{Dispatcher: dispatcher},
+		vcsEngine:  vcsEngine,
+		vcsBroker:  vcsBroker,
 	}, nil
 }
 
@@ -297,6 +309,7 @@ func (s *Server) RegisterRoutes(mux *http.ServeMux, webFS fs.FS) {
 	api("GET /api/workspaces", PolicyExecute, s.handleListWorkspaces)
 	api("POST /api/workspaces", PolicyPersist, s.handleCreateWorkspace)
 	api("POST /api/workspaces/import", PolicyPersist, s.handleImportWorkspace)
+	api("POST /api/workspaces/clone", PolicyPersist, s.handleCloneWorkspace)
 	api("GET /api/workspaces/{ws}", PolicyWorkspaceRead, s.handleGetWorkspace)
 	api("POST /api/workspaces/{ws}/fork", PolicyWorkspaceFork, s.handleForkWorkspace)
 	api("PATCH /api/workspaces/{ws}", PolicyWorkspaceOwner, s.handleUpdateWorkspace)
@@ -305,6 +318,19 @@ func (s *Server) RegisterRoutes(mux *http.ServeMux, webFS fs.FS) {
 	api("POST /api/workspaces/{ws}/rename", PolicyWorkspaceOwner, s.handleRenameWorkspaceEntry)
 	api("DELETE /api/workspaces/{ws}/file", PolicyWorkspaceOwner, s.handleDeleteWorkspaceEntry)
 	api("GET /api/workspaces/{ws}/export-zip", PolicyWorkspaceRead, s.handleExportWorkspaceZip)
+
+	api("GET /api/workspaces/{ws}/git/status", PolicyWorkspaceRead, s.handleWorkspaceGitStatus)
+	api("POST /api/workspaces/{ws}/git/init", PolicyWorkspaceOwner, s.handleWorkspaceGitInit)
+	api("POST /api/workspaces/{ws}/git/config", PolicyWorkspaceOwner, s.handleWorkspaceGitConfig)
+	api("POST /api/workspaces/{ws}/git/deploy-key", PolicyWorkspaceOwner, s.handleWorkspaceGitDeployKey)
+	api("POST /api/workspaces/{ws}/git/branch", PolicyWorkspaceOwner, s.handleWorkspaceGitBranch)
+	api("POST /api/workspaces/{ws}/git/commit", PolicyWorkspaceOwner, s.handleWorkspaceGitCommit)
+	api("POST /api/workspaces/{ws}/git/sync", PolicyWorkspaceOwner, s.handleWorkspaceGitSync)
+	api("POST /api/workspaces/{ws}/git/discard", PolicyWorkspaceOwner, s.handleWorkspaceGitDiscard)
+
+	api("GET /api/git/credentials", PolicyPersist, s.handleListGitCredentials)
+	api("PUT /api/git/credentials", PolicyPersist, s.handleUpsertGitCredential)
+	api("DELETE /api/git/credentials", PolicyPersist, s.handleDeleteGitCredential)
 
 	staticETags := computeStaticAssetETags(webFS)
 	fileSrv := http.FileServer(http.FS(webFS))
@@ -609,15 +635,17 @@ func (s *Server) isAllowedRequestHost(rawHost string) bool {
 // StatusResponse exposes only UI-visible engine and session capabilities without internal worker URLs,
 // host filesystem paths, CPU architecture, or worker slot counts.
 type StatusResponse struct {
-	EngineMode    string `json:"engineMode,omitempty"`
-	LeanMode      string `json:"leanMode,omitempty"`
-	LeanDetected  bool   `json:"leanDetected"`
-	LeanVersion   string `json:"leanVersion,omitempty"`
-	AuthMode      string `json:"authMode"`
-	Authenticated bool   `json:"authenticated"`
-	UserID        string `json:"userId,omitempty"`
-	CanPersist    bool   `json:"canPersist"`
-	CanExecute    bool   `json:"canExecute"`
+	EngineMode        string `json:"engineMode,omitempty"`
+	LeanMode          string `json:"leanMode,omitempty"`
+	LeanDetected      bool   `json:"leanDetected"`
+	LeanVersion       string `json:"leanVersion,omitempty"`
+	GitDetected       bool   `json:"gitDetected,omitempty"`
+	GitAmbientEnabled bool   `json:"gitAmbientEnabled,omitempty"`
+	AuthMode          string `json:"authMode"`
+	Authenticated     bool   `json:"authenticated"`
+	UserID            string `json:"userId,omitempty"`
+	CanPersist        bool   `json:"canPersist"`
+	CanExecute        bool   `json:"canExecute"`
 }
 
 func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
@@ -643,6 +671,12 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		st.LeanMode = rt.LeanMode
 		st.LeanDetected = rt.LeanDetected
 		st.LeanVersion = rt.LeanVersion
+	}
+	if p.CanPersist && s.vcsEngine != nil {
+		st.GitDetected = vcs.DetectGit()
+		if s.vcsBroker != nil {
+			st.GitAmbientEnabled = s.vcsBroker.AllowAmbient()
+		}
 	}
 	writeJSON(w, http.StatusOK, st)
 }
@@ -1070,6 +1104,9 @@ func (s *Server) handleDeleteWorkspace(w http.ResponseWriter, r *http.Request) {
 	if err := s.store.DeleteWorkspace(wsID); err != nil {
 		writeStoreError(w, err)
 		return
+	}
+	if s.vcsBroker != nil {
+		s.vcsBroker.DeleteWorkspaceSecrets(wsID)
 	}
 	list, err := s.store.ListWorkspaces(p)
 	if err != nil {

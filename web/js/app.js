@@ -51,6 +51,7 @@ import {
   clamp,
 } from './math.js';
 import { WorkspaceController, buildFolderTree } from './workspace.js';
+import { GitController } from './git.js';
 import {
   SourceStudio,
   attachMathAbbreviationInput,
@@ -385,6 +386,7 @@ function selectNodeForSourceLine(line, { announceKind = '' } = {}) {
 }
 
 let savedBoardCamera = null;
+let gitCtl = null;
 
 const ws = new WorkspaceController({
   onActivateFile(rec, { fitAfter = false, elaborationSkipped = '' } = {}) {
@@ -457,6 +459,14 @@ const ws = new WorkspaceController({
     sourceStudio?.refreshImports();
   },
 
+  onWorkspaceGitChanged() {
+    gitCtl?.refreshStatus();
+  },
+
+  onWorkspaceGitDirtyChanged() {
+    gitCtl?.scheduleStatusRefresh(220);
+  },
+
   onWorkspaceListChanged() {
     renderWorkspacePopoverLists();
     syncCloudTopbarUI();
@@ -465,6 +475,7 @@ const ws = new WorkspaceController({
   onSyncStatusChanged() {
     syncCloudTopbarUI();
     syncExplorerDirtyIndicators();
+    gitCtl?.syncLiveEditorDirtyState();
   },
 
   onWorkspaceCleared() {
@@ -485,6 +496,7 @@ const ws = new WorkspaceController({
     syncOrientationButtons('gentzen');
     syncBrowserWorkspaceQueryParam();
     applyEmptyWorkspaceState();
+    gitCtl?.refreshStatus();
   },
 
   onSaveError(err) {
@@ -676,6 +688,14 @@ async function init() {
   wireEditorAndExport();
   wireTheoremModalAndContextMenu();
 
+  gitCtl = new GitController({
+    ws,
+    announceStatus,
+    askConfirmation,
+    hideWorkspacePopover: () => hidePopoverSafe(workspacePopover),
+    onFileBadgesChanged: () => renderFileExplorerTree(),
+  });
+
   try {
     let savedWsId = '';
     try { savedWsId = localStorage.getItem(STORAGE_KEYS.lastWorkspaceId) || ''; } catch {}
@@ -683,6 +703,7 @@ async function init() {
 
     const statusRes = await api.fetchStatus();
     ws.setSessionStatus(statusRes);
+    gitCtl?.syncTopbarAvailability();
     syncAuthSessionUI(statusRes);
     syncEngineBadge(statusRes);
 
@@ -2496,7 +2517,9 @@ function renderWorkspacePopoverLists() {
       const canDelete = itemWritable && (ws.isSharedAuthMode ? ownedCount >= 1 : ws.workspaces.length > 1);
       const kindTag = item.ownerId === 'system'
         ? 'sample'
-        : (ws.isSharedAuthMode && item.visibility === 'unlisted' ? 'shared' : `${item.fileCount} ${item.fileCount === 1 ? 'file' : 'files'}`);
+        : (item.vcsMode === 'git'
+          ? `git · ${item.gitBranch || 'HEAD'}`
+          : (ws.isSharedAuthMode && item.visibility === 'unlisted' ? 'shared' : `${item.fileCount} ${item.fileCount === 1 ? 'file' : 'files'}`));
       const renBtn = itemWritable
         ? `<button type="button" class="ws-pop-icon-btn" data-ws-rename="${escapeHTML(item.id)}" data-ws-title="${escapeHTML(item.title)}" aria-label="Rename workspace ${escapeHTML(item.title)}" title="Rename workspace">
              <svg class="ui-icon" width="12" height="12" aria-hidden="true"><use href="#ico-edit"></use></svg>
@@ -2561,6 +2584,10 @@ function renderFileExplorerTree() {
         const isCurrent = rec.path === ws.current.activePath;
         const modName = pathToModuleName(rec.path);
         const dirtyDot = rec.dirty ? `<span class="file-dirty-dot" aria-label="Unsaved changes"></span>` : '';
+        const gitBadge = gitCtl?.getFileBadge(rec.path);
+        const gitPill = gitBadge
+          ? `<span class="git-status-pill" data-tone="${escapeHTML(gitBadge.tone)}" title="Git: ${escapeHTML(gitBadge.label)}">${escapeHTML(gitBadge.code)}</span>`
+          : '';
         const rowActions = ws.canWriteCurrent
           ? `<span class="file-row-actions">
               <button type="button" class="file-row-btn" data-file-rename="${escapeHTML(rec.path)}" aria-label="Rename ${escapeHTML(rec.path)}" title="Rename">
@@ -2582,6 +2609,7 @@ function renderFileExplorerTree() {
             >
               <svg class="ui-icon" width="15" height="15" aria-hidden="true"><use href="#ico-file"></use></svg>
               <span class="file-tree-name">${escapeHTML(baseName)}</span>
+              ${gitPill}
               ${dirtyDot}
             </button>
             ${rowActions}

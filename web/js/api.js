@@ -179,4 +179,60 @@ export const api = {
       contentType: 'application/zip',
       body: arrayBuffer,
     }),
+  cloneGitWorkspace: (payload) =>
+    requestJSON('/api/workspaces/clone', {
+      method: 'POST',
+      timeoutMs: ELABORATE_TIMEOUT_MS,
+      body: payload,
+    }),
+  getWorkspaceGitStatus: (wsId) =>
+    requestJSON(`/api/workspaces/${encodeURIComponent(wsId)}/git/status`),
+  initWorkspaceGit: (wsId, payload = {}) =>
+    requestJSON(`/api/workspaces/${encodeURIComponent(wsId)}/git/init`, {
+      method: 'POST',
+      body: payload,
+    }),
+  updateWorkspaceGitConfig: (wsId, payload = {}) =>
+    requestJSON(`/api/workspaces/${encodeURIComponent(wsId)}/git/config`, {
+      method: 'POST',
+      body: payload,
+    }),
+  ensureWorkspaceDeployKey: (wsId, { regenerate = false } = {}) =>
+    requestJSON(`/api/workspaces/${encodeURIComponent(wsId)}/git/deploy-key`, {
+      method: 'POST',
+      body: { regenerate },
+    }),
+  switchWorkspaceGitBranch: (wsId, { branch, create = false }) =>
+    requestJSON(`/api/workspaces/${encodeURIComponent(wsId)}/git/branch`, {
+      method: 'POST',
+      timeoutMs: ELABORATE_TIMEOUT_MS,
+      body: { branch, create },
+    }),
+  commitWorkspaceGit: (wsId, payload) =>
+    requestJSON(`/api/workspaces/${encodeURIComponent(wsId)}/git/commit`, {
+      method: 'POST',
+      body: payload,
+    }),
+  syncWorkspaceGit: (wsId, payload = {}) =>
+    requestJSON(`/api/workspaces/${encodeURIComponent(wsId)}/git/sync`, {
+      method: 'POST',
+      timeoutMs: ELABORATE_TIMEOUT_MS,
+      body: payload,
+    }),
+  discardWorkspaceGit: (wsId, { paths = [] } = {}) =>
+    requestJSON(`/api/workspaces/${encodeURIComponent(wsId)}/git/discard`, {
+      method: 'POST',
+      timeoutMs: ELABORATE_TIMEOUT_MS,
+      body: { paths },
+    }),
+  listGitCredentials: () => requestJSON('/api/git/credentials'),
+  upsertGitCredential: (payload) =>
+    requestJSON('/api/git/credentials', {
+      method: 'PUT',
+      body: payload,
+    }),
+  deleteGitCredential: (id) =>
+    requestJSON(`/api/git/credentials?id=${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    }),
 };

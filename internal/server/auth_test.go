@@ -635,3 +635,91 @@ func TestUnownedWorkspaceClaimSkipAndPerUserQuota(t *testing.T) {
 		t.Fatalf("Bob workspace creation should be unaffected by Alice quota, got %d: %s", recBobCreate.Code, recBobCreate.Body.String())
 	}
 }
+
+func TestXForwardedForMultiHeaderPortStrippingMalformedStopAndLoopbackPeerGuard(t *testing.T) {
+	authCfg := AuthConfig{
+		Mode:                  AuthModeProxy,
+		TrustedProxyCIDRs:     "127.0.0.0/8,10.10.0.0/16",
+		ProxyUserHeader:       "X-Forwarded-User",
+		AllowPublicPlayground: true,
+	}
+	_, mux := buildAuthTestStack(t, t.TempDir(), authCfg, StoreConfig{SharedMode: true}, nil)
+	auth, err := NewAuthenticator(authCfg)
+	if err != nil {
+		t.Fatalf("NewAuthenticator: %v", err)
+	}
+
+	// 1. Multi-header `X-Forwarded-For`: client spoofs first header line, trusted proxy appends second header line.
+	multiXFF := newProxyReq(t, http.MethodGet, "/api/status", "", nil)
+	multiXFF.RemoteAddr = "10.10.0.2:41000"
+	multiXFF.Header.Del("X-Forwarded-For")
+	multiXFF.Header.Add("X-Forwarded-For", "1.2.3.4")
+	multiXFF.Header.Add("X-Forwarded-For", "203.0.113.55, 10.10.0.8")
+	if got := auth.ResolveActor(multiXFF).Key; got != "ip:203.0.113.55" {
+		t.Fatalf("expected multi-header XFF to resolve rightmost untrusted ip:203.0.113.55, got %q", got)
+	}
+
+	// 2. `ip:port` entries (both IPv4 and bracketed IPv6) strip ports cleanly.
+	v4PortReq := newProxyReq(t, http.MethodGet, "/api/status", "", nil)
+	v4PortReq.RemoteAddr = "10.10.0.2:41000"
+	v4PortReq.Header.Set("X-Forwarded-For", "198.51.100.88:54321, 10.10.0.5:8080")
+	if got := auth.ResolveActor(v4PortReq).Key; got != "ip:198.51.100.88" {
+		t.Fatalf("expected IPv4:port XFF to resolve ip:198.51.100.88, got %q", got)
+	}
+
+	v6PortReq := newProxyReq(t, http.MethodGet, "/api/status", "", nil)
+	v6PortReq.RemoteAddr = "10.10.0.2:41000"
+	v6PortReq.Header.Set("X-Forwarded-For", "[2001:db8::9]:8443, 10.10.0.5")
+	if got := auth.ResolveActor(v6PortReq).Key; got != "ip:2001:db8::9" {
+		t.Fatalf("expected [IPv6]:port XFF to resolve ip:2001:db8::9, got %q", got)
+	}
+
+	// 3. Malformed XFF token stops the right-to-left walk (`break`) rather than continuing into client-spoofed prefix.
+	malformedXFF := newProxyReq(t, http.MethodGet, "/api/status", "", nil)
+	malformedXFF.RemoteAddr = "10.10.0.2:41000"
+	malformedXFF.Header.Set("X-Forwarded-For", "1.2.3.4, not_an_ip_token, 10.10.0.5")
+	if got := auth.ResolveActor(malformedXFF).Key; got != "ip:10.10.0.2" {
+		t.Fatalf("expected malformed XFF hop to stop leftward walk and fall back to peer ip:10.10.0.2, got %q", got)
+	}
+
+	// 4. Multiple / conflicting `X-Forwarded-User` header lines are rejected with 403 (`ErrUntrustedProxy`).
+	for _, headers := range [][]string{
+		{"alice@example.edu", "bob@example.edu"},
+		{"alice@example.edu", ""},
+		{"", "alice@example.edu"},
+		{"alice@example.edu", "alice@example.edu"},
+	} {
+		dupReq := newProxyReq(t, http.MethodGet, "/api/status", "", nil)
+		dupReq.Header.Del("X-Forwarded-User")
+		for _, h := range headers {
+			dupReq.Header.Add("X-Forwarded-User", h)
+		}
+		recDup := httptest.NewRecorder()
+		mux.ServeHTTP(recDup, dupReq)
+		if recDup.Code != http.StatusForbidden {
+			t.Fatalf("expected 403 for multi-header X-Forwarded-User %v, got %d", headers, recDup.Code)
+		}
+	}
+
+	// 5. Non-loopback peer sending `Host: 127.0.0.1:8420` over plain HTTP is rejected with 403 (`ErrHTTPSRequired`),
+	//    while actual loopback peer (`127.0.0.1`) + loopback Host (`127.0.0.2:8420`) over plain HTTP is exempted.
+	remotePlainLoopHost := httptest.NewRequest(http.MethodGet, "/api/status", nil)
+	remotePlainLoopHost.Host = "127.0.0.1:8420"
+	remotePlainLoopHost.RemoteAddr = "10.10.0.5:41000"
+	remotePlainLoopHost.Header.Set("X-Forwarded-User", "alice@example.edu")
+	recRemotePlain := httptest.NewRecorder()
+	mux.ServeHTTP(recRemotePlain, remotePlainLoopHost)
+	if recRemotePlain.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 ErrHTTPSRequired when non-loopback proxy sends Host: 127.0.0.1 over plain HTTP, got %d", recRemotePlain.Code)
+	}
+
+	localPlainLoopHost := httptest.NewRequest(http.MethodGet, "/api/status", nil)
+	localPlainLoopHost.Host = "127.0.0.2:8420"
+	localPlainLoopHost.RemoteAddr = "127.0.0.1:41000"
+	localPlainLoopHost.Header.Set("X-Forwarded-User", "alice@example.edu")
+	recLocalPlain := httptest.NewRecorder()
+	mux.ServeHTTP(recLocalPlain, localPlainLoopHost)
+	if recLocalPlain.Code != http.StatusOK {
+		t.Fatalf("expected 200 OK when loopback proxy sends Host: 127.0.0.2:8420 over plain HTTP, got %d: %s", recLocalPlain.Code, recLocalPlain.Body.String())
+	}
+}

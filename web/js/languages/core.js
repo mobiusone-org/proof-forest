@@ -37,6 +37,119 @@ export function createIdentMatcher({
   return Object.freeze({ isIdentStart, isIdentPart, isValidIdentifier });
 }
 
+export const MATH_ABBREV_PREFIX_RE = /\\[A-Za-z.<>{}-]{0,14}$/;
+export const MATH_ABBREV_TOKEN_RE = /\\([A-Za-z.<>{}-]{1,14})$/;
+
+/**
+ * Converts a workspace-relative source file path (`TypeSafety/Syntax.lean`) into a dotted module name.
+ */
+export function pathToModuleName(relPath, extensions = null) {
+  let clean = String(relPath || '')
+    .replace(/\\/g, '/')
+    .replace(/^\/+/, '');
+  if (Array.isArray(extensions) && extensions.length > 0) {
+    const lower = clean.toLowerCase();
+    for (const ext of extensions) {
+      if (ext && lower.endsWith(ext.toLowerCase())) {
+        clean = clean.slice(0, clean.length - ext.length);
+        break;
+      }
+    }
+  } else {
+    clean = clean.replace(/\.[^./]+$/, '');
+  }
+  return clean.split('/').map((s) => s.trim()).filter(Boolean).join('.');
+}
+
+/**
+ * Scans a nested block comment, line comment, or double-quoted string literal starting at `startIdx`.
+ * Shared between `createProverTokenizer` and `scanCodeTokens` so lexical boundaries never diverge.
+ */
+export function scanInertToken(
+  source,
+  startIdx,
+  { lineComment = null, blockComment = null, doubleQuoteEscape = 'backslash' } = {},
+) {
+  const len = source.length;
+  const ch = source[startIdx];
+  const next = source[startIdx + 1];
+
+  if (blockComment && ch === blockComment.open[0] && next === blockComment.open[1]) {
+    const bOpen0 = blockComment.open[0];
+    const bOpen1 = blockComment.open[1];
+    const bClose0 = blockComment.close[0];
+    const bClose1 = blockComment.close[1];
+    let i = startIdx + 2;
+    let depth = 1;
+    while (i < len && depth > 0) {
+      if (source[i] === bOpen0 && source[i + 1] === bOpen1) {
+        depth++;
+        i += 2;
+      } else if (source[i] === bClose0 && source[i + 1] === bClose1) {
+        depth--;
+        i += 2;
+      } else {
+        i++;
+      }
+    }
+    return { start: startIdx, end: i, kind: 'comment' };
+  }
+
+  if (lineComment && ch === lineComment[0] && next === lineComment[1]) {
+    let i = startIdx + 2;
+    while (i < len && source[i] !== '\n') i++;
+    return { start: startIdx, end: i, kind: 'comment' };
+  }
+
+  if (ch === '"') {
+    let i = startIdx + 1;
+    while (i < len) {
+      if (doubleQuoteEscape === 'backslash' && source[i] === '\\') {
+        i += 2;
+        continue;
+      }
+      if (doubleQuoteEscape === 'doubled' && source[i] === '"' && source[i + 1] === '"') {
+        i += 2;
+        continue;
+      }
+      if (source[i] === '"') {
+        i++;
+        break;
+      }
+      i++;
+    }
+    return { start: startIdx, end: i, kind: 'string' };
+  }
+
+  return null;
+}
+
+/**
+ * Scans a dotted identifier chain (`Foo.bar.baz`) starting at `startIdx`.
+ */
+export function scanDottedIdentChain(
+  source,
+  startIdx,
+  isIdentStart = defaultIdentStart,
+  isIdentPart = null,
+) {
+  const partPred = isIdentPart || createIdentMatcher({ isIdentStart }).isIdentPart;
+  const len = source.length;
+  const segments = [];
+  let i = startIdx;
+  while (i < len && isIdentStart(source[i])) {
+    const segStart = i++;
+    while (i < len && partPred(source[i])) i++;
+    segments.push({ start: segStart, end: i, text: source.slice(segStart, i) });
+    if (source[i] === '.' && isIdentStart(source[i + 1])) {
+      i++;
+    } else {
+      break;
+    }
+  }
+  return { start: startIdx, end: i, segments };
+}
+
 /**
  * Builds a single-pass syntax tokenizer from a declarative language specification.
  */
@@ -62,19 +175,8 @@ export function createProverTokenizer(spec) {
     isIdentExtra = () => false,
   } = spec;
 
-  const isIdentPart = (ch) => {
-    if (!ch) return false;
-    if (isIdentStart(ch)) return true;
-    const code = ch.charCodeAt(0);
-    return (code >= 48 && code <= 57) || isIdentExtra(ch);
-  };
-
-  const bOpen0 = blockComment ? blockComment.open[0] : '';
-  const bOpen1 = blockComment ? blockComment.open[1] : '';
-  const bClose0 = blockComment ? blockComment.close[0] : '';
-  const bClose1 = blockComment ? blockComment.close[1] : '';
-  const lComm0 = lineComment ? lineComment[0] : '';
-  const lComm1 = lineComment ? lineComment[1] : '';
+  const { isIdentPart } = createIdentMatcher({ isIdentStart, isIdentExtra });
+  const inertOpts = { lineComment, blockComment, doubleQuoteEscape };
 
   return function tokenize(source) {
     const tokens = [];
@@ -91,52 +193,13 @@ export function createProverTokenizer(spec) {
         continue;
       }
 
-      if (blockComment && ch === bOpen0 && next === bOpen1) {
-        const start = i;
-        i += 2;
-        let depth = 1;
-        while (i < len && depth > 0) {
-          if (source[i] === bOpen0 && source[i + 1] === bOpen1) {
-            depth++;
-            i += 2;
-          } else if (source[i] === bClose0 && source[i + 1] === bClose1) {
-            depth--;
-            i += 2;
-          } else {
-            i++;
-          }
+      const inert = scanInertToken(source, i, inertOpts);
+      if (inert) {
+        tokens.push(inert);
+        if (inert.kind === 'string') {
+          expectDeclName = false;
         }
-        tokens.push({ start, end: i, kind: 'comment' });
-        continue;
-      }
-
-      if (lineComment && ch === lComm0 && next === lComm1) {
-        const start = i;
-        i += 2;
-        while (i < len && source[i] !== '\n') i++;
-        tokens.push({ start, end: i, kind: 'comment' });
-        continue;
-      }
-
-      if (ch === '"') {
-        const start = i++;
-        while (i < len) {
-          if (doubleQuoteEscape === 'backslash' && source[i] === '\\') {
-            i += 2;
-            continue;
-          }
-          if (doubleQuoteEscape === 'doubled' && source[i] === '"' && source[i + 1] === '"') {
-            i += 2;
-            continue;
-          }
-          if (source[i] === '"') {
-            i++;
-            break;
-          }
-          i++;
-        }
-        tokens.push({ start, end: i, kind: 'string' });
-        expectDeclName = false;
+        i = inert.end;
         continue;
       }
 
@@ -193,16 +256,9 @@ export function createProverTokenizer(spec) {
       }
 
       if (isIdentStart(ch)) {
-        const start = i++;
-        while (i < len) {
-          if (isIdentPart(source[i])) {
-            i++;
-          } else if (source[i] === '.' && isIdentStart(source[i + 1])) {
-            i++;
-          } else {
-            break;
-          }
-        }
+        const chain = scanDottedIdentChain(source, i, isIdentStart, isIdentPart);
+        const start = chain.start;
+        i = chain.end;
         const word = source.slice(start, i);
         if (holes.has(word)) {
           tokens.push({ start, end: i, kind: 'hole' });

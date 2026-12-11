@@ -7,6 +7,11 @@ export {
   createIdentMatcher,
   createProverTokenizer,
   stripHeaderCommentsOnLine,
+  pathToModuleName,
+  scanInertToken,
+  scanDottedIdentChain,
+  MATH_ABBREV_PREFIX_RE,
+  MATH_ABBREV_TOKEN_RE,
 } from './core.js';
 
 import { lean4Profile, LEAN4_ABBREVIATIONS } from './lean4.js';

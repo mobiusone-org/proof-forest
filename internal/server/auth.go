@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"strconv"
 	"strings"
 
 	"proof-forest/internal/lean"
@@ -224,34 +225,52 @@ func isTrustedProxyPeer(remoteAddr string, trustedNets []*net.IPNet) bool {
 	return false
 }
 
+func parseForwardedIPToken(raw string) net.IP {
+	cand := strings.TrimSpace(raw)
+	if cand == "" {
+		return nil
+	}
+	if ip := net.ParseIP(strings.Trim(cand, "[]")); ip != nil {
+		return ip
+	}
+	if host, portStr, err := net.SplitHostPort(cand); err == nil {
+		if p, pErr := strconv.Atoi(portStr); pErr == nil && p >= 0 && p <= 65535 {
+			return net.ParseIP(strings.Trim(host, "[]"))
+		}
+	}
+	return nil
+}
+
 func resolveClientActorKey(r *http.Request, trustedNets []*net.IPNet) string {
 	if r == nil {
 		return "ip:loopback"
 	}
 	if len(trustedNets) > 0 && isTrustedProxyPeer(r.RemoteAddr, trustedNets) {
-		if xff := strings.TrimSpace(r.Header.Get("X-Forwarded-For")); xff != "" {
-			parts := strings.Split(xff, ",")
-			// Walk right-to-left and pick the rightmost IP not inside `trustedNets`.
-			for i := len(parts) - 1; i >= 0; i-- {
-				cand := strings.TrimSpace(parts[i])
-				ip := net.ParseIP(cand)
-				if ip == nil {
-					continue
-				}
-				inTrusted := false
-				for _, n := range trustedNets {
-					if n.Contains(ip) {
-						inTrusted = true
+		if xffVals := r.Header.Values("X-Forwarded-For"); len(xffVals) > 0 {
+			if xff := strings.TrimSpace(strings.Join(xffVals, ", ")); xff != "" {
+				parts := strings.Split(xff, ",")
+				// Walk right-to-left and pick the rightmost IP not inside `trustedNets`.
+				// Stop immediately on any malformed hop rather than continuing into client-controlled prefixes.
+				for i := len(parts) - 1; i >= 0; i-- {
+					ip := parseForwardedIPToken(parts[i])
+					if ip == nil {
 						break
 					}
-				}
-				if !inTrusted {
-					return "ip:" + ip.String()
+					inTrusted := false
+					for _, n := range trustedNets {
+						if n.Contains(ip) {
+							inTrusted = true
+							break
+						}
+					}
+					if !inTrusted {
+						return "ip:" + ip.String()
+					}
 				}
 			}
 		}
-		if xri := strings.TrimSpace(r.Header.Get("X-Real-IP")); xri != "" {
-			if ip := net.ParseIP(xri); ip != nil {
+		if xriVals := r.Header.Values("X-Real-IP"); len(xriVals) == 1 {
+			if ip := parseForwardedIPToken(xriVals[0]); ip != nil {
 				return "ip:" + ip.String()
 			}
 		}
@@ -341,17 +360,31 @@ func (a *proxyAuthenticator) ResolvePrincipal(r *http.Request) (Principal, error
 	trustedPeer := r != nil && isTrustedProxyPeer(r.RemoteAddr, a.trustedNets)
 	rawUser := ""
 	if r != nil {
-		rawUser = strings.TrimSpace(r.Header.Get(a.userHeader))
+		vals := r.Header.Values(a.userHeader)
+		nonEmpty := 0
+		for _, v := range vals {
+			t := strings.TrimSpace(v)
+			if t != "" {
+				nonEmpty++
+				rawUser = t
+			}
+		}
+		if nonEmpty > 1 || (nonEmpty == 1 && len(vals) > 1) {
+			return Principal{}, ErrUntrustedProxy
+		}
 	}
 	if rawUser != "" && !trustedPeer {
 		return Principal{}, ErrUntrustedProxy
 	}
 
 	reqHost := ""
+	peerHost := ""
 	if r != nil {
 		reqHost, _ = splitNormalizedHostPort(r.Host)
+		peerHost, _ = splitNormalizedHostPort(r.RemoteAddr)
 	}
-	if reqHost != "" && !isLoopbackHost(reqHost) && !a.allowInsecureHTTP && !isHTTPSRequest(r, trustedPeer) {
+	loopbackPlainExempt := reqHost != "" && isLoopbackHost(reqHost) && peerHost != "" && isLoopbackHost(peerHost)
+	if !loopbackPlainExempt && !a.allowInsecureHTTP && !isHTTPSRequest(r, trustedPeer) {
 		return Principal{}, ErrHTTPSRequired
 	}
 

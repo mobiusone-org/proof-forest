@@ -2,7 +2,7 @@
 // Disk is the single source of truth for workspace files; layout lives strictly in SidecarLayout.
 
 import { api, isAbortError } from './api.js';
-import { normalizeLayout } from './history.js';
+import { normalizeLayout, normalizeNoteColor } from './history.js';
 import {
   resolveLanguageProfile,
   getRegisteredProfiles,
@@ -27,8 +27,7 @@ export function canonicalLayoutSig(layout) {
     folds: Object.keys(layout.foldedNodes || {}).filter((k) => layout.foldedNodes[k]).toSorted(),
     notes: (layout.notes || []).map((n) => {
       const anchor = typeof n.anchorNodeId === 'string' ? n.anchorNodeId.trim() : '';
-      const rawColor = String(n.color || 'slate');
-      const color = rawColor === 'cyan' ? 'sky' : rawColor;
+      const color = normalizeNoteColor(n.color);
       if (anchor) {
         return {
           id: n.id,
@@ -246,6 +245,7 @@ export class WorkspaceController {
         selectedNodeId: prev?.selectedNodeId || null,
         undoStack: prev?.undoStack || [],
         redoStack: prev?.redoStack || [],
+        pendingLayoutMigrations: prev?.pendingLayoutMigrations || [],
       });
     }
 
@@ -372,7 +372,15 @@ export class WorkspaceController {
       if (this.workspaces.length > 0) {
         await this.openWorkspace(this.workspaces[0].id);
       } else {
+        this.current.title = 'Proof Forest';
+        this.current.description = '';
+        this.current.templateId = '';
+        this.current.ownerId = '';
+        this.current.visibility = 'private';
+        this.current.canWrite = false;
+        this.cb.onWorkspaceCleared?.();
         this.cb.onWorkspaceListChanged?.();
+        this.cb.onTreeChanged?.();
       }
     } else {
       this.cb.onWorkspaceListChanged?.();
@@ -626,24 +634,41 @@ export class WorkspaceController {
     }
   }
 
-  recordServerMutatedResult(forest, layout, { persisted = true } = {}) {
-    const cur = this.activeFile;
-    if (!cur || !forest) return;
-    cur.source = forest.source || cur.source;
-    if (persisted && this.canWriteCurrent) {
-      cur.savedSource = cur.source;
+  recordServerMutatedResult(
+    forest,
+    layout,
+    { persisted = true, targetWsId = this.current.id, targetPath = this.current.activePath } = {},
+  ) {
+    if (!forest) return false;
+    if (targetWsId !== undefined && targetWsId !== this.current.id) {
+      return false;
     }
-    cur.layout = normalizeLayout(layout);
+    const rec = targetPath ? this.current.files.get(targetPath) : this.activeFile;
+    if (!rec) return false;
+    rec.source = forest.source || rec.source;
+    if (persisted && this.canWriteCurrent) {
+      rec.savedSource = rec.source;
+    }
+    if (layout) {
+      rec.layout = normalizeLayout(layout);
+    }
     this.current.sourceRev++;
-    cur.forest = forest;
-    cur.elaboratedSource = cur.source;
-    cur.elaboratedAtRev = this.current.sourceRev;
-    this._recomputeDirty(cur);
-    if (cur.dirty && this.canWriteCurrent) {
-      // If client-side layout also changed (e.g. positioning a newly created/extracted theorem), persist sidecar.
-      this.scheduleLayoutAutoSave(cur.layout);
+    rec.forest = forest;
+    rec.elaboratedSource = rec.source;
+    rec.elaboratedAtRev = this.current.sourceRev;
+    this._recomputeDirty(rec);
+    if (rec.dirty && this.canWriteCurrent) {
+      if (rec === this.activeFile) {
+        // If client-side layout also changed (e.g. positioning a newly created/extracted theorem), persist sidecar.
+        this.scheduleLayoutAutoSave(rec.layout);
+      } else {
+        this.persistFileRecord(rec, { elaborate: false }).catch((err) => {
+          this.cb.onSaveError?.(err);
+        });
+      }
     }
     this.cb.onTreeChanged?.();
+    return rec === this.activeFile;
   }
 
   async switchFile(targetPath) {
@@ -793,6 +818,7 @@ export class WorkspaceController {
       migrated.selectedNodeId = oldRec.selectedNodeId;
       migrated.undoStack = (oldRec.undoStack || []).map((s) => ({ ...s, filename: newPath }));
       migrated.redoStack = (oldRec.redoStack || []).map((s) => ({ ...s, filename: newPath }));
+      migrated.pendingLayoutMigrations = oldRec.pendingLayoutMigrations || [];
     }
 
     const active = this.activeFile;
@@ -841,7 +867,11 @@ export class WorkspaceController {
       else if (!mergeIntoCurrent) qs.set('title', zipFile.name.replace(/\.zip$/i, ''));
 
       const snap = await api.importWorkspaceZip(qs.toString(), await zipFile.arrayBuffer());
-      return this._applySnapshot(snap, { fitAfter: true, clearFiles: true, refreshList: true });
+      return this._applySnapshot(snap, {
+        fitAfter: mergeIntoCurrent ? (active) => !active.camera : true,
+        clearFiles: !mergeIntoCurrent,
+        refreshList: true,
+      });
     }
 
     const rawUploads = [];
@@ -857,12 +887,28 @@ export class WorkspaceController {
     }
 
     if (!this.session.canPersist) {
-      const sidecars = new Map();
+      const { suggestedTitle, stripped } = stripSharedUploadRootPrefix(rawUploads);
+      const sidecarsByExactPath = new Map();
+      const sidecarsByStem = new Map();
       const sources = [];
-      for (const item of rawUploads) {
+      for (const item of stripped) {
         if (item.path.toLowerCase().endsWith(SIDECAR_EXT)) {
-          const stem = item.path.slice(0, item.path.length - SIDECAR_EXT.length);
-          try { sidecars.set(stem, JSON.parse(item.content)); } catch {}
+          const prefix = item.path
+            .slice(0, item.path.length - SIDECAR_EXT.length)
+            .replace(/\\/g, '/')
+            .split('/')
+            .map((p) => p.trim())
+            .filter(Boolean)
+            .join('/');
+          if (!prefix) continue;
+          try {
+            const parsed = JSON.parse(item.content);
+            if (isSupportedSourcePath(prefix)) {
+              sidecarsByExactPath.set(prefix, parsed);
+            } else {
+              sidecarsByStem.set(prefix, parsed);
+            }
+          } catch {}
         } else {
           sources.push(item);
         }
@@ -870,19 +916,30 @@ export class WorkspaceController {
       if (sources.length === 0) {
         throw new Error('No valid proof source files found in selection.');
       }
-      const entries = sources.map((s) => {
+      const normSources = sources.map((s) => {
         const norm = normalizeClientSourcePath(s.path);
         const dot = norm.lastIndexOf('.');
         const stem = dot > 0 ? norm.slice(0, dot) : norm;
-        return {
-          path: norm,
-          source: s.content,
-          layout: sidecars.get(stem) || null,
-        };
+        return { norm, stem, content: s.content };
       });
+      const stemCounts = new Map();
+      for (const s of normSources) {
+        stemCounts.set(s.stem, (stemCounts.get(s.stem) || 0) + 1);
+      }
+      const entries = normSources
+        .map((s) => ({
+          path: s.norm,
+          source: s.content,
+          layout:
+            sidecarsByExactPath.get(s.norm) ||
+            (stemCounts.get(s.stem) === 1 ? sidecarsByStem.get(s.stem) : null) ||
+            null,
+        }))
+        .toSorted((a, b) => a.path.localeCompare(b.path));
       const localSnap = {
         id: '',
-        title: customTitle || entries[0].path.replace(/\.[^./]+$/, ''),
+        title: customTitle || suggestedTitle || entries[0].path.replace(/\.[^./]+$/, ''),
+        fileCount: entries.length,
         canWrite: false,
         visibility: 'private',
         activeFile: entries[0].path,
@@ -896,7 +953,11 @@ export class WorkspaceController {
       targetWorkspaceId: mergeIntoCurrent ? this.current.id : '',
       files: rawUploads,
     });
-    return this._applySnapshot(snap, { fitAfter: true, clearFiles: true, refreshList: true });
+    return this._applySnapshot(snap, {
+      fitAfter: mergeIntoCurrent ? (active) => !active.camera : true,
+      clearFiles: !mergeIntoCurrent,
+      refreshList: true,
+    });
   }
 
   async importDataTransfer(dataTransfer, { intoCurrent = false } = {}) {
@@ -921,6 +982,48 @@ export class WorkspaceController {
 
     return this.importBrowserFiles(dataTransfer.files, { intoCurrent });
   }
+}
+
+function stripSharedUploadRootPrefix(rawUploads) {
+  if (!Array.isArray(rawUploads) || rawUploads.length === 0) {
+    return { suggestedTitle: '', stripped: rawUploads || [] };
+  }
+  const splitItems = rawUploads.map((item) => ({
+    segs: String(item.path || '').split('/').filter(Boolean),
+    content: item.content,
+  }));
+  if (splitItems[0].segs.length < 2) {
+    return { suggestedTitle: '', stripped: rawUploads };
+  }
+  const candRoot = splitItems[0].segs[0];
+  let allShareRoot = true;
+  let usesRootAsModulePrefix = false;
+  for (const it of splitItems) {
+    if (it.segs.length < 2 || it.segs[0] !== candRoot) {
+      allShareRoot = false;
+      break;
+    }
+    const base = it.segs[it.segs.length - 1];
+    if (isSupportedSourcePath(base)) {
+      const prof = resolveLanguageProfile({ filename: base });
+      for (const imp of prof.parseImports(it.content, null)) {
+        if (imp.moduleName?.startsWith(`${candRoot}.`)) {
+          usesRootAsModulePrefix = true;
+          break;
+        }
+      }
+    }
+  }
+  if (!allShareRoot || usesRootAsModulePrefix) {
+    return { suggestedTitle: '', stripped: rawUploads };
+  }
+  return {
+    suggestedTitle: candRoot,
+    stripped: splitItems.map((it) => ({
+      path: it.segs.slice(1).join('/'),
+      content: it.content,
+    })),
+  };
 }
 
 async function readEntryRecursive(entry, parentPath, outFiles) {

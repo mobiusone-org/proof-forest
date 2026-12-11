@@ -15,6 +15,7 @@ import (
 	"path"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -790,21 +791,102 @@ func resolveSafeFileInWorkspace(wsDir, relPath string) (string, string, error) {
 	if err != nil {
 		return "", "", err
 	}
-	full := filepath.Clean(filepath.Join(wsDir, filepath.FromSlash(normRel)))
-	prefix := filepath.Clean(wsDir) + string(filepath.Separator)
+	cleanWs := filepath.Clean(wsDir)
+	full := filepath.Clean(filepath.Join(cleanWs, filepath.FromSlash(normRel)))
+	prefix := cleanWs + string(filepath.Separator)
 	if !strings.HasPrefix(full, prefix) {
 		return "", "", errors.New("file path escapes workspace directory")
 	}
-	if info, err := os.Lstat(full); err == nil && (info.Mode()&os.ModeSymlink != 0) {
-		return "", "", errors.New("symlinks inside workspace are disallowed")
+	cur := cleanWs
+	for _, seg := range strings.Split(normRel, "/") {
+		cur = filepath.Join(cur, seg)
+		info, statErr := os.Lstat(cur)
+		if statErr != nil {
+			if os.IsNotExist(statErr) {
+				break
+			}
+			return "", "", errors.New("unable to access workspace path")
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			return "", "", errors.New("symlinks inside workspace are disallowed")
+		}
 	}
 	return normRel, full, nil
 }
 
-// SidecarRelPathForSource returns the `.proof-forest.json` sidecar path for a normalized source path.
+func sourceStem(normSrcPath string) string {
+	return strings.TrimSuffix(normSrcPath, path.Ext(normSrcPath))
+}
+
+// SidecarRelPathForSource returns the canonical `.proof-forest.json` sidecar path for a normalized source path.
 func SidecarRelPathForSource(normSrcPath string) string {
-	ext := path.Ext(normSrcPath)
-	return strings.TrimSuffix(normSrcPath, ext) + SidecarExt
+	return sourceStem(normSrcPath) + SidecarExt
+}
+
+// qualifiedSidecarRelPathForSource returns `<file>.<ext>.proof-forest.json` used to disambiguate
+// sidecars when multiple prover files share the same stem in a folder (e.g. `Demo.lean` and `Demo.v`).
+func qualifiedSidecarRelPathForSource(normSrcPath string) string {
+	return normSrcPath + SidecarExt
+}
+
+func findSiblingSourcesOnDisk(wsDir, normSrcPath string) []string {
+	if wsDir == "" {
+		return nil
+	}
+	stem := sourceStem(normSrcPath)
+	var siblings []string
+	for _, ext := range lean.SupportedExtensions() {
+		cand := stem + ext
+		if strings.EqualFold(cand, normSrcPath) {
+			continue
+		}
+		_, fullCand, err := resolveSafeFileInWorkspace(wsDir, cand)
+		if err != nil {
+			continue
+		}
+		if info, stErr := os.Lstat(fullCand); stErr == nil && info.Mode().IsRegular() {
+			siblings = append(siblings, cand)
+		}
+	}
+	return siblings
+}
+
+func hasStemCollision(wsDir, normSrcPath string, incomingPaths map[string]bool) (bool, []string) {
+	stem := sourceStem(normSrcPath)
+	collides := false
+	for other := range incomingPaths {
+		if !strings.EqualFold(other, normSrcPath) && sourceStem(other) == stem {
+			collides = true
+			break
+		}
+	}
+	diskSibs := findSiblingSourcesOnDisk(wsDir, normSrcPath)
+	if len(diskSibs) > 0 {
+		collides = true
+	}
+	return collides, diskSibs
+}
+
+func existingSidecarsForSourceOnDisk(wsDir, normSrcPath string) []string {
+	if wsDir == "" {
+		return nil
+	}
+	var out []string
+	qualRel := qualifiedSidecarRelPathForSource(normSrcPath)
+	if _, fullQual, err := resolveSafeFileInWorkspace(wsDir, qualRel); err == nil {
+		if info, stErr := os.Lstat(fullQual); stErr == nil && info.Mode().IsRegular() {
+			out = append(out, fullQual)
+		}
+	}
+	if len(findSiblingSourcesOnDisk(wsDir, normSrcPath)) == 0 {
+		legRel := SidecarRelPathForSource(normSrcPath)
+		if _, fullLeg, err := resolveSafeFileInWorkspace(wsDir, legRel); err == nil {
+			if info, stErr := os.Lstat(fullLeg); stErr == nil && info.Mode().IsRegular() {
+				out = append(out, fullLeg)
+			}
+		}
+	}
+	return out
 }
 
 // SourceMapFromEntries builds a `path -> source` map from workspace file entries.
@@ -817,43 +899,67 @@ func SourceMapFromEntries(files []WorkspaceFileEntry) map[string]string {
 }
 
 func (s *WorkspaceStore) writeWorkspaceFile(wsDir, rawSrcPath, source string, layout *lean.SidecarLayout, updateLayout bool) error {
-	normSrc, err := lean.NormalizeSourceWorkspacePath(rawSrcPath)
+	pw, err := buildProjectedFileWrite(rawSrcPath, source, layout, updateLayout)
 	if err != nil {
 		return err
 	}
-	_, fullSrc, err := resolveSafeFileInWorkspace(wsDir, normSrc)
-	if err != nil {
+	if err := validateProjectedFilesystemCollisions(wsDir, []string{pw.normPath}, map[string]projectedFileWrite{pw.normPath: pw}); err != nil {
 		return err
 	}
+	return s.writeProjectedWorkspaceFile(wsDir, pw, nil)
+}
 
-	drv := lean.DriverForFilename(normSrc)
-	if updateLayout && layout == nil {
-		layout = drv.ExtractEmbeddedLayout(source)
+func (s *WorkspaceStore) writeProjectedWorkspaceFile(wsDir string, pw projectedFileWrite, incomingPaths map[string]bool) error {
+	_, fullSrc, err := resolveSafeFileInWorkspace(wsDir, pw.normPath)
+	if err != nil {
+		return err
 	}
-	cleanSrc := drv.StripEmbeddedLayout(source)
+	_, preStatErr := os.Lstat(fullSrc)
+	wasNewFile := os.IsNotExist(preStatErr)
+
+	collides, diskSibs := hasStemCollision(wsDir, pw.normPath, incomingPaths)
+	if collides && wasNewFile && len(diskSibs) == 1 {
+		// Migrate the sole pre-existing sibling's `<Stem>.proof-forest.json` to `<Stem>.<sibExt>.proof-forest.json`
+		// before writing the colliding language file so neither language overwrites the other's layout.
+		legRel := SidecarRelPathForSource(pw.normPath)
+		sibQualRel := qualifiedSidecarRelPathForSource(diskSibs[0])
+		if _, fullLeg, e1 := resolveSafeFileInWorkspace(wsDir, legRel); e1 == nil {
+			if _, fullSibQual, e2 := resolveSafeFileInWorkspace(wsDir, sibQualRel); e2 == nil {
+				if _, stLeg := os.Lstat(fullLeg); stLeg == nil {
+					if _, stQual := os.Lstat(fullSibQual); os.IsNotExist(stQual) {
+						_ = os.Rename(fullLeg, fullSibQual)
+					}
+				}
+			}
+		}
+	}
 
 	if err := os.MkdirAll(filepath.Dir(fullSrc), 0o755); err != nil {
 		return err
 	}
-	if err := atomicWriteFile(fullSrc, []byte(cleanSrc)); err != nil {
+	if err := atomicWriteFile(fullSrc, pw.cleanContent); err != nil {
 		return err
 	}
 
-	if !updateLayout {
+	if !pw.updateLayout {
 		return nil
 	}
 
-	scRel := SidecarRelPathForSource(normSrc)
+	scRel := SidecarRelPathForSource(pw.normPath)
+	if collides {
+		scRel = qualifiedSidecarRelPathForSource(pw.normPath)
+	} else {
+		// Clean up any stale extension-qualified sidecar if a sibling was previously removed.
+		if _, fullQual, qErr := resolveSafeFileInWorkspace(wsDir, qualifiedSidecarRelPathForSource(pw.normPath)); qErr == nil {
+			_ = os.Remove(fullQual)
+		}
+	}
 	_, fullSidecar, err := resolveSafeFileInWorkspace(wsDir, scRel)
 	if err != nil {
 		return err
 	}
-	if layout.HasContent() {
-		scBytes, mErr := json.MarshalIndent(layout, "", "  ")
-		if mErr != nil {
-			return mErr
-		}
-		if err := atomicWriteFile(fullSidecar, append(scBytes, '\n')); err != nil {
+	if len(pw.sidecarContent) > 0 {
+		if err := atomicWriteFile(fullSidecar, pw.sidecarContent); err != nil {
 			return err
 		}
 	} else {
@@ -864,10 +970,30 @@ func (s *WorkspaceStore) writeWorkspaceFile(wsDir, rawSrcPath, source string, la
 	return nil
 }
 
+func ensureSafeWriteTarget(targetPath string) error {
+	if info, err := os.Lstat(targetPath); err == nil {
+		if info.Mode()&os.ModeSymlink != 0 {
+			return errors.New("symlinks inside workspace are disallowed")
+		}
+		if info.IsDir() {
+			return errors.New("target file path conflicts with an existing directory")
+		}
+	} else if !os.IsNotExist(err) {
+		return errors.New("unable to inspect target file path")
+	}
+	return nil
+}
+
 func atomicWriteFile(targetPath string, content []byte) error {
+	if err := ensureSafeWriteTarget(targetPath); err != nil {
+		return err
+	}
 	dir := filepath.Dir(targetPath)
 	tmp, err := os.CreateTemp(dir, ".proof-forest-tmp-*")
 	if err != nil {
+		if sErr := ensureSafeWriteTarget(targetPath); sErr != nil {
+			return sErr
+		}
 		return os.WriteFile(targetPath, content, 0o644)
 	}
 	tmpName := tmp.Name()
@@ -881,50 +1007,37 @@ func atomicWriteFile(targetPath string, content []byte) error {
 		return cErr
 	}
 	_ = os.Chmod(tmpName, 0o644)
+	if err := ensureSafeWriteTarget(targetPath); err != nil {
+		_ = os.Remove(tmpName)
+		return err
+	}
 	if rErr := os.Rename(tmpName, targetPath); rErr != nil {
 		_ = os.Remove(tmpName)
+		if sErr := ensureSafeWriteTarget(targetPath); sErr != nil {
+			return sErr
+		}
 		return os.WriteFile(targetPath, content, 0o644)
 	}
 	return nil
 }
 
-type diskProjectMeta struct {
-	ID          string `json:"id"`
-	Title       string `json:"title"`
-	Description string `json:"description,omitempty"`
-	TemplateID  string `json:"templateId,omitempty"`
-	OwnerID     string `json:"ownerId,omitempty"`
-	Visibility  string `json:"visibility,omitempty"`
-	ActiveFile  string `json:"activeFile"`
-	FileCount   int    `json:"fileCount"`
-	UpdatedAt   string `json:"updatedAt"`
-}
-
 func readProjectMetaFile(wsDir, wsID string) WorkspaceMeta {
 	metaPath := filepath.Join(wsDir, projectMetaFilename)
-	var raw diskProjectMeta
+	var raw WorkspaceMeta
 	if b, err := os.ReadFile(metaPath); err == nil {
 		_ = json.Unmarshal(b, &raw)
 	}
-	title := strings.TrimSpace(raw.Title)
-	if title == "" {
-		title = wsID
+	raw.ID = wsID
+	raw.Title = strings.TrimSpace(raw.Title)
+	if raw.Title == "" {
+		raw.Title = wsID
 	}
-	vis := raw.Visibility
-	if vis == "" {
-		vis = VisibilityPrivate
+	raw.OwnerID = strings.TrimSpace(raw.OwnerID)
+	if raw.Visibility == "" {
+		raw.Visibility = VisibilityPrivate
 	}
-	return WorkspaceMeta{
-		ID:          wsID,
-		Title:       title,
-		Description: raw.Description,
-		TemplateID:  raw.TemplateID,
-		OwnerID:     strings.TrimSpace(raw.OwnerID),
-		Visibility:  vis,
-		ActiveFile:  raw.ActiveFile,
-		FileCount:   raw.FileCount,
-		UpdatedAt:   raw.UpdatedAt,
-	}
+	raw.CanWrite = false
+	return raw
 }
 
 func writeProjectMetaFile(wsDir string, meta WorkspaceMeta) error {
@@ -933,17 +1046,13 @@ func writeProjectMetaFile(wsDir string, meta WorkspaceMeta) error {
 	if err != nil {
 		vis = VisibilityPrivate
 	}
-	disk := diskProjectMeta{
-		ID:          meta.ID,
-		Title:       meta.Title,
-		Description: meta.Description,
-		TemplateID:  meta.TemplateID,
-		OwnerID:     strings.TrimSpace(meta.OwnerID),
-		Visibility:  vis,
-		ActiveFile:  meta.ActiveFile,
-		FileCount:   meta.FileCount,
-		UpdatedAt:   meta.UpdatedAt,
-	}
+	meta.OwnerID = strings.TrimSpace(meta.OwnerID)
+	meta.Visibility = vis
+	meta.CanWrite = false
+	disk := struct {
+		WorkspaceMeta
+		CanWrite bool `json:"canWrite,omitempty"`
+	}{WorkspaceMeta: meta}
 	b, err := json.MarshalIndent(disk, "", "  ")
 	if err != nil {
 		return err
@@ -1017,6 +1126,22 @@ func (s *WorkspaceStore) scanWorkspaceFiles(wsDir string) ([]WorkspaceFileEntry,
 	if err != nil {
 		return nil, err
 	}
+	stemCounts := make(map[string]int, len(paths))
+	for _, item := range paths {
+		stemCounts[sourceStem(item.relPOSIX)]++
+	}
+	tryReadSidecar := func(scRel string) *lean.SidecarLayout {
+		if _, scFull, scErr := resolveSafeFileInWorkspace(wsDir, scRel); scErr == nil {
+			if scBytes, sErr := os.ReadFile(scFull); sErr == nil {
+				var parsed lean.SidecarLayout
+				if json.Unmarshal(scBytes, &parsed) == nil {
+					return &parsed
+				}
+			}
+		}
+		return nil
+	}
+
 	files := make([]WorkspaceFileEntry, 0, len(paths))
 	for _, item := range paths {
 		rawBytes, readErr := os.ReadFile(item.fullPath)
@@ -1025,16 +1150,9 @@ func (s *WorkspaceStore) scanWorkspaceFiles(wsDir string) ([]WorkspaceFileEntry,
 		}
 		rawStr := string(rawBytes)
 		drv := lean.DriverForFilename(item.relPOSIX)
-		var layout *lean.SidecarLayout
-
-		scRel := SidecarRelPathForSource(item.relPOSIX)
-		if _, scFull, scErr := resolveSafeFileInWorkspace(wsDir, scRel); scErr == nil {
-			if scBytes, sErr := os.ReadFile(scFull); sErr == nil {
-				var parsed lean.SidecarLayout
-				if json.Unmarshal(scBytes, &parsed) == nil {
-					layout = &parsed
-				}
-			}
+		layout := tryReadSidecar(qualifiedSidecarRelPathForSource(item.relPOSIX))
+		if layout == nil && stemCounts[sourceStem(item.relPOSIX)] == 1 {
+			layout = tryReadSidecar(SidecarRelPathForSource(item.relPOSIX))
 		}
 		if layout == nil {
 			layout = drv.ExtractEmbeddedLayout(rawStr)
@@ -1223,6 +1341,7 @@ func (s *WorkspaceStore) ForkWorkspace(sourceWsID, newOwnerID, customTitle, acti
 	sort.Strings(order)
 
 	projected := make(map[string]projectedFileWrite, len(mergedByPath))
+	incomingPaths := make(map[string]bool, len(mergedByPath))
 	for _, relPath := range order {
 		ent := mergedByPath[relPath]
 		pw, pErr := buildProjectedFileWrite(ent.Path, ent.Source, ent.Layout, true)
@@ -1230,6 +1349,10 @@ func (s *WorkspaceStore) ForkWorkspace(sourceWsID, newOwnerID, customTitle, acti
 			return nil, pErr
 		}
 		projected[relPath] = pw
+		incomingPaths[relPath] = true
+	}
+	if err := validateProjectedFilesystemCollisions("", order, projected); err != nil {
+		return nil, err
 	}
 	if err := s.checkProjectedWorkspaceLimits("", projected); err != nil {
 		return nil, err
@@ -1258,8 +1381,7 @@ func (s *WorkspaceStore) ForkWorkspace(sourceWsID, newOwnerID, customTitle, acti
 	}
 
 	for _, relPath := range order {
-		ent := mergedByPath[relPath]
-		if err := s.writeWorkspaceFile(wsDir, ent.Path, ent.Source, ent.Layout, true); err != nil {
+		if err := s.writeProjectedWorkspaceFile(wsDir, projected[relPath], incomingPaths); err != nil {
 			abort()
 			return nil, err
 		}
@@ -1500,12 +1622,19 @@ func (s *WorkspaceStore) SaveFiles(wsID string, updates []BatchFileUpdate, activ
 	}
 
 	projected := make(map[string]projectedFileWrite, len(validated))
+	incomingPaths := make(map[string]bool, len(validated))
+	order := make([]string, 0, len(validated))
 	for _, item := range validated {
 		pw, pErr := buildProjectedFileWrite(item.normPath, item.source, item.layout, item.updateLayout)
 		if pErr != nil {
 			return nil, nil, pErr
 		}
 		projected[item.normPath] = pw
+		incomingPaths[item.normPath] = true
+		order = append(order, item.normPath)
+	}
+	if err := validateProjectedFilesystemCollisions(wsDir, order, projected); err != nil {
+		return nil, nil, err
 	}
 	if err := s.checkProjectedWorkspaceLimits(wsDir, projected); err != nil {
 		return nil, nil, err
@@ -1513,7 +1642,7 @@ func (s *WorkspaceStore) SaveFiles(wsID string, updates []BatchFileUpdate, activ
 
 	savedPaths := make([]string, 0, len(validated))
 	for _, item := range validated {
-		if err := s.writeWorkspaceFile(wsDir, item.normPath, item.source, item.layout, item.updateLayout); err != nil {
+		if err := s.writeProjectedWorkspaceFile(wsDir, projected[item.normPath], incomingPaths); err != nil {
 			return nil, nil, err
 		}
 		savedPaths = append(savedPaths, item.normPath)
@@ -1612,6 +1741,12 @@ func (s *WorkspaceStore) RenameEntry(wsID, oldPath, newPath string) (*WorkspaceS
 		if _, existsErr := os.Stat(fullNewSrc); existsErr == nil {
 			return nil, "", fmt.Errorf("file %q already exists", normNewSrc)
 		}
+		oldSidecars := existingSidecarsForSourceOnDisk(wsDir, normOld)
+		var fullOldSc string
+		if len(oldSidecars) > 0 {
+			fullOldSc = oldSidecars[0]
+		}
+
 		if err := os.MkdirAll(filepath.Dir(fullNewSrc), 0o755); err != nil {
 			return nil, "", err
 		}
@@ -1619,13 +1754,29 @@ func (s *WorkspaceStore) RenameEntry(wsID, oldPath, newPath string) (*WorkspaceS
 			return nil, "", err
 		}
 
-		oldScRel := SidecarRelPathForSource(normOld)
-		newScRel := SidecarRelPathForSource(normNewSrc)
-		if _, fullOldSc, sErr1 := resolveSafeFileInWorkspace(wsDir, oldScRel); sErr1 == nil {
-			if _, fullNewSc, sErr2 := resolveSafeFileInWorkspace(wsDir, newScRel); sErr2 == nil {
-				if _, stErr := os.Stat(fullOldSc); stErr == nil {
-					_ = os.Rename(fullOldSc, fullNewSc)
+		if fullOldSc != "" {
+			newSibs := findSiblingSourcesOnDisk(wsDir, normNewSrc)
+			newScRel := SidecarRelPathForSource(normNewSrc)
+			if len(newSibs) > 0 {
+				if len(newSibs) == 1 {
+					legRel := SidecarRelPathForSource(normNewSrc)
+					sibQualRel := qualifiedSidecarRelPathForSource(newSibs[0])
+					if _, fullLeg, e1 := resolveSafeFileInWorkspace(wsDir, legRel); e1 == nil {
+						if _, fullSibQual, e2 := resolveSafeFileInWorkspace(wsDir, sibQualRel); e2 == nil {
+							if fullLeg != fullOldSc {
+								if _, stLeg := os.Lstat(fullLeg); stLeg == nil {
+									if _, stQual := os.Lstat(fullSibQual); os.IsNotExist(stQual) {
+										_ = os.Rename(fullLeg, fullSibQual)
+									}
+								}
+							}
+						}
+					}
 				}
+				newScRel = qualifiedSidecarRelPathForSource(normNewSrc)
+			}
+			if _, fullNewSc, sErr := resolveSafeFileInWorkspace(wsDir, newScRel); sErr == nil {
+				_ = os.Rename(fullOldSc, fullNewSc)
 			}
 		}
 
@@ -1673,9 +1824,13 @@ func (s *WorkspaceStore) DeleteEntry(wsID, targetPath string) (*WorkspaceSnapsho
 			return nil, err
 		}
 		if lean.HasSupportedExtension(normTarget) {
-			scRel := SidecarRelPathForSource(normTarget)
-			if _, fullSc, sErr := resolveSafeFileInWorkspace(wsDir, scRel); sErr == nil {
-				_ = os.Remove(fullSc)
+			if _, fullQual, qErr := resolveSafeFileInWorkspace(wsDir, qualifiedSidecarRelPathForSource(normTarget)); qErr == nil {
+				_ = os.Remove(fullQual)
+			}
+			if len(findSiblingSourcesOnDisk(wsDir, normTarget)) == 0 {
+				if _, fullSc, sErr := resolveSafeFileInWorkspace(wsDir, SidecarRelPathForSource(normTarget)); sErr == nil {
+					_ = os.Remove(fullSc)
+				}
 			}
 		}
 	}
@@ -1728,6 +1883,8 @@ func (s *WorkspaceStore) ImportEntries(ownerID, title, targetWsID string, entrie
 	}
 
 	projected := make(map[string]projectedFileWrite, len(entries))
+	incomingPaths := make(map[string]bool, len(entries))
+	var order []string
 	for _, ent := range entries {
 		normSrc, nErr := lean.NormalizeSourceWorkspacePath(ent.Path)
 		if nErr != nil {
@@ -1737,6 +1894,10 @@ func (s *WorkspaceStore) ImportEntries(ownerID, title, targetWsID string, entrie
 		if pErr != nil {
 			return nil, pErr
 		}
+		if !incomingPaths[normSrc] {
+			incomingPaths[normSrc] = true
+			order = append(order, normSrc)
+		}
 		projected[normSrc] = pw
 	}
 	if len(projected) == 0 {
@@ -1745,12 +1906,15 @@ func (s *WorkspaceStore) ImportEntries(ownerID, title, targetWsID string, entrie
 
 	wsID := strings.TrimSpace(targetWsID)
 	if wsID == "" {
+		if err := validateProjectedFilesystemCollisions("", order, projected); err != nil {
+			return nil, err
+		}
 		if err := s.checkProjectedWorkspaceLimits("", projected); err != nil {
 			return nil, err
 		}
 		cleanTitle := strings.TrimSpace(title)
 		if cleanTitle == "" {
-			base := path.Base(entries[0].Path)
+			base := path.Base(order[0])
 			cleanTitle = strings.TrimSuffix(base, path.Ext(base))
 		}
 		newID, wsDir, commit, abort, err := s.reserveNewWorkspaceLock(cleanTitle, ownerID)
@@ -1761,7 +1925,7 @@ func (s *WorkspaceStore) ImportEntries(ownerID, title, targetWsID string, entrie
 			abort()
 			return nil, err
 		}
-		firstImportedPath, wErr := s.writeImportedEntriesToDir(wsDir, entries)
+		firstImportedPath, wErr := s.writeProjectedEntriesToDir(wsDir, order, projected, incomingPaths)
 		if wErr != nil {
 			abort()
 			return nil, wErr
@@ -1795,11 +1959,14 @@ func (s *WorkspaceStore) ImportEntries(ownerID, title, targetWsID string, entrie
 	}
 	defer unlock()
 
+	if err := validateProjectedFilesystemCollisions(wsDir, order, projected); err != nil {
+		return nil, err
+	}
 	if err := s.checkProjectedWorkspaceLimits(wsDir, projected); err != nil {
 		return nil, err
 	}
 
-	firstImportedPath, wErr := s.writeImportedEntriesToDir(wsDir, entries)
+	firstImportedPath, wErr := s.writeProjectedEntriesToDir(wsDir, order, projected, incomingPaths)
 	if wErr != nil {
 		return nil, wErr
 	}
@@ -1818,37 +1985,103 @@ func (s *WorkspaceStore) ImportEntries(ownerID, title, targetWsID string, entrie
 }
 
 type projectedFileWrite struct {
-	cleanBytes   int64
-	sidecarBytes int64
-	updateLayout bool
+	normPath       string
+	cleanContent   []byte
+	sidecarContent []byte
+	updateLayout   bool
 }
 
-func buildProjectedFileWrite(normSrc, source string, layout *lean.SidecarLayout, updateLayout bool) (projectedFileWrite, error) {
+func buildProjectedFileWrite(rawSrcPath, source string, layout *lean.SidecarLayout, updateLayout bool) (projectedFileWrite, error) {
+	normSrc, err := lean.NormalizeSourceWorkspacePath(rawSrcPath)
+	if err != nil {
+		return projectedFileWrite{}, err
+	}
 	drv := lean.DriverForFilename(normSrc)
 	if updateLayout && layout == nil {
 		layout = drv.ExtractEmbeddedLayout(source)
 	}
 	cleanSrc := drv.StripEmbeddedLayout(source)
-	var scBytes int64
+	var scContent []byte
 	if updateLayout && layout.HasContent() {
-		marshaled, err := json.MarshalIndent(layout, "", "  ")
-		if err != nil {
-			return projectedFileWrite{}, err
+		marshaled, mErr := json.MarshalIndent(layout, "", "  ")
+		if mErr != nil {
+			return projectedFileWrite{}, mErr
 		}
-		scBytes = int64(len(marshaled) + 1)
+		scContent = append(marshaled, '\n')
 	}
 	return projectedFileWrite{
-		cleanBytes:   int64(len(cleanSrc)),
-		sidecarBytes: scBytes,
-		updateLayout: updateLayout,
+		normPath:       normSrc,
+		cleanContent:   []byte(cleanSrc),
+		sidecarContent: scContent,
+		updateLayout:   updateLayout,
 	}, nil
+}
+
+// validateProjectedFilesystemCollisions verifies before touching disk that no incoming file path
+// collides with a directory prefix of another incoming file or with an existing file/directory/symlink on disk.
+func validateProjectedFilesystemCollisions(wsDir string, order []string, projected map[string]projectedFileWrite) error {
+	incomingPaths := make(map[string]bool, len(projected))
+	for k := range projected {
+		incomingPaths[k] = true
+	}
+
+	fileTargets := make([]string, 0, len(order)*2)
+	for _, relPath := range order {
+		pw := projected[relPath]
+		fileTargets = append(fileTargets, pw.normPath)
+		if pw.updateLayout {
+			collides, _ := hasStemCollision(wsDir, pw.normPath, incomingPaths)
+			if collides {
+				fileTargets = append(fileTargets, qualifiedSidecarRelPathForSource(pw.normPath))
+			} else {
+				fileTargets = append(fileTargets, SidecarRelPathForSource(pw.normPath))
+			}
+		}
+	}
+
+	dirAncestors := make(map[string]string, len(fileTargets))
+	for _, ft := range fileTargets {
+		for dir := path.Dir(ft); dir != "." && dir != "/" && dir != ""; dir = path.Dir(dir) {
+			if _, exists := dirAncestors[dir]; !exists {
+				dirAncestors[dir] = ft
+			}
+		}
+	}
+	for _, ft := range fileTargets {
+		if child, isDir := dirAncestors[ft]; isDir {
+			return fmt.Errorf("file path %q conflicts with folder path of %q", ft, child)
+		}
+	}
+
+	if wsDir == "" {
+		return nil
+	}
+	cleanWs := filepath.Clean(wsDir)
+	for _, ft := range fileTargets {
+		normRel, fullTarget, err := resolveSafeFileInWorkspace(cleanWs, ft)
+		if err != nil {
+			return err
+		}
+		segs := strings.Split(normRel, "/")
+		cur := cleanWs
+		for _, seg := range segs[:len(segs)-1] {
+			cur = filepath.Join(cur, seg)
+			if info, stErr := os.Lstat(cur); stErr == nil && !info.IsDir() {
+				return fmt.Errorf("parent folder of %q conflicts with an existing file", normRel)
+			}
+		}
+		if info, stErr := os.Lstat(fullTarget); stErr == nil && info.IsDir() {
+			return fmt.Errorf("file path %q conflicts with an existing folder", normRel)
+		}
+	}
+	return nil
 }
 
 func (s *WorkspaceStore) checkProjectedWorkspaceLimits(wsDir string, incoming map[string]projectedFileWrite) error {
 	fileCount := len(incoming)
 	var totalBytes int64
 	for _, pw := range incoming {
-		totalBytes += pw.cleanBytes + pw.sidecarBytes
+		totalBytes += int64(len(pw.cleanContent)) + int64(len(pw.sidecarContent))
 	}
 
 	if wsDir != "" {
@@ -1859,8 +2092,7 @@ func (s *WorkspaceStore) checkProjectedWorkspaceLimits(wsDir string, incoming ma
 		for _, item := range existingPaths {
 			if pw, overwritten := incoming[item.relPOSIX]; overwritten {
 				if !pw.updateLayout {
-					scRel := SidecarRelPathForSource(item.relPOSIX)
-					if _, scFull, sErr := resolveSafeFileInWorkspace(wsDir, scRel); sErr == nil {
+					for _, scFull := range existingSidecarsForSourceOnDisk(wsDir, item.relPOSIX) {
 						if st, stErr := os.Stat(scFull); stErr == nil {
 							totalBytes += st.Size()
 						}
@@ -1872,8 +2104,7 @@ func (s *WorkspaceStore) checkProjectedWorkspaceLimits(wsDir string, incoming ma
 			if st, stErr := os.Stat(item.fullPath); stErr == nil {
 				totalBytes += st.Size()
 			}
-			scRel := SidecarRelPathForSource(item.relPOSIX)
-			if _, scFull, sErr := resolveSafeFileInWorkspace(wsDir, scRel); sErr == nil {
+			for _, scFull := range existingSidecarsForSourceOnDisk(wsDir, item.relPOSIX) {
 				if st, stErr := os.Stat(scFull); stErr == nil {
 					totalBytes += st.Size()
 				}
@@ -1890,14 +2121,10 @@ func (s *WorkspaceStore) checkProjectedWorkspaceLimits(wsDir string, incoming ma
 	return nil
 }
 
-func (s *WorkspaceStore) writeImportedEntriesToDir(wsDir string, entries []WorkspaceFileEntry) (string, error) {
+func (s *WorkspaceStore) writeProjectedEntriesToDir(wsDir string, order []string, projected map[string]projectedFileWrite, incomingPaths map[string]bool) (string, error) {
 	var firstImportedPath string
-	for _, ent := range entries {
-		normSrc, nErr := lean.NormalizeSourceWorkspacePath(ent.Path)
-		if nErr != nil {
-			continue
-		}
-		if err := s.writeWorkspaceFile(wsDir, normSrc, ent.Source, ent.Layout, true); err != nil {
+	for _, normSrc := range order {
+		if err := s.writeProjectedWorkspaceFile(wsDir, projected[normSrc], incomingPaths); err != nil {
 			return "", err
 		}
 		if firstImportedPath == "" {
@@ -1959,6 +2186,7 @@ func PairRawUploadFiles(rawFiles []RawUploadFile) (suggestedTitle string, paired
 	}
 
 	srcByPath := map[string]string{}
+	sidecarByExactPath := map[string]*lean.SidecarLayout{}
 	sidecarByStem := map[string]*lean.SidecarLayout{}
 
 	for _, u := range usable {
@@ -1969,10 +2197,14 @@ func PairRawUploadFiles(rawFiles []RawUploadFile) (suggestedTitle string, paired
 		}
 		lower := strings.ToLower(norm)
 		if strings.HasSuffix(lower, SidecarExt) {
-			stem := norm[:len(norm)-len(SidecarExt)]
+			prefix := norm[:len(norm)-len(SidecarExt)]
 			var sc lean.SidecarLayout
 			if json.Unmarshal([]byte(u.content), &sc) == nil {
-				sidecarByStem[stem] = &sc
+				if lean.HasSupportedExtension(prefix) {
+					sidecarByExactPath[prefix] = &sc
+				} else {
+					sidecarByStem[prefix] = &sc
+				}
 			}
 		} else if lean.HasSupportedExtension(norm) {
 			srcByPath[norm] = u.content
@@ -1984,16 +2216,21 @@ func PairRawUploadFiles(rawFiles []RawUploadFile) (suggestedTitle string, paired
 	}
 
 	paths := make([]string, 0, len(srcByPath))
+	stemCounts := make(map[string]int, len(srcByPath))
 	for p := range srcByPath {
 		paths = append(paths, p)
+		stemCounts[sourceStem(p)]++
 	}
 	sort.Strings(paths)
 
 	for _, p := range paths {
 		rawSrc := srcByPath[p]
 		drv := lean.DriverForFilename(p)
-		stem := strings.TrimSuffix(p, path.Ext(p))
-		layout := sidecarByStem[stem]
+		stem := sourceStem(p)
+		layout := sidecarByExactPath[p]
+		if layout == nil && stemCounts[stem] == 1 {
+			layout = sidecarByStem[stem]
+		}
 		if layout == nil {
 			layout = drv.ExtractEmbeddedLayout(rawSrc)
 		}
@@ -2021,12 +2258,25 @@ func BuildZipArchive(files []WorkspaceFileEntry, rootFolder, mode string) ([]byt
 		prefix = cleanRoot + "/"
 	}
 
-	now := time.Now().UTC()
+	type validZipItem struct {
+		normSrc string
+		entry   WorkspaceFileEntry
+	}
+	validItems := make([]validZipItem, 0, len(files))
+	stemCounts := make(map[string]int, len(files))
 	for _, f := range files {
 		normSrc, err := lean.NormalizeSourceWorkspacePath(f.Path)
 		if err != nil {
 			continue
 		}
+		validItems = append(validItems, validZipItem{normSrc: normSrc, entry: f})
+		stemCounts[sourceStem(normSrc)]++
+	}
+
+	now := time.Now().UTC()
+	for _, it := range validItems {
+		normSrc := it.normSrc
+		f := it.entry
 		drv := lean.DriverForFilename(normSrc)
 		cleanSrc := drv.StripEmbeddedLayout(f.Source)
 		outSrc := cleanSrc
@@ -2052,8 +2302,12 @@ func BuildZipArchive(files []WorkspaceFileEntry, rootFolder, mode string) ([]byt
 		if mode != "embedded" && f.Layout.HasContent() {
 			scBytes, mErr := json.MarshalIndent(f.Layout, "", "  ")
 			if mErr == nil {
+				scRel := SidecarRelPathForSource(normSrc)
+				if stemCounts[sourceStem(normSrc)] > 1 {
+					scRel = qualifiedSidecarRelPathForSource(normSrc)
+				}
 				scHdr := &zip.FileHeader{
-					Name:     prefix + SidecarRelPathForSource(normSrc),
+					Name:     prefix + scRel,
 					Method:   zip.Deflate,
 					Modified: now,
 				}
@@ -2078,7 +2332,7 @@ func ParseZipArchive(zipBytes []byte) (string, []WorkspaceFileEntry, error) {
 		return "", nil, errors.New("empty zip archive")
 	}
 	if len(zipBytes) > maxZipTotalBytes {
-		return "", nil, errors.New("zip archive exceeds 32 MiB limit")
+		return "", nil, fmt.Errorf("%w: zip archive exceeds 32 MiB limit", ErrWorkspaceSizeLimit)
 	}
 
 	zr, err := zip.NewReader(bytes.NewReader(zipBytes), int64(len(zipBytes)))
@@ -2086,7 +2340,7 @@ func ParseZipArchive(zipBytes []byte) (string, []WorkspaceFileEntry, error) {
 		return "", nil, fmt.Errorf("invalid zip archive: %w", err)
 	}
 	if len(zr.File) > maxZipEntries {
-		return "", nil, fmt.Errorf("zip archive contains too many entries (max %d)", maxZipEntries)
+		return "", nil, fmt.Errorf("%w: zip archive contains too many entries (max %d)", ErrWorkspaceSizeLimit, maxZipEntries)
 	}
 
 	var totalRead int64
@@ -2117,7 +2371,7 @@ func ParseZipArchive(zipBytes []byte) (string, []WorkspaceFileEntry, error) {
 		}
 		totalRead += int64(len(data))
 		if totalRead > maxZipTotalBytes {
-			return "", nil, errors.New("uncompressed zip contents exceed 32 MiB limit")
+			return "", nil, fmt.Errorf("%w: uncompressed zip contents exceed 32 MiB limit", ErrWorkspaceSizeLimit)
 		}
 
 		rawFiles = append(rawFiles, RawUploadFile{
@@ -2142,26 +2396,14 @@ func cleanupEmptyParents(wsDir, startDir string) {
 	}
 }
 
+func containsPathBy[T any](items []T, target string, pathOf func(T) string) bool {
+	return target != "" && slices.ContainsFunc(items, func(it T) bool { return pathOf(it) == target })
+}
+
 func containsDiscoveredPath(paths []discoveredWorkspaceFile, target string) bool {
-	if target == "" {
-		return false
-	}
-	for _, p := range paths {
-		if p.relPOSIX == target {
-			return true
-		}
-	}
-	return false
+	return containsPathBy(paths, target, func(p discoveredWorkspaceFile) string { return p.relPOSIX })
 }
 
 func containsFilePath(files []WorkspaceFileEntry, target string) bool {
-	if target == "" {
-		return false
-	}
-	for _, f := range files {
-		if f.Path == target {
-			return true
-		}
-	}
-	return false
+	return containsPathBy(files, target, func(f WorkspaceFileEntry) string { return f.Path })
 }

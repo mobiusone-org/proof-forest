@@ -1492,14 +1492,10 @@ func matchesMetaVarGoalPattern(goalNorm, hNorm string, metaVars []string) bool {
 		}
 		depth := 0
 		for _, r := range t {
-			switch r {
-			case '(', '{', '[', '⟨':
-				depth++
-			case ')', '}', ']', '⟩':
-				depth--
-				if depth < 0 {
-					return false
-				}
+			var underflow bool
+			depth, underflow = stepBracketDepth(r, depth)
+			if underflow {
+				return false
 			}
 		}
 		return depth == 0

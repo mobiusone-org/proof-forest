@@ -212,6 +212,16 @@
     <symbol id="ico-corner-grip" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
       <path d="M1.5 11.5V10A8.5 8.5 0 0 1 10 1.5h1.5"></path>
     </symbol>
+    <symbol id="ico-git-branch" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
+      <circle cx="4.5" cy="3.5" r="1.5"></circle>
+      <circle cx="4.5" cy="12.5" r="1.5"></circle>
+      <circle cx="11.5" cy="5.5" r="1.5"></circle>
+      <path d="M4.5 5v6M11.5 7c0 2.5-2 3.2-7 3.5"></path>
+    </symbol>
+    <symbol id="ico-key" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
+      <circle cx="5.5" cy="9.5" r="3"></circle>
+      <path d="M7.8 7.2L13.5 2.5M11.5 4.2l1.8 1.6M13.2 2.8l1.3 1.2"></path>
+    </symbol>
   </svg>
 
   <div class="app-shell">
@@ -321,6 +331,10 @@
               <button type="button" id="btn-ws-import-folder" class="flat-btn compact">
                 <svg class="ui-icon" width="12" height="12" aria-hidden="true"><use href="#ico-import"></use></svg>
                 <span>Import Folder…</span>
+              </button>
+              <button type="button" id="btn-ws-clone-git" class="flat-btn compact">
+                <svg class="ui-icon" width="12" height="12" aria-hidden="true"><use href="#ico-git-branch"></use></svg>
+                <span>Clone Git Repo…</span>
               </button>
             </div>
           </div>
@@ -439,6 +453,114 @@
         </form>
 
         <nav id="file-tree-nav" class="file-drawer-body" aria-label="Workspace files"></nav>
+
+        <!-- Git / VCS Source Control Section directly below Files -->
+        <section id="git-drawer-panel" class="git-drawer-panel" aria-label="Git version control" hidden>
+          <details id="git-drawer-details" class="git-drawer-details" open>
+            <summary class="git-drawer-summary">
+              <span class="git-summary-left">
+                <svg class="ui-icon git-summary-chevron" width="11" height="11" aria-hidden="true"><use href="#ico-chevron"></use></svg>
+                <svg class="ui-icon" width="13" height="13" aria-hidden="true"><use href="#ico-git-branch"></use></svg>
+                <span>Git</span>
+              </span>
+              <span id="git-summary-badge" class="git-summary-badge">Local</span>
+            </summary>
+
+            <div class="git-drawer-content">
+              <!-- Read-only Git Summary (unlisted shared views) -->
+              <div id="git-readonly-view" class="git-readonly-view" hidden>
+                <span id="git-readonly-text" class="git-meta-text"></span>
+              </div>
+
+              <!-- Writable Non-Git Workspace -->
+              <div id="git-uninit-view" class="git-uninit-view" hidden>
+                <p class="git-hint-text">Initialize Git to version proofs &amp; layout sidecars, or clone a remote repository.</p>
+                <div class="git-uninit-actions">
+                  <button type="button" id="btn-git-init" class="flat-btn primary compact">
+                    <svg class="ui-icon" width="12" height="12" aria-hidden="true"><use href="#ico-git-branch"></use></svg>
+                    <span>Init Git</span>
+                  </button>
+                  <button type="button" id="btn-git-panel-clone" class="flat-btn compact">Clone…</button>
+                  <button type="button" id="btn-git-uninit-auth" class="flat-btn compact icon-btn" aria-label="Git credentials and settings" title="Configure GitHub / GitLab tokens &amp; SSH keys">
+                    <svg class="ui-icon" width="13" height="13" aria-hidden="true"><use href="#ico-key"></use></svg>
+                  </button>
+                </div>
+              </div>
+
+              <!-- Writable Active Git Workspace -->
+              <div id="git-active-view" class="git-active-view" hidden>
+                <div class="git-branch-bar">
+                  <select id="git-branch-select" class="flat-input compact-input git-branch-select" aria-label="Active Git branch"></select>
+                  <button type="button" id="btn-git-new-branch" class="flat-btn compact icon-btn" aria-label="New Git branch" title="Create and switch to new branch">
+                    <svg class="ui-icon" width="12" height="12" aria-hidden="true"><use href="#ico-plus"></use></svg>
+                  </button>
+                  <button type="button" id="btn-git-refresh" class="flat-btn compact icon-btn" aria-label="Refresh Git status" title="Refresh Git status &amp; disk changes">
+                    <svg class="ui-icon" width="12" height="12" aria-hidden="true"><use href="#ico-reset"></use></svg>
+                  </button>
+                  <button type="button" id="btn-git-settings" class="flat-btn compact icon-btn" aria-label="Git remote, sidecar tracking, and credentials" title="Remote URL, Deploy Key, Sidecar tracking &amp; Credentials">
+                    <svg class="ui-icon" width="13" height="13" aria-hidden="true"><use href="#ico-sliders"></use></svg>
+                  </button>
+                </div>
+
+                <form id="git-branch-form" class="git-inline-form" hidden>
+                  <label for="git-branch-input" class="explorer-inline-label">New branch name</label>
+                  <div class="git-inline-row">
+                    <input
+                      type="text"
+                      id="git-branch-input"
+                      class="flat-input code-input compact-input"
+                      placeholder="feat/soundness-lemma"
+                      autocorrect="off"
+                      autocapitalize="none"
+                      spellcheck="false"
+                      enterkeyhint="done"
+                    >
+                    <button type="submit" class="flat-btn primary compact">Create</button>
+                    <button type="button" id="btn-git-branch-cancel" class="flat-btn compact">Cancel</button>
+                  </div>
+                </form>
+
+                <div class="git-remote-strip">
+                  <span id="git-remote-label" class="git-meta-text" title="Origin remote status">No remote</span>
+                  <div class="git-remote-chips">
+                    <button type="button" id="btn-git-set-remote" class="git-link-btn" hidden>Set Remote…</button>
+                    <a id="git-pr-link" class="git-pr-chip" href="#" target="_blank" rel="noopener noreferrer" hidden>Open PR ↗</a>
+                  </div>
+                </div>
+
+                <div id="git-changes-box" class="git-changes-box" hidden>
+                  <div class="git-changes-head">
+                    <span id="git-changes-count" class="git-changes-title">0 changed</span>
+                    <button type="button" id="btn-git-discard-all" class="git-link-btn is-danger" title="Discard all uncommitted changes">Discard</button>
+                  </div>
+                  <ul id="git-changes-list" class="git-changes-list" role="list"></ul>
+                </div>
+
+                <form id="git-commit-form" class="git-commit-form">
+                  <input
+                    type="text"
+                    id="git-commit-input"
+                    class="flat-input compact-input"
+                    placeholder="Commit message…"
+                    aria-label="Git commit message"
+                    enterkeyhint="done"
+                  >
+                  <div class="git-action-row">
+                    <button type="submit" id="btn-git-commit" class="flat-btn primary compact git-commit-btn">Commit</button>
+                    <button type="button" id="btn-git-pull" class="flat-btn compact" title="Pull with rebase from origin">Pull</button>
+                    <button type="button" id="btn-git-push" class="flat-btn compact" title="Push current branch to origin">Push</button>
+                    <button type="button" id="btn-git-sync" class="flat-btn compact" title="Pull (rebase) &amp; Push">Sync</button>
+                  </div>
+                </form>
+              </div>
+
+              <div id="git-panel-feedback" class="git-panel-feedback" hidden>
+                <span id="git-panel-feedback-text"></span>
+                <button type="button" id="btn-git-feedback-auth" class="git-link-btn" hidden>Auth Settings…</button>
+              </div>
+            </div>
+          </details>
+        </section>
       </aside>
 
       <!-- Vertical Resizer for Left File Explorer -->
@@ -993,6 +1115,257 @@
           <p class="help-section-note" id="help-math-note">Type a backslash command in Source, Inspector, or the New Theorem dialog and press Space or Tab.</p>
           <div id="help-math-grid" class="math-abbrev-grid"></div>
         </div>
+      </div>
+    </div>
+  </dialog>
+
+  <!-- Native Modal Dialog: Clone Git Repository into New Workspace -->
+  <dialog id="git-clone-dialog" class="dialog-compact" closedby="any" aria-labelledby="git-clone-dialog-title">
+    <div class="dialog-inner">
+      <div class="dialog-header-block">
+        <div class="dialog-head">
+          <h1 id="git-clone-dialog-title">Clone Git Repository</h1>
+          <form method="dialog">
+            <button type="submit" value="close" class="flat-btn compact" aria-label="Close clone dialog">
+              <svg class="ui-icon" width="13" height="13" aria-hidden="true"><use href="#ico-close"></use></svg>
+              <span>Close</span>
+            </button>
+          </form>
+        </div>
+        <p class="dialog-desc">
+          Clone a GitHub, GitLab, or standard HTTPS / SSH Git repository into an isolated workspace working tree.
+        </p>
+      </div>
+
+      <form id="git-clone-form" class="modal-form">
+        <div class="form-field">
+          <label for="git-clone-url" class="field-label">Repository URL <span aria-hidden="true">*</span></label>
+          <span id="git-clone-url-hint" class="field-hint">Example: <code>https://github.com/org/proofs.git</code> or <code>git@gitlab.com:group/proofs.git</code></span>
+          <input
+            type="text"
+            id="git-clone-url"
+            class="flat-input code-input"
+            required
+            placeholder="https://github.com/owner/repository.git"
+            autocorrect="off"
+            autocapitalize="none"
+            spellcheck="false"
+            aria-describedby="git-clone-url-hint"
+            autofocus
+          >
+        </div>
+
+        <div class="git-form-two-col">
+          <div class="form-field">
+            <label for="git-clone-branch" class="field-label">Branch (optional)</label>
+            <input
+              type="text"
+              id="git-clone-branch"
+              class="flat-input code-input"
+              placeholder="main"
+              autocorrect="off"
+              autocapitalize="none"
+              spellcheck="false"
+            >
+          </div>
+          <div class="form-field">
+            <label for="git-clone-title" class="field-label">Workspace Title (optional)</label>
+            <input
+              type="text"
+              id="git-clone-title"
+              class="flat-input"
+              placeholder="Auto from repository"
+            >
+          </div>
+        </div>
+
+        <label class="git-checkbox-row" for="git-clone-track-sidecar">
+          <input type="checkbox" id="git-clone-track-sidecar" checked>
+          <span>Track <code>.proof-forest.json</code> derivation layout sidecars in Git (recommended)</span>
+        </label>
+
+        <div class="git-auth-callout">
+          <span id="git-clone-auth-hint" class="git-meta-text">Public HTTPS repositories work immediately.</span>
+          <button type="button" id="btn-clone-manage-creds" class="flat-btn compact">
+            <svg class="ui-icon" width="12" height="12" aria-hidden="true"><use href="#ico-key"></use></svg>
+            <span>Credentials…</span>
+          </button>
+        </div>
+
+        <div id="git-clone-error" class="server-error-banner" hidden></div>
+
+        <div class="dialog-actions">
+          <span class="dialog-note">For repo-scoped SSH Deploy Keys, create a blank workspace and open Git settings.</span>
+          <div class="dialog-btn-row">
+            <button type="button" id="btn-git-clone-cancel" class="flat-btn">Cancel</button>
+            <button type="submit" id="btn-git-clone-submit" class="flat-btn primary">Clone Workspace</button>
+          </div>
+        </div>
+      </form>
+    </div>
+  </dialog>
+
+  <!-- Native Modal Dialog: Workspace Git Configuration, Deploy Key & Host Credentials -->
+  <dialog id="git-settings-dialog" class="dialog-compact" closedby="any" aria-labelledby="git-settings-dialog-title">
+    <div class="dialog-inner">
+      <div class="dialog-header-block">
+        <div class="dialog-head">
+          <h1 id="git-settings-dialog-title">Git Settings &amp; Credentials</h1>
+          <form method="dialog">
+            <button type="submit" value="close" class="flat-btn compact" aria-label="Close Git settings">
+              <svg class="ui-icon" width="13" height="13" aria-hidden="true"><use href="#ico-close"></use></svg>
+              <span>Close</span>
+            </button>
+          </form>
+        </div>
+        <p class="dialog-desc" id="git-settings-desc">
+          Configure workspace remote &amp; sidecar tracking, repo-scoped SSH Deploy Keys, or saved GitHub / GitLab tokens.
+        </p>
+      </div>
+
+      <div class="git-settings-stack">
+        <!-- Section 1: Current Workspace Remote, Sidecar Tracking & Deploy Key -->
+        <section id="git-ws-config-section" class="git-settings-card" aria-labelledby="git-ws-config-heading">
+          <div class="git-card-head">
+            <h2 id="git-ws-config-heading" class="git-card-title">Current Workspace Repository</h2>
+            <span id="git-ws-auth-pill" class="ws-pop-badge">auth: none</span>
+          </div>
+
+          <form id="git-remote-form" class="git-remote-form">
+            <label for="git-remote-url-input" class="field-label">Remote <code>origin</code> URL</label>
+            <div class="git-inline-row">
+              <input
+                type="text"
+                id="git-remote-url-input"
+                class="flat-input code-input compact-input"
+                placeholder="https://github.com/org/repo.git or git@gitlab.com:org/repo.git"
+                autocorrect="off"
+                autocapitalize="none"
+                spellcheck="false"
+              >
+              <button type="submit" id="btn-save-git-remote" class="flat-btn primary compact">Save Remote</button>
+            </div>
+          </form>
+
+          <label class="git-checkbox-row" for="git-ws-track-sidecar">
+            <input type="checkbox" id="git-ws-track-sidecar" checked>
+            <span>Track <code>.proof-forest.json</code> layout sidecars in Git (uncheck to exclude locally via <code>.git/info/exclude</code>)</span>
+          </label>
+
+          <div class="git-deploy-key-box">
+            <div class="git-card-head">
+              <span class="field-label">Workspace SSH Deploy Key (Ed25519)</span>
+              <div class="git-inline-row">
+                <button type="button" id="btn-use-ssh-remote" class="git-link-btn" hidden>Switch URL to SSH</button>
+                <button type="button" id="btn-gen-deploy-key" class="flat-btn compact">Generate Deploy Key</button>
+              </div>
+            </div>
+            <p class="field-hint">Register this public key under GitHub / GitLab repository <em>Deploy Keys</em> (enable write access to push).</p>
+            <div id="git-deploy-key-row" class="git-inline-row" hidden>
+              <input
+                type="text"
+                id="git-deploy-key-output"
+                class="flat-input code-input compact-input"
+                readonly
+                aria-label="Workspace SSH deploy public key"
+              >
+              <button type="button" id="btn-copy-deploy-key" class="flat-btn compact">Copy</button>
+            </div>
+          </div>
+        </section>
+
+        <!-- Section 2: Saved Host Credentials (GitHub / GitLab / Self-Hosted) -->
+        <section class="git-settings-card" aria-labelledby="git-creds-heading">
+          <div class="git-card-head">
+            <h2 id="git-creds-heading" class="git-card-title">Saved Host Credentials</h2>
+            <span id="git-ambient-pill" class="ws-pop-badge" hidden>Local OS Git active</span>
+          </div>
+
+          <ul id="git-creds-list" class="git-creds-list" role="list"></ul>
+
+          <form id="git-cred-form" class="git-cred-form">
+            <div class="git-host-presets">
+              <span class="field-hint">Quick fill:</span>
+              <button type="button" class="git-link-btn" data-host-preset="github.com" data-forge-preset="github">github.com</button>
+              <button type="button" class="git-link-btn" data-host-preset="gitlab.com" data-forge-preset="gitlab">gitlab.com</button>
+            </div>
+
+            <div class="git-form-three-col">
+              <div class="form-field">
+                <label for="git-cred-host" class="field-label">Git Host <span aria-hidden="true">*</span></label>
+                <input
+                  type="text"
+                  id="git-cred-host"
+                  class="flat-input code-input compact-input"
+                  required
+                  placeholder="github.com or gitlab.example.edu"
+                  autocorrect="off"
+                  autocapitalize="none"
+                  spellcheck="false"
+                >
+              </div>
+              <div class="form-field">
+                <label for="git-cred-forge" class="field-label">Provider</label>
+                <select id="git-cred-forge" class="flat-input compact-input">
+                  <option value="generic">Auto / Generic</option>
+                  <option value="github">GitHub</option>
+                  <option value="gitlab">GitLab</option>
+                </select>
+              </div>
+              <div class="form-field">
+                <label for="git-cred-kind" class="field-label">Credential Type</label>
+                <select id="git-cred-kind" class="flat-input compact-input">
+                  <option value="pat">Access Token (HTTPS)</option>
+                  <option value="ssh_key">SSH Private Key</option>
+                </select>
+              </div>
+            </div>
+
+            <div class="form-field" id="git-cred-pat-group">
+              <label for="git-cred-token" class="field-label">Personal / Project Access Token</label>
+              <input
+                type="password"
+                id="git-cred-token"
+                class="flat-input code-input compact-input"
+                placeholder="github_pat_… or glpat-…"
+                autocomplete="off"
+                spellcheck="false"
+              >
+            </div>
+
+            <div class="form-field" id="git-cred-ssh-group" hidden>
+              <label for="git-cred-ssh" class="field-label">PEM / OpenSSH Private Key</label>
+              <textarea
+                id="git-cred-ssh"
+                class="flat-input code-input git-ssh-textarea"
+                rows="3"
+                placeholder="-----BEGIN OPENSSH PRIVATE KEY-----"
+                spellcheck="false"
+              ></textarea>
+            </div>
+
+            <div class="git-form-two-col">
+              <div class="form-field">
+                <label for="git-cred-author-name" class="field-label">Commit Author Name (optional)</label>
+                <input type="text" id="git-cred-author-name" class="flat-input compact-input" placeholder="Ada Lovelace">
+              </div>
+              <div class="form-field">
+                <label for="git-cred-author-email" class="field-label">Commit Author Email (optional)</label>
+                <input type="email" id="git-cred-author-email" class="flat-input code-input compact-input" placeholder="ada@example.edu">
+              </div>
+            </div>
+
+            <div class="git-cred-submit-row">
+              <label class="git-checkbox-row" for="git-cred-verify" id="git-cred-verify-wrap">
+                <input type="checkbox" id="git-cred-verify">
+                <span>Verify token via provider API</span>
+              </label>
+              <button type="submit" id="btn-save-git-cred" class="flat-btn primary compact">Save Credential</button>
+            </div>
+          </form>
+        </section>
+
+        <div id="git-settings-feedback" class="server-error-banner" hidden></div>
       </div>
     </div>
   </dialog>

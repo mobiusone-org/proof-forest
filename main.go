@@ -15,6 +15,7 @@ import (
 
 	"proof-forest/internal/lean"
 	"proof-forest/internal/server"
+	"proof-forest/internal/vcs"
 )
 
 //go:embed web examples
@@ -53,6 +54,9 @@ func main() {
 	workerURL := flag.String("lean-worker", "", "Optional URL of isolated lean-worker container (or set LEAN_WORKER_URL)")
 	extractorBin := flag.String("extractor-bin", "", "Optional path to precompiled proof-forest-extractor binary (or set PROOF_FOREST_EXTRACTOR_BIN)")
 	workspacesFlag := flag.String("workspaces", "", "Persistent server workspaces root directory (or set PROOF_FOREST_WORKSPACES_DIR)")
+	secretsDirFlag := flag.String("secrets-dir", "", "Encrypted VCS credentials vault directory (or set PROOF_FOREST_SECRETS_DIR)")
+	gitAllowedHostsFlag := flag.String("git-allowed-hosts", "", "Comma-separated private/on-prem Git hosts allowed through SSRF guard (or set PROOF_FOREST_GIT_ALLOWED_HOSTS)")
+	gitSharedCfgFlag := flag.String("git-shared-config", "", "Path to server-shared Git credentials JSON file (or set PROOF_FOREST_GIT_SHARED_CONFIG)")
 	flag.Parse()
 
 	rawWorkerURL := firstNonEmpty(*workerURL, "LEAN_WORKER_URL")
@@ -125,12 +129,31 @@ func main() {
 		CooldownDuration:    lean.EnvPositiveDuration("PROOF_FOREST_TIMEOUT_COOLDOWN"),
 	}
 
+	sharedGitRules, gErr := vcs.LoadSharedRulesFromJSON(firstNonEmpty(*gitSharedCfgFlag, "PROOF_FOREST_GIT_SHARED_CONFIG"))
+	if gErr != nil {
+		log.Fatalf("invalid shared Git credentials configuration: %v", gErr)
+	}
+	vcsCfg := server.VCSConfig{
+		SecretsDir:         firstNonEmpty(*secretsDirFlag, "PROOF_FOREST_SECRETS_DIR"),
+		MasterKeyRaw:       lean.EnvString("PROOF_FOREST_SECRET_KEY"),
+		AllowedGitHostsCSV: firstNonEmpty(*gitAllowedHostsFlag, "PROOF_FOREST_GIT_ALLOWED_HOSTS"),
+		SharedRules:        sharedGitRules,
+	}
+	if maxGitMB := lean.EnvPositiveInt("PROOF_FOREST_MAX_GIT_WORKSPACE_MB"); maxGitMB > 0 {
+		vcsCfg.MaxGitWorkspaceBytes = int64(maxGitMB) << 20
+	}
+	if rawAmb := lean.EnvString("PROOF_FOREST_GIT_AMBIENT"); rawAmb != "" {
+		ambVal := lean.EnvBool("PROOF_FOREST_GIT_AMBIENT")
+		vcsCfg.AllowAmbient = &ambVal
+	}
+
 	srv, err := server.NewWithWorkspaces(
 		embeddedAssets,
 		wsRoot,
 		server.WithAuthenticator(authenticator),
 		server.WithStoreConfig(storeCfg),
 		server.WithQueueConfig(queueCfg),
+		server.WithVCSConfig(vcsCfg),
 	)
 	if err != nil {
 		log.Fatalf("failed to initialize workspaces directory %q: %v", wsRoot, err)

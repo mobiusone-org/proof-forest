@@ -114,6 +114,8 @@ export class WorkspaceController {
       userId: '',
       canPersist: true,
       canExecute: true,
+      gitDetected: false,
+      gitAmbientEnabled: false,
     };
     this.current = {
       id: '',
@@ -124,6 +126,10 @@ export class WorkspaceController {
       visibility: 'private',
       canWrite: true,
       activePath: '',
+      vcsMode: '',
+      gitBranch: '',
+      gitRemoteUrl: '',
+      sidecarTracked: true,
       sourceRev: 1,
       files: new Map(),
     };
@@ -139,6 +145,8 @@ export class WorkspaceController {
       userId: status.userId || '',
       canPersist: status.canPersist !== undefined ? Boolean(status.canPersist) : true,
       canExecute: status.canExecute !== undefined ? Boolean(status.canExecute) : true,
+      gitDetected: Boolean(status.gitDetected),
+      gitAmbientEnabled: Boolean(status.gitAmbientEnabled),
     };
   }
 
@@ -258,6 +266,10 @@ export class WorkspaceController {
       visibility: snap.visibility || 'private',
       canWrite: snap.canWrite !== undefined ? Boolean(snap.canWrite && this.session.canPersist) : Boolean(this.session.canPersist && snap.id),
       activePath: snap.activeFile || snap.files?.[0]?.path || '',
+      vcsMode: snap.vcsMode || '',
+      gitBranch: snap.gitBranch || '',
+      gitRemoteUrl: snap.gitRemoteUrl || '',
+      sidecarTracked: snap.sidecarTracked !== undefined ? Boolean(snap.sidecarTracked) : true,
       sourceRev: (this.current.sourceRev || 0) + 1,
       files: nextFiles,
     };
@@ -272,7 +284,7 @@ export class WorkspaceController {
     }
   }
 
-  async _applySnapshot(snap, { fitAfter = true, clearFiles = false, refreshList = true } = {}) {
+  async _applySnapshot(snap, { fitAfter = true, clearFiles = false, refreshList = true, skipGitRefresh = false } = {}) {
     this._abortPendingElaboration();
     if (clearFiles) {
       this.current.files.clear();
@@ -291,7 +303,28 @@ export class WorkspaceController {
       await this._elaborateAndActivate(active, { fitAfter: true });
     }
     this.cb.onTreeChanged?.();
+    if (!skipGitRefresh) {
+      this.cb.onWorkspaceGitChanged?.(this.current.id);
+    }
     return snap;
+  }
+
+  async applyGitSnapshot(snap, { fitAfter = false, clearFiles = false, refreshList = true } = {}) {
+    if (!snap) return null;
+    return this._applySnapshot(snap, { fitAfter, clearFiles, refreshList, skipGitRefresh: true });
+  }
+
+  async cloneGitRepository({ remoteUrl, branch = '', title = '', sidecarTracked = true }) {
+    this._abortPendingElaboration();
+    await this.flushPendingSave();
+    const res = await api.cloneGitWorkspace({
+      remoteUrl,
+      branch: branch || undefined,
+      title: title || undefined,
+      sidecarTracked,
+    });
+    await this._applySnapshot(res.workspace, { fitAfter: true, clearFiles: true, refreshList: true, skipGitRefresh: true });
+    return res;
   }
 
   async openWorkspace(wsId, preferredFile = '') {
@@ -378,6 +411,10 @@ export class WorkspaceController {
         this.current.ownerId = '';
         this.current.visibility = 'private';
         this.current.canWrite = false;
+        this.current.vcsMode = '';
+        this.current.gitBranch = '';
+        this.current.gitRemoteUrl = '';
+        this.current.sidecarTracked = true;
         this.cb.onWorkspaceCleared?.();
         this.cb.onWorkspaceListChanged?.();
         this.cb.onTreeChanged?.();
@@ -631,6 +668,7 @@ export class WorkspaceController {
       }
       this._inFlightSaves = Math.max(0, this._inFlightSaves - 1);
       this.cb.onTreeChanged?.();
+      this.cb.onWorkspaceGitDirtyChanged?.();
     }
   }
 
@@ -668,6 +706,9 @@ export class WorkspaceController {
       }
     }
     this.cb.onTreeChanged?.();
+    if (persisted && this.canWriteCurrent) {
+      this.cb.onWorkspaceGitDirtyChanged?.();
+    }
     return rec === this.activeFile;
   }
 
@@ -795,6 +836,7 @@ export class WorkspaceController {
       await this._elaborateAndActivate(rec, { fitAfter: true });
     }
     this.cb.onTreeChanged?.();
+    this.cb.onWorkspaceGitDirtyChanged?.();
     return savedPath;
   }
 
@@ -830,6 +872,7 @@ export class WorkspaceController {
       await this._elaborateAndActivate(active, { fitAfter: false });
     }
     this.cb.onTreeChanged?.();
+    this.cb.onWorkspaceGitDirtyChanged?.();
     return newPath;
   }
 

@@ -12,7 +12,8 @@ RUN CGO_ENABLED=0 go build -ldflags="-s -w" -o /out/proof-forest .
 
 FROM alpine:3.21
 
-RUN adduser -D -u 10001 proofforest \
+RUN apk add --no-cache git openssh-client ca-certificates \
+    && adduser -D -u 10001 proofforest \
     && mkdir -p /app/workspaces \
     && chown -R proofforest:proofforest /app
 

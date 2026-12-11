@@ -3,6 +3,7 @@ package server
 import (
 	"archive/zip"
 	"bytes"
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
@@ -22,6 +23,7 @@ import (
 	"time"
 
 	"proof-forest/internal/lean"
+	"proof-forest/internal/vcs"
 )
 
 const (
@@ -57,16 +59,20 @@ type WorkspaceTemplate struct {
 }
 
 type WorkspaceMeta struct {
-	ID          string `json:"id"`
-	Title       string `json:"title"`
-	Description string `json:"description,omitempty"`
-	TemplateID  string `json:"templateId,omitempty"`
-	OwnerID     string `json:"ownerId,omitempty"`
-	Visibility  string `json:"visibility,omitempty"`
-	CanWrite    bool   `json:"canWrite"`
-	ActiveFile  string `json:"activeFile"`
-	FileCount   int    `json:"fileCount"`
-	UpdatedAt   string `json:"updatedAt"`
+	ID             string `json:"id"`
+	Title          string `json:"title"`
+	Description    string `json:"description,omitempty"`
+	TemplateID     string `json:"templateId,omitempty"`
+	OwnerID        string `json:"ownerId,omitempty"`
+	Visibility     string `json:"visibility,omitempty"`
+	CanWrite       bool   `json:"canWrite"`
+	ActiveFile     string `json:"activeFile"`
+	FileCount      int    `json:"fileCount"`
+	UpdatedAt      string `json:"updatedAt"`
+	VCSMode        string `json:"vcsMode,omitempty"`
+	GitBranch      string `json:"gitBranch,omitempty"`
+	GitRemoteURL   string `json:"gitRemoteUrl,omitempty"`
+	SidecarTracked *bool  `json:"sidecarTracked,omitempty"`
 }
 
 type WorkspaceFileEntry struct {
@@ -129,6 +135,9 @@ type Store interface {
 	DeleteEntry(wsID, targetPath string) (*WorkspaceSnapshot, error)
 	ReadSourceMap(wsID string) (map[string]string, error)
 	ImportEntries(ownerID, title, targetWsID string, entries []WorkspaceFileEntry) (*WorkspaceSnapshot, error)
+	CloneGitWorkspace(ctx context.Context, engine *vcs.Engine, ownerID, customTitle string, opts vcs.CloneOptions) (*WorkspaceSnapshot, *vcs.WorktreeStatus, error)
+	InspectWorkspaceGit(ctx context.Context, wsID string, fn func(wsDir string, meta WorkspaceMeta) (*vcs.WorktreeStatus, error)) (*vcs.WorktreeStatus, error)
+	MutateWorkspaceGit(ctx context.Context, wsID string, reloadSnap bool, fn func(wsDir string, meta *WorkspaceMeta) (*vcs.WorktreeStatus, error)) (*WorkspaceSnapshot, *vcs.WorktreeStatus, error)
 }
 
 var _ Store = (*WorkspaceStore)(nil)
@@ -387,6 +396,7 @@ func AnnotateMetaForPrincipal(meta WorkspaceMeta, p Principal) WorkspaceMeta {
 	}
 	if meta.OwnerID != OwnerSystem && meta.OwnerID != OwnerLocal && !meta.CanWrite {
 		meta.OwnerID = ""
+		meta.GitRemoteURL = ""
 	}
 	return meta
 }
@@ -568,6 +578,7 @@ func (s *WorkspaceStore) reserveNewWorkspaceLock(preferred, ownerID string) (str
 	}
 	abort := func() {
 		_ = os.RemoveAll(wsDir)
+		_ = removeExternalProjectMetaFile(wsDir, wsID)
 		s.indexMu.Lock()
 		delete(s.reservedOwners, wsID)
 		delete(s.wsLocks, wsID)
@@ -624,15 +635,22 @@ func (s *WorkspaceStore) bootstrapIndex() error {
 		if dErr != nil {
 			continue
 		}
+		isGit := vcs.IsGitWorktree(wsDir)
 		paths, fErr := s.scanWorkspaceFilePaths(wsDir)
-		if fErr != nil || len(paths) == 0 {
+		if fErr != nil || (len(paths) == 0 && !isGit) {
 			continue
 		}
 		meta := readProjectMetaFile(wsDir, wsID)
-		meta.FileCount = len(paths)
-		if !containsDiscoveredPath(paths, meta.ActiveFile) {
-			meta.ActiveFile = paths[0].relPOSIX
+		if !s.readOnlyDisk {
+			migrateLegacyProjectMetaFile(wsDir, meta)
 		}
+		meta.FileCount = len(paths)
+		if len(paths) > 0 && !containsDiscoveredPath(paths, meta.ActiveFile) {
+			meta.ActiveFile = paths[0].relPOSIX
+		} else if len(paths) == 0 && meta.ActiveFile == "" {
+			meta.ActiveFile = "Main.lean"
+		}
+		syncBasicGitFlagsOnMeta(wsDir, &meta)
 		if meta.UpdatedAt == "" {
 			if info, iErr := ent.Info(); iErr == nil {
 				meta.UpdatedAt = info.ModTime().UTC().Format(time.RFC3339)
@@ -1021,11 +1039,59 @@ func atomicWriteFile(targetPath string, content []byte) error {
 	return nil
 }
 
+func externalProjectMetaPath(wsDir, wsID string) string {
+	id := strings.TrimSpace(wsID)
+	if id == "" {
+		id = filepath.Base(filepath.Clean(wsDir))
+	}
+	return filepath.Join(filepath.Dir(filepath.Clean(wsDir)), ".meta", id+".json")
+}
+
+func removeExternalProjectMetaFile(wsDir, wsID string) error {
+	return os.Remove(externalProjectMetaPath(wsDir, wsID))
+}
+
+func migrateLegacyProjectMetaFile(wsDir string, meta WorkspaceMeta) {
+	legPath := filepath.Join(wsDir, projectMetaFilename)
+	if _, err := os.Lstat(legPath); err != nil {
+		return
+	}
+	if wErr := writeProjectMetaFile(wsDir, meta); wErr == nil {
+		_ = os.Remove(legPath)
+	}
+}
+
+func syncBasicGitFlagsOnMeta(wsDir string, meta *WorkspaceMeta) {
+	if meta == nil {
+		return
+	}
+	if !vcs.IsGitWorktree(wsDir) {
+		meta.VCSMode = ""
+		meta.GitBranch = ""
+		meta.GitRemoteURL = ""
+		meta.SidecarTracked = nil
+		return
+	}
+	meta.VCSMode = "git"
+	tracked := vcs.IsSidecarTracked(wsDir)
+	meta.SidecarTracked = &tracked
+	if headBytes, err := os.ReadFile(filepath.Join(wsDir, ".git", "HEAD")); err == nil {
+		headLine := strings.TrimSpace(string(headBytes))
+		if strings.HasPrefix(headLine, "ref: refs/heads/") {
+			meta.GitBranch = strings.TrimSpace(strings.TrimPrefix(headLine, "ref: refs/heads/"))
+		} else if len(headLine) >= 7 {
+			meta.GitBranch = headLine[:7]
+		}
+	}
+}
+
 func readProjectMetaFile(wsDir, wsID string) WorkspaceMeta {
-	metaPath := filepath.Join(wsDir, projectMetaFilename)
 	var raw WorkspaceMeta
-	if b, err := os.ReadFile(metaPath); err == nil {
+	extPath := externalProjectMetaPath(wsDir, wsID)
+	if b, err := os.ReadFile(extPath); err == nil {
 		_ = json.Unmarshal(b, &raw)
+	} else if legBytes, legErr := os.ReadFile(filepath.Join(wsDir, projectMetaFilename)); legErr == nil {
+		_ = json.Unmarshal(legBytes, &raw)
 	}
 	raw.ID = wsID
 	raw.Title = strings.TrimSpace(raw.Title)
@@ -1041,7 +1107,10 @@ func readProjectMetaFile(wsDir, wsID string) WorkspaceMeta {
 }
 
 func writeProjectMetaFile(wsDir string, meta WorkspaceMeta) error {
-	metaPath := filepath.Join(wsDir, projectMetaFilename)
+	extPath := externalProjectMetaPath(wsDir, meta.ID)
+	if err := os.MkdirAll(filepath.Dir(extPath), 0o755); err != nil {
+		return err
+	}
 	vis, err := NormalizeVisibility(meta.Visibility)
 	if err != nil {
 		vis = VisibilityPrivate
@@ -1057,7 +1126,11 @@ func writeProjectMetaFile(wsDir string, meta WorkspaceMeta) error {
 	if err != nil {
 		return err
 	}
-	return atomicWriteFile(metaPath, append(b, '\n'))
+	if err := atomicWriteFile(extPath, append(b, '\n')); err != nil {
+		return err
+	}
+	_ = os.Remove(filepath.Join(wsDir, projectMetaFilename))
+	return nil
 }
 
 type discoveredWorkspaceFile struct {
@@ -1454,6 +1527,7 @@ func (s *WorkspaceStore) loadWorkspaceFromDir(wsID, wsDir string) (*WorkspaceSna
 	if !containsFilePath(files, meta.ActiveFile) {
 		meta.ActiveFile = files[0].Path
 	}
+	syncBasicGitFlagsOnMeta(wsDir, &meta)
 
 	return &WorkspaceSnapshot{
 		WorkspaceMeta: meta,
@@ -1515,6 +1589,7 @@ func (s *WorkspaceStore) DeleteWorkspace(wsID string) error {
 		unlock()
 		return err
 	}
+	_ = removeExternalProjectMetaFile(wsDir, wsID)
 
 	s.indexMu.Lock()
 	delete(s.metaIndex, wsID)
@@ -1837,7 +1912,7 @@ func (s *WorkspaceStore) DeleteEntry(wsID, targetPath string) (*WorkspaceSnapsho
 	cleanupEmptyParents(wsDir, filepath.Dir(fullTarget))
 
 	paths, _ := s.scanWorkspaceFilePaths(wsDir)
-	if len(paths) == 0 {
+	if len(paths) == 0 && !vcs.IsGitWorktree(wsDir) {
 		_ = s.writeWorkspaceFile(wsDir, "Main.lean", defaultStarterLeanSource, nil, true)
 		paths = []discoveredWorkspaceFile{{relPOSIX: "Main.lean", fullPath: filepath.Join(wsDir, "Main.lean")}}
 	}
@@ -2406,4 +2481,179 @@ func containsDiscoveredPath(paths []discoveredWorkspaceFile, target string) bool
 
 func containsFilePath(files []WorkspaceFileEntry, target string) bool {
 	return containsPathBy(files, target, func(f WorkspaceFileEntry) string { return f.Path })
+}
+
+// CloneGitWorkspace clones a remote Git repository into a newly allocated workspace directory
+// under the store's workspace quota and per-workspace lock guarantees.
+func (s *WorkspaceStore) CloneGitWorkspace(ctx context.Context, engine *vcs.Engine, ownerID, customTitle string, opts vcs.CloneOptions) (*WorkspaceSnapshot, *vcs.WorktreeStatus, error) {
+	if engine == nil {
+		return nil, nil, vcs.ErrGitUnavailable
+	}
+	if !s.sharedMode && ownerID == "" {
+		ownerID = OwnerLocal
+	}
+	parsed, err := engine.Guard.ValidateRemote(ctx, opts.RemoteURL)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	cleanTitle := strings.TrimSpace(customTitle)
+	if cleanTitle == "" {
+		cleanTitle = path.Base(parsed.RepoPath)
+		if cleanTitle == "" || cleanTitle == "." || cleanTitle == "/" {
+			cleanTitle = "Cloned Repository"
+		}
+	}
+
+	wsID, wsDir, commit, abort, err := s.reserveNewWorkspaceLock(cleanTitle, ownerID)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	if _, cErr := engine.Clone(ctx, wsDir, opts); cErr != nil {
+		abort()
+		return nil, nil, cErr
+	}
+
+	st, stErr := engine.Status(ctx, wsDir)
+	if stErr != nil {
+		abort()
+		return nil, nil, stErr
+	}
+
+	paths, pErr := s.scanWorkspaceFilePaths(wsDir)
+	if pErr != nil {
+		abort()
+		return nil, nil, pErr
+	}
+	activeFile := "Main.lean"
+	if len(paths) > 0 {
+		activeFile = paths[0].relPOSIX
+		for _, item := range paths {
+			if strings.EqualFold(item.relPOSIX, "Main.lean") {
+				activeFile = item.relPOSIX
+				break
+			}
+		}
+	}
+
+	tracked := st.SidecarTracked
+	meta := WorkspaceMeta{
+		ID:             wsID,
+		Title:          cleanTitle,
+		OwnerID:        ownerID,
+		Visibility:     VisibilityPrivate,
+		ActiveFile:     activeFile,
+		FileCount:      len(paths),
+		UpdatedAt:      time.Now().UTC().Format(time.RFC3339),
+		VCSMode:        "git",
+		GitBranch:      st.Branch,
+		GitRemoteURL:   st.RemoteURL,
+		SidecarTracked: &tracked,
+	}
+	if err := writeProjectMetaFile(wsDir, meta); err != nil {
+		abort()
+		return nil, nil, err
+	}
+
+	snap, lErr := s.loadWorkspaceFromDir(wsID, wsDir)
+	if lErr != nil {
+		abort()
+		return nil, nil, lErr
+	}
+	commit(snap.WorkspaceMeta)
+	return snap, st, nil
+}
+
+func applyWorktreeStatusToMeta(st *vcs.WorktreeStatus, meta *WorkspaceMeta) {
+	if st == nil || meta == nil {
+		return
+	}
+	if st.Initialized {
+		tracked := st.SidecarTracked
+		meta.VCSMode = "git"
+		meta.GitBranch = st.Branch
+		meta.GitRemoteURL = st.RemoteURL
+		meta.SidecarTracked = &tracked
+	} else {
+		meta.VCSMode = ""
+		meta.GitBranch = ""
+		meta.GitRemoteURL = ""
+		meta.SidecarTracked = nil
+	}
+}
+
+// InspectWorkspaceGit runs a read-only Git inspection under `wsID`'s read lock.
+func (s *WorkspaceStore) InspectWorkspaceGit(ctx context.Context, wsID string, fn func(wsDir string, meta WorkspaceMeta) (*vcs.WorktreeStatus, error)) (*vcs.WorktreeStatus, error) {
+	if s.sharedMode {
+		if _, isSys := s.systemSnaps[wsID]; isSys {
+			return &vcs.WorktreeStatus{
+				Initialized:    false,
+				Clean:          true,
+				SidecarTracked: true,
+			}, nil
+		}
+	}
+	wsDir, unlock, err := s.acquireExistingWorkspaceLock(wsID, false)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
+
+	meta := readProjectMetaFile(wsDir, wsID)
+	syncBasicGitFlagsOnMeta(wsDir, &meta)
+	st, err := fn(wsDir, meta)
+	if err != nil {
+		return nil, err
+	}
+	if st != nil {
+		applyWorktreeStatusToMeta(st, &meta)
+		s.indexMu.Lock()
+		if prev, ok := s.metaIndex[wsID]; ok {
+			prev.VCSMode = meta.VCSMode
+			prev.GitBranch = meta.GitBranch
+			prev.GitRemoteURL = meta.GitRemoteURL
+			prev.SidecarTracked = meta.SidecarTracked
+			s.metaIndex[wsID] = prev
+		}
+		s.indexMu.Unlock()
+	}
+	return st, nil
+}
+
+// MutateWorkspaceGit executes a Git mutation under `wsID`'s write lock, updates external workspace metadata
+// directly from the returned `*vcs.WorktreeStatus` without spawning a redundant `git status`,
+// and reloads the resulting `WorkspaceSnapshot` when `reloadSnap` is true.
+func (s *WorkspaceStore) MutateWorkspaceGit(_ context.Context, wsID string, reloadSnap bool, fn func(wsDir string, meta *WorkspaceMeta) (*vcs.WorktreeStatus, error)) (*WorkspaceSnapshot, *vcs.WorktreeStatus, error) {
+	wsDir, unlock, err := s.acquireExistingWorkspaceLock(wsID, true)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer unlock()
+
+	meta := readProjectMetaFile(wsDir, wsID)
+	st, err := fn(wsDir, &meta)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	syncBasicGitFlagsOnMeta(wsDir, &meta)
+	applyWorktreeStatusToMeta(st, &meta)
+	meta.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
+	if err := writeProjectMetaFile(wsDir, meta); err != nil {
+		return nil, nil, err
+	}
+
+	if !reloadSnap {
+		s.setMetaIndex(wsID, meta)
+		return &WorkspaceSnapshot{WorkspaceMeta: meta}, st, nil
+	}
+
+	snap, lErr := s.loadWorkspaceFromDir(wsID, wsDir)
+	if lErr != nil {
+		return nil, nil, lErr
+	}
+	applyWorktreeStatusToMeta(st, &snap.WorkspaceMeta)
+	s.setMetaIndex(wsID, snap.WorkspaceMeta)
+	return snap, st, nil
 }

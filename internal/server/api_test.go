@@ -384,3 +384,113 @@ func TestMutateAPIStaleConflictPersistenceAndContextCancel(t *testing.T) {
 		t.Fatalf("expected canceled mutate request not to overwrite Check.lean on disk, got:\n%s", string(onDisk))
 	}
 }
+
+func TestMutateWorkerFailuresNeverOverwriteDiskFile(t *testing.T) {
+	wsDir := t.TempDir()
+	origSrc := "theorem precious_proof : True := by\n  sorry\n"
+
+	var callSeq atomic.Int32
+	var nextErr atomic.Value // stores error
+
+	disp := funcDispatcher(func(_ context.Context, _ lean.DispatchContext, filename, cleanSource string, _ lean.WorkspaceResolution) (*lean.ProofForest, error) {
+		n := callSeq.Add(1)
+		// Fail on the 2nd elaboration (the patched candidate source) so we verify mid-mutation failure safety!
+		if n >= 2 {
+			if e, ok := nextErr.Load().(error); ok && e != nil {
+				return nil, e
+			}
+		}
+		sorryPos := strings.Index(cleanSource, "sorry")
+		holeEnd := sorryPos + 5
+		if sorryPos < 0 {
+			sorryPos = 0
+			holeEnd = 0
+		}
+		return &lean.ProofForest{
+			EngineMode: "lean4-proof-only",
+			Source:     cleanSource,
+			Trees: []lean.DerivationTree{{
+				ID:        "tree_precious_proof",
+				Name:      "precious_proof",
+				DeclKind:  "theorem",
+				Statement: "True",
+				Verdict:   "incomplete",
+				RootID:    "tree_precious_proof_r",
+				Nodes: []*lean.DerivationNode{{
+					ID:       "tree_precious_proof_r",
+					TreeID:   "tree_precious_proof",
+					Goal:     "True",
+					GoalHead: "True",
+					Status:   "open",
+					Hole:     &lean.GoalHole{Kind: "sorry", StartByte: sorryPos, EndByte: holeEnd, Indent: 2},
+				}},
+			}},
+		}, nil
+	})
+
+	_, mux := newTestServer(t, wsDir, WithWorkerDispatcher(disp))
+
+	// Save initial file + sidecar layout onto disk
+	recSave := httptest.NewRecorder()
+	mux.ServeHTTP(recSave, newJSONReq(t, http.MethodPut, "/api/workspaces/01-logic/files", map[string]any{
+		"files": []map[string]any{{
+			"path":   "Precious.lean",
+			"source": origSrc,
+			"layout": &lean.SidecarLayout{
+				Version:     1,
+				TreeOffsets: map[string]lean.Vec2{"precious_proof": {X: 250, Y: -120}},
+			},
+			"updateLayout": true,
+		}},
+		"activeFile": "Precious.lean",
+		"elaborate":  false,
+		"setActive":  true,
+	}))
+	if recSave.Code != http.StatusOK {
+		t.Fatalf("initial save failed: %d %s", recSave.Code, recSave.Body.String())
+	}
+
+	cases := []struct {
+		name     string
+		err      error
+		wantCode int
+	}{
+		{"worker_timeout", lean.ErrWorkerTimeout, http.StatusGatewayTimeout},
+		{"worker_memory_limit", lean.ErrWorkerMemoryLimit, http.StatusUnprocessableEntity},
+		{"toolchain_missing", lean.ErrLeanToolchainNotFound, http.StatusServiceUnavailable},
+		{"worker_crash", fmt.Errorf("broken pipe to lean-worker"), http.StatusServiceUnavailable},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			callSeq.Store(0)
+			nextErr.Store(tc.err)
+
+			rec := httptest.NewRecorder()
+			mux.ServeHTTP(rec, newJSONReq(t, http.MethodPost, "/api/mutate", lean.MutateRequest{
+				WorkspaceID: "01-logic",
+				Filename:    "Precious.lean",
+				Source:      origSrc,
+				SourceHash:  lean.ComputeSourceHash(origSrc),
+				Operation:   "apply_tactic",
+				NodeID:      "tree_precious_proof_r",
+				ActionID:    "intro",
+				Tactic:      "intro h_corrupt",
+			}))
+			if rec.Code != tc.wantCode {
+				t.Fatalf("%s: expected HTTP %d, got %d (%s)", tc.name, tc.wantCode, rec.Code, rec.Body.String())
+			}
+
+			diskBytes, rErr := os.ReadFile(filepath.Join(wsDir, "01-logic", "Precious.lean"))
+			if rErr != nil {
+				t.Fatalf("read Precious.lean: %v", rErr)
+			}
+			if string(diskBytes) != origSrc {
+				t.Fatalf("%s overwrote Precious.lean on disk!\ngot:  %q\nwant: %q", tc.name, string(diskBytes), origSrc)
+			}
+			if _, sErr := os.Stat(filepath.Join(wsDir, "01-logic", "Precious.proof-forest.json")); sErr != nil {
+				t.Fatalf("%s lost sidecar Precious.proof-forest.json: %v", tc.name, sErr)
+			}
+		})
+	}
+}

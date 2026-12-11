@@ -8,11 +8,15 @@ import {
   toggleSourceComments,
   expandSelectionToLines,
   matchesTheoremName,
+  shortIdentName,
   LEAN4_ABBREVIATIONS,
+  MATH_ABBREV_TOKEN_RE,
 } from './languages/index.js';
 import {
   WorkspaceSymbolIndex,
   buildLineStartOffsets,
+  offsetToLine,
+  scanProofDeclarations,
   computeCompletions,
   planSymbolRename,
   validateRenameTarget,
@@ -60,25 +64,133 @@ function lineColToOffset(lineStarts, textLen, line1, col1) {
 }
 
 function offsetToLineCol(lineStarts, offset) {
-  let lo = 0;
-  let hi = lineStarts.length - 1;
-  while (lo <= hi) {
-    const mid = (lo + hi) >> 1;
-    if (lineStarts[mid] <= offset) lo = mid + 1;
-    else hi = mid - 1;
-  }
-  const lineIdx = Math.max(0, hi);
+  const line = offsetToLine(lineStarts, offset);
+  const lineIdx = Math.max(0, line - 1);
   return {
-    line: lineIdx + 1,
+    line,
     column: offset - lineStarts[lineIdx] + 1,
   };
+}
+
+export function isPopoverElementOpen(popEl) {
+  if (!popEl) return false;
+  try {
+    if (popEl.matches(':popover-open')) return true;
+  } catch {}
+  return popEl.classList.contains('is-manual-open');
+}
+
+export function hidePopoverElement(popEl) {
+  if (!popEl) return;
+  popEl.classList.remove('is-manual-open');
+  if (typeof popEl.hidePopover === 'function') {
+    try { popEl.hidePopover(); } catch {}
+  }
+}
+
+export function positionDropdownPopoverFallback(
+  triggerEl,
+  popEl,
+  { align = 'start', placement = 'below', gap = 6, fallbackWidth = 240 } = {},
+) {
+  if (!triggerEl || !popEl || typeof window === 'undefined') return;
+  const supportsAnchor =
+    typeof CSS !== 'undefined' &&
+    CSS.supports?.(placement === 'above' ? 'position-area: block-start center' : 'position-area: block-end') &&
+    !popEl.classList.contains('is-manual-open');
+  if (supportsAnchor) return;
+
+  const btnRect = triggerEl.getBoundingClientRect();
+  const popRect = popEl.getBoundingClientRect();
+  const popW = popRect.width || fallbackWidth;
+  let desiredLeft = btnRect.left;
+  if (align === 'center') {
+    desiredLeft = btnRect.left + btnRect.width * 0.5 - popW * 0.5;
+  } else if (align === 'end') {
+    desiredLeft = btnRect.right - popW;
+  }
+  const left = clamp(Math.round(desiredLeft), 12, Math.max(12, window.innerWidth - popW - 12));
+
+  if (placement === 'above') {
+    const bottom = Math.max(12, Math.round(window.innerHeight - btnRect.top + gap));
+    popEl.style.inset = `auto auto ${bottom}px ${left}px`;
+  } else {
+    const popH = popRect.height || 220;
+    const belowTop = Math.round(btnRect.bottom + gap);
+    const top = belowTop + popH + 12 > window.innerHeight
+      ? Math.max(12, Math.round(btnRect.top - popH - gap))
+      : belowTop;
+    popEl.style.inset = `${top}px auto auto ${left}px`;
+  }
+  popEl.style.translate = '0 0';
+}
+
+export function showAnchoredPopoverAtPoint(
+  popEl,
+  anchorEl,
+  anchorCssName,
+  {
+    x,
+    y,
+    blockSize = 1,
+    gap = 4,
+    fallbackWidth = 260,
+    fallbackHeight = 200,
+    reopenIfOpen = false,
+  } = {},
+) {
+  if (!popEl || !anchorEl) return;
+  anchorEl.style.left = `${x}px`;
+  anchorEl.style.top = `${y}px`;
+  if (blockSize > 0) {
+    anchorEl.style.blockSize = `${Math.round(blockSize)}px`;
+  }
+
+  const supportsAnchorArea = typeof CSS !== 'undefined' && CSS.supports?.('position-area: block-end');
+  if (
+    supportsAnchorArea &&
+    (typeof ToggleEvent === 'undefined' || !('source' in ToggleEvent.prototype))
+  ) {
+    anchorEl.style.anchorName = anchorCssName;
+    popEl.style.positionAnchor = anchorCssName;
+  }
+
+  if (reopenIfOpen || !isPopoverElementOpen(popEl)) {
+    if (typeof popEl.showPopover === 'function') {
+      if (reopenIfOpen) {
+        try { popEl.hidePopover(); } catch {}
+      }
+      try {
+        popEl.showPopover({ source: anchorEl });
+      } catch {
+        popEl.showPopover();
+      }
+    } else {
+      popEl.classList.add('is-manual-open');
+    }
+  }
+
+  if ((!supportsAnchorArea || popEl.classList.contains('is-manual-open')) && typeof window !== 'undefined') {
+    const r = popEl.getBoundingClientRect();
+    const w = r.width || fallbackWidth;
+    const h = r.height || fallbackHeight;
+    const left = x + w + 12 > window.innerWidth
+      ? Math.max(12, blockSize <= 2 ? x - w : window.innerWidth - w - 12)
+      : x;
+    const belowY = y + (blockSize > 2 ? blockSize + gap : 0);
+    const top = belowY + h + 12 > window.innerHeight
+      ? Math.max(12, y - h - (blockSize > 2 ? gap : 0))
+      : belowY;
+    popEl.style.left = `${Math.round(left)}px`;
+    popEl.style.top = `${Math.round(top)}px`;
+  }
 }
 
 /**
  * Replaces `[replaceStart, replaceEnd]` inside an `<input>` or `<textarea>` while preserving
  * the browser's native Undo/Redo stack (`Cmd/Ctrl + Z`), falling back cleanly to `setRangeText`.
  */
-export function replaceControlRangeUndoable(
+function replaceControlRangeUndoable(
   inputEl,
   replaceStart,
   replaceEnd,
@@ -126,7 +238,7 @@ export function replaceControlRangeUndoable(
 const lastCompositionEndByTarget = new WeakMap();
 let globalImeTrackerInstalled = false;
 
-export function detectApplePlatform(nav = globalThis.navigator) {
+function detectApplePlatform(nav = globalThis.navigator) {
   const platform = nav?.userAgentData?.platform || nav?.platform || nav?.userAgent || '';
   return /Mac|iPhone|iPad|iPod/i.test(platform);
 }
@@ -144,7 +256,7 @@ export function formatPlatformShortcuts(isApple = detectApplePlatform()) {
   };
 }
 
-export function recordCompositionEnd(target, timeStamp) {
+function recordCompositionEnd(target, timeStamp) {
   if (target && typeof target === 'object' && typeof timeStamp === 'number') {
     lastCompositionEndByTarget.set(target, timeStamp);
   }
@@ -190,7 +302,7 @@ export function isImeComposingEvent(e) {
  * - Korean KS `₩` (U+20A9)
  * Preserves IME composition (`ー` / `￥`), `Cmd/Ctrl` shortcuts, and intentional `Option + ¥`.
  */
-export function isRegionalBackslashKeyEvent(e) {
+function isRegionalBackslashKeyEvent(e) {
   if (!e || isImeComposingEvent(e)) return false;
   if (e.metaKey || e.ctrlKey || e.altKey) return false;
   return e.key === '\u00a5' || e.key === '\u20a9';
@@ -200,7 +312,7 @@ function isSinglePrintableAscii(key) {
   return typeof key === 'string' && key.length === 1 && /^[\x20-\x7e]$/.test(key);
 }
 
-export function isCommentToggleShortcut(e) {
+function isCommentToggleShortcut(e) {
   if (!e || isImeComposingEvent(e)) return false;
   if (!(e.metaKey || e.ctrlKey) || e.altKey) return false;
   if (e.key === '/') return true;
@@ -314,7 +426,7 @@ export function attachMathAbbreviationInput(rootEl, {
     if (inputEl.selectionStart !== inputEl.selectionEnd) return null;
     const caret = inputEl.selectionStart ?? 0;
     const before = inputEl.value.slice(Math.max(0, caret - 18), caret);
-    const m = /\\([A-Za-z.<>-]{1,14})$/.exec(before);
+    const m = MATH_ABBREV_TOKEN_RE.exec(before);
     if (!m) return null;
     const key = m[1];
     const exact = abbrevs[key] || null;
@@ -459,6 +571,7 @@ export class SourceStudio {
     getWorkspacePathSet,
     getWorkspaceFiles,
     getForest,
+    canMutate,
     onSourceEdited,
     onCursorNavigate,
     onSelectTree,
@@ -500,6 +613,7 @@ export class SourceStudio {
     this.getWorkspacePathSet = getWorkspacePathSet || (() => new Set());
     this.getWorkspaceFiles = getWorkspaceFiles || (() => null);
     this.getForest = getForest || (() => null);
+    this.canMutate = canMutate || (() => true);
     this.onSourceEdited = onSourceEdited || (() => {});
     this.onCursorNavigate = onCursorNavigate || (() => {});
     this.onSelectTree = onSelectTree || (() => {});
@@ -888,7 +1002,18 @@ export class SourceStudio {
       }
     });
 
-    // Outline popover item selection
+    // Outline popover item selection & fallback anchor positioning
+    this.outlinePopover?.addEventListener('toggle', (e) => {
+      if (e.newState === 'open') {
+        positionDropdownPopoverFallback(this.outlineBtn, this.outlinePopover, {
+          align: 'start',
+          placement: 'below',
+          gap: 6,
+          fallbackWidth: 260,
+        });
+      }
+    });
+
     this.outlineListEl?.addEventListener('click', (e) => {
       const btn = e.target.closest('[data-outline-tree]');
       if (!btn) return;
@@ -909,11 +1034,7 @@ export class SourceStudio {
   }
 
   _closeOutlinePopover() {
-    if (!this.outlinePopover) return;
-    this.outlinePopover.classList.remove('is-manual-open');
-    if (typeof this.outlinePopover.hidePopover === 'function') {
-      try { this.outlinePopover.hidePopover(); } catch {}
-    }
+    hidePopoverElement(this.outlinePopover);
   }
 
   _indentSelection(outdent = false) {
@@ -978,15 +1099,17 @@ export class SourceStudio {
     this.diagnostics = Array.isArray(forest?.diagnostics) ? forest.diagnostics : [];
     this.externalTheorems = Array.isArray(forest?.externalTheorems) ? forest.externalTheorems : [];
 
-    // Build canonical theorem spans from elaborated DerivationTrees (or language fallback scanner)
+    // Build canonical theorem spans from elaborated DerivationTrees (or shared IDE declaration scanner)
     if (Array.isArray(forest?.trees) && forest.trees.length > 0) {
       this.spans = forest.trees.map((t) => {
         const startLine = Math.max(1, t.startLine || 1);
         const endLine = Math.max(startLine, t.endLine || startLine);
+        const name = t.name || t.declKind || 'theorem';
         return {
           id: t.id,
           rootId: t.rootId,
-          name: t.name || t.declKind || 'theorem',
+          name,
+          qualifiedName: t.qualifiedName || name,
           declKind: t.declKind || 'theorem',
           startLine,
           endLine,
@@ -1000,10 +1123,17 @@ export class SourceStudio {
         };
       });
     } else {
-      this.spans = this.profile.scanDeclarations(src).map((d, idx) => ({
+      const fallbackDecls = scanProofDeclarations(src, {
+        filePath: this.filename,
+        profile: this.profile,
+        symbolIndex: this.symbolIndex,
+        allDeclarations: false,
+      });
+      this.spans = fallbackDecls.map((d, idx) => ({
         id: `fallback_${idx + 1}`,
         rootId: null,
         name: d.name,
+        qualifiedName: d.qualifiedName || d.name,
         declKind: d.declKind,
         startLine: d.startLine,
         endLine: d.endLine,
@@ -1031,21 +1161,42 @@ export class SourceStudio {
     const delta = newCount - this._prevLineCount;
 
     if (this.spans.length > 0) {
-      const scanned = this.profile.scanDeclarations(src);
-      const scannedByName = new Map();
-      for (const d of scanned) {
-        if (d.name && !scannedByName.has(d.name)) {
-          scannedByName.set(d.name, d);
-        }
-      }
+      const scanned = scanProofDeclarations(src, {
+        filePath: this.filename,
+        profile: this.profile,
+        symbolIndex: this.symbolIndex,
+        allDeclarations: true,
+      });
+      const usedIndices = new Set();
 
       const caret = this.textarea?.selectionStart ?? 0;
       const editLine = offsetToLineCol(newLineStarts, caret).line - Math.max(0, delta);
       for (const sp of this.spans) {
-        const liveDecl = scannedByName.get(sp.name);
-        if (liveDecl) {
-          sp.startLine = liveDecl.startLine;
-          sp.endLine = liveDecl.endLine;
+        const expectedStart = editLine < sp.startLine
+          ? Math.max(1, sp.startLine + delta)
+          : sp.startLine;
+        const spShort = shortIdentName(sp.name);
+        const spQual = sp.qualifiedName || sp.name;
+
+        let bestIdx = -1;
+        let bestDist = Infinity;
+        for (let i = 0; i < scanned.length; i++) {
+          if (usedIndices.has(i)) continue;
+          const d = scanned[i];
+          const exactQual = spQual && d.qualifiedName === spQual;
+          const sameShort = !spQual.includes('.') && (d.name === spShort || d.qualifiedName === sp.name);
+          if (!exactQual && !sameShort) continue;
+          const dist = Math.abs(d.startLine - expectedStart) + (exactQual ? 0 : 1000);
+          if (dist < bestDist) {
+            bestDist = dist;
+            bestIdx = i;
+          }
+        }
+
+        if (bestIdx >= 0) {
+          usedIndices.add(bestIdx);
+          sp.startLine = scanned[bestIdx].startLine;
+          sp.endLine = scanned[bestIdx].endLine;
         } else if (delta !== 0) {
           if (editLine < sp.startLine) {
             sp.startLine = Math.max(1, sp.startLine + delta);
@@ -1946,11 +2097,7 @@ export class SourceStudio {
   }
 
   _isPopoverOpen(popEl) {
-    if (!popEl) return false;
-    try {
-      if (popEl.matches(':popover-open')) return true;
-    } catch {}
-    return popEl.classList.contains('is-manual-open');
+    return isPopoverElementOpen(popEl);
   }
 
   _isSuggestOpen() {
@@ -2011,52 +2158,21 @@ export class SourceStudio {
   _positionIdePopoverAtOffset(popEl, offset, anchorId = '--editor-caret-anchor') {
     if (!popEl || !this.caretAnchorEl) return;
     const { x, y, lineHeight } = this._measureCaretViewportAnchor(offset);
-    this.caretAnchorEl.style.left = `${x}px`;
-    this.caretAnchorEl.style.top = `${y}px`;
-    this.caretAnchorEl.style.blockSize = `${Math.round(lineHeight)}px`;
-
-    const supportsAnchorArea = typeof CSS !== 'undefined' && CSS.supports?.('position-area: block-end');
-    if (
-      supportsAnchorArea &&
-      (typeof ToggleEvent === 'undefined' || !('source' in ToggleEvent.prototype))
-    ) {
-      this.caretAnchorEl.style.anchorName = anchorId;
-      popEl.style.positionAnchor = anchorId;
-    }
-
-    if (!this._isPopoverOpen(popEl)) {
-      if (typeof popEl.showPopover === 'function') {
-        try {
-          popEl.showPopover({ source: this.caretAnchorEl });
-        } catch {
-          popEl.showPopover();
-        }
-      } else {
-        popEl.classList.add('is-manual-open');
-      }
-    }
-
-    if (!supportsAnchorArea && typeof window !== 'undefined') {
-      const r = popEl.getBoundingClientRect();
-      const w = r.width || 280;
-      const h = r.height || 180;
-      const left = x + w + 12 > window.innerWidth ? Math.max(12, window.innerWidth - w - 12) : x;
-      const belowY = y + lineHeight + 4;
-      const top = belowY + h + 12 > window.innerHeight ? Math.max(12, y - h - 4) : belowY;
-      popEl.style.left = `${Math.round(left)}px`;
-      popEl.style.top = `${Math.round(top)}px`;
-    }
+    showAnchoredPopoverAtPoint(popEl, this.caretAnchorEl, anchorId, {
+      x,
+      y,
+      blockSize: lineHeight,
+      gap: 4,
+      fallbackWidth: 280,
+      fallbackHeight: 180,
+    });
   }
 
   _closeSuggestPopover() {
     this._suggestState = null;
     this._suggestIndex = 0;
     this._suggestUserNavigated = false;
-    if (!this.suggestPopover) return;
-    this.suggestPopover.classList.remove('is-manual-open');
-    if (typeof this.suggestPopover.hidePopover === 'function') {
-      try { this.suggestPopover.hidePopover(); } catch {}
-    }
+    hidePopoverElement(this.suggestPopover);
   }
 
   _openCompletions({ manual = false } = {}) {
@@ -2162,6 +2278,10 @@ export class SourceStudio {
 
   openRenameAtCaret() {
     if (!this.textarea || this.textarea.readOnly || this.textarea.disabled || !this.renamePopover || !this.renameInputEl) return false;
+    if (!this.canMutate()) {
+      this.onIdeStatus('Wait for the current proof step to finish before renaming');
+      return false;
+    }
     this._closeSuggestPopover();
 
     const caret = this.textarea.selectionStart ?? 0;
@@ -2270,12 +2390,7 @@ export class SourceStudio {
 
   _closeRenamePopover({ restoreFocus = false } = {}) {
     this._activeRenamePlan = null;
-    if (this.renamePopover) {
-      this.renamePopover.classList.remove('is-manual-open');
-      if (typeof this.renamePopover.hidePopover === 'function') {
-        try { this.renamePopover.hidePopover(); } catch {}
-      }
-    }
+    hidePopoverElement(this.renamePopover);
     this._renderOccurrenceHighlights();
     if (restoreFocus && this.textarea) {
       this.textarea.focus({ preventScroll: true });
@@ -2284,6 +2399,10 @@ export class SourceStudio {
 
   async _submitRename() {
     if (!this._activeRenamePlan || !this.renameInputEl || this._renameSubmitting) return;
+    if (!this.canMutate()) {
+      this.onIdeStatus('Wait for the current proof step to finish before renaming');
+      return;
+    }
     const plan = this._activeRenamePlan;
     const rawNewName = this.renameInputEl.value.trim();
     if (rawNewName === plan.oldName) {
@@ -2310,19 +2429,37 @@ export class SourceStudio {
       return;
     }
 
+    const hasCrossFileEdits = edits.fileEdits.some((f) => !f.isActive);
     this._renameSubmitting = true;
     if (this.renameSubmitBtn) this.renameSubmitBtn.disabled = true;
 
     try {
       this._closeRenamePopover({ restoreFocus: true });
       if (edits.activeReplacement.changed) {
-        this._applyProgrammaticEdit(
-          edits.activeReplacement.replaceStart,
-          edits.activeReplacement.replaceEnd,
-          edits.activeReplacement.insertText,
-          edits.activeReplacement.nextCaretOffset,
-          edits.activeReplacement.nextCaretOffset,
-        );
+        if (hasCrossFileEdits) {
+          // Cross-file rename uses atomic multi-file workspace Undo rather than single-textarea Undo
+          const prevTop = this.textarea.scrollTop;
+          const prevLeft = this.textarea.scrollLeft;
+          this.textarea.value = edits.activeReplacement.nextSource;
+          this.textarea.setSelectionRange(
+            edits.activeReplacement.nextCaretOffset,
+            edits.activeReplacement.nextCaretOffset,
+          );
+          this.textarea.scrollTop = prevTop;
+          this.textarea.scrollLeft = prevLeft;
+          this._suppressNextAutoSuggest = true;
+          this._handleLiveInput();
+          this._suppressNextAutoSuggest = false;
+          this.onSourceEdited(this.textarea.value);
+        } else {
+          this._applyProgrammaticEdit(
+            edits.activeReplacement.replaceStart,
+            edits.activeReplacement.replaceEnd,
+            edits.activeReplacement.insertText,
+            edits.activeReplacement.nextCaretOffset,
+            edits.activeReplacement.nextCaretOffset,
+          );
+        }
       }
       await this.onRenameSymbol(edits);
     } finally {

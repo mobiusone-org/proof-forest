@@ -429,3 +429,150 @@ func TestPerWorkspaceFileAndByteLimits(t *testing.T) {
 		t.Fatalf("expected 5th 7 MiB chunk (~35 MiB > 32 MiB) to fail with ErrWorkspaceSizeLimit, got %v", fifthErr)
 	}
 }
+
+func TestStoreSymlinkDefenseCollisionAtomicityZip413AndMultiLanguageSidecars(t *testing.T) {
+	wsRoot := t.TempDir()
+	outsideDir := t.TempDir()
+	outsideSecret := filepath.Join(outsideDir, "Outside.lean")
+	if err := os.WriteFile(outsideSecret, []byte("theorem secret : True := trivial\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	_, mux := newTestServer(t, wsRoot)
+
+	// 1. Intermediate directory symlink inside workspace is rejected before reading or writing
+	if err := os.Symlink(outsideDir, filepath.Join(wsRoot, "01-logic", "LinkedSub")); err != nil {
+		t.Fatalf("os.Symlink: %v", err)
+	}
+	recSym := httptest.NewRecorder()
+	mux.ServeHTTP(recSym, newJSONReq(t, http.MethodPut, "/api/workspaces/01-logic/files", map[string]any{
+		"files": []map[string]any{{
+			"path":   "LinkedSub/Outside.lean",
+			"source": "-- attempted overwrite via intermediate dir symlink\n",
+		}},
+		"elaborate": false,
+	}))
+	if recSym.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 rejecting intermediate directory symlink, got %d (%s)", recSym.Code, recSym.Body.String())
+	}
+	if strings.Contains(recSym.Body.String(), wsRoot) || strings.Contains(recSym.Body.String(), outsideDir) {
+		t.Fatalf("error response leaked raw host filesystem path: %s", recSym.Body.String())
+	}
+	secretAfter, _ := os.ReadFile(outsideSecret)
+	if string(secretAfter) != "theorem secret : True := trivial\n" {
+		t.Fatalf("intermediate symlink target was modified: %q", string(secretAfter))
+	}
+	_ = os.Remove(filepath.Join(wsRoot, "01-logic", "LinkedSub"))
+
+	// 2. Pre-validate file/directory collisions in SaveFiles BEFORE mutating disk
+	origLogicPath := filepath.Join(wsRoot, "01-logic", "IntuitionisticLogic.lean")
+	origLogicBytes, err := os.ReadFile(origLogicPath)
+	if err != nil {
+		t.Fatalf("read IntuitionisticLogic.lean: %v", err)
+	}
+	recCollide := httptest.NewRecorder()
+	mux.ServeHTTP(recCollide, newJSONReq(t, http.MethodPut, "/api/workspaces/01-logic/files", map[string]any{
+		"files": []map[string]any{
+			{"path": "IntuitionisticLogic.lean", "source": "-- should NOT be written when batch has collision\n"},
+			{"path": "IntuitionisticLogic.lean/Child.lean", "source": "theorem bad : True := trivial\n"},
+		},
+		"elaborate": false,
+	}))
+	if recCollide.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 on file/folder collision in batch, got %d (%s)", recCollide.Code, recCollide.Body.String())
+	}
+	if strings.Contains(recCollide.Body.String(), wsRoot) {
+		t.Fatalf("collision error leaked host wsRoot path: %s", recCollide.Body.String())
+	}
+	afterCollideBytes, _ := os.ReadFile(origLogicPath)
+	if !bytes.Equal(origLogicBytes, afterCollideBytes) {
+		t.Fatalf("expected IntuitionisticLogic.lean untouched on disk when later batch item collides")
+	}
+
+	// 3. Oversized ZIP uploads (both raw > 32 MiB stream and < 32 MiB zip bomb expanding > 32 MiB) return HTTP 413
+	rawOver32MiB := bytes.Repeat([]byte("Z"), maxZipTotalBytes+2048)
+	recRawOver := httptest.NewRecorder()
+	mux.ServeHTTP(recRawOver, newLoopbackReq(http.MethodPost, "/api/workspaces/import", bytes.NewReader(rawOver32MiB), "application/zip"))
+	if recRawOver.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("expected 413 for >32 MiB raw ZIP stream, got %d (%s)", recRawOver.Code, recRawOver.Body.String())
+	}
+
+	var bombBuf bytes.Buffer
+	zw := zip.NewWriter(&bombBuf)
+	// Highly compressible 33 MiB payload (~35 KiB compressed)
+	w, err := zw.Create("Bomb.lean")
+	if err != nil {
+		t.Fatal(err)
+	}
+	chunk := bytes.Repeat([]byte("-- aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n"), 1024)
+	for written := 0; written <= maxZipTotalBytes+4096; written += len(chunk) {
+		if _, wErr := w.Write(chunk); wErr != nil {
+			t.Fatal(wErr)
+		}
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if bombBuf.Len() >= maxZipTotalBytes {
+		t.Fatalf("expected compressed zip bomb < 32 MiB, got %d", bombBuf.Len())
+	}
+	recBomb := httptest.NewRecorder()
+	mux.ServeHTTP(recBomb, newLoopbackReq(http.MethodPost, "/api/workspaces/import", bytes.NewReader(bombBuf.Bytes()), "application/zip"))
+	if recBomb.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("expected 413 for uncompressed >32 MiB zip bomb, got %d (%s)", recBomb.Code, recBomb.Body.String())
+	}
+
+	// 4. `.lean` and `.v` sharing the same stem (`Dual/Shared.lean` + `Dual/Shared.v`) keep independent sidecar layouts
+	leanLayout := &lean.SidecarLayout{
+		Version: 1,
+		Title:   "Lean Layout",
+		Notes:   []lean.BoardNote{{ID: "nl", Body: "Lean note", Color: "mint"}},
+	}
+	rocqLayout := &lean.SidecarLayout{
+		Version: 1,
+		Title:   "Rocq Layout",
+		Notes:   []lean.BoardNote{{ID: "nr", Body: "Rocq note", Color: "sky"}},
+	}
+
+	// Save `Dual/Shared.lean` first (creates canonical `Shared.proof-forest.json`), then add `Dual/Shared.v`
+	mux.ServeHTTP(httptest.NewRecorder(), newJSONReq(t, http.MethodPut, "/api/workspaces/01-logic/files", map[string]any{
+		"files": []map[string]any{{
+			"path":         "Dual/Shared.lean",
+			"source":       "theorem dual_lean : True := trivial\n",
+			"layout":       leanLayout,
+			"updateLayout": true,
+		}},
+		"elaborate": false,
+	}))
+	mux.ServeHTTP(httptest.NewRecorder(), newJSONReq(t, http.MethodPut, "/api/workspaces/01-logic/files", map[string]any{
+		"files": []map[string]any{{
+			"path":         "Dual/Shared.v",
+			"source":       "Theorem dual_rocq : True. Proof. exact I. Qed.\n",
+			"layout":       rocqLayout,
+			"updateLayout": true,
+		}},
+		"elaborate": false,
+	}))
+
+	recLoad := httptest.NewRecorder()
+	mux.ServeHTTP(recLoad, newLoopbackReq(http.MethodGet, "/api/workspaces/01-logic", nil, ""))
+	if recLoad.Code != http.StatusOK {
+		t.Fatalf("load 01-logic failed: %d", recLoad.Code)
+	}
+	var snap WorkspaceSnapshot
+	if err := json.Unmarshal(recLoad.Body.Bytes(), &snap); err != nil {
+		t.Fatal(err)
+	}
+	var gotLeanTitle, gotRocqTitle string
+	for _, f := range snap.Files {
+		if f.Path == "Dual/Shared.lean" && f.Layout != nil {
+			gotLeanTitle = f.Layout.Title
+		}
+		if f.Path == "Dual/Shared.v" && f.Layout != nil {
+			gotRocqTitle = f.Layout.Title
+		}
+	}
+	if gotLeanTitle != "Lean Layout" || gotRocqTitle != "Rocq Layout" {
+		t.Fatalf("expected distinct layouts for Dual/Shared.lean (%q) and Dual/Shared.v (%q)", gotLeanTitle, gotRocqTitle)
+	}
+}

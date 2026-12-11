@@ -1,11 +1,15 @@
 // Proof Forest — Rocq LanguageProfile (`rocq` / `.v`)
 // Compact declarative profile sharing `createProverTokenizer` for Gallina / Vernacular / Ltac.
 
-import { createProverTokenizer, createIdentMatcher, stripHeaderCommentsOnLine } from './core.js';
+import { createProverTokenizer, createIdentMatcher, stripHeaderCommentsOnLine, pathToModuleName } from './core.js';
+
+const ROCQ_PROOF_DECL_STARTERS = new Set([
+  'Theorem', 'Lemma', 'Fact', 'Remark', 'Corollary', 'Proposition', 'Property', 'Example',
+]);
 
 const ROCQ_DECL_STARTERS = new Set([
-  'Theorem', 'Lemma', 'Fact', 'Remark', 'Corollary', 'Proposition', 'Property',
-  'Example', 'Definition', 'Fixpoint', 'CoFixpoint', 'Inductive', 'CoInductive',
+  ...ROCQ_PROOF_DECL_STARTERS,
+  'Definition', 'Fixpoint', 'CoFixpoint', 'Inductive', 'CoInductive',
   'Record', 'Structure', 'Class', 'Instance', 'Axiom', 'Hypothesis', 'Parameter',
 ]);
 
@@ -51,7 +55,7 @@ const rocqIdentMatcher = createIdentMatcher({
   reservedWords: ROCQ_RESERVED_WORDS,
 });
 
-export const tokenizeRocq = createProverTokenizer({
+const tokenizeRocq = createProverTokenizer({
   lineComment: null,
   blockComment: { open: '(*', close: '*)' },
   doubleQuoteEscape: 'doubled',
@@ -71,7 +75,7 @@ export const tokenizeRocq = createProverTokenizer({
   isIdentExtra: isRocqIdentExtra,
 });
 
-export function parseRocqImports(source, workspacePathSet = null) {
+function parseRocqImports(source, workspacePathSet = null) {
   if (!source) return [];
   const results = [];
   const lines = String(source).split('\n');
@@ -112,44 +116,6 @@ export function parseRocqImports(source, workspacePathSet = null) {
   return results;
 }
 
-export function scanRocqFallbackDeclarations(source) {
-  if (!source) return [];
-  const lines = String(source).split('\n');
-  const decls = [];
-  let current = null;
-
-  for (let idx = 0; idx < lines.length; idx++) {
-    const trimmed = lines[idx].trim();
-    const m = /^(Theorem|Lemma|Fact|Remark|Corollary|Proposition|Example)\s+([A-Za-z0-9_']+)?/.exec(trimmed);
-    if (m) {
-      if (current) {
-        current.endLine = Math.max(current.startLine, idx);
-        decls.push(current);
-      }
-      current = {
-        declKind: m[1].toLowerCase(),
-        name: m[2] || `${m[1].toLowerCase()}_${decls.length + 1}`,
-        startLine: idx + 1,
-        endLine: idx + 1,
-        verdict: 'unchecked',
-      };
-    }
-    if (current) {
-      if (/\b(admit|Admitted|give_up)\b/.test(trimmed)) current.verdict = 'incomplete';
-      if (/\b(Qed|Defined|Admitted|Abort)\s*\./.test(trimmed)) {
-        current.endLine = idx + 1;
-        decls.push(current);
-        current = null;
-      }
-    }
-  }
-  if (current) {
-    current.endLine = lines.length;
-    decls.push(current);
-  }
-  return decls;
-}
-
 export const rocqProfile = Object.freeze({
   id: 'rocq',
   displayName: 'Rocq',
@@ -157,10 +123,12 @@ export const rocqProfile = Object.freeze({
   reservedBasenames: ['_coqproject', '_rocqproject'],
   lineComment: null,
   blockComment: { open: '(*', close: '*)', nested: true },
+  doubleQuoteEscape: 'doubled',
   enableAbbreviations: false,
   abbreviations: {},
   vocabulary: Object.freeze({
     declStarters: ROCQ_DECL_STARTERS,
+    proofDeclStarters: ROCQ_PROOF_DECL_STARTERS,
     keywords: ROCQ_KEYWORDS,
     tactics: ROCQ_TACTICS,
     types: ROCQ_TYPES,
@@ -170,20 +138,13 @@ export const rocqProfile = Object.freeze({
   isIdentStart: rocqIdentMatcher.isIdentStart,
   isIdentPart: rocqIdentMatcher.isIdentPart,
   isValidIdentifier: rocqIdentMatcher.isValidIdentifier,
-  pathToModuleName(relPath) {
-    const clean = String(relPath || '')
-      .replace(/\\/g, '/')
-      .replace(/^\/+/, '')
-      .replace(/\.v$/i, '');
-    return clean.split('/').map((s) => s.trim()).filter(Boolean).join('.');
-  },
+  pathToModuleName: (relPath) => pathToModuleName(relPath, ['.v']),
   starterTemplate(stem) {
     return `(* ${stem}.v *)\n\nTheorem ${stem}_step : forall P Q : Prop, P -> (P -> Q) -> Q.\nProof.\n  admit.\nAdmitted.\n`;
   },
   tokenize: tokenizeRocq,
   parseImports: parseRocqImports,
   hasImports: (source) => parseRocqImports(source, null).length > 0,
-  scanDeclarations: scanRocqFallbackDeclarations,
   computeAutoIndent(lineBeforeCursor) {
     const leading = (/^[ \t]*/.exec(lineBeforeCursor) || [''])[0];
     const trimmed = lineBeforeCursor.trim();

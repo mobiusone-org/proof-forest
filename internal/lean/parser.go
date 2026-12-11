@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"sync"
 	"unicode/utf8"
@@ -145,6 +146,17 @@ func usesKernelBackend(d WorkerDispatcher) bool {
 // (supporting fair queueing, waiting cancellation, and workspace soft affinity).
 // Cache hits and workspace import-cycle diagnostics return immediately without entering the worker queue.
 func ElaborateLeanSource(ctx context.Context, meta DispatchContext, dispatcher WorkerDispatcher, filename, source string, workspaceFiles map[string]string) (*ProofForest, error) {
+	return elaborateLeanSource(ctx, meta, dispatcher, filename, source, workspaceFiles, false)
+}
+
+// elaborateLeanSourceStrict elaborates a .lean file for interactive proof mutations, propagating
+// all worker/infrastructure failures (`ErrWorkerTimeout`, `ErrWorkerMemoryLimit`, `ErrLeanToolchainNotFound`,
+// `ErrWorkerUnavailable`) as `err != nil` rather than converting them into a 0-tree diagnostic forest.
+func elaborateLeanSourceStrict(ctx context.Context, meta DispatchContext, dispatcher WorkerDispatcher, filename, source string, workspaceFiles map[string]string) (*ProofForest, error) {
+	return elaborateLeanSource(ctx, meta, dispatcher, filename, source, workspaceFiles, true)
+}
+
+func elaborateLeanSource(ctx context.Context, meta DispatchContext, dispatcher WorkerDispatcher, filename, source string, workspaceFiles map[string]string, strict bool) (*ProofForest, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -218,7 +230,10 @@ func ElaborateLeanSource(ctx context.Context, meta DispatchContext, dispatcher W
 		return forest
 	}
 
-	mkErrorForest := func(engineMode, leanVer, msg string) *ProofForest {
+	mkErrorForest := func(cause error, engineMode, leanVer, msg string) *ProofForest {
+		if engineMode == "" || errors.Is(cause, ErrLeanToolchainNotFound) {
+			engineMode = "no-kernel"
+		}
 		return finalize(&ProofForest{
 			EngineMode:  engineMode,
 			LeanVersion: leanVer,
@@ -255,20 +270,29 @@ func ElaborateLeanSource(ctx context.Context, meta DispatchContext, dispatcher W
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || IsDispatchRejection(err) {
 			return nil, err
 		}
+		if strict {
+			if errors.Is(err, ErrWorkerTimeout) ||
+				errors.Is(err, ErrWorkerMemoryLimit) ||
+				errors.Is(err, ErrLeanToolchainNotFound) ||
+				errors.Is(err, ErrWorkerUnavailable) {
+				return nil, err
+			}
+			return nil, fmt.Errorf("%w: %w", ErrWorkerUnavailable, err)
+		}
 		if errors.Is(err, ErrLeanToolchainNotFound) {
-			return mkErrorForest("no-kernel", "", err.Error()), nil
+			return mkErrorForest(err, "no-kernel", "", err.Error()), nil
 		}
 		if workerURL != "" {
-			return mkErrorForest(activeEngineMode, "", "Lean worker error: "+err.Error()), nil
+			return mkErrorForest(err, activeEngineMode, "", "Lean worker error: "+err.Error()), nil
 		}
 		rt := DetectLocalLeanToolchain()
-		return mkErrorForest(rt.EngineMode, rt.LeanVersion, "Lean kernel error: "+err.Error()), nil
+		return mkErrorForest(err, rt.EngineMode, rt.LeanVersion, "Lean kernel error: "+err.Error()), nil
 	}
 	return finalize(forest, true), nil
 }
 
 // stripLineComments strips nested `/- ... -/` block comments and `--` line comments from rawLine,
-// updating *blockDepth across lines while preserving leading indentation outside comments.
+// updating *blockDepth across lines while emitting a separating space when a block comment closes.
 func stripLineComments(rawLine string, blockDepth *int) string {
 	var b strings.Builder
 	for i := 0; i < len(rawLine); {
@@ -281,6 +305,9 @@ func stripLineComments(rawLine string, blockDepth *int) string {
 			if i+1 < len(rawLine) && rawLine[i] == '-' && rawLine[i+1] == '/' {
 				*blockDepth--
 				i += 2
+				if *blockDepth == 0 {
+					b.WriteByte(' ')
+				}
 				continue
 			}
 			i++
@@ -300,21 +327,27 @@ func stripLineComments(rawLine string, blockDepth *int) string {
 	return b.String()
 }
 
+func stepBracketDepth(r rune, depth int) (int, bool) {
+	switch r {
+	case '(', '{', '[', '⟨':
+		return depth + 1, false
+	case ')', '}', ']', '⟩':
+		if depth == 0 {
+			return 0, true
+		}
+		return depth - 1, false
+	default:
+		return depth, false
+	}
+}
+
 func indexTopLevelComma(s string) int {
 	depth := 0
 	for i, r := range s {
-		switch r {
-		case '(', '{', '[', '⟨':
-			depth++
-		case ')', '}', ']', '⟩':
-			if depth > 0 {
-				depth--
-			}
-		case ',':
-			if depth == 0 {
-				return i
-			}
+		if r == ',' && depth == 0 {
+			return i
 		}
+		depth, _ = stepBracketDepth(r, depth)
 	}
 	return -1
 }
@@ -366,19 +399,12 @@ func splitTopLevelArrows(s string) []string {
 	depth := 0
 	last := 0
 	for i, r := range s {
-		switch r {
-		case '(', '{', '[', '⟨':
-			depth++
-		case ')', '}', ']', '⟩':
-			if depth > 0 {
-				depth--
-			}
-		case '→':
-			if depth == 0 {
-				parts = append(parts, strings.TrimSpace(s[last:i]))
-				last = i + len("→")
-			}
+		if r == '→' && depth == 0 {
+			parts = append(parts, strings.TrimSpace(s[last:i]))
+			last = i + len("→")
+			continue
 		}
+		depth, _ = stepBracketDepth(r, depth)
 	}
 	parts = append(parts, strings.TrimSpace(s[last:]))
 	return parts
@@ -388,14 +414,7 @@ func splitBinaryOp(s, op string) (string, string) {
 	g := stripOuterParens(strings.TrimSpace(s))
 	depth := 0
 	for i, r := range g {
-		switch r {
-		case '(', '{', '[', '⟨':
-			depth++
-		case ')', '}', ']', '⟩':
-			if depth > 0 {
-				depth--
-			}
-		}
+		depth, _ = stepBracketDepth(r, depth)
 		if depth == 0 && strings.HasPrefix(g[i:], op) {
 			if op == "=" {
 				if i > 0 && (g[i-1] == ':' || g[i-1] == '=' || g[i-1] == '!' || g[i-1] == '<' || g[i-1] == '>') {
@@ -416,21 +435,52 @@ func splitBinaryOp(s, op string) (string, string) {
 }
 
 // normalizeLogicalOps normalizes ASCII logical connectives into Unicode symbols
-// without touching alphanumeric identifiers (avoiding `Natural` -> `ℕural` corruption).
+// without touching alphanumeric identifiers, Boolean `!=` (`BEq.bne`), or monadic `>>=` / `<=<`.
 func normalizeLogicalOps(s string) string {
-	r := strings.NewReplacer(
-		"<->", "↔",
-		"->", "→",
-		"<-", "←",
-		`/\\`, "∧",
-		`/\`, "∧",
-		`\/`, "∨",
-		"!=", "≠",
-		"<=", "≤",
-		">=", "≥",
-	)
-	out := r.Replace(s)
-	return strings.Join(strings.Fields(out), " ")
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); {
+		switch {
+		case strings.HasPrefix(s[i:], "<->"):
+			b.WriteString("↔")
+			i += 3
+		case strings.HasPrefix(s[i:], "->"):
+			b.WriteString("→")
+			i += 2
+		case strings.HasPrefix(s[i:], "<-"):
+			b.WriteString("←")
+			i += 2
+		case strings.HasPrefix(s[i:], `/\\`):
+			b.WriteString("∧")
+			i += 3
+		case strings.HasPrefix(s[i:], `/\`):
+			b.WriteString("∧")
+			i += 2
+		case strings.HasPrefix(s[i:], `\/`):
+			b.WriteString("∨")
+			i += 2
+		case strings.HasPrefix(s[i:], "<="):
+			if (i > 0 && (s[i-1] == '<' || s[i-1] == '=')) || (i+2 < len(s) && (s[i+2] == '<' || s[i+2] == '>')) {
+				b.WriteByte(s[i])
+				i++
+			} else {
+				b.WriteString("≤")
+				i += 2
+			}
+		case strings.HasPrefix(s[i:], ">="):
+			if (i > 0 && (s[i-1] == '>' || s[i-1] == '=')) || (i+2 < len(s) && s[i+2] == '>') {
+				b.WriteByte(s[i])
+				i++
+			} else {
+				b.WriteString("≥")
+				i += 2
+			}
+		default:
+			b.WriteByte(s[i])
+			i++
+		}
+	}
+	return strings.Join(strings.Fields(b.String()), " ")
 }
 
 func stripOuterParens(s string) string {

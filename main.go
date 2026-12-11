@@ -10,7 +10,6 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"time"
 
@@ -21,42 +20,11 @@ import (
 //go:embed web examples
 var embeddedAssets embed.FS
 
-func envString(name string) string {
-	return strings.TrimSpace(os.Getenv(name))
-}
-
-func envBool(name string) bool {
-	switch strings.ToLower(envString(name)) {
-	case "1", "true", "yes", "on":
-		return true
-	default:
-		return false
-	}
-}
-
-func envPositiveInt(name string) int {
-	if raw := envString(name); raw != "" {
-		if v, err := strconv.Atoi(raw); err == nil && v > 0 {
-			return v
-		}
-	}
-	return 0
-}
-
-func envPositiveDuration(name string) time.Duration {
-	if raw := envString(name); raw != "" {
-		if d, err := time.ParseDuration(raw); err == nil && d > 0 {
-			return d
-		}
-	}
-	return 0
-}
-
 func firstNonEmpty(flagVal, envName string) string {
 	if v := strings.TrimSpace(flagVal); v != "" {
 		return v
 	}
-	return envString(envName)
+	return lean.EnvString(envName)
 }
 
 func checkRemovedEnvVars() error {
@@ -64,7 +32,7 @@ func checkRemovedEnvVars() error {
 		{"PROOF_FOREST_AUTH_MODE", "AUTH_MODE"},
 		{"PROOF_FOREST_TRUSTED_PROXY_CIDRS", "TRUSTED_PROXY_CIDRS"},
 	} {
-		if envString(removed[0]) != "" {
+		if lean.EnvString(removed[0]) != "" {
 			return fmt.Errorf("environment variable %s has been removed; use %s instead", removed[0], removed[1])
 		}
 	}
@@ -106,9 +74,9 @@ func main() {
 		Mode:                  firstNonEmpty(*authModeFlag, "AUTH_MODE"),
 		TrustedProxyCIDRs:     firstNonEmpty(*trustedProxyCIDRs, "TRUSTED_PROXY_CIDRS"),
 		ProxyUserHeader:       firstNonEmpty(*proxyUserHeader, "PROOF_FOREST_PROXY_USER_HEADER"),
-		AllowPublicPlayground: *allowPublicPlayground || envBool("PROOF_FOREST_ALLOW_PUBLIC_PLAYGROUND"),
-		AllowInsecureNone:     *allowInsecureNone || envBool("PROOF_FOREST_ALLOW_INSECURE_NONE"),
-		AllowInsecureHTTP:     *allowInsecureHTTP || envBool("PROOF_FOREST_ALLOW_INSECURE_HTTP"),
+		AllowPublicPlayground: *allowPublicPlayground || lean.EnvBool("PROOF_FOREST_ALLOW_PUBLIC_PLAYGROUND"),
+		AllowInsecureNone:     *allowInsecureNone || lean.EnvBool("PROOF_FOREST_ALLOW_INSECURE_NONE"),
+		AllowInsecureHTTP:     *allowInsecureHTTP || lean.EnvBool("PROOF_FOREST_ALLOW_INSECURE_HTTP"),
 	}
 
 	validatedMode, validatedAuthCfg, mErr := server.ValidateStartupConfig(rawMode, effectiveBindAddr, rawAllowedHosts, authCfg)
@@ -142,19 +110,19 @@ func main() {
 	lean.WarmupWorker()
 
 	storeCfg := server.DefaultStoreConfig(validatedAuthCfg.Mode)
-	storeCfg.LegacyOwner = envString("PROOF_FOREST_LEGACY_OWNER")
-	if maxWS := envPositiveInt("PROOF_FOREST_MAX_WORKSPACES_PER_USER"); maxWS > 0 {
+	storeCfg.LegacyOwner = lean.EnvString("PROOF_FOREST_LEGACY_OWNER")
+	if maxWS := lean.EnvPositiveInt("PROOF_FOREST_MAX_WORKSPACES_PER_USER"); maxWS > 0 {
 		storeCfg.MaxWorkspacesPerOwner = maxWS
 	}
 
 	queueCfg := server.QueueConfig{
-		MaxConcurrency:      envPositiveInt("PROOF_FOREST_MAX_CONCURRENT_ELAB"),
-		MaxQueueDepth:       envPositiveInt("PROOF_FOREST_MAX_QUEUE_DEPTH"),
-		MaxPerActorInFlight: envPositiveInt("PROOF_FOREST_MAX_PER_ACTOR_INFLIGHT"),
-		MaxPerActorQueued:   envPositiveInt("PROOF_FOREST_MAX_PER_ACTOR_QUEUED"),
-		CooldownStrikes:     envPositiveInt("PROOF_FOREST_TIMEOUT_STRIKES"),
-		CooldownWindow:      envPositiveDuration("PROOF_FOREST_TIMEOUT_WINDOW"),
-		CooldownDuration:    envPositiveDuration("PROOF_FOREST_TIMEOUT_COOLDOWN"),
+		MaxConcurrency:      lean.EnvPositiveInt("PROOF_FOREST_MAX_CONCURRENT_ELAB"),
+		MaxQueueDepth:       lean.EnvPositiveInt("PROOF_FOREST_MAX_QUEUE_DEPTH"),
+		MaxPerActorInFlight: lean.EnvPositiveInt("PROOF_FOREST_MAX_PER_ACTOR_INFLIGHT"),
+		MaxPerActorQueued:   lean.EnvPositiveInt("PROOF_FOREST_MAX_PER_ACTOR_QUEUED"),
+		CooldownStrikes:     lean.EnvPositiveInt("PROOF_FOREST_TIMEOUT_STRIKES"),
+		CooldownWindow:      lean.EnvPositiveDuration("PROOF_FOREST_TIMEOUT_WINDOW"),
+		CooldownDuration:    lean.EnvPositiveDuration("PROOF_FOREST_TIMEOUT_COOLDOWN"),
 	}
 
 	srv, err := server.NewWithWorkspaces(
@@ -167,7 +135,7 @@ func main() {
 	if err != nil {
 		log.Fatalf("failed to initialize workspaces directory %q: %v", wsRoot, err)
 	}
-	srv.AddAllowedHosts(*addr)
+	srv.AddAllowedHosts(*addr, effectiveBindAddr)
 	srv.AddAllowedHosts(rawAllowedHosts)
 	mux := http.NewServeMux()
 	srv.RegisterRoutes(mux, webSub)
@@ -190,7 +158,7 @@ func main() {
 		Handler:           mux,
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       30 * time.Second,
-		WriteTimeout:      75 * time.Second,
+		WriteTimeout:      lean.RecommendedHTTPWriteTimeout(),
 		IdleTimeout:       120 * time.Second,
 	}
 	if err := httpSrv.Serve(ln); err != nil && err != http.ErrServerClosed {

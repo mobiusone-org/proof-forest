@@ -41,7 +41,14 @@ func MutateLeanProof(ctx context.Context, meta DispatchContext, dispatcher Worke
 	}
 
 	elabFn := func(src string) (*ProofForest, error) {
-		return ElaborateLeanSource(ctx, meta, dispatcher, filename, src, workspaceFiles)
+		forest, err := elaborateLeanSourceStrict(ctx, meta, dispatcher, filename, src, workspaceFiles)
+		if err != nil {
+			return nil, err
+		}
+		if forest == nil || forest.EngineMode == "no-kernel" {
+			return nil, fmt.Errorf("%w: Lean 4 kernel is required for interactive proof editing", ErrLeanToolchainNotFound)
+		}
+		return forest, nil
 	}
 
 	switch req.Operation {
@@ -253,7 +260,7 @@ func applyTacticMutationWithForest(elabFn elaborateSourceFunc, cleanSource strin
 	// using the kernel command graph (`curForest.Commands`) returned by `ProofForestExtractor.lean`.
 	hoistForest := curForest
 	if wasErrorNode {
-		if _, maybeHoist, preErr := ensureReferencedTheoremsPrecede(curForest, cleanSource, tree.Name, tree.StartLine, tacticText); preErr != nil {
+		if _, maybeHoist, preErr := ensureReferencedTheoremsPrecede(curForest, cleanSource, tree.Name, tree.Range, tree.StartLine, tacticText); preErr != nil {
 			return nil, preErr
 		} else if maybeHoist {
 			hoistForest, err = elabFn(cleanSource)
@@ -262,7 +269,7 @@ func applyTacticMutationWithForest(elabFn elaborateSourceFunc, cleanSource strin
 			}
 		}
 	}
-	reorderedSource, reordered, hErr := ensureReferencedTheoremsPrecede(hoistForest, cleanSource, tree.Name, tree.StartLine, tacticText)
+	reorderedSource, reordered, hErr := ensureReferencedTheoremsPrecede(hoistForest, cleanSource, tree.Name, tree.Range, tree.StartLine, tacticText)
 	if hErr != nil {
 		return nil, hErr
 	}
@@ -365,7 +372,7 @@ func maybePreScaffoldSubgoals(srcWithHole string, span sorrySpan, node *Derivati
 	head := strings.TrimSpace(node.GoalHead)
 
 	switch actID {
-	case "intro", "intro_forall", "intro_neg":
+	case "intro", "intro_neg":
 		if strings.HasPrefix(tacticText, "intro ") &&
 			(head == "∀" || head == "→" || head == "Not" || head == "Ne") {
 			return tacticText + "\nsorry", true
@@ -524,17 +531,13 @@ func addTheoremMutation(elabFn elaborateSourceFunc, cleanSource string, req Muta
 			return nil, fmt.Errorf("invalid Lean 4 identifier %q", name)
 		}
 		if strings.TrimSpace(cleanSource) != "" {
-			if curForest, cErr := elabFn(cleanSource); cErr == nil && curForest != nil {
-				for _, cmd := range curForest.Commands {
-					if cmd.NsPrefix != "" {
-						continue
-					}
-					for _, dn := range cmd.DeclNames {
-						if dn == name {
-							return nil, fmt.Errorf("a declaration named %q already exists in this file", name)
-						}
-					}
-				}
+			curForest, cErr := elabFn(cleanSource)
+			if cErr != nil {
+				return nil, cErr
+			}
+			eofNs := activeNamespaceAtEOF(cleanSource)
+			if hasDeclarationInNamespace(curForest, eofNs, name) {
+				return nil, fmt.Errorf("a declaration named %q already exists in this file", qualifyInNamespace(eofNs, name))
 			}
 		}
 	}
@@ -601,28 +604,38 @@ func extractLemmaMutation(elabFn elaborateSourceFunc, cleanSource string, req Mu
 		return nil, errors.New("only open subgoals can be extracted as a standalone lemma")
 	}
 
+	targetNs := treeNamespace(curForest, tree)
 	lemmaName := strings.TrimSpace(req.DeclName)
 	if lemmaName == "" {
-		lemmaName = suggestExtractedLemmaName(curForest, tree.Name)
+		lemmaName = suggestExtractedLemmaName(curForest, targetNs, tree.Name)
 	}
 	if !isValidLeanIdent(lemmaName) {
 		return nil, fmt.Errorf("invalid lemma identifier %q", lemmaName)
 	}
-	for _, existing := range curForest.Trees {
-		if existing.Name == lemmaName {
-			return nil, fmt.Errorf("a theorem named %q already exists in this file", lemmaName)
-		}
+	if hasDeclarationInNamespace(curForest, targetNs, lemmaName) {
+		return nil, fmt.Errorf("a theorem or declaration named %q already exists in this file", qualifyInNamespace(targetNs, lemmaName))
+	}
+
+	if strings.Contains(node.Goal, "✝") {
+		return nil, errors.New("cannot extract subgoal referencing inaccessible binder (✝); give the binder an explicit name first")
 	}
 
 	explicitBinders := []string{}
 	argNames := []string{}
 	typeCorpus := node.Goal
 	for _, h := range node.Hypotheses {
-		if isUsableIdent(h.Name) {
-			explicitBinders = append(explicitBinders, fmt.Sprintf("(%s : %s)", h.Name, h.Type))
-			argNames = append(argNames, h.Name)
-			typeCorpus += " " + h.Type
+		if !isUsableIdent(h.Name) {
+			continue
 		}
+		if strings.Contains(h.Type, "✝") {
+			if containsIdentifier(node.Goal, h.Name) {
+				return nil, errors.New("cannot extract subgoal referencing inaccessible binder (✝); give the binder an explicit name first")
+			}
+			continue
+		}
+		explicitBinders = append(explicitBinders, fmt.Sprintf("(%s : %s)", h.Name, h.Type))
+		argNames = append(argNames, h.Name)
+		typeCorpus += " " + h.Type
 	}
 
 	explicitSet := make(map[string]bool, len(argNames))
@@ -632,6 +645,9 @@ func extractLemmaMutation(elabFn elaborateSourceFunc, cleanSource string, req Mu
 	var implicitBinders []string
 	for _, tp := range node.TypeParams {
 		if !explicitSet[tp.Name] && containsIdentifier(typeCorpus, tp.Name) {
+			if !isUsableIdent(tp.Name) || strings.Contains(tp.Type, "✝") {
+				return nil, errors.New("cannot extract subgoal referencing inaccessible binder (✝); give the binder an explicit name first")
+			}
 			implicitBinders = append(implicitBinders, fmt.Sprintf("{%s : %s}", tp.Name, tp.Type))
 		}
 	}
@@ -650,6 +666,9 @@ func extractLemmaMutation(elabFn elaborateSourceFunc, cleanSource string, req Mu
 	lemmaDecl.WriteString(" : ")
 	lemmaDecl.WriteString(node.Goal)
 	lemmaDecl.WriteString(" := by\n  sorry\n\n")
+	if strings.Contains(lemmaDecl.String(), "✝") {
+		return nil, errors.New("cannot extract subgoal referencing inaccessible binder (✝); give the binder an explicit name first")
+	}
 
 	exactCall := "exact " + lemmaName
 	if len(argNames) > 0 {
@@ -666,27 +685,49 @@ func extractLemmaMutation(elabFn elaborateSourceFunc, cleanSource string, req Mu
 		return nil, err
 	}
 
-	// 2. Insert `lemmaDecl` immediately before `tree`'s declaration start byte
+	// 2. Insert `lemmaDecl` immediately before `tree`'s full outer command start byte
+	//    (including any preceding `set_option ... in` or docstring modifier).
 	insertByte := 0
 	if tree.Range != nil && tree.Range.StartByte >= 0 && tree.Range.StartByte <= len(stepSource) {
 		insertByte = tree.Range.StartByte
-		// Step back to line start so indentation/preceding newline stays clean
-		for insertByte > 0 && stepSource[insertByte-1] != '\n' {
-			insertByte--
-		}
 	}
-	finalSource := strings.TrimRight(stepSource[:insertByte]+lemmaDecl.String()+stepSource[insertByte:], " \t\n") + "\n"
+	if cmd := enclosingCommandForTree(curForest, tree); cmd != nil && cmd.Range.StartByte >= 0 && cmd.Range.StartByte < insertByte {
+		insertByte = cmd.Range.StartByte
+	}
+	insertByte = stepBackOverSetOptionIn(stepSource, insertByte)
+
+	lineStart := 0
+	if insertByte > 0 {
+		lineStart = strings.LastIndexByte(stepSource[:insertByte], '\n') + 1
+	}
+	insertedText := lemmaDecl.String()
+	if strings.TrimSpace(stepSource[lineStart:insertByte]) == "" {
+		insertByte = lineStart
+	} else {
+		insertedText = "\n" + insertedText
+	}
+	finalSource := strings.TrimRight(stepSource[:insertByte]+insertedText+stepSource[insertByte:], " \t\n") + "\n"
 
 	nextForest, err := elabFn(finalSource)
 	if err != nil {
 		return nil, err
 	}
+	qualLemma := qualifyInNamespace(targetNs, lemmaName)
 	var createdTreeID, selectedID string
 	for _, t := range nextForest.Trees {
-		if t.Name == lemmaName {
+		if (t.QualifiedName != "" && t.QualifiedName == qualLemma) || (t.QualifiedName == "" && t.Name == lemmaName) {
 			createdTreeID = t.ID
 			selectedID = t.RootID
 			break
+		}
+	}
+	if createdTreeID == "" {
+		for _, t := range nextForest.Trees {
+			if t.Name == lemmaName {
+				createdTreeID = t.ID
+				selectedID = t.RootID
+				break
+			}
 		}
 	}
 
@@ -799,32 +840,231 @@ func findFirstInSubtree(cur *DerivationNode, byID map[string]*DerivationNode, pr
 	return ""
 }
 
-func ensureReferencedTheoremsPrecede(forest *ProofForest, cleanSource, targetThmName string, targetStartLine int, tacticSnippet string) (string, bool, error) {
+func qualifyInNamespace(nsPrefix, shortName string) string {
+	if nsPrefix == "" {
+		return shortName
+	}
+	return nsPrefix + "." + shortName
+}
+
+func enclosingCommandForTree(forest *ProofForest, tree *DerivationTree) *CommandUnit {
+	if forest == nil || tree == nil {
+		return nil
+	}
+	if tree.Range != nil && tree.Range.EndByte > 0 {
+		for i := range forest.Commands {
+			c := &forest.Commands[i]
+			if c.Range.EndByte > 0 && tree.Range.StartByte >= c.Range.StartByte && tree.Range.StartByte < c.Range.EndByte {
+				return c
+			}
+		}
+	}
+	wantQual := tree.QualifiedName
+	if wantQual == "" {
+		wantQual = tree.Name
+	}
+	for i := range forest.Commands {
+		c := &forest.Commands[i]
+		for _, dn := range c.DeclNames {
+			if dn == wantQual {
+				return c
+			}
+		}
+	}
+	return nil
+}
+
+func treeNamespace(forest *ProofForest, tree *DerivationTree) string {
+	if cmd := enclosingCommandForTree(forest, tree); cmd != nil {
+		return cmd.NsPrefix
+	}
+	if tree != nil && tree.QualifiedName != "" && tree.Name != "" && strings.HasSuffix(tree.QualifiedName, "."+tree.Name) {
+		return strings.TrimSuffix(tree.QualifiedName, "."+tree.Name)
+	}
+	return ""
+}
+
+func hasDeclarationInNamespace(forest *ProofForest, nsPrefix, shortName string) bool {
+	if forest == nil || shortName == "" {
+		return false
+	}
+	qualName := qualifyInNamespace(nsPrefix, shortName)
+	for _, cmd := range forest.Commands {
+		for _, dn := range cmd.DeclNames {
+			if dn == qualName {
+				return true
+			}
+		}
+		if cmd.NsPrefix == nsPrefix {
+			for _, sn := range cmd.ShortNames {
+				if sn == shortName {
+					return true
+				}
+			}
+		}
+	}
+	for _, t := range forest.Trees {
+		if t.QualifiedName != "" {
+			if t.QualifiedName == qualName {
+				return true
+			}
+		} else if nsPrefix == "" && t.Name == shortName {
+			return true
+		}
+	}
+	return false
+}
+
+// activeNamespaceAtEOF scans top-level `namespace`, `section`, and `end` commands to determine
+// the open namespace prefix at the end of `cleanSource` where `addTheoremMutation` appends.
+func activeNamespaceAtEOF(cleanSource string) string {
+	type scopeFrame struct {
+		isNamespace bool
+		name        string
+	}
+	var stack []scopeFrame
+	blockDepth := 0
+	for _, rawLine := range strings.Split(cleanSource, "\n") {
+		cleanLine := strings.TrimSpace(stripLineComments(rawLine, &blockDepth))
+		if cleanLine == "" {
+			continue
+		}
+		fields := strings.Fields(cleanLine)
+		for i := 0; i < len(fields); i++ {
+			switch fields[i] {
+			case "namespace":
+				if i+1 < len(fields) {
+					for _, seg := range strings.Split(fields[i+1], ".") {
+						if seg != "" {
+							stack = append(stack, scopeFrame{isNamespace: true, name: seg})
+						}
+					}
+					i++
+				}
+			case "section":
+				secName := ""
+				if i+1 < len(fields) && isValidLeanIdent(fields[i+1]) {
+					secName = fields[i+1]
+					i++
+				}
+				stack = append(stack, scopeFrame{isNamespace: false, name: secName})
+			case "end":
+				if i+1 < len(fields) && !leanHeaderStopKeywords[fields[i+1]] {
+					segs := strings.Split(fields[i+1], ".")
+					for k := len(segs) - 1; k >= 0; k-- {
+						if len(stack) > 0 && (stack[len(stack)-1].name == segs[k] || stack[len(stack)-1].name == "") {
+							stack = stack[:len(stack)-1]
+						}
+					}
+					i++
+				} else if len(stack) > 0 {
+					stack = stack[:len(stack)-1]
+				}
+			}
+		}
+	}
+	var nsParts []string
+	for _, fr := range stack {
+		if fr.isNamespace && fr.name != "" {
+			nsParts = append(nsParts, fr.name)
+		}
+	}
+	return strings.Join(nsParts, ".")
+}
+
+// stepBackOverSetOptionIn steps `insertByte` backward across any immediately preceding
+// `set_option <opt> <val> in` modifier clauses (same-line or multi-line) when `Commands` is absent
+// or `tree.Range.StartByte` points at the inner declaration keyword.
+func stepBackOverSetOptionIn(src string, insertByte int) int {
+	cur := insertByte
+	for cur > 0 {
+		endPrev := cur
+		for endPrev > 0 && isASCIIWhitespace(src[endPrev-1]) {
+			endPrev--
+		}
+		if endPrev < len("set_option x y in") || !strings.HasSuffix(src[:endPrev], " in") {
+			break
+		}
+		// Walk back to the start of the line containing `set_option`
+		lineStart := strings.LastIndexByte(src[:endPrev], '\n') + 1
+		segment := src[lineStart:endPrev]
+		idx := strings.LastIndex(segment, "set_option ")
+		if idx < 0 {
+			break
+		}
+		fields := strings.Fields(segment[idx:])
+		// `set_option` <optionName> <optionVal> `in` (4 tokens, or quoted string value ending in `in`)
+		if len(fields) < 4 || fields[0] != "set_option" || fields[len(fields)-1] != "in" {
+			break
+		}
+		cur = lineStart + idx
+	}
+	return cur
+}
+
+func commandsHaveValidByteRanges(cmds []CommandUnit, srcLen int) bool {
+	if len(cmds) == 0 {
+		return false
+	}
+	prevEnd := 0
+	for _, c := range cmds {
+		if c.Range.StartByte < prevEnd || c.Range.EndByte <= c.Range.StartByte || c.Range.EndByte > srcLen {
+			return false
+		}
+		prevEnd = c.Range.EndByte
+	}
+	return true
+}
+
+func findTargetCommandIndex(cmds []CommandUnit, targetThmName string, targetRange *SyntaxRange, targetStartLine int) int {
+	if targetRange != nil && targetRange.EndByte > 0 {
+		for i, c := range cmds {
+			if c.Range.EndByte > 0 && targetRange.StartByte >= c.Range.StartByte && targetRange.StartByte < c.Range.EndByte {
+				return i
+			}
+		}
+	}
+	if targetThmName != "" {
+		fallbackByName := -1
+		for i, c := range cmds {
+			matched := false
+			for _, dn := range c.DeclNames {
+				if dn == targetThmName || shortDeclName(dn) == targetThmName {
+					matched = true
+					break
+				}
+			}
+			if !matched {
+				continue
+			}
+			if targetStartLine > 0 && targetStartLine >= c.Range.StartLine && targetStartLine <= c.Range.EndLine {
+				return i
+			}
+			if fallbackByName < 0 {
+				fallbackByName = i
+			}
+		}
+		if fallbackByName >= 0 {
+			return fallbackByName
+		}
+	}
+	if targetStartLine > 0 {
+		for i, c := range cmds {
+			if targetStartLine >= c.Range.StartLine && targetStartLine <= c.Range.EndLine {
+				return i
+			}
+		}
+	}
+	return -1
+}
+
+func ensureReferencedTheoremsPrecede(forest *ProofForest, cleanSource, targetThmName string, targetRange *SyntaxRange, targetStartLine int, tacticSnippet string) (string, bool, error) {
 	if forest == nil || len(forest.Commands) <= 1 {
 		return cleanSource, false, nil
 	}
 	cmds := forest.Commands
 
-	targetIdx := -1
-	for i, c := range cmds {
-		if targetStartLine > 0 && targetStartLine >= c.Range.StartLine && targetStartLine <= c.Range.EndLine {
-			targetIdx = i
-			break
-		}
-	}
-	if targetIdx < 0 {
-		for i, c := range cmds {
-			for _, dn := range c.DeclNames {
-				if dn == targetThmName || shortDeclName(dn) == targetThmName {
-					targetIdx = i
-					break
-				}
-			}
-			if targetIdx >= 0 {
-				break
-			}
-		}
-	}
+	targetIdx := findTargetCommandIndex(cmds, targetThmName, targetRange, targetStartLine)
 	if targetIdx < 0 {
 		return cleanSource, false, nil
 	}
@@ -954,6 +1194,10 @@ func ensureReferencedTheoremsPrecede(forest *ProofForest, cleanSource, targetThm
 		return cleanSource, false, nil
 	}
 
+	if commandsHaveValidByteRanges(cmds, len(cleanSource)) {
+		return reorderCommandsByByteRanges(cleanSource, cmds, targetIdx, orderedHoist), true, nil
+	}
+
 	srcLines := strings.Split(cleanSource, "\n")
 	spanStart := func(cmdIdx int) int {
 		s := cmds[cmdIdx].Range.StartLine - 1
@@ -1013,18 +1257,191 @@ func ensureReferencedTheoremsPrecede(forest *ProofForest, cleanSource, targetThm
 	return rebuilt, true, nil
 }
 
-func suggestExtractedLemmaName(forest *ProofForest, baseTheorem string) string {
+// reorderCommandsByByteRanges hoists `orderedHoist` commands above `targetIdx` using exact byte spans,
+// preserving dedicated preceding `--` comment lines when commands occupy their own lines while safely
+// slicing sub-line ranges whenever multiple commands share a line.
+func reorderCommandsByByteRanges(cleanSource string, cmds []CommandUnit, targetIdx int, orderedHoist []int) string {
+	type byteSpan struct {
+		start int
+		end   int
+	}
+	commandFullSpan := func(cmdIdx int) (blockText string, rem byteSpan, ownsStartLine bool) {
+		c := cmds[cmdIdx]
+		prevEnd := 0
+		if cmdIdx > 0 {
+			prevEnd = cmds[cmdIdx-1].Range.EndByte
+		}
+		nextStart := len(cleanSource)
+		if cmdIdx+1 < len(cmds) {
+			nextStart = cmds[cmdIdx+1].Range.StartByte
+		}
+
+		s := c.Range.StartByte
+		lineStart := strings.LastIndexByte(cleanSource[:s], '\n') + 1
+		ownsStart := lineStart >= prevEnd && strings.TrimSpace(cleanSource[lineStart:s]) == ""
+		if ownsStart {
+			s = lineStart
+			// Include dedicated preceding `--` comment lines belonging to this command
+			for s > prevEnd {
+				prevNL := strings.LastIndexByte(cleanSource[:s-1], '\n')
+				prevLineStart := prevNL + 1
+				if prevLineStart < prevEnd {
+					break
+				}
+				trimmedPrev := strings.TrimSpace(cleanSource[prevLineStart : s-1])
+				if strings.HasPrefix(trimmedPrev, "--") {
+					s = prevLineStart
+				} else {
+					break
+				}
+			}
+		}
+
+		e := c.Range.EndByte
+		lineEnd := len(cleanSource)
+		if nl := strings.IndexByte(cleanSource[e:], '\n'); nl >= 0 {
+			lineEnd = e + nl
+		}
+		tailOnLine := ""
+		if lineEnd <= nextStart {
+			tailOnLine = strings.TrimSpace(cleanSource[e:lineEnd])
+		}
+		ownsEnd := lineEnd <= nextStart && (tailOnLine == "" || strings.HasPrefix(tailOnLine, "--"))
+
+		if ownsStart && ownsEnd {
+			blk := cleanSource[s:lineEnd]
+			remEnd := lineEnd
+			if remEnd < len(cleanSource) && cleanSource[remEnd] == '\n' {
+				remEnd++
+			}
+			// Swallow at most one trailing blank line if it does not cross `nextStart`
+			if remEnd < nextStart {
+				nextNL := strings.IndexByte(cleanSource[remEnd:], '\n')
+				blankEnd := len(cleanSource)
+				if nextNL >= 0 {
+					blankEnd = remEnd + nextNL + 1
+				}
+				if blankEnd <= nextStart && strings.TrimSpace(cleanSource[remEnd:blankEnd]) == "" {
+					remEnd = blankEnd
+				}
+			}
+			return blk, byteSpan{start: s, end: remEnd}, true
+		}
+
+		// Sub-line command sharing its start or end line with another command
+		blk := strings.TrimRight(cleanSource[s:e], " \t")
+		remStart := c.Range.StartByte
+		if ownsStart {
+			remStart = s
+		} else {
+			for remStart > prevEnd && (cleanSource[remStart-1] == ' ' || cleanSource[remStart-1] == '\t') {
+				remStart--
+			}
+		}
+		remEnd := e
+		if ownsEnd {
+			remEnd = lineEnd
+		} else if ownsStart {
+			for remEnd < nextStart && (cleanSource[remEnd] == ' ' || cleanSource[remEnd] == '\t') {
+				remEnd++
+			}
+		}
+		return blk, byteSpan{start: remStart, end: remEnd}, ownsStart
+	}
+
+	hoistedBlocks := make([]string, 0, len(orderedHoist))
+	removals := make([]byteSpan, 0, len(orderedHoist))
+	for _, cIdx := range orderedHoist {
+		blk, rem, _ := commandFullSpan(cIdx)
+		hoistedBlocks = append(hoistedBlocks, blk)
+		removals = append(removals, rem)
+	}
+
+	sort.Slice(removals, func(i, j int) bool {
+		return removals[i].start < removals[j].start
+	})
+	// Merge overlapping or adjacent removal spans
+	merged := removals[:0]
+	for _, r := range removals {
+		if len(merged) > 0 && r.start <= merged[len(merged)-1].end {
+			if r.end > merged[len(merged)-1].end {
+				merged[len(merged)-1].end = r.end
+			}
+		} else {
+			merged = append(merged, r)
+		}
+	}
+
+	_, targetRem, targetOwnsStart := commandFullSpan(targetIdx)
+	insertAt := cmds[targetIdx].Range.StartByte
+	if targetOwnsStart {
+		insertAt = targetRem.start
+	}
+
+	var insertBuf strings.Builder
+	if !targetOwnsStart {
+		insertBuf.WriteByte('\n')
+	}
+	for _, blk := range hoistedBlocks {
+		insertBuf.WriteString(blk)
+		insertBuf.WriteString("\n\n")
+	}
+
+	var out strings.Builder
+	out.Grow(len(cleanSource) + insertBuf.Len())
+	cursor := 0
+	inserted := false
+	for _, rem := range merged {
+		if !inserted && insertAt <= rem.start {
+			out.WriteString(cleanSource[cursor:insertAt])
+			out.WriteString(insertBuf.String())
+			cursor = insertAt
+			inserted = true
+		}
+		if rem.start > cursor {
+			out.WriteString(cleanSource[cursor:rem.start])
+		}
+		if rem.end > cursor {
+			cursor = rem.end
+		}
+	}
+	if !inserted {
+		out.WriteString(cleanSource[cursor:insertAt])
+		out.WriteString(insertBuf.String())
+		cursor = insertAt
+	}
+	out.WriteString(cleanSource[cursor:])
+	return strings.TrimRight(out.String(), " \t\n") + "\n"
+}
+
+func suggestExtractedLemmaName(forest *ProofForest, nsPrefix, baseTheorem string) string {
 	existing := map[string]bool{}
-	for _, t := range forest.Trees {
-		existing[t.Name] = true
+	if forest != nil {
+		for _, t := range forest.Trees {
+			existing[t.Name] = true
+			if t.QualifiedName != "" {
+				existing[t.QualifiedName] = true
+			}
+		}
+		for _, cmd := range forest.Commands {
+			for _, dn := range cmd.DeclNames {
+				existing[dn] = true
+			}
+			for _, sn := range cmd.ShortNames {
+				existing[sn] = true
+			}
+		}
+	}
+	isTaken := func(cand string) bool {
+		return existing[cand] || existing[qualifyInNamespace(nsPrefix, cand)] || hasDeclarationInNamespace(forest, nsPrefix, cand)
 	}
 	base := sanitizeLeanIdentFragment(baseTheorem) + "_lem"
-	if !existing[base] {
+	if !isTaken(base) {
 		return base
 	}
 	for i := 2; i < 100; i++ {
 		cand := fmt.Sprintf("%s_%d", base, i)
-		if !existing[cand] {
+		if !isTaken(cand) {
 			return cand
 		}
 	}

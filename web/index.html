@@ -209,6 +209,9 @@
       <circle cx="8" cy="12.5" r="1.5"></circle>
       <path d="M4.5 5v1.5a2 2 0 0 0 2 2h3a2 2 0 0 0 2-2V5M8 8.5V11"></path>
     </symbol>
+    <symbol id="ico-corner-grip" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M1.5 11.5V10A8.5 8.5 0 0 1 10 1.5h1.5"></path>
+    </symbol>
   </svg>
 
   <div class="app-shell">
@@ -216,8 +219,8 @@
     <header class="topbar">
       <div class="brand-group">
         <!-- Font fallback for Γ⊢ / PF logo; replace .brand-logo-mark with <img src="/logo.svg" alt=""> when vector logo is ready -->
-        <span class="brand-logo" id="brand-logo" aria-hidden="true" title="Proof Forest">
-          <span class="brand-logo-mark"><span class="logo-gamma">Γ</span><span class="logo-turnstile">⊢</span></span>
+        <span class="brand-logo" aria-hidden="true" title="Proof Forest">
+          <span class="brand-logo-mark"><span>Γ</span><span>⊢</span></span>
         </span>
         <span class="brand-name">Proof Forest</span>
         <span class="status-dot" aria-hidden="true"></span>
@@ -271,7 +274,6 @@
                 <span class="copy-link-wrap">
                   <button
                     type="button"
-                    id="btn-ws-copy-link"
                     class="flat-btn compact copy-link-btn"
                     command="--copy-ws-link"
                     commandfor="ws-share-url-input"
@@ -280,7 +282,7 @@
                     <svg class="ui-icon copy-ico-default" width="12" height="12" aria-hidden="true"><use href="#ico-copy"></use></svg>
                     <svg class="ui-icon copy-ico-done" width="12" height="12" aria-hidden="true"><use href="#ico-check"></use></svg>
                   </button>
-                  <span id="ws-copy-tip" class="copy-tip" role="status"></span>
+                  <span class="copy-tip" role="status"></span>
                 </span>
               </div>
             </div>
@@ -297,8 +299,8 @@
                 placeholder="Workspace title"
                 enterkeyhint="done"
               >
-              <button type="submit" class="flat-btn primary compact">Save</button>
-              <button type="button" id="ws-rename-cancel" class="flat-btn compact">Cancel</button>
+              <button type="submit" class="flat-btn primary">Save</button>
+              <button type="button" id="ws-rename-cancel" class="flat-btn">Cancel</button>
             </div>
           </form>
 
@@ -309,7 +311,7 @@
             <div id="template-list" class="ws-template-grid"></div>
           </div>
 
-          <div id="ws-import-section" class="ws-pop-section">
+          <div class="ws-pop-section">
             <span id="ws-import-kicker" class="ws-pop-kicker">Import New Workspace</span>
             <div class="ws-pop-actions">
               <button type="button" id="btn-ws-import-files" class="flat-btn compact">
@@ -325,7 +327,7 @@
         </div>
 
         <input type="file" id="file-open-input" accept=".lean,.v,.json,.zip" multiple hidden>
-        <input type="file" id="folder-open-input" webkitdirectory directory multiple hidden>
+        <input type="file" id="folder-open-input" webkitdirectory multiple hidden>
         <input type="file" id="workspace-add-files-input" accept=".lean,.v,.json,.zip" multiple hidden>
 
         <button type="button" id="btn-open-export" class="flat-btn export-topbar-btn" aria-label="Export proof workspace" title="Export workspace (.zip) or current proof file">
@@ -443,7 +445,7 @@
       <div id="file-resizer" class="drawer-resizer" role="separator" aria-orientation="vertical" aria-label="Resize files explorer width" aria-controls="file-drawer" aria-valuemin="190" aria-valuemax="460" aria-valuenow="276" tabindex="0" title="Drag to resize Files explorer · Double-click to reset"></div>
 
       <!-- Center Primary Column Unified Edge Collapse / Restore Tabs -->
-      <div id="primary-slot" class="primary-slot">
+      <div class="primary-slot">
         <button type="button" id="btn-toggle-files" class="pane-edge-tab is-left" aria-expanded="true" aria-controls="file-drawer" aria-label="Files pane" title="Collapse Files pane (E)">
           <svg class="ui-icon" width="13" height="13" aria-hidden="true"><use id="files-edge-icon-use" href="#ico-chevron-left"></use></svg>
         </button>
@@ -461,7 +463,6 @@
           <div class="stage-top-left">
             <div class="stage-meta">
               <span id="stat-active-file" class="meta-file" hidden></span>
-              <span id="stat-active-file-dot" class="meta-dot" hidden>·</span>
               <button type="button" id="stat-zoom" class="meta-zoom-btn" title="Reset zoom to 100%">100%</button>
             </div>
           </div>
@@ -550,7 +551,7 @@
               <span class="tool-tip" aria-hidden="true">Cross-Theorem Links</span>
             </button>
             <button type="button" class="tool-action view-pop-trigger" id="btn-board-view" popovertarget="board-view-popover" aria-expanded="false" aria-label="Tree orientation and folding options">
-              <svg class="ui-icon" width="17" height="17" aria-hidden="true"><use href="#ico-sliders"></use></svg>
+              <svg class="ui-icon" width="18" height="18" aria-hidden="true"><use href="#ico-sliders"></use></svg>
               <svg class="ui-icon view-btn-caret" width="10" height="10" aria-hidden="true"><use href="#ico-chevron"></use></svg>
               <span id="board-view-dot" class="switch-dot" hidden aria-hidden="true"></span>
               <span class="tool-tip" aria-hidden="true">Tree View Options</span>
@@ -602,20 +603,33 @@
         <!-- Screen-Reader Live Status (outside role="toolbar") -->
         <p role="status" id="live-status" class="sr-only"></p>
 
-        <!-- Collapsible Overview Minimap (<details> disclosure) -->
-        <details class="minimap-card" id="minimap-details" open aria-label="Proof forest overview">
-          <summary class="minimap-header" title="Toggle Overview minimap">
-            <span class="minimap-title-group">
-              <svg class="ui-icon minimap-chevron" width="12" height="12" aria-hidden="true"><use href="#ico-chevron"></use></svg>
-              <svg class="ui-icon" width="12" height="12" aria-hidden="true"><use href="#ico-map"></use></svg>
-              <span>OVERVIEW</span>
-            </span>
-            <span id="stat-open-goals" class="minimap-open-count" hidden></span>
-          </summary>
-          <div class="minimap-body">
-            <canvas id="minimap-canvas" width="168" height="96" title="Click or drag to pan"></canvas>
-          </div>
-        </details>
+        <!-- Resizable & Collapsible Overview Minimap (<details> disclosure) -->
+        <div class="minimap-dock" id="minimap-dock">
+          <details class="minimap-card" id="minimap-details" open aria-label="Proof forest overview">
+            <summary class="minimap-header" title="Toggle Overview minimap">
+              <span class="minimap-title-group">
+                <svg class="ui-icon minimap-chevron" width="12" height="12" aria-hidden="true"><use href="#ico-chevron"></use></svg>
+                <svg class="ui-icon" width="12" height="12" aria-hidden="true"><use href="#ico-map"></use></svg>
+                <span>OVERVIEW</span>
+              </span>
+              <span id="stat-open-goals" class="minimap-open-count" hidden></span>
+            </summary>
+            <div class="minimap-body">
+              <canvas id="minimap-canvas" width="168" height="96" title="Click or drag to pan"></canvas>
+            </div>
+          </details>
+          <button
+            type="button"
+            id="minimap-resizer"
+            class="minimap-resizer"
+            aria-label="Resize Overview"
+            aria-description="Use arrow keys to resize width and height, Enter to cycle preset sizes, or Home to reset."
+            aria-controls="minimap-details"
+            title="Drag to resize Overview · Arrow keys to adjust · Double-click to reset"
+          >
+            <svg class="minimap-grip-icon" width="14" height="14" aria-hidden="true"><use href="#ico-corner-grip"></use></svg>
+          </button>
+        </div>
       </section>
 
       <!-- Vertical Width Resizer Handle (Drag or ArrowLeft/ArrowRight, Double-click to reset) -->
@@ -638,7 +652,7 @@
       </section>
 
       <!-- Horizontal Splitter between Inspector and Secondary Pane (Proof Source or Whiteboard) -->
-      <div id="pane-resizer" class="pane-resizer" role="separator" aria-orientation="horizontal" aria-label="Resize inspector height" aria-controls="inspector-pane" tabindex="0" title="Drag to resize Inspector height · Double-click to reset"></div>
+      <div id="pane-resizer" class="pane-resizer" role="separator" aria-orientation="horizontal" aria-label="Resize inspector height" aria-controls="inspector-pane" aria-valuemin="18" aria-valuemax="78" aria-valuenow="45" tabindex="0" title="Drag to resize Inspector height · Double-click to reset"></div>
 
       <section class="editor-pane" id="source-pane" aria-label="Proof source studio">
         <div class="section-bar source-bar">
@@ -679,7 +693,7 @@
             <div id="editor-abbrev-hint" class="editor-abbrev-hint" hidden aria-hidden="true"></div>
           </div>
         </div>
-        <div id="diag-drawer" class="diag-drawer" hidden aria-label="Proof kernel diagnostics"></div>
+        <div id="diag-drawer" class="diag-drawer" role="region" hidden aria-label="Proof kernel diagnostics"></div>
 
         <!-- Caret-Tethered Lightweight Source IDE Overlays (Completion & Scoped Symbol Rename) -->
         <span id="editor-caret-anchor" class="menu-anchor editor-caret-anchor" aria-hidden="true"></span>
@@ -711,8 +725,8 @@
                 enterkeyhint="done"
                 aria-describedby="editor-rename-feedback"
               >
-              <button type="submit" id="editor-rename-submit" class="flat-btn primary compact">Rename</button>
-              <button type="button" id="editor-rename-cancel" class="flat-btn compact">Cancel</button>
+              <button type="submit" id="editor-rename-submit" class="flat-btn primary">Rename</button>
+              <button type="button" id="editor-rename-cancel" class="flat-btn">Cancel</button>
             </div>
             <div id="editor-rename-ws-row" class="editor-rename-ws-row" hidden>
               <input type="checkbox" id="editor-rename-ws-check" checked>
@@ -815,7 +829,7 @@
 
   <!-- Cursor-Anchored Contextual Proof Action Menu Popover -->
   <span id="menu-cursor-anchor" class="menu-anchor" aria-hidden="true"></span>
-  <div popover id="node-context-menu" class="proof-popover" aria-label="Sequent proof actions"></div>
+  <div popover id="node-context-menu" class="proof-popover" role="region" aria-label="Proof actions"></div>
 
   <!-- Native Modal Dialog for Creating / Extracting Theorems on the Whiteboard -->
   <dialog id="theorem-dialog" class="dialog-compact" closedby="any" aria-labelledby="theorem-dialog-title">
@@ -835,7 +849,7 @@
         </p>
       </div>
 
-      <form id="theorem-form" method="post" action="/api/mutate" aria-labelledby="theorem-dialog-title" class="modal-form">
+      <form id="theorem-form" class="modal-form">
         <input type="hidden" id="thm-mode" name="mode" value="add_theorem">
         <input type="hidden" id="thm-source-node" name="nodeId" value="">
 
@@ -844,11 +858,11 @@
           <div class="radio-row">
             <span class="radio-item">
               <input type="radio" id="thm-kind-theorem" name="declKind" value="theorem" checked>
-              <label for="thm-kind-theorem"><code>theorem</code> (named, reusable)</label>
+              <label for="thm-kind-theorem"><span><code>theorem</code> (named, reusable)</span></label>
             </span>
             <span class="radio-item">
               <input type="radio" id="thm-kind-example" name="declKind" value="example">
-              <label for="thm-kind-example"><code>example</code> (anonymous)</label>
+              <label for="thm-kind-example"><span><code>example</code> (anonymous)</span></label>
             </span>
           </div>
         </fieldset>
@@ -862,7 +876,7 @@
             name="declName"
             class="flat-input code-input"
             required
-            pattern="[A-Za-z_α-ωΑ-Ω][A-Za-z0-9_'₀-₉α-ωΑ-Ω]*"
+            pattern="(?!_$)[A-Za-z_α-ωΑ-Ω][A-Za-z0-9_'?!₀-₉ₐ-ₜ⁰-⁹α-ωΑ-Ω]*"
             autocorrect="off"
             autocapitalize="none"
             spellcheck="false"

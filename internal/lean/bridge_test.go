@@ -11,6 +11,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func stubWorkerForest() *ProofForest {
@@ -310,5 +311,77 @@ func TestSinglePassMutationElaborationsAndForestLRU(t *testing.T) {
 	}
 	if smallCache.get("s-0") != nil || smallCache.get("s-5") == nil {
 		t.Fatalf("expected oldest entry s-0 evicted and s-5 retained in 4-entry forestCache")
+	}
+}
+
+func TestWorkerTimeoutScalingShutdownRaceAndHealthPayload(t *testing.T) {
+	t.Cleanup(func() {
+		SetWorkerRequestTimeout(0)
+		_ = SetLeanMode(LeanModeProofOnly)
+	})
+
+	// 1. Default timeouts preserve 65s HTTP client timeout and 75s HTTP server WriteTimeout
+	SetWorkerRequestTimeout(0)
+	if got := RecommendedHTTPWriteTimeout(); got != 75*time.Second {
+		t.Fatalf("expected default RecommendedHTTPWriteTimeout=75s, got %s", got)
+	}
+	if got := effectiveRemoteHTTPTimeout(); got != 65*time.Second {
+		t.Fatalf("expected default effectiveRemoteHTTPTimeout=65s, got %s", got)
+	}
+
+	// 2. Scaling when LEAN_WORKER_TIMEOUT > 60s
+	SetWorkerRequestTimeout(90 * time.Second)
+	if got := effectiveRemoteHTTPTimeout(); got != 100*time.Second {
+		t.Fatalf("expected effectiveRemoteHTTPTimeout=100s (90s+10s), got %s", got)
+	}
+	if got := RecommendedHTTPWriteTimeout(); got != 110*time.Second {
+		t.Fatalf("expected RecommendedHTTPWriteTimeout=110s (90s+20s), got %s", got)
+	}
+
+	// 3. `shutdownWhenIdle` race stress: concurrent releaseSlot vs shutdownWhenIdle never deadlocks
+	pool := newWorkerPool()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for iter := 0; iter < 500; iter++ {
+			slot := &leanWorkerSlot{}
+			slot.busy.Store(true)
+			var wg sync.WaitGroup
+			wg.Add(2)
+			go func() {
+				defer wg.Done()
+				pool.releaseSlot(slot)
+			}()
+			go func() {
+				defer wg.Done()
+				slot.shutdownWhenIdle(pool)
+			}()
+			wg.Wait()
+		}
+	}()
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatalf("shutdownWhenIdle deadlocked on lost waitSignal wakeup")
+	}
+
+	// 4. Shared WorkerHealthResponse JSON fields
+	hr := NewWorkerHealthResponse(RuntimeStatus{
+		LeanDetected: true,
+		WorkerActive: true,
+		WorkerSlots:  2,
+		BusySlots:    1,
+		LeanVersion:  "Lean 4.36.0",
+		LeanMode:     LeanModeProofOnly,
+		EngineMode:   "lean4-proof-only",
+		GoArch:       "linux/arm64",
+	})
+	raw, err := json.Marshal(hr)
+	if err != nil {
+		t.Fatalf("marshal WorkerHealthResponse: %v", err)
+	}
+	var decoded WorkerHealthResponse
+	if err := json.Unmarshal(raw, &decoded); err != nil || !decoded.OK || decoded.WorkerSlots != 2 || decoded.BusySlots != 1 {
+		t.Fatalf("unexpected round-tripped WorkerHealthResponse: %+v (err=%v)", decoded, err)
 	}
 }

@@ -114,9 +114,42 @@ func computeWorkspaceDepHash(module, cleanSource string, childHashes []string) s
 	return hex.EncodeToString(sum[:12])
 }
 
+var leanHeaderStopKeywords = map[string]bool{
+	"theorem": true, "lemma": true, "def": true, "abbrev": true, "example": true,
+	"structure": true, "inductive": true, "class": true, "instance": true,
+	"axiom": true, "opaque": true, "namespace": true, "section": true, "end": true,
+	"open": true, "variable": true, "variables": true, "universe": true, "universes": true,
+	"mutual": true, "private": true, "protected": true, "noncomputable": true,
+	"partial": true, "unsafe": true, "scoped": true, "local": true,
+	"set_option": true, "attribute": true, "export": true, "deriving": true,
+	"notation": true, "infix": true, "infixl": true, "infixr": true, "prefix": true, "postfix": true,
+	"macro": true, "macro_rules": true, "syntax": true, "elab": true, "elab_rules": true,
+	"run_cmd": true, "run_elab": true, "initialize": true, "builtin_initialize": true,
+}
+
+func isHeaderClauseStarter(tok string) bool {
+	switch tok {
+	case "import", "public", "meta", "prelude", "module":
+		return true
+	default:
+		return false
+	}
+}
+
+func isNonHeaderCommandToken(tok string) bool {
+	if tok == "" || leanHeaderStopKeywords[tok] {
+		return true
+	}
+	switch tok[0] {
+	case '#', '@', ':', '(', '{', '[', '=':
+		return true
+	}
+	return strings.ContainsAny(tok, ":()[]{}=;")
+}
+
 // ParseLeanImportHeader extracts top-level `import` declarations from the Lean file header,
 // accurately skipping `--` line comments and nested `/- ... -/` block comments and stopping
-// at the first non-header command.
+// at subsequent `import` clauses or the first non-header command (even on the same line).
 func ParseLeanImportHeader(cleanSource string) []StdlibImport {
 	lines := strings.Split(cleanSource, "\n")
 	var imports []StdlibImport
@@ -130,40 +163,55 @@ func ParseLeanImportHeader(cleanSource string) []StdlibImport {
 		}
 
 		fields := strings.Fields(trimmed)
-		if len(fields) == 0 {
-			continue
-		}
-
-		// Skip optional header modifiers (`prelude`, `public`, `meta`, `all`)
 		pos := 0
-		if fields[pos] == "prelude" {
-			pos++
-			if pos >= len(fields) {
+		reachedBody := false
+		for pos < len(fields) {
+			// Skip optional header modifiers (`module`, `prelude`, `public`, `meta`)
+			if fields[pos] == "module" || fields[pos] == "prelude" {
+				pos++
 				continue
 			}
-		}
-		for pos < len(fields) && (fields[pos] == "public" || fields[pos] == "meta") {
-			pos++
-		}
-		if pos < len(fields) && fields[pos] == "import" {
-			pos++
+			for pos < len(fields) && (fields[pos] == "public" || fields[pos] == "meta") {
+				pos++
+			}
+			if pos >= len(fields) {
+				break
+			}
+			if fields[pos] != "import" {
+				reachedBody = true
+				break
+			}
+			pos++ // consume "import"
 			if pos < len(fields) && fields[pos] == "all" {
 				pos++
 			}
-			for ; pos < len(fields); pos++ {
-				mod := strings.TrimSpace(fields[pos])
-				if mod != "" {
-					imports = append(imports, StdlibImport{
-						Module: mod,
-						Line:   lineNo,
-					})
+			for pos < len(fields) {
+				tok := strings.TrimSpace(fields[pos])
+				if tok == "" {
+					pos++
+					continue
 				}
+				if isHeaderClauseStarter(tok) {
+					break
+				}
+				if isNonHeaderCommandToken(tok) {
+					reachedBody = true
+					break
+				}
+				imports = append(imports, StdlibImport{
+					Module: tok,
+					Line:   lineNo,
+				})
+				pos++
 			}
-			continue
+			if reachedBody {
+				break
+			}
 		}
 
-		// Reached the first non-header command (`def`, `theorem`, `open`, `namespace`, etc.)
-		break
+		if reachedBody {
+			break
+		}
 	}
 
 	return imports

@@ -1,10 +1,12 @@
 // Proof Forest — Lean 4 LanguageProfile (`lean4` / `.lean`)
 // Declarative Lean 4 profile built on the shared prover tokenizer core.
 
-import { createProverTokenizer, createIdentMatcher, stripHeaderCommentsOnLine } from './core.js';
+import { createProverTokenizer, createIdentMatcher, stripHeaderCommentsOnLine, pathToModuleName } from './core.js';
+
+const LEAN4_PROOF_DECL_STARTERS = new Set(['theorem', 'lemma', 'example']);
 
 const LEAN4_DECL_STARTERS = new Set([
-  'theorem', 'lemma', 'example', 'def', 'abbrev', 'axiom', 'opaque',
+  ...LEAN4_PROOF_DECL_STARTERS, 'def', 'abbrev', 'axiom', 'opaque',
   'structure', 'inductive', 'class', 'instance',
 ]);
 
@@ -93,7 +95,7 @@ export const LEAN4_ABBREVIATIONS = Object.freeze({
   nat: 'ℕ', int: 'ℤ', rat: 'ℚ', real: 'ℝ',
 });
 
-export const tokenizeLean4 = createProverTokenizer({
+const tokenizeLean4 = createProverTokenizer({
   lineComment: '--',
   blockComment: { open: '/-', close: '-/' },
   doubleQuoteEscape: 'backslash',
@@ -115,7 +117,7 @@ export const tokenizeLean4 = createProverTokenizer({
   isIdentExtra: isLean4IdentExtra,
 });
 
-export function parseLean4Imports(source, workspacePathSet = null) {
+function parseLean4Imports(source, workspacePathSet = null) {
   if (!source) return [];
   const results = [];
   const lines = String(source).split('\n');
@@ -159,54 +161,6 @@ export function parseLean4Imports(source, workspacePathSet = null) {
   return results;
 }
 
-export function scanLean4FallbackDeclarations(source) {
-  if (!source) return [];
-  const lines = String(source).split('\n');
-  const decls = [];
-  let current = null;
-
-  const lastCodeLineBefore = (stopIdx) => {
-    for (let i = stopIdx - 1; i >= 0; i--) {
-      const t = lines[i].trim();
-      if (t && !t.startsWith('--') && !t.startsWith('/-! @proof-forest')) return i + 1;
-    }
-    return Math.max(1, stopIdx);
-  };
-
-  const flush = (endLine) => {
-    if (!current) return;
-    current.endLine = Math.max(current.startLine, endLine);
-    decls.push(current);
-    current = null;
-  };
-
-  for (let idx = 0; idx < lines.length; idx++) {
-    const raw = lines[idx];
-    const trimmed = raw.trim();
-    const m = /^(?:@(?:[^\s]+)\s+)?(?:(?:private|protected|noncomputable)\s+)*(theorem|lemma|example)\b\s*([A-Za-z0-9_'.]+)?/.exec(trimmed);
-    if (m && raw.search(/\S/) === 0) {
-      flush(lastCodeLineBefore(idx));
-      current = {
-        declKind: m[1],
-        name: m[2] || `${m[1]}_${decls.length + 1}`,
-        startLine: idx + 1,
-        endLine: idx + 1,
-        verdict: 'unchecked',
-      };
-    } else if (current && raw.search(/\S/) === 0) {
-      const stopHead = trimmed.replace(/^(?:(?:scoped|local|private|protected|noncomputable|partial|unsafe)\s+)+/, '').split(/[\s:]/)[0];
-      if (trimmed.startsWith('#') || LEAN4_TOP_STOP_WORDS.has(stopHead) || (LEAN4_DECL_STARTERS.has(stopHead) && stopHead !== 'theorem' && stopHead !== 'lemma' && stopHead !== 'example')) {
-        flush(lastCodeLineBefore(idx));
-      }
-    }
-    if (current && /\b(sorry|admit)\b/.test(raw.replace(/--.*$/, ''))) {
-      current.verdict = 'incomplete';
-    }
-  }
-  flush(lastCodeLineBefore(lines.length));
-  return decls;
-}
-
 export const lean4Profile = Object.freeze({
   id: 'lean4',
   displayName: 'Lean 4',
@@ -214,10 +168,12 @@ export const lean4Profile = Object.freeze({
   reservedBasenames: ['lakefile.lean'],
   lineComment: '--',
   blockComment: { open: '/-', close: '-/', nested: true },
+  doubleQuoteEscape: 'backslash',
   enableAbbreviations: true,
   abbreviations: LEAN4_ABBREVIATIONS,
   vocabulary: Object.freeze({
     declStarters: LEAN4_DECL_STARTERS,
+    proofDeclStarters: LEAN4_PROOF_DECL_STARTERS,
     topStopWords: LEAN4_TOP_STOP_WORDS,
     keywords: LEAN4_KEYWORDS,
     tactics: LEAN4_TACTICS,
@@ -228,20 +184,13 @@ export const lean4Profile = Object.freeze({
   isIdentStart: lean4IdentMatcher.isIdentStart,
   isIdentPart: lean4IdentMatcher.isIdentPart,
   isValidIdentifier: lean4IdentMatcher.isValidIdentifier,
-  pathToModuleName(relPath) {
-    const clean = String(relPath || '')
-      .replace(/\\/g, '/')
-      .replace(/^\/+/, '')
-      .replace(/\.lean$/i, '');
-    return clean.split('/').map((s) => s.trim()).filter(Boolean).join('.');
-  },
+  pathToModuleName: (relPath) => pathToModuleName(relPath, ['.lean']),
   starterTemplate(stem) {
     return `-- ${stem}.lean\n\ntheorem ${stem}_step (P Q : Prop) (hp : P) (hpq : P → Q) : Q := by\n  sorry\n`;
   },
   tokenize: tokenizeLean4,
   parseImports: parseLean4Imports,
   hasImports: (source) => parseLean4Imports(source, null).length > 0,
-  scanDeclarations: scanLean4FallbackDeclarations,
   computeAutoIndent(lineBeforeCursor) {
     const leading = (/^[ \t]*/.exec(lineBeforeCursor) || [''])[0];
     const code = lineBeforeCursor.replace(/--.*$/, '').trimEnd();

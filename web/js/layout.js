@@ -4,7 +4,7 @@
 // 3. Automatic 2D shelf packing with guaranteed clearance so separate trees NEVER overlap by default.
 
 import { SpatialRTree } from './rtree.js';
-import { getTreeOffset, setTreeOffset } from './history.js';
+import { getTreeOffset, setTreeOffset, NOTE_BASE_WIDTH, NOTE_BASE_MIN_HEIGHT } from './history.js';
 import { buildSequentParts, measureSequentPx, measureStubPx, measureRulePx, getTypographyMetrics } from './math.js';
 
 const RULE_GAP_X = 8;       // Gap between right end of inference bar and rule label
@@ -668,8 +668,8 @@ export function computeForestLayout(forest, layout = null, options = {}) {
     };
   }
 
-  const baseNoteW = Math.round(256 * typo.scale);
-  const baseNoteH = Math.round(96 * typo.scale);
+  const baseNoteW = Math.round(NOTE_BASE_WIDTH * typo.scale);
+  const baseNoteH = Math.round(NOTE_BASE_MIN_HEIGHT * typo.scale);
   const notes = [];
   const notesById = new Map();
   for (const nt of layout?.notes || []) {
@@ -1024,6 +1024,30 @@ export function stepNoteSpringsMap(springs, notesById, dtSec, keepActivePredicat
   return changed;
 }
 
+export function isNoteFollowingActiveDrag(ntOrConn, uiState) {
+  const anchorId = ntOrConn?.resolvedAnchorId || ntOrConn?.anchorNodeId || '';
+  if (!anchorId || !uiState) return false;
+  const treeId = ntOrConn?.resolvedTreeId || ntOrConn?.treeId || '';
+  if (treeId && uiState.passiveMoveTreeIds?.has?.(treeId)) {
+    return true;
+  }
+  const br = uiState.passiveMoveBranchId;
+  if (br && (anchorId === br || anchorId.startsWith(`${br}_`))) {
+    return true;
+  }
+  return false;
+}
+
+export function snapWheelZoomToTarget(camera, viewWidth, viewHeight, targetZoom = undefined) {
+  const wz = camera?.wheelZoom;
+  if (!camera || !wz) return;
+  const z = targetZoom ?? wz.targetZoom;
+  camera.zoom = z;
+  camera.x = wz.anchorWx - (wz.anchorSx - viewWidth * 0.5) / z;
+  camera.y = wz.anchorWy - (wz.anchorSy - viewHeight * 0.5) / z;
+  wz.active = false;
+}
+
 const WHEEL_ZOOM_TAU = 0.034;
 const WHEEL_ZOOM_LOG_EPS = 0.0007;
 
@@ -1043,10 +1067,7 @@ export function stepCursorPinnedWheelZoom(camera, wz, viewWidth, viewHeight, dtS
   const oy = wz.anchorSy - viewHeight * 0.5;
 
   if (Math.abs(logDiff) <= WHEEL_ZOOM_LOG_EPS) {
-    camera.zoom = targetZ;
-    camera.x = wz.anchorWx - ox / targetZ;
-    camera.y = wz.anchorWy - oy / targetZ;
-    wz.active = false;
+    snapWheelZoomToTarget(camera, viewWidth, viewHeight, targetZ);
     return true;
   }
 

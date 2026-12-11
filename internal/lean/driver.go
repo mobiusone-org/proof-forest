@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"path/filepath"
-	"regexp"
 	"strings"
 )
 
@@ -24,28 +23,134 @@ type LeanDriver struct {
 	Dispatcher WorkerDispatcher
 }
 
+const layoutDirectiveTag = "@proof-forest"
+
 type layoutCommentCodec struct {
+	openToken    string
 	openComment  string
 	closeComment string
-	blockRe      *regexp.Regexp
+	jsonEscaper  *strings.Replacer
+}
+
+func isASCIIWhitespace(b byte) bool {
+	return b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+func skipASCIIWhitespace(s string, pos int) int {
+	for pos < len(s) && isASCIIWhitespace(s[pos]) {
+		pos++
+	}
+	return pos
+}
+
+func scanBalancedJSONObject(s string, start int) (int, bool) {
+	if start < 0 || start >= len(s) || s[start] != '{' {
+		return -1, false
+	}
+	depth := 0
+	inStr := false
+	escaped := false
+	for i := start; i < len(s); i++ {
+		ch := s[i]
+		if inStr {
+			if escaped {
+				escaped = false
+				continue
+			}
+			if ch == '\\' {
+				escaped = true
+				continue
+			}
+			if ch == '"' {
+				inStr = false
+			}
+			continue
+		}
+		switch ch {
+		case '"':
+			inStr = true
+		case '{':
+			depth++
+		case '}':
+			depth--
+			if depth == 0 {
+				return i + 1, true
+			}
+		}
+	}
+	return -1, false
+}
+
+// findNextLayoutBlock locates the next `<openToken> @proof-forest { ... } <closeComment>` block
+// at or after `from`, tracking JSON string literals and escapes so `-/` or `} -/` inside strings
+// never truncates extraction or leaves JSON fragments behind during stripping.
+func (c layoutCommentCodec) findNextLayoutBlock(s string, from int) (blockStart, blockEnd, jsonStart, jsonEnd int, ok bool) {
+	pos := from
+	for pos < len(s) {
+		rel := strings.Index(s[pos:], c.openToken)
+		if rel < 0 {
+			return 0, 0, 0, 0, false
+		}
+		candStart := pos + rel
+		nextPos := candStart + len(c.openToken)
+
+		p := skipASCIIWhitespace(s, nextPos)
+		if !strings.HasPrefix(s[p:], layoutDirectiveTag) {
+			pos = nextPos
+			continue
+		}
+		p = skipASCIIWhitespace(s, p+len(layoutDirectiveTag))
+		if p >= len(s) || s[p] != '{' {
+			pos = nextPos
+			continue
+		}
+		jEnd, balanced := scanBalancedJSONObject(s, p)
+		if !balanced {
+			pos = nextPos
+			continue
+		}
+		q := skipASCIIWhitespace(s, jEnd)
+		if !strings.HasPrefix(s[q:], c.closeComment) {
+			pos = nextPos
+			continue
+		}
+		return candStart, q + len(c.closeComment), p, jEnd, true
+	}
+	return 0, 0, 0, 0, false
 }
 
 func (c layoutCommentCodec) extract(source string) *SidecarLayout {
-	m := c.blockRe.FindStringSubmatch(source)
-	if len(m) < 2 {
-		return nil
+	pos := 0
+	for pos < len(source) {
+		_, bEnd, jStart, jEnd, ok := c.findNextLayoutBlock(source, pos)
+		if !ok {
+			return nil
+		}
+		var layout SidecarLayout
+		if json.Unmarshal([]byte(source[jStart:jEnd]), &layout) == nil {
+			return &layout
+		}
+		pos = bEnd
 	}
-	var layout SidecarLayout
-	if json.Unmarshal([]byte(m[1]), &layout) != nil {
-		return nil
-	}
-	return &layout
+	return nil
 }
 
 func (c layoutCommentCodec) strip(source string) string {
 	norm := strings.ReplaceAll(source, "\r\n", "\n")
-	cleaned := c.blockRe.ReplaceAllString(norm, "")
-	return strings.TrimRight(cleaned, " \t\r\n") + "\n"
+	bStart, bEnd, _, _, ok := c.findNextLayoutBlock(norm, 0)
+	if !ok {
+		return strings.TrimRight(norm, " \t\r\n") + "\n"
+	}
+	var b strings.Builder
+	b.Grow(len(norm))
+	last := 0
+	for ok {
+		b.WriteString(norm[last:bStart])
+		last = bEnd
+		bStart, bEnd, _, _, ok = c.findNextLayoutBlock(norm, last)
+	}
+	b.WriteString(norm[last:])
+	return strings.TrimRight(b.String(), " \t\r\n") + "\n"
 }
 
 func (c layoutCommentCodec) embed(source string, layout *SidecarLayout) string {
@@ -57,7 +162,11 @@ func (c layoutCommentCodec) embed(source string, layout *SidecarLayout) string {
 	if err != nil {
 		return clean
 	}
-	return clean + "\n" + c.openComment + "\n" + string(b) + "\n" + c.closeComment + "\n"
+	jsonStr := string(b)
+	if c.jsonEscaper != nil {
+		jsonStr = c.jsonEscaper.Replace(jsonStr)
+	}
+	return clean + "\n" + c.openComment + "\n" + jsonStr + "\n" + c.closeComment + "\n"
 }
 
 type stubProverDriver struct {
@@ -69,9 +178,10 @@ type stubProverDriver struct {
 
 var (
 	leanLayoutCodec = layoutCommentCodec{
+		openToken:    "/-!",
 		openComment:  "/-! @proof-forest",
 		closeComment: "-/",
-		blockRe:      regexp.MustCompile(`(?s)/-!\s*@proof-forest\s*(\{.*?\})\s*-/`),
+		jsonEscaper:  strings.NewReplacer("/-/", `/\u002d\/`, "-/", `-\/`, "/-", `/\u002d`),
 	}
 
 	defaultLeanDriver ProverDriver = &LeanDriver{}
@@ -80,9 +190,10 @@ var (
 		displayName: "Rocq",
 		exts:        []string{".v"},
 		codec: layoutCommentCodec{
+			openToken:    "(*",
 			openComment:  "(* @proof-forest",
 			closeComment: "*)",
-			blockRe:      regexp.MustCompile(`(?s)\(\*\s*@proof-forest\s*(\{.*?\})\s*\*\)`),
+			jsonEscaper:  strings.NewReplacer("(*)", `\u0028*\u0029`, "*)", `*\u0029`, "(*", `\u0028*`),
 		},
 	}
 

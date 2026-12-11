@@ -6,9 +6,10 @@ import (
 )
 
 const (
-	DefaultLeanFilename = "Scratchpad.lean"
-	LeanModeProofOnly   = "proof-only"
-	LeanModeFull        = "full"
+	DefaultLeanFilename   = "Scratchpad.lean"
+	LeanModeProofOnly     = "proof-only"
+	LeanModeFull          = "full"
+	MaxWorkerRequestBytes = 40 << 20 // 40 MiB JSON wire cap (covers 32 MiB workspace + JSON framing)
 )
 
 // NormalizeLeanMode validates and normalizes a Lean worker execution mode ("proof-only" | "full").
@@ -268,6 +269,18 @@ func (l *SidecarLayout) HasContent() bool {
 		len(l.Notes) > 0 ||
 		strings.TrimSpace(l.Title) != "" ||
 		(l.Orientation != "" && l.Orientation != "gentzen")
+}
+
+// WorkerHealthResponse is the JSON wire payload returned by `lean-worker` `GET /healthz`.
+type WorkerHealthResponse struct {
+	OK           bool   `json:"ok"`
+	WorkerActive bool   `json:"workerActive"`
+	WorkerSlots  int    `json:"workerSlots"`
+	BusySlots    int    `json:"busySlots"`
+	LeanVersion  string `json:"leanVersion"`
+	LeanMode     string `json:"leanMode"`
+	EngineMode   string `json:"engineMode"`
+	GoArch       string `json:"goArch"`
 }
 
 // WorkerElaborateRequest is the JSON wire request sent to `lean-worker` `/elaborate`.

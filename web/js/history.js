@@ -1,6 +1,22 @@
 // Proof Forest — Single-Path Undo / Redo History Controller
 // Stores only `(source, layout, selectedNodeId)` snapshots; ProofForest is always derived from source.
 
+export const NOTE_BASE_WIDTH = 256;
+export const NOTE_BASE_MIN_HEIGHT = 96;
+
+export const NOTE_COLOR_OPTIONS = Object.freeze([
+  Object.freeze({ id: 'slate', label: 'Slate' }),
+  Object.freeze({ id: 'mint', label: 'Mint' }),
+  Object.freeze({ id: 'amber', label: 'Amber' }),
+  Object.freeze({ id: 'sky', label: 'Sky' }),
+  Object.freeze({ id: 'violet', label: 'Violet' }),
+]);
+
+export function normalizeNoteColor(rawColor) {
+  const c = String(rawColor || 'slate');
+  return c === 'cyan' ? 'sky' : c;
+}
+
 export function createEmptyLayout(orientation = 'gentzen') {
   return {
     version: 1,
@@ -15,11 +31,10 @@ export function createEmptyLayout(orientation = 'gentzen') {
 function normalizeBoardNote(rawNote) {
   if (!rawNote || typeof rawNote !== 'object') return null;
   const anchorNodeId = typeof rawNote.anchorNodeId === 'string' ? rawNote.anchorNodeId.trim() : '';
-  const rawColor = String(rawNote.color || 'slate');
   const norm = {
     id: String(rawNote.id || ''),
     body: String(rawNote.body ?? ''),
-    color: rawColor === 'cyan' ? 'sky' : rawColor,
+    color: normalizeNoteColor(rawNote.color),
     x: Number.isFinite(Number(rawNote.x)) ? Math.round(Number(rawNote.x)) : 0,
     y: Number.isFinite(Number(rawNote.y)) ? Math.round(Number(rawNote.y)) : 0,
   };
@@ -380,5 +395,23 @@ export class HistoryController {
     const next = this.redoStack.pop();
     if (currentSnap) this.undoStack.push(currentSnap);
     return next;
+  }
+
+  rollbackPopUndo(poppedPrev, pushedCurrent) {
+    if (pushedCurrent && this.redoStack[this.redoStack.length - 1] === pushedCurrent) {
+      this.redoStack.pop();
+    }
+    if (poppedPrev) {
+      this.undoStack.push(poppedPrev);
+    }
+  }
+
+  rollbackPopRedo(poppedNext, pushedCurrent) {
+    if (pushedCurrent && this.undoStack[this.undoStack.length - 1] === pushedCurrent) {
+      this.undoStack.pop();
+    }
+    if (poppedNext) {
+      this.redoStack.push(poppedNext);
+    }
   }
 }

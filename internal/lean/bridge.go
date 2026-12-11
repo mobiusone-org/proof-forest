@@ -53,7 +53,45 @@ var (
 
 	// ErrLeanToolchainNotFound indicates local execution was requested without a local Lean 4 installation.
 	ErrLeanToolchainNotFound = errors.New("Lean 4 toolchain not found; install Lean 4 or configure -lean-worker to elaborate proofs.")
+
+	// ErrWorkerUnavailable indicates the Lean 4 worker process or remote endpoint failed unexpectedly.
+	ErrWorkerUnavailable = errors.New("Lean 4 worker unavailable")
 )
+
+// EnvString returns the trimmed value of environment variable `name`.
+func EnvString(name string) string {
+	return strings.TrimSpace(os.Getenv(name))
+}
+
+// EnvBool parses a boolean environment variable ("1", "true", "yes", "on").
+func EnvBool(name string) bool {
+	switch strings.ToLower(EnvString(name)) {
+	case "1", "true", "yes", "on":
+		return true
+	default:
+		return false
+	}
+}
+
+// EnvPositiveInt parses a strictly positive integer environment variable, returning 0 if unset or invalid.
+func EnvPositiveInt(name string) int {
+	if raw := EnvString(name); raw != "" {
+		if v, err := strconv.Atoi(raw); err == nil && v > 0 {
+			return v
+		}
+	}
+	return 0
+}
+
+// EnvPositiveDuration parses a strictly positive time.Duration environment variable, returning 0 if unset or invalid.
+func EnvPositiveDuration(name string) time.Duration {
+	if raw := EnvString(name); raw != "" {
+		if d, err := time.ParseDuration(raw); err == nil && d > 0 {
+			return d
+		}
+	}
+	return 0
+}
 
 type RuntimeStatus struct {
 	EngineMode   string `json:"engineMode"`
@@ -231,6 +269,7 @@ func SetLeanMode(rawMode string) error {
 	}
 	configMu.Lock()
 	configuredLeanMode = norm
+	syncHTTPClientTimeoutLocked()
 	configMu.Unlock()
 	invalidateRemoteStatusCache()
 	return nil
@@ -270,25 +309,59 @@ func SetLeanVersionFallback(ver string) {
 	configMu.Unlock()
 }
 
+func workerTimeoutLocked() time.Duration {
+	if configuredWorkerTimeout > 0 {
+		return configuredWorkerTimeout
+	}
+	if configuredLeanMode == LeanModeFull {
+		return fullModeWorkerTimeout
+	}
+	return proofOnlyWorkerTimeout
+}
+
+func effectiveRemoteHTTPTimeoutLocked() time.Duration {
+	const minClientTimeout = 65 * time.Second
+	if need := workerTimeoutLocked() + 10*time.Second; need > minClientTimeout {
+		return need
+	}
+	return minClientTimeout
+}
+
+func syncHTTPClientTimeoutLocked() {
+	httpClient.Timeout = effectiveRemoteHTTPTimeoutLocked()
+}
+
+func effectiveRemoteHTTPTimeout() time.Duration {
+	configMu.RLock()
+	d := effectiveRemoteHTTPTimeoutLocked()
+	configMu.RUnlock()
+	return d
+}
+
+// RecommendedHTTPWriteTimeout returns the HTTP server WriteTimeout (75s baseline,
+// scaling dynamically to workerTimeout + 20s when LEAN_WORKER_TIMEOUT exceeds 60s).
+func RecommendedHTTPWriteTimeout() time.Duration {
+	const baseWriteTimeout = 75 * time.Second
+	if wt := GetWorkerRequestTimeout(); wt > 60*time.Second {
+		return wt + 20*time.Second
+	}
+	return baseWriteTimeout
+}
+
 // SetWorkerRequestTimeout configures an explicit per-request elaboration timeout override (`<= 0` uses mode defaults).
 func SetWorkerRequestTimeout(d time.Duration) {
 	configMu.Lock()
 	configuredWorkerTimeout = d
+	syncHTTPClientTimeoutLocked()
 	configMu.Unlock()
 }
 
 // GetWorkerRequestTimeout returns the per-request elaboration timeout for the active mode.
 func GetWorkerRequestTimeout() time.Duration {
 	configMu.RLock()
-	override := configuredWorkerTimeout
+	d := workerTimeoutLocked()
 	configMu.RUnlock()
-	if override > 0 {
-		return override
-	}
-	if GetLeanMode() == LeanModeFull {
-		return fullModeWorkerTimeout
-	}
-	return proofOnlyWorkerTimeout
+	return d
 }
 
 // SetSubprocessLimits configures subprocess hard/soft RSS limits and max-requests-before-recycle (`<= 0` uses defaults).
@@ -307,40 +380,29 @@ func SetSubprocessLimits(maxRSSBytes, recycleRSSBytes int64, maxReqs int) {
 // `LEAN_SUBPROCESS_MAX_RSS_MB`, `LEAN_SUBPROCESS_RECYCLE_RSS_MB`, `LEAN_SUBPROCESS_MAX_REQS`),
 // allowing explicit CLI flag overrides for `extractorBin` and `procs`.
 func ConfigureWorkerFromEnv(extractorBinOverride string, procsOverride int) {
-	positiveEnvInt := func(name string) int {
-		if raw := strings.TrimSpace(os.Getenv(name)); raw != "" {
-			if v, err := strconv.Atoi(raw); err == nil && v > 0 {
-				return v
-			}
-		}
-		return 0
-	}
-
 	extBin := strings.TrimSpace(extractorBinOverride)
 	if extBin == "" {
-		extBin = strings.TrimSpace(os.Getenv("PROOF_FOREST_EXTRACTOR_BIN"))
+		extBin = EnvString("PROOF_FOREST_EXTRACTOR_BIN")
 	}
 	SetExtractorBinaryPath(extBin)
-	SetLeanVersionFallback(strings.TrimSpace(os.Getenv("LEAN_VERSION")))
+	SetLeanVersionFallback(EnvString("LEAN_VERSION"))
 
 	procs := procsOverride
 	if procs <= 0 {
-		procs = positiveEnvInt("LEAN_WORKER_PROCS")
+		procs = EnvPositiveInt("LEAN_WORKER_PROCS")
 	}
 	if procs > 0 {
 		SetWorkerProcs(procs)
 	}
 
-	if rawTimeout := strings.TrimSpace(os.Getenv("LEAN_WORKER_TIMEOUT")); rawTimeout != "" {
-		if d, err := time.ParseDuration(rawTimeout); err == nil && d > 0 {
-			SetWorkerRequestTimeout(d)
-		}
+	if d := EnvPositiveDuration("LEAN_WORKER_TIMEOUT"); d > 0 {
+		SetWorkerRequestTimeout(d)
 	}
 
 	SetSubprocessLimits(
-		int64(positiveEnvInt("LEAN_SUBPROCESS_MAX_RSS_MB"))<<20,
-		int64(positiveEnvInt("LEAN_SUBPROCESS_RECYCLE_RSS_MB"))<<20,
-		positiveEnvInt("LEAN_SUBPROCESS_MAX_REQS"),
+		int64(EnvPositiveInt("LEAN_SUBPROCESS_MAX_RSS_MB"))<<20,
+		int64(EnvPositiveInt("LEAN_SUBPROCESS_RECYCLE_RSS_MB"))<<20,
+		EnvPositiveInt("LEAN_SUBPROCESS_MAX_REQS"),
 	)
 }
 
@@ -399,9 +461,47 @@ func defaultReadProcessRSSBytes(pid int) (int64, bool) {
 	return residentPages * int64(os.Getpagesize()), true
 }
 
+// NewWorkerHealthResponse projects a local `RuntimeStatus` into the wire `WorkerHealthResponse` served on `/healthz`.
+func NewWorkerHealthResponse(st RuntimeStatus) WorkerHealthResponse {
+	return WorkerHealthResponse{
+		OK:           st.LeanDetected,
+		WorkerActive: st.WorkerActive,
+		WorkerSlots:  st.WorkerSlots,
+		BusySlots:    st.BusySlots,
+		LeanVersion:  st.LeanVersion,
+		LeanMode:     st.LeanMode,
+		EngineMode:   st.EngineMode,
+		GoArch:       st.GoArch,
+	}
+}
+
+// ProbeWorkerHealth queries `<baseURL>/healthz` and returns `(resp, true)` when the worker responds `HTTP 200` with `ok: true`.
+func ProbeWorkerHealth(baseURL string) (WorkerHealthResponse, bool) {
+	u := strings.TrimRight(strings.TrimSpace(baseURL), "/")
+	if u == "" {
+		return WorkerHealthResponse{}, false
+	}
+	resp, err := healthClient.Get(u + "/healthz")
+	if err != nil {
+		return WorkerHealthResponse{}, false
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return WorkerHealthResponse{}, false
+	}
+	var body WorkerHealthResponse
+	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil || !body.OK {
+		return WorkerHealthResponse{}, false
+	}
+	return body, true
+}
+
 // DetectLeanToolchain returns the active backend status, prioritizing configured
 // remote `lean-worker` endpoints before checking host-local Lean binaries.
 func DetectLeanToolchain() RuntimeStatus {
+	configMu.Lock()
+	syncHTTPClientTimeoutLocked()
+	configMu.Unlock()
 	goArch := runtime.GOOS + "/" + runtime.GOARCH
 
 	if workerURLs := GetRemoteWorkerURLs(); len(workerURLs) > 0 {
@@ -442,44 +542,36 @@ func DetectLeanToolchain() RuntimeStatus {
 		totalSlots := 0
 		busySlots := 0
 		anyOK := false
+		sawFullMode := false
+		reportedMode := ""
+		reportedEngine := ""
 		for _, u := range workerURLs {
-			resp, err := healthClient.Get(u + "/healthz")
-			if err != nil {
+			body, ok := ProbeWorkerHealth(u)
+			if !ok {
 				continue
 			}
-			var body struct {
-				OK           bool   `json:"ok"`
-				WorkerActive bool   `json:"workerActive"`
-				WorkerSlots  int    `json:"workerSlots"`
-				BusySlots    int    `json:"busySlots"`
-				LeanVersion  string `json:"leanVersion"`
-				LeanMode     string `json:"leanMode"`
-				EngineMode   string `json:"engineMode"`
+			anyOK = true
+			st.LeanDetected = true
+			if body.WorkerActive {
+				st.WorkerActive = true
 			}
-			decErr := json.NewDecoder(resp.Body).Decode(&body)
-			_ = resp.Body.Close()
-			if decErr == nil && body.OK {
-				anyOK = true
-				st.LeanDetected = true
-				if body.WorkerActive {
-					st.WorkerActive = true
-				}
-				slots := body.WorkerSlots
-				if slots <= 0 {
-					slots = 1
-				}
-				totalSlots += slots
-				busySlots += body.BusySlots
-				if st.LeanVersion == "" {
-					st.LeanVersion = body.LeanVersion
-				}
+			slots := body.WorkerSlots
+			if slots <= 0 {
+				slots = 1
+			}
+			totalSlots += slots
+			busySlots += body.BusySlots
+			if st.LeanVersion == "" {
+				st.LeanVersion = body.LeanVersion
+			}
+			if body.LeanMode == LeanModeFull || body.EngineMode == EngineModeForLeanMode(LeanModeFull) {
+				sawFullMode = true
+			} else {
 				if body.LeanMode != "" {
-					st.LeanMode = body.LeanMode
+					reportedMode = body.LeanMode
 				}
 				if body.EngineMode != "" {
-					st.EngineMode = body.EngineMode
-				} else {
-					st.EngineMode = EngineModeForLeanMode(st.LeanMode)
+					reportedEngine = body.EngineMode
 				}
 			}
 		}
@@ -487,6 +579,19 @@ func DetectLeanToolchain() RuntimeStatus {
 		if anyOK {
 			st.WorkerSlots = totalSlots
 			st.BusySlots = busySlots
+			if sawFullMode {
+				st.LeanMode = LeanModeFull
+				st.EngineMode = EngineModeForLeanMode(LeanModeFull)
+			} else {
+				if reportedMode != "" {
+					st.LeanMode = reportedMode
+				}
+				if reportedEngine != "" {
+					st.EngineMode = reportedEngine
+				} else {
+					st.EngineMode = EngineModeForLeanMode(st.LeanMode)
+				}
+			}
 			ttl = remoteStatusCacheTTL
 		} else {
 			st.EngineMode = "no-kernel"
@@ -717,7 +822,11 @@ func callSingleRemoteWorker(ctx context.Context, workerURL string, bodyBytes []b
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
 
-	resp, err := httpClient.Do(httpReq)
+	client := &http.Client{
+		Transport: httpClient.Transport,
+		Timeout:   effectiveRemoteHTTPTimeout(),
+	}
+	resp, err := client.Do(httpReq)
 	if err != nil {
 		return nil, err
 	}
@@ -1093,8 +1202,12 @@ func (w *leanWorkerSlot) getLastAffinity() string {
 
 func (w *leanWorkerSlot) shutdownWhenIdle(p *workerPool) {
 	w.retired.Store(true)
-	for w.busy.Load() {
-		<-p.waitSignal()
+	for {
+		waitCh := p.waitSignal()
+		if !w.busy.Load() {
+			break
+		}
+		<-waitCh
 	}
 	w.mu.Lock()
 	defer w.mu.Unlock()

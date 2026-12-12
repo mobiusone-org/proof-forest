@@ -64,6 +64,7 @@ type WorkspaceMeta struct {
 	Description    string `json:"description,omitempty"`
 	TemplateID     string `json:"templateId,omitempty"`
 	OwnerID        string `json:"ownerId,omitempty"`
+	OwnerLabel     string `json:"ownerLabel,omitempty"`
 	Visibility     string `json:"visibility,omitempty"`
 	CanWrite       bool   `json:"canWrite"`
 	ActiveFile     string `json:"activeFile"`
@@ -381,12 +382,28 @@ func CanReadWorkspace(meta WorkspaceMeta, p Principal) bool {
 	if meta.OwnerID == OwnerSystem {
 		return true
 	}
-	return meta.Visibility == VisibilityUnlisted
+	return meta.Visibility == VisibilityUnlisted || meta.Visibility == VisibilityPublic
 }
 
-// AnnotateMetaForPrincipal computes `CanWrite` for `p` and redacts other users' raw `OwnerID` on unlisted workspaces.
+func derivePublicOwnerLabel(ownerID string) string {
+	u := strings.TrimSpace(ownerID)
+	if u == "" || u == OwnerSystem || u == OwnerLocal {
+		return ""
+	}
+	if at := strings.IndexByte(u, '@'); at > 0 {
+		u = u[:at]
+	}
+	if len(u) > 32 {
+		u = u[:32]
+	}
+	return u
+}
+
+// AnnotateMetaForPrincipal computes `CanWrite` for `p`, redacts other users' raw `OwnerID` PII,
+// and attaches a domain-stripped `OwnerLabel` on `public` workspaces for signed-in peers.
 func AnnotateMetaForPrincipal(meta WorkspaceMeta, p Principal) WorkspaceMeta {
 	meta.CanWrite = CanWriteWorkspace(meta, p)
+	meta.OwnerLabel = ""
 	if meta.Visibility == "" {
 		if meta.OwnerID == OwnerSystem {
 			meta.Visibility = VisibilityUnlisted
@@ -395,6 +412,9 @@ func AnnotateMetaForPrincipal(meta WorkspaceMeta, p Principal) WorkspaceMeta {
 		}
 	}
 	if meta.OwnerID != OwnerSystem && meta.OwnerID != OwnerLocal && !meta.CanWrite {
+		if meta.Visibility == VisibilityPublic && p.Authenticated {
+			meta.OwnerLabel = derivePublicOwnerLabel(meta.OwnerID)
+		}
 		meta.OwnerID = ""
 		meta.GitRemoteURL = ""
 	}
@@ -1116,6 +1136,7 @@ func writeProjectMetaFile(wsDir string, meta WorkspaceMeta) error {
 		vis = VisibilityPrivate
 	}
 	meta.OwnerID = strings.TrimSpace(meta.OwnerID)
+	meta.OwnerLabel = ""
 	meta.Visibility = vis
 	meta.CanWrite = false
 	disk := struct {
@@ -1273,24 +1294,31 @@ func (s *WorkspaceStore) ListWorkspaces(p Principal) ([]WorkspaceMeta, error) {
 	}
 
 	var owned []WorkspaceMeta
-	if p.Authenticated && p.UserID != "" {
-		s.indexMu.RLock()
-		for _, meta := range s.metaIndex {
-			if meta.OwnerID == p.UserID {
-				owned = append(owned, AnnotateMetaForPrincipal(meta, p))
-			}
+	var sharedPublic []WorkspaceMeta
+	s.indexMu.RLock()
+	for _, meta := range s.metaIndex {
+		if p.Authenticated && p.UserID != "" && meta.OwnerID == p.UserID {
+			owned = append(owned, AnnotateMetaForPrincipal(meta, p))
+		} else if meta.Visibility == VisibilityPublic && meta.OwnerID != OwnerSystem {
+			sharedPublic = append(sharedPublic, AnnotateMetaForPrincipal(meta, p))
 		}
-		s.indexMu.RUnlock()
-		sort.Slice(owned, func(i, j int) bool {
-			if owned[i].UpdatedAt != owned[j].UpdatedAt {
-				return owned[i].UpdatedAt > owned[j].UpdatedAt
+	}
+	s.indexMu.RUnlock()
+
+	sortByUpdatedDesc := func(items []WorkspaceMeta) {
+		sort.Slice(items, func(i, j int) bool {
+			if items[i].UpdatedAt != items[j].UpdatedAt {
+				return items[i].UpdatedAt > items[j].UpdatedAt
 			}
-			return owned[i].ID < owned[j].ID
+			return items[i].ID < items[j].ID
 		})
 	}
+	sortByUpdatedDesc(owned)
+	sortByUpdatedDesc(sharedPublic)
 
-	out := make([]WorkspaceMeta, 0, len(owned)+len(s.systemOrder))
+	out := make([]WorkspaceMeta, 0, len(owned)+len(sharedPublic)+len(s.systemOrder))
 	out = append(out, owned...)
+	out = append(out, sharedPublic...)
 	for _, slug := range s.systemOrder {
 		if sysSnap, ok := s.systemSnaps[slug]; ok {
 			out = append(out, AnnotateMetaForPrincipal(sysSnap.WorkspaceMeta, p))
@@ -2215,6 +2243,10 @@ func (s *WorkspaceStore) writeProjectedEntriesToDir(wsDir string, order []string
 // PairRawUploadFiles pairs `<Stem>.<ext>` source files with `<Stem>.proof-forest.json` sidecar files
 // and strips any shared single root folder prefix (e.g. from `webkitdirectory` or `.zip`).
 func PairRawUploadFiles(rawFiles []RawUploadFile) (suggestedTitle string, paired []WorkspaceFileEntry, err error) {
+	return PairRawUploadFilesWithOptions(rawFiles, true)
+}
+
+func PairRawUploadFilesWithOptions(rawFiles []RawUploadFile, stripCommonRoot bool) (suggestedTitle string, paired []WorkspaceFileEntry, err error) {
 	type cleanedRaw struct {
 		segs    []string
 		content string
@@ -2234,7 +2266,7 @@ func PairRawUploadFiles(rawFiles []RawUploadFile) (suggestedTitle string, paired
 		return "", nil, errors.New("no supported proof source files found")
 	}
 
-	if len(usable[0].segs) >= 2 {
+	if stripCommonRoot && len(usable[0].segs) >= 2 {
 		candRoot := usable[0].segs[0]
 		allShareRoot := true
 		usesRootAsModulePrefix := false

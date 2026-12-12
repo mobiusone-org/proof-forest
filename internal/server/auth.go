@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 
@@ -21,6 +22,7 @@ const (
 
 	VisibilityPrivate  = "private"
 	VisibilityUnlisted = "unlisted"
+	VisibilityPublic   = "public"
 
 	defaultProxyUserHeader = "X-Forwarded-User"
 	defaultTrustedCIDRs    = "127.0.0.0/8,::1/128"
@@ -53,6 +55,12 @@ type Authenticator interface {
 	ResolvePrincipal(r *http.Request) (Principal, error)
 }
 
+// AuthEndpointProvider optionally exposes validated sign-in and sign-out navigation URLs for `AUTH_MODE=proxy`.
+type AuthEndpointProvider interface {
+	LoginURL() string
+	LogoutURL() string
+}
+
 // AuthConfig configures server authentication and proxy trust boundaries.
 type AuthConfig struct {
 	Mode                  string
@@ -61,6 +69,8 @@ type AuthConfig struct {
 	AllowPublicPlayground bool
 	TrustedProxyCIDRs     string
 	ProxyUserHeader       string
+	LoginURL              string
+	LogoutURL             string
 }
 
 // NormalizeAuthMode normalizes and validates an `AUTH_MODE` value.
@@ -83,8 +93,51 @@ func NormalizeVisibility(raw string) (string, error) {
 		return VisibilityPrivate, nil
 	case VisibilityUnlisted:
 		return VisibilityUnlisted, nil
+	case VisibilityPublic:
+		return VisibilityPublic, nil
 	default:
-		return "", fmt.Errorf("unsupported visibility %q (expected %q or %q)", raw, VisibilityPrivate, VisibilityUnlisted)
+		return "", fmt.Errorf("unsupported visibility %q (expected %q, %q, or %q)", raw, VisibilityPrivate, VisibilityUnlisted, VisibilityPublic)
+	}
+}
+
+// ValidateAuthNavigationURL validates an optional proxy sign-in or sign-out URL, permitting only
+// same-origin relative paths (`/oauth2/sign_in`) or explicit `https://` URLs (plus `http://` on loopback
+// or when `allowInsecureHTTP` is enabled) while blocking protocol-relative `//`, backslashes, and script schemes.
+func ValidateAuthNavigationURL(raw string, allowInsecureHTTP bool) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", nil
+	}
+	for _, r := range trimmed {
+		if r <= 0x20 || r == 0x7f || r == '\\' {
+			return "", fmt.Errorf("invalid auth navigation URL %q: control characters and backslashes are disallowed", raw)
+		}
+	}
+	if strings.HasPrefix(trimmed, "/") {
+		if strings.HasPrefix(trimmed, "//") {
+			return "", fmt.Errorf("invalid auth navigation URL %q: protocol-relative '//' URLs are disallowed", raw)
+		}
+		u, err := url.ParseRequestURI(trimmed)
+		if err != nil || u.Scheme != "" || u.Host != "" {
+			return "", fmt.Errorf("invalid relative auth navigation URL %q", raw)
+		}
+		return trimmed, nil
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil || u.Hostname() == "" || u.User != nil {
+		return "", fmt.Errorf("invalid auth navigation URL %q: expected '/path' or 'https://host/path'", raw)
+	}
+	scheme := strings.ToLower(u.Scheme)
+	switch scheme {
+	case "https":
+		return u.String(), nil
+	case "http":
+		if allowInsecureHTTP || isLoopbackHost(u.Hostname()) {
+			return u.String(), nil
+		}
+		return "", fmt.Errorf("invalid auth navigation URL %q: plain http:// is only allowed on loopback", raw)
+	default:
+		return "", fmt.Errorf("invalid auth navigation URL %q: unsupported scheme %q", raw, u.Scheme)
 	}
 }
 
@@ -151,6 +204,16 @@ func normalizeAndValidateAuthConfig(cfg AuthConfig) (AuthConfig, []*net.IPNet, e
 	} else {
 		cfg.ProxyUserHeader = strings.TrimSpace(cfg.ProxyUserHeader)
 	}
+	loginURL, lErr := ValidateAuthNavigationURL(cfg.LoginURL, cfg.AllowInsecureHTTP)
+	if lErr != nil {
+		return AuthConfig{}, nil, fmt.Errorf("PROOF_FOREST_AUTH_LOGIN_URL: %w", lErr)
+	}
+	logoutURL, oErr := ValidateAuthNavigationURL(cfg.LogoutURL, cfg.AllowInsecureHTTP)
+	if oErr != nil {
+		return AuthConfig{}, nil, fmt.Errorf("PROOF_FOREST_AUTH_LOGOUT_URL: %w", oErr)
+	}
+	cfg.LoginURL = loginURL
+	cfg.LogoutURL = logoutURL
 	return cfg, nets, nil
 }
 
@@ -199,6 +262,8 @@ func NewAuthenticator(cfg AuthConfig) (Authenticator, error) {
 			userHeader:            normCfg.ProxyUserHeader,
 			allowInsecureHTTP:     normCfg.AllowInsecureHTTP,
 			allowPublicPlayground: normCfg.AllowPublicPlayground,
+			loginURL:              normCfg.LoginURL,
+			logoutURL:             normCfg.LogoutURL,
 		}, nil
 	default:
 		return nil, fmt.Errorf("unsupported auth mode %q", normCfg.Mode)
@@ -352,9 +417,13 @@ type proxyAuthenticator struct {
 	userHeader            string
 	allowInsecureHTTP     bool
 	allowPublicPlayground bool
+	loginURL              string
+	logoutURL             string
 }
 
-func (*proxyAuthenticator) Mode() string { return AuthModeProxy }
+func (*proxyAuthenticator) Mode() string           { return AuthModeProxy }
+func (a *proxyAuthenticator) LoginURL() string     { return a.loginURL }
+func (a *proxyAuthenticator) LogoutURL() string    { return a.logoutURL }
 
 func (a *proxyAuthenticator) ResolvePrincipal(r *http.Request) (Principal, error) {
 	trustedPeer := r != nil && isTrustedProxyPeer(r.RemoteAddr, a.trustedNets)

@@ -80,7 +80,7 @@ Open `http://127.0.0.1:8420` in your browser.
 
 ### Shared & Reverse-Proxy Deployments (`AUTH_MODE=public` / `proxy`)
 
-For non-loopback deployments behind TLS, set `PROOF_FOREST_ALLOWED_HOSTS` (e.g., `"proof.example.edu"`) with either `AUTH_MODE=public` (stateless playground with zero server disk writes) or `AUTH_MODE=proxy` + `TRUSTED_PROXY_CIDRS` (authenticated per-user workspaces, `unlisted` link sharing, and 1-click Fork behind an auth proxy; add `PROOF_FOREST_ALLOW_PUBLIC_PLAYGROUND=true` to also let guests use the stateless playground).
+For non-loopback deployments behind TLS, set `PROOF_FOREST_ALLOWED_HOSTS` (e.g., `"proof.example.edu"`) with either `AUTH_MODE=public` (stateless playground with zero server disk writes and browser-side draft persistence) or `AUTH_MODE=proxy` + `TRUSTED_PROXY_CIDRS` (authenticated per-user workspaces, `unlisted` link sharing, server-wide `public` gallery sharing, and 1-click Fork behind an auth proxy; add `PROOF_FOREST_ALLOW_PUBLIC_PLAYGROUND=true` and optional `PROOF_FOREST_AUTH_LOGIN_URL` / `PROOF_FOREST_AUTH_LOGOUT_URL` to also let guests use the playground and sign in smoothly without losing drafts).
 
 When running `AUTH_MODE=proxy`, **both** conditions below must hold so clients cannot forge identity headers:
 
@@ -92,12 +92,13 @@ When running `AUTH_MODE=proxy`, **both** conditions below must hold so clients c
 
 | Variable | Default | Purpose |
 | :--- | :--- | :--- |
-| `AUTH_MODE` | `none` | `none` (local single-user), `public` (stateless playground), or `proxy` (authenticated workspaces + `unlisted` links + Fork) |
+| `AUTH_MODE` | `none` | `none` (local single-user), `public` (stateless playground), or `proxy` (authenticated workspaces + `unlisted`/`public` sharing + Fork) |
 | `PROOF_FOREST_BIND_ADDR` | `127.0.0.1` | Host bind IP in `compose.yaml`; `AUTH_MODE=none` and `full` mode refuse accidental non-loopback exposure |
 | `PROOF_FOREST_ALLOWED_HOSTS` | loopback only | Comma-separated allowed `Host` headers or `.domain` suffixes (e.g., `proof.example.edu`) |
 | `TRUSTED_PROXY_CIDRS` | `127.0.0.0/8,::1/128` | Proxy peer IP/CIDR allowlist trusted to supply `X-Forwarded-*` headers |
 | `PROOF_FOREST_PROXY_USER_HEADER` | `X-Forwarded-User` | Header carrying the authenticated user ID in `proxy` mode |
-| `PROOF_FOREST_ALLOW_PUBLIC_PLAYGROUND` | `false` | Allow unauthenticated visitors in `proxy` mode to use the stateless playground and view `unlisted` links |
+| `PROOF_FOREST_AUTH_LOGIN_URL` / `PROOF_FOREST_AUTH_LOGOUT_URL` | *(empty)* | Optional sign-in / sign-out navigation URLs in `proxy` mode (`/path` or `https://...`, e.g., `/oauth2/sign_in`) |
+| `PROOF_FOREST_ALLOW_PUBLIC_PLAYGROUND` | `false` | Allow unauthenticated visitors in `proxy` mode to use the stateless playground and view `unlisted`/`public` workspaces |
 | `PROOF_FOREST_ALLOW_INSECURE_NONE` / `PROOF_FOREST_ALLOW_INSECURE_HTTP` | `false` | Explicit opt-ins for `AUTH_MODE=none` on non-loopback bindings or plain HTTP on non-loopback `proxy` requests |
 | `PROOF_FOREST_WORKSPACES_DIR` | `./workspaces` | Persistent workspace directory (`250` files / `32 MiB` max per standard workspace) |
 | `PROOF_FOREST_MAX_WORKSPACES_PER_USER` / `PROOF_FOREST_LEGACY_OWNER` | `64` / *(empty)* | Per-user workspace cap in shared modes / User ID to claim pre-existing unowned workspaces on startup |
@@ -108,6 +109,7 @@ When running `AUTH_MODE=proxy`, **both** conditions below must hold so clients c
 | `PROOF_FOREST_MAX_PER_ACTOR_INFLIGHT` / `PROOF_FOREST_MAX_PER_ACTOR_QUEUED` | `1` (`2` if `≥ 4` slots) / `6` | Per-actor in-flight and queued elaboration caps |
 | `PROOF_FOREST_TIMEOUT_STRIKES` / `PROOF_FOREST_TIMEOUT_WINDOW` / `PROOF_FOREST_TIMEOUT_COOLDOWN` | `2` / `60s` / `15s` | Repeated-timeout strike count, window, and actor cooldown duration |
 | `PROOF_FOREST_SECRETS_DIR` / `PROOF_FOREST_SECRET_KEY` | `<workspaces>/.vcs-vault` / *(auto)* | Encrypted Git credentials & deploy-key vault directory and master key (`AES-256-GCM`) |
+| `PROOF_FOREST_GIT_RESTRICT_HOSTS` | *(unrestricted)* | Optional comma-separated allowlist of permitted outbound Git hosts or `.domain` suffixes (e.g., `github.com,gitlab.example.edu`) |
 | `PROOF_FOREST_GIT_ALLOWED_HOSTS` / `PROOF_FOREST_GIT_SHARED_CONFIG` | *(public hosts)* / *(empty)* | Allowed private/on-prem Git hosts through SSRF guard / Path to server-shared Git credentials JSON |
 | `PROOF_FOREST_GIT_AMBIENT` / `PROOF_FOREST_MAX_GIT_WORKSPACE_MB` | `true` (host `none`; `false` in `compose`) / `128` | Host OS Git credential passthrough (`AUTH_MODE=none` only) / Max Git-backed workspace size in MiB |
 

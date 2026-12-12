@@ -23,14 +23,16 @@ type ParsedRemote struct {
 	WebBaseURL   string // `https://<host>/<repoPath>` when derivable
 }
 
-// NetGuard enforces remote URL transport rules and SSRF IP/hostname protections.
+// NetGuard enforces remote URL transport rules, outbound host allowlists, and SSRF IP/hostname protections.
 type NetGuard struct {
 	AllowPrivateNetworks bool
 	AllowInsecureHTTP    bool
 	AllowFileProtocol    bool // Strictly for isolated unit tests; never enabled in production HTTP handlers
 	AllowedHosts         []string
+	RestrictHosts        []string
 	BlockedHosts         []string
 	LookupIP             func(ctx context.Context, host string) ([]net.IP, error)
+	DialContext          func(ctx context.Context, network, addr string) (net.Conn, error)
 }
 
 func DefaultNetGuard(allowedHostsCSV string) *NetGuard {
@@ -39,10 +41,41 @@ func DefaultNetGuard(allowedHostsCSV string) *NetGuard {
 	return g
 }
 
-func (g *NetGuard) AddAllowedHosts(rawCSVs ...string) {
-	if g == nil {
-		return
+// ParseHostPatternsCSV parses and validates a comma-separated list of exact hostnames or `.domain` suffixes,
+// failing closed if any non-empty entry is malformed (such as `*` or `0.0.0.0`).
+func ParseHostPatternsCSV(rawCSV string) ([]string, error) {
+	trimmed := strings.TrimSpace(rawCSV)
+	if trimmed == "" {
+		return nil, nil
 	}
+	var out []string
+	for _, part := range strings.Split(trimmed, ",") {
+		rawItem := strings.TrimSpace(part)
+		if rawItem == "" {
+			continue
+		}
+		h := normalizeHostPattern(rawItem)
+		if h == "" {
+			return nil, fmt.Errorf("invalid Git host pattern %q", rawItem)
+		}
+		dup := false
+		for _, existing := range out {
+			if existing == h {
+				dup = true
+				break
+			}
+		}
+		if !dup {
+			out = append(out, h)
+		}
+	}
+	if len(out) == 0 {
+		return nil, errors.New("Git host restriction list cannot be empty when specified")
+	}
+	return out, nil
+}
+
+func appendUniqueHostPatterns(dst []string, rawCSVs ...string) []string {
 	for _, csv := range rawCSVs {
 		for _, part := range strings.Split(csv, ",") {
 			h := normalizeHostPattern(part)
@@ -50,17 +83,45 @@ func (g *NetGuard) AddAllowedHosts(rawCSVs ...string) {
 				continue
 			}
 			dup := false
-			for _, existing := range g.AllowedHosts {
+			for _, existing := range dst {
 				if existing == h {
 					dup = true
 					break
 				}
 			}
 			if !dup {
-				g.AllowedHosts = append(g.AllowedHosts, h)
+				dst = append(dst, h)
 			}
 		}
 	}
+	return dst
+}
+
+func (g *NetGuard) AddAllowedHosts(rawCSVs ...string) {
+	if g == nil {
+		return
+	}
+	g.AllowedHosts = appendUniqueHostPatterns(g.AllowedHosts, rawCSVs...)
+}
+
+func (g *NetGuard) AddRestrictHosts(rawCSVs ...string) {
+	if g == nil {
+		return
+	}
+	g.RestrictHosts = appendUniqueHostPatterns(g.RestrictHosts, rawCSVs...)
+}
+
+// SetRestrictHostsCSV parses and assigns `PROOF_FOREST_GIT_RESTRICT_HOSTS`, failing closed on invalid entries.
+func (g *NetGuard) SetRestrictHostsCSV(rawCSV string) error {
+	if g == nil {
+		return nil
+	}
+	patterns, err := ParseHostPatternsCSV(rawCSV)
+	if err != nil {
+		return err
+	}
+	g.RestrictHosts = patterns
+	return nil
 }
 
 func (g *NetGuard) AddBlockedHosts(hosts ...string) {
@@ -126,8 +187,32 @@ func (g *NetGuard) matchesAllowedHost(host string) bool {
 	return g != nil && matchHostPatterns(host, g.AllowedHosts)
 }
 
+func (g *NetGuard) matchesRestrictHost(host string) bool {
+	return g != nil && matchHostPatterns(host, g.RestrictHosts)
+}
+
 func (g *NetGuard) matchesBlockedHost(host string) bool {
 	return g != nil && matchHostPatterns(host, g.BlockedHosts)
+}
+
+// ValidateHostPolicy checks a target hostname against `BlockedHosts` and (when configured) `RestrictHosts`
+// without performing network DNS resolution.
+func (g *NetGuard) ValidateHostPolicy(rawHost string) error {
+	h := NormalizeCredentialHost(rawHost)
+	if h == "" || strings.HasPrefix(h, ".") {
+		return fmt.Errorf("%w: invalid Git host %q", ErrDisallowedRemote, rawHost)
+	}
+	return g.checkHostLists(h, false)
+}
+
+func (g *NetGuard) checkHostLists(host string, skipRestrictList bool) error {
+	if g.matchesBlockedHost(host) {
+		return fmt.Errorf("%w: internal host %q is blocked", ErrDisallowedRemote, host)
+	}
+	if !skipRestrictList && g != nil && len(g.RestrictHosts) > 0 && !g.matchesRestrictHost(host) {
+		return fmt.Errorf("%w: host %q is not permitted by server Git host policy", ErrDisallowedRemote, host)
+	}
+	return nil
 }
 
 // ParseRemoteURL parses and scrubs a Git remote URL without performing network DNS resolution.
@@ -295,22 +380,38 @@ func (g *NetGuard) ValidateRemote(ctx context.Context, rawURL string) (ParsedRem
 		return ParsedRemote{}, fmt.Errorf("%w: plain http:// Git remotes are disabled; use https:// or ssh://", ErrDisallowedRemote)
 	}
 
-	if g.matchesBlockedHost(parsed.Host) {
-		return ParsedRemote{}, fmt.Errorf("%w: internal host %q is blocked", ErrDisallowedRemote, parsed.Host)
+	if err := g.checkHostLists(parsed.Host, false); err != nil {
+		return ParsedRemote{}, err
 	}
 	if allowPriv || g.matchesAllowedHost(parsed.Host) {
 		return parsed, nil
 	}
 
-	// Always block literal loopback/private/link-local IPs immediately
-	if ip := net.ParseIP(parsed.Host); ip != nil {
-		if isRestrictedTargetIP(ip) {
-			return ParsedRemote{}, fmt.Errorf("%w: private or loopback IP %q is blocked (add host to PROOF_FOREST_GIT_ALLOWED_HOSTS if intentional)", ErrDisallowedRemote, parsed.Host)
-		}
-		return parsed, nil
+	if _, err := g.resolveDialTargetIPs(ctx, parsed.Host, true); err != nil {
+		return ParsedRemote{}, err
 	}
-	if strings.EqualFold(parsed.Host, "localhost") || strings.HasSuffix(parsed.Host, ".localhost") {
-		return ParsedRemote{}, fmt.Errorf("%w: localhost Git remotes are blocked", ErrDisallowedRemote)
+	return parsed, nil
+}
+
+func (g *NetGuard) resolveDialTargetIPs(ctx context.Context, rawHost string, skipRestrictList bool) ([]net.IP, error) {
+	h := strings.ToLower(strings.Trim(strings.TrimSpace(rawHost), "[]"))
+	if h == "" {
+		return nil, fmt.Errorf("%w: missing hostname in repository URL", ErrDisallowedRemote)
+	}
+	if err := g.checkHostLists(h, skipRestrictList); err != nil {
+		return nil, err
+	}
+
+	allowPriv := g != nil && (g.AllowPrivateNetworks || g.matchesAllowedHost(h))
+
+	if ip := net.ParseIP(h); ip != nil {
+		if !allowPriv && isRestrictedTargetIP(ip) {
+			return nil, fmt.Errorf("%w: private or loopback IP %q is blocked (add host to PROOF_FOREST_GIT_ALLOWED_HOSTS if intentional)", ErrDisallowedRemote, h)
+		}
+		return []net.IP{ip}, nil
+	}
+	if !allowPriv && (strings.EqualFold(h, "localhost") || strings.HasSuffix(h, ".localhost")) {
+		return nil, fmt.Errorf("%w: localhost Git remotes are blocked", ErrDisallowedRemote)
 	}
 
 	// Resolve DNS with short bounded timeout to prevent SSRF to internal services (e.g., `lean-worker`, cloud metadata)
@@ -320,19 +421,52 @@ func (g *NetGuard) ValidateRemote(ctx context.Context, rawURL string) (ParsedRem
 	}
 	dnsCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
 	defer cancel()
-	ips, lErr := lookup(dnsCtx, parsed.Host)
+	ips, lErr := lookup(dnsCtx, h)
 	if lErr != nil {
-		return ParsedRemote{}, fmt.Errorf("failed to resolve remote Git host %q: %w", parsed.Host, lErr)
+		return nil, fmt.Errorf("failed to resolve remote Git host %q: %w", h, lErr)
 	}
 	if len(ips) == 0 {
-		return ParsedRemote{}, fmt.Errorf("remote Git host %q resolved to no IP addresses", parsed.Host)
+		return nil, fmt.Errorf("remote Git host %q resolved to no IP addresses", h)
 	}
-	for _, ip := range ips {
-		if isRestrictedTargetIP(ip) {
-			return ParsedRemote{}, fmt.Errorf("%w: host %q resolves to private or internal address", ErrDisallowedRemote, parsed.Host)
+	if !allowPriv {
+		for _, ip := range ips {
+			if isRestrictedTargetIP(ip) {
+				return nil, fmt.Errorf("%w: host %q resolves to private or internal address", ErrDisallowedRemote, h)
+			}
 		}
 	}
-	return parsed, nil
+	return ips, nil
+}
+
+// DialValidated returns a `DialContext` function that resolves DNS once, enforces NetGuard blocked-host,
+// restrict-host, and SSRF IP rules, and connects directly to the validated IP literal to prevent DNS rebinding (TOCTOU).
+func (g *NetGuard) DialValidated(skipRestrictList bool) func(ctx context.Context, network, addr string) (net.Conn, error) {
+	return func(ctx context.Context, network, addr string) (net.Conn, error) {
+		host, port, err := net.SplitHostPort(addr)
+		if err != nil {
+			return nil, err
+		}
+		ips, err := g.resolveDialTargetIPs(ctx, host, skipRestrictList)
+		if err != nil {
+			return nil, err
+		}
+		dial := (&net.Dialer{Timeout: 5 * time.Second}).DialContext
+		if g != nil && g.DialContext != nil {
+			dial = g.DialContext
+		}
+		var lastErr error
+		for _, ip := range ips {
+			conn, dErr := dial(ctx, network, net.JoinHostPort(ip.String(), port))
+			if dErr == nil {
+				return conn, nil
+			}
+			lastErr = dErr
+		}
+		if lastErr != nil {
+			return nil, lastErr
+		}
+		return nil, fmt.Errorf("failed to connect to %q", host)
+	}
 }
 
 func defaultLookupIP(ctx context.Context, host string) ([]net.IP, error) {

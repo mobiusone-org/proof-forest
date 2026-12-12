@@ -1156,6 +1156,83 @@ summary:focus-visible,
   white-space: nowrap;
 }
 
+.auth-action-link {
+  text-decoration: none;
+  font-size: var(--fs-xs);
+  white-space: nowrap;
+}
+
+.ws-pop-list-group {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.ws-vis-fieldset {
+  margin: 0;
+  padding: 0;
+  border: 0;
+  min-inline-size: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.ws-share-legend {
+  padding: 0;
+  font-size: var(--fs-2xs);
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--text-muted);
+}
+
+.ws-vis-radios {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 4px;
+}
+
+.ws-vis-pill {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-block-size: max(26px, calc(1.7rem * var(--ui-scale)));
+  padding: 2px 6px;
+  border-radius: 6px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-code);
+  color: var(--text-secondary);
+  font-size: var(--fs-2xs);
+  font-weight: 500;
+  text-align: center;
+  cursor: pointer;
+  user-select: none;
+
+  @media (pointer: coarse) {
+    min-block-size: max(36px, calc(2rem * var(--ui-scale)));
+  }
+
+  @media (hover: hover) {
+    &:hover {
+      border-color: var(--border-mid);
+      color: var(--text-primary);
+    }
+  }
+}
+
+.ws-vis-radios > input:checked + .ws-vis-pill {
+  background: var(--mint-tint);
+  border-color: color-mix(in oklab, var(--mint) 40%, var(--border-subtle));
+  color: var(--mint);
+  font-weight: 600;
+}
+
+.ws-vis-radios > input:focus-visible + .ws-vis-pill {
+  outline: 2px solid var(--mint);
+  outline-offset: 2px;
+}
+
 .ws-access-panel {
   display: flex;
   flex-direction: column;
@@ -1184,29 +1261,6 @@ summary:focus-visible,
   gap: 6px;
 }
 
-.ws-share-toggle-row {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 0;
-
-  @media (pointer: coarse) {
-    min-block-size: max(36px, calc(1.75rem * var(--ui-scale)));
-  }
-}
-
-.ws-share-label {
-  flex: 1 1 auto;
-  align-self: stretch;
-  display: flex;
-  align-items: center;
-  padding-inline-end: 8px;
-  font-size: var(--fs-xs);
-  color: var(--text-primary);
-  cursor: pointer;
-}
-
-.ws-share-switch,
 .switch-track {
   position: relative;
   display: inline-flex;
@@ -1221,7 +1275,6 @@ summary:focus-visible,
   forced-color-adjust: none;
 }
 
-.ws-share-switch::before,
 .switch-thumb {
   display: block;
   inline-size: 9px;
@@ -1229,33 +1282,6 @@ summary:focus-visible,
   border-radius: 50%;
   background: var(--text-muted);
   translate: 0 0;
-}
-
-.ws-share-switch {
-  appearance: none;
-  -webkit-appearance: none;
-  margin: 0;
-  cursor: pointer;
-
-  &::before {
-    content: "";
-  }
-
-  &:checked {
-    background: var(--mint);
-    border-color: var(--mint);
-  }
-
-  &:checked::before {
-    background: var(--bg-surface);
-    translate: 11px 0;
-  }
-
-  @media (hover: hover) {
-    &:hover:not(:checked) {
-      border-color: var(--border-strong);
-    }
-  }
 }
 
 .ws-share-link-row {
@@ -5358,7 +5384,7 @@ dialog::backdrop {
     .popover-item,
     .ws-pop-row,
     .ws-pop-select,
-    .ws-share-switch,
+    .ws-vis-pill,
     .outline-pop-item,
     .suggest-item,
     .tree-folder-summary,
@@ -5388,8 +5414,7 @@ dialog::backdrop {
     transition: rotate 0.18s ease;
   }
 
-  .switch-thumb,
-  .ws-share-switch::before {
+  .switch-thumb {
     transition: translate 0.14s ease;
   }
 
@@ -5611,24 +5636,23 @@ dialog::backdrop {
   }
 
   .switch-track,
-  .ws-share-switch {
+  .ws-vis-pill {
     border-color: ButtonText;
     background: Canvas;
   }
 
-  .switch-thumb,
-  .ws-share-switch::before {
+  .switch-thumb {
     background: ButtonText;
   }
 
   .view-pop-switch[aria-pressed="true"] .switch-track,
-  .ws-share-switch:checked {
+  .ws-vis-radios > input:checked + .ws-vis-pill {
     background: Highlight;
     border-color: Highlight;
+    color: HighlightText;
   }
 
-  .view-pop-switch[aria-pressed="true"] .switch-thumb,
-  .ws-share-switch:checked::before {
+  .view-pop-switch[aria-pressed="true"] .switch-thumb {
     background: HighlightText;
   }
 

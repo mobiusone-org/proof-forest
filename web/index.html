@@ -236,6 +236,7 @@
         <span class="status-dot" aria-hidden="true"></span>
         <span class="engine-status" id="engine-badge">CHECKING KERNEL…</span>
         <span class="engine-status auth-user-badge" id="auth-user-badge" hidden></span>
+        <a id="auth-action-link" class="flat-btn compact auth-action-link" hidden></a>
       </div>
 
       <div class="module-group">
@@ -247,7 +248,7 @@
 
         <button type="button" id="btn-fork-workspace" class="flat-btn fork-topbar-btn" hidden title="Fork a writable copy into your own workspaces">
           <svg class="ui-icon" width="14" height="14" aria-hidden="true"><use href="#ico-fork"></use></svg>
-          <span>Fork</span>
+          <span id="btn-fork-workspace-label">Fork</span>
         </button>
 
         <div id="workspace-popover" popover="auto" class="settings-popover ws-popover" role="region" aria-label="Cloud workspaces">
@@ -264,15 +265,23 @@
               <span id="ws-readonly-text" class="ws-readonly-text">Read-only · edits stay in browser</span>
               <button type="button" id="btn-ws-pop-fork" class="flat-btn primary compact" hidden>
                 <svg class="ui-icon" width="12" height="12" aria-hidden="true"><use href="#ico-fork"></use></svg>
-                <span>Fork to Save</span>
+                <span id="btn-ws-pop-fork-label">Fork to Save</span>
               </button>
+              <a id="btn-ws-pop-signin" class="flat-btn primary compact" hidden>Sign in to Save</a>
             </div>
 
             <div id="ws-owner-share-box" class="ws-owner-share-box" hidden>
-              <div class="ws-share-toggle-row">
-                <label for="ws-unlisted-switch" class="ws-share-label">Share read-only link</label>
-                <input type="checkbox" role="switch" id="ws-unlisted-switch" class="ws-share-switch">
-              </div>
+              <fieldset class="ws-vis-fieldset">
+                <legend class="ws-share-legend">Visibility</legend>
+                <div class="ws-vis-radios">
+                  <input type="radio" id="ws-vis-private" name="ws-visibility" value="private" class="sr-only" checked>
+                  <label for="ws-vis-private" class="ws-vis-pill">Private</label>
+                  <input type="radio" id="ws-vis-unlisted" name="ws-visibility" value="unlisted" class="sr-only">
+                  <label for="ws-vis-unlisted" class="ws-vis-pill">Unlisted Link</label>
+                  <input type="radio" id="ws-vis-public" name="ws-visibility" value="public" class="sr-only">
+                  <label for="ws-vis-public" class="ws-vis-pill">Server Public</label>
+                </div>
+              </fieldset>
               <div id="ws-share-link-row" class="ws-share-link-row" hidden>
                 <input
                   type="text"
@@ -314,7 +323,20 @@
             </div>
           </form>
 
-          <ul id="workspace-list" class="ws-pop-list" role="list"></ul>
+          <div id="ws-owned-section" class="ws-pop-list-group">
+            <span id="ws-owned-kicker" class="ws-pop-kicker" hidden>My Workspaces</span>
+            <ul id="workspace-list" class="ws-pop-list" role="list"></ul>
+          </div>
+
+          <div id="ws-shared-section" class="ws-pop-section" hidden>
+            <span class="ws-pop-kicker">Shared on Server</span>
+            <ul id="ws-shared-list" class="ws-pop-list" role="list"></ul>
+          </div>
+
+          <div id="ws-samples-section" class="ws-pop-section" hidden>
+            <span class="ws-pop-kicker">Built-in Samples</span>
+            <ul id="ws-samples-list" class="ws-pop-list" role="list"></ul>
+          </div>
 
           <div id="ws-template-section" class="ws-pop-section">
             <span class="ws-pop-kicker">New from Template</span>

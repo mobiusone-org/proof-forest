@@ -1,0 +1,26 @@
+# DEMO ONLY: Preconfigured test users for `deploy/proxy-auth/compose.yaml`.
+# Password for all three demo accounts (`prof`, `alice`, `bob`): proof-forest-lab
+
+users:
+  prof:
+    disabled: false
+    displayname: "Prof. Sato"
+    password: "$pbkdf2-sha512$310000$/tWhpZKucuR29yRUbJTgSw$Zt/vDOFBCA9lXGr8vPvYexHqKkTiK3kOn6nTPspk6HPp41TzyKtkrSHFFzV.p2CzyXV9Y/QFoeh3ezt8j9f/wA"
+    email: "prof@lab.example.edu"
+    groups:
+      - faculty
+      - lab
+  alice:
+    disabled: false
+    displayname: "Alice"
+    password: "$pbkdf2-sha512$310000$/tWhpZKucuR29yRUbJTgSw$Zt/vDOFBCA9lXGr8vPvYexHqKkTiK3kOn6nTPspk6HPp41TzyKtkrSHFFzV.p2CzyXV9Y/QFoeh3ezt8j9f/wA"
+    email: "alice@lab.example.edu"
+    groups:
+      - lab
+  bob:
+    disabled: false
+    displayname: "Bob"
+    password: "$pbkdf2-sha512$310000$/tWhpZKucuR29yRUbJTgSw$Zt/vDOFBCA9lXGr8vPvYexHqKkTiK3kOn6nTPspk6HPp41TzyKtkrSHFFzV.p2CzyXV9Y/QFoeh3ezt8j9f/wA"
+    email: "bob@lab.example.edu"
+    groups:
+      - lab

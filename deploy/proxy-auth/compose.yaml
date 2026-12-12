@@ -1,0 +1,106 @@
+# Local proxy-auth example (Caddy TLS + Authelia forward-auth + AUTH_MODE=proxy)
+# Usage: docker compose -f deploy/proxy-auth/compose.yaml up -d --build
+
+name: proof-forest-proxy
+
+services:
+  caddy:
+    image: caddy:2-alpine
+    ports:
+      - "127.0.0.1:8443:8443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+    depends_on:
+      - authelia
+      - proof-forest
+    networks:
+      - proxy-net
+    restart: unless-stopped
+
+  authelia:
+    image: authelia/authelia:4.38
+    volumes:
+      - ./authelia:/config:ro
+      - authelia-data:/data
+    networks:
+      - proxy-net
+    restart: unless-stopped
+
+  proof-forest:
+    build:
+      context: ../..
+      dockerfile: Dockerfile
+    environment:
+      - LEAN_WORKER_URL=http://lean-worker:8421
+      - LEAN_WORKER_PROCS=${LEAN_WORKER_PROCS:-2}
+      - PROOF_FOREST_BIND_ADDR=0.0.0.0
+      - PROOF_FOREST_LEAN_MODE=proof-only
+      - AUTH_MODE=proxy
+      - PROOF_FOREST_ALLOWED_HOSTS=${PROOF_FOREST_ALLOWED_HOSTS:-127.0.0.1,localhost}
+      - TRUSTED_PROXY_CIDRS=127.0.0.0/8,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16
+      - PROOF_FOREST_PROXY_USER_HEADER=X-Forwarded-User
+      - PROOF_FOREST_ALLOW_PUBLIC_PLAYGROUND=${PROOF_FOREST_ALLOW_PUBLIC_PLAYGROUND:-true}
+      - PROOF_FOREST_AUTH_LOGIN_URL=/authelia/?rd=https%3A%2F%2F127.0.0.1%3A8443%2F
+      - PROOF_FOREST_AUTH_LOGOUT_URL=/authelia/logout?rd=https%3A%2F%2F127.0.0.1%3A8443%2F
+      - PROOF_FOREST_GIT_RESTRICT_HOSTS=${PROOF_FOREST_GIT_RESTRICT_HOSTS:-github.com}
+      - PROOF_FOREST_GIT_AMBIENT=false
+      - PROOF_FOREST_WORKSPACES_DIR=/app/workspaces
+    cap_drop:
+      - ALL
+    pids_limit: 256
+    security_opt:
+      - no-new-privileges:true
+    volumes:
+      - proxy-workspaces:/app/workspaces
+    depends_on:
+      lean-worker:
+        condition: service_healthy
+    networks:
+      - proxy-net
+      - lean-sandbox
+    restart: unless-stopped
+
+  lean-worker:
+    build:
+      context: ../..
+      dockerfile: Dockerfile.lean
+      target: worker-slim
+      args:
+        LEAN_VERSION: "4.36.0"
+    environment:
+      - PROOF_FOREST_LEAN_MODE=proof-only
+      - LEAN_WORKER_PROCS=${LEAN_WORKER_PROCS:-2}
+    read_only: true
+    tmpfs:
+      - /tmp:size=512m,mode=1777
+    cap_drop:
+      - ALL
+    pids_limit: 128
+    cpus: "2.0"
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 4g
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/lean-worker", "-healthcheck"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 5s
+    networks:
+      - lean-sandbox
+    restart: unless-stopped
+
+volumes:
+  caddy-data:
+  caddy-config:
+  authelia-data:
+  proxy-workspaces:
+
+networks:
+  proxy-net:
+    driver: bridge
+  lean-sandbox:
+    driver: bridge
+    internal: true

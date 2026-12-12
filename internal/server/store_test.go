@@ -75,13 +75,35 @@ func TestWorkspaceStoreMultiKernelPathsTraversalAndBatchAtomicity(t *testing.T) 
 		t.Fatalf("expected zero orphan directories created on rejected self-move, stat err=%v", err)
 	}
 
-	// 3. Reject batch containing an invalid traversal path before modifying any file on disk,
-	//    and preserve untouched sibling sidecars during valid multi-file batch updates.
-	origProgress, err := os.ReadFile(filepath.Join(wsDir, "04-type-safety", "TypeSafety", "Progress.lean"))
+	// 3. Built-in sample `04-type-safety` is read-only even in AUTH_MODE=none until forked;
+	//    fork it, then verify batch path-traversal rejection and untouched sibling sidecar preservation.
+	recDirectSysPut := httptest.NewRecorder()
+	mux.ServeHTTP(recDirectSysPut, newJSONReq(t, http.MethodPut, "/api/workspaces/04-type-safety/files", map[string]any{
+		"files": []map[string]any{{
+			"path":   "TypeSafety/Syntax.lean",
+			"source": "theorem blocked : True := trivial\n",
+		}},
+	}))
+	if recDirectSysPut.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 Forbidden writing directly to built-in sample 04-type-safety in AUTH_MODE=none, got %d", recDirectSysPut.Code)
+	}
+
+	recForkTS := httptest.NewRecorder()
+	mux.ServeHTTP(recForkTS, newJSONReq(t, http.MethodPost, "/api/workspaces/04-type-safety/fork", map[string]any{}))
+	if recForkTS.Code != http.StatusCreated {
+		t.Fatalf("POST /api/workspaces/04-type-safety/fork failed: %d %s", recForkTS.Code, recForkTS.Body.String())
+	}
+	var forkedTS WorkspaceSnapshot
+	if err := json.Unmarshal(recForkTS.Body.Bytes(), &forkedTS); err != nil || !forkedTS.CanWrite {
+		t.Fatalf("expected writable forked workspace, got canWrite=%v err=%v", forkedTS.CanWrite, err)
+	}
+	tsID := forkedTS.ID
+
+	origProgress, err := os.ReadFile(filepath.Join(wsDir, tsID, "TypeSafety", "Progress.lean"))
 	if err != nil {
 		t.Fatalf("read Progress.lean: %v", err)
 	}
-	mux.ServeHTTP(httptest.NewRecorder(), newJSONReq(t, http.MethodPut, "/api/workspaces/04-type-safety/files", map[string]any{
+	mux.ServeHTTP(httptest.NewRecorder(), newJSONReq(t, http.MethodPut, "/api/workspaces/"+tsID+"/files", map[string]any{
 		"files": []map[string]any{{
 			"path":   "TypeSafety/Syntax.lean",
 			"source": "theorem skk_type : True := trivial\n",
@@ -94,7 +116,7 @@ func TestWorkspaceStoreMultiKernelPathsTraversalAndBatchAtomicity(t *testing.T) 
 	}))
 
 	recInvalid := httptest.NewRecorder()
-	mux.ServeHTTP(recInvalid, newJSONReq(t, http.MethodPut, "/api/workspaces/04-type-safety/files", map[string]any{
+	mux.ServeHTTP(recInvalid, newJSONReq(t, http.MethodPut, "/api/workspaces/"+tsID+"/files", map[string]any{
 		"files": []map[string]any{
 			{"path": "TypeSafety/Progress.lean", "source": "-- overwritten\n"},
 			{"path": "../escape.lean", "source": "theorem bad : True := by trivial\n"},
@@ -104,13 +126,13 @@ func TestWorkspaceStoreMultiKernelPathsTraversalAndBatchAtomicity(t *testing.T) 
 	if recInvalid.Code != http.StatusBadRequest {
 		t.Fatalf("expected 400 Bad Request on invalid path in batch, got %d", recInvalid.Code)
 	}
-	diskProgressAfterReject, err := os.ReadFile(filepath.Join(wsDir, "04-type-safety", "TypeSafety", "Progress.lean"))
+	diskProgressAfterReject, err := os.ReadFile(filepath.Join(wsDir, tsID, "TypeSafety", "Progress.lean"))
 	if err != nil || !bytes.Equal(diskProgressAfterReject, origProgress) {
 		t.Fatalf("expected Progress.lean on disk untouched after rejected batch")
 	}
 
 	recBatch := httptest.NewRecorder()
-	mux.ServeHTTP(recBatch, newJSONReq(t, http.MethodPut, "/api/workspaces/04-type-safety/files", map[string]any{
+	mux.ServeHTTP(recBatch, newJSONReq(t, http.MethodPut, "/api/workspaces/"+tsID+"/files", map[string]any{
 		"activeFile": "TypeSafety/Preservation.lean",
 		"elaborate":  true,
 		"files": []map[string]any{
@@ -131,12 +153,12 @@ func TestWorkspaceStoreMultiKernelPathsTraversalAndBatchAtomicity(t *testing.T) 
 		},
 	}))
 	if recBatch.Code != http.StatusOK {
-		t.Fatalf("PUT /api/workspaces/04-type-safety/files failed: %d %s", recBatch.Code, recBatch.Body.String())
+		t.Fatalf("PUT /api/workspaces/%s/files failed: %d %s", tsID, recBatch.Code, recBatch.Body.String())
 	}
-	if _, err := os.Stat(filepath.Join(wsDir, "04-type-safety", "TypeSafety", "Syntax.proof-forest.json")); err != nil {
+	if _, err := os.Stat(filepath.Join(wsDir, tsID, "TypeSafety", "Syntax.proof-forest.json")); err != nil {
 		t.Fatalf("expected Syntax.proof-forest.json preserved untouched: %v", err)
 	}
-	progScBytes, err := os.ReadFile(filepath.Join(wsDir, "04-type-safety", "TypeSafety", "Progress.proof-forest.json"))
+	progScBytes, err := os.ReadFile(filepath.Join(wsDir, tsID, "TypeSafety", "Progress.proof-forest.json"))
 	if err != nil || !strings.Contains(string(progScBytes), "progress_verified") {
 		t.Fatalf("expected Progress.proof-forest.json to store migrated offset 'progress_verified', got %s (err=%v)", string(progScBytes), err)
 	}
@@ -146,8 +168,17 @@ func TestWorkspaceCycleDiagnosticsAndZipRoundTrip(t *testing.T) {
 	wsDir := t.TempDir()
 	_, mux := newTestServer(t, wsDir)
 
+	recFork := httptest.NewRecorder()
+	mux.ServeHTTP(recFork, newJSONReq(t, http.MethodPost, "/api/workspaces/04-type-safety/fork", map[string]any{}))
+	if recFork.Code != http.StatusCreated {
+		t.Fatalf("fork 04-type-safety failed: %d %s", recFork.Code, recFork.Body.String())
+	}
+	var forked WorkspaceSnapshot
+	_ = json.Unmarshal(recFork.Body.Bytes(), &forked)
+	tsID := forked.ID
+
 	// 1. Circular workspace imports on disk emit a clean cycle diagnostic without calling the kernel
-	mux.ServeHTTP(httptest.NewRecorder(), newJSONReq(t, http.MethodPut, "/api/workspaces/04-type-safety/files", map[string]any{
+	mux.ServeHTTP(httptest.NewRecorder(), newJSONReq(t, http.MethodPut, "/api/workspaces/"+tsID+"/files", map[string]any{
 		"files": []map[string]any{
 			{"path": "Cycle/B.lean", "source": "import Cycle.A\ntheorem tb (P : Prop) (hp : P) : P := by exact hp\n"},
 			{"path": "Cycle/A.lean", "source": "import Cycle.B\ntheorem ta (P : Prop) (hp : P) : P := by exact hp\n"},
@@ -155,7 +186,7 @@ func TestWorkspaceCycleDiagnosticsAndZipRoundTrip(t *testing.T) {
 	}))
 	recCycle := httptest.NewRecorder()
 	mux.ServeHTTP(recCycle, newJSONReq(t, http.MethodPost, "/api/elaborate", map[string]any{
-		"workspaceId": "04-type-safety",
+		"workspaceId": tsID,
 		"filename":    "Cycle/A.lean",
 		"source":      "import Cycle.B\ntheorem ta (P : Prop) (hp : P) : P := by exact hp\n",
 	}))
@@ -172,8 +203,8 @@ func TestWorkspaceCycleDiagnosticsAndZipRoundTrip(t *testing.T) {
 	}
 
 	// 2. ZIP Export & Import round-trip (`sidecar` and `embedded`) + Zip-Slip rejection
-	mux.ServeHTTP(httptest.NewRecorder(), newJSONReq(t, http.MethodDelete, "/api/workspaces/04-type-safety/file?path=Cycle", nil))
-	mux.ServeHTTP(httptest.NewRecorder(), newJSONReq(t, http.MethodPut, "/api/workspaces/04-type-safety/files", map[string]any{
+	mux.ServeHTTP(httptest.NewRecorder(), newJSONReq(t, http.MethodDelete, "/api/workspaces/"+tsID+"/file?path=Cycle", nil))
+	mux.ServeHTTP(httptest.NewRecorder(), newJSONReq(t, http.MethodPut, "/api/workspaces/"+tsID+"/files", map[string]any{
 		"files": []map[string]any{{
 			"path":   "TypeSafety/Preservation.lean",
 			"source": "theorem preservation : True := trivial\n",
@@ -197,7 +228,7 @@ func TestWorkspaceCycleDiagnosticsAndZipRoundTrip(t *testing.T) {
 
 	for _, mode := range []string{"sidecar", "embedded"} {
 		recZip := httptest.NewRecorder()
-		mux.ServeHTTP(recZip, newLoopbackReq(http.MethodGet, "/api/workspaces/04-type-safety/export-zip?mode="+mode, nil, ""))
+		mux.ServeHTTP(recZip, newLoopbackReq(http.MethodGet, "/api/workspaces/"+tsID+"/export-zip?mode="+mode, nil, ""))
 		if recZip.Code != http.StatusOK || recZip.Body.Len() == 0 {
 			t.Fatalf("export-zip (%s) failed: code=%d", mode, recZip.Code)
 		}
@@ -272,7 +303,7 @@ func TestPerWorkspaceLockingAndMetadataIndexConcurrency(t *testing.T) {
 		go func(id int) {
 			defer wg.Done()
 			title := fmt.Sprintf("Concurrent Lab %d", id)
-			snap, cErr := store.CreateWorkspace(OwnerLocal, title, "")
+			snap, cErr := store.CreateWorkspace(OwnerLocal, title)
 			if cErr != nil {
 				errCh <- fmt.Errorf("worker %d CreateWorkspace: %w", id, cErr)
 				return
@@ -409,7 +440,7 @@ func TestPerWorkspaceFileAndByteLimits(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewWorkspaceStore: %v", err)
 	}
-	byteWs, err := store.CreateWorkspace("alice@example.edu", "Byte Cap Test", "")
+	byteWs, err := store.CreateWorkspace("alice@example.edu", "Byte Cap Test")
 	if err != nil {
 		t.Fatalf("CreateWorkspace: %v", err)
 	}
@@ -440,12 +471,21 @@ func TestStoreSymlinkDefenseCollisionAtomicityZip413AndMultiLanguageSidecars(t *
 
 	_, mux := newTestServer(t, wsRoot)
 
+	recForkLogic := httptest.NewRecorder()
+	mux.ServeHTTP(recForkLogic, newJSONReq(t, http.MethodPost, "/api/workspaces/01-logic/fork", map[string]any{}))
+	if recForkLogic.Code != http.StatusCreated {
+		t.Fatalf("fork 01-logic failed: %d %s", recForkLogic.Code, recForkLogic.Body.String())
+	}
+	var forkedLogic WorkspaceSnapshot
+	_ = json.Unmarshal(recForkLogic.Body.Bytes(), &forkedLogic)
+	logicID := forkedLogic.ID
+
 	// 1. Intermediate directory symlink inside workspace is rejected before reading or writing
-	if err := os.Symlink(outsideDir, filepath.Join(wsRoot, "01-logic", "LinkedSub")); err != nil {
+	if err := os.Symlink(outsideDir, filepath.Join(wsRoot, logicID, "LinkedSub")); err != nil {
 		t.Fatalf("os.Symlink: %v", err)
 	}
 	recSym := httptest.NewRecorder()
-	mux.ServeHTTP(recSym, newJSONReq(t, http.MethodPut, "/api/workspaces/01-logic/files", map[string]any{
+	mux.ServeHTTP(recSym, newJSONReq(t, http.MethodPut, "/api/workspaces/"+logicID+"/files", map[string]any{
 		"files": []map[string]any{{
 			"path":   "LinkedSub/Outside.lean",
 			"source": "-- attempted overwrite via intermediate dir symlink\n",
@@ -462,16 +502,16 @@ func TestStoreSymlinkDefenseCollisionAtomicityZip413AndMultiLanguageSidecars(t *
 	if string(secretAfter) != "theorem secret : True := trivial\n" {
 		t.Fatalf("intermediate symlink target was modified: %q", string(secretAfter))
 	}
-	_ = os.Remove(filepath.Join(wsRoot, "01-logic", "LinkedSub"))
+	_ = os.Remove(filepath.Join(wsRoot, logicID, "LinkedSub"))
 
 	// 2. Pre-validate file/directory collisions in SaveFiles BEFORE mutating disk
-	origLogicPath := filepath.Join(wsRoot, "01-logic", "IntuitionisticLogic.lean")
+	origLogicPath := filepath.Join(wsRoot, logicID, "IntuitionisticLogic.lean")
 	origLogicBytes, err := os.ReadFile(origLogicPath)
 	if err != nil {
 		t.Fatalf("read IntuitionisticLogic.lean: %v", err)
 	}
 	recCollide := httptest.NewRecorder()
-	mux.ServeHTTP(recCollide, newJSONReq(t, http.MethodPut, "/api/workspaces/01-logic/files", map[string]any{
+	mux.ServeHTTP(recCollide, newJSONReq(t, http.MethodPut, "/api/workspaces/"+logicID+"/files", map[string]any{
 		"files": []map[string]any{
 			{"path": "IntuitionisticLogic.lean", "source": "-- should NOT be written when batch has collision\n"},
 			{"path": "IntuitionisticLogic.lean/Child.lean", "source": "theorem bad : True := trivial\n"},
@@ -535,7 +575,7 @@ func TestStoreSymlinkDefenseCollisionAtomicityZip413AndMultiLanguageSidecars(t *
 	}
 
 	// Save `Dual/Shared.lean` first (creates canonical `Shared.proof-forest.json`), then add `Dual/Shared.v`
-	mux.ServeHTTP(httptest.NewRecorder(), newJSONReq(t, http.MethodPut, "/api/workspaces/01-logic/files", map[string]any{
+	mux.ServeHTTP(httptest.NewRecorder(), newJSONReq(t, http.MethodPut, "/api/workspaces/"+logicID+"/files", map[string]any{
 		"files": []map[string]any{{
 			"path":         "Dual/Shared.lean",
 			"source":       "theorem dual_lean : True := trivial\n",
@@ -544,7 +584,7 @@ func TestStoreSymlinkDefenseCollisionAtomicityZip413AndMultiLanguageSidecars(t *
 		}},
 		"elaborate": false,
 	}))
-	mux.ServeHTTP(httptest.NewRecorder(), newJSONReq(t, http.MethodPut, "/api/workspaces/01-logic/files", map[string]any{
+	mux.ServeHTTP(httptest.NewRecorder(), newJSONReq(t, http.MethodPut, "/api/workspaces/"+logicID+"/files", map[string]any{
 		"files": []map[string]any{{
 			"path":         "Dual/Shared.v",
 			"source":       "Theorem dual_rocq : True. Proof. exact I. Qed.\n",
@@ -555,9 +595,9 @@ func TestStoreSymlinkDefenseCollisionAtomicityZip413AndMultiLanguageSidecars(t *
 	}))
 
 	recLoad := httptest.NewRecorder()
-	mux.ServeHTTP(recLoad, newLoopbackReq(http.MethodGet, "/api/workspaces/01-logic", nil, ""))
+	mux.ServeHTTP(recLoad, newLoopbackReq(http.MethodGet, "/api/workspaces/"+logicID, nil, ""))
 	if recLoad.Code != http.StatusOK {
-		t.Fatalf("load 01-logic failed: %d", recLoad.Code)
+		t.Fatalf("load %s failed: %d", logicID, recLoad.Code)
 	}
 	var snap WorkspaceSnapshot
 	if err := json.Unmarshal(recLoad.Body.Bytes(), &snap); err != nil {

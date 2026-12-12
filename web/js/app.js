@@ -203,8 +203,12 @@ const minimapCanvas = document.getElementById('minimap-canvas');
 const minimapResizer = document.getElementById('minimap-resizer');
 
 const btnWorkspaceMenu = document.getElementById('btn-workspace-menu');
-const btnForkWorkspace = document.getElementById('btn-fork-workspace');
-const btnForkWorkspaceLabel = document.getElementById('btn-fork-workspace-label');
+const wsStageBanner = document.getElementById('ws-stage-banner');
+const wsStageKicker = document.getElementById('ws-stage-kicker');
+const wsStageDetail = document.getElementById('ws-stage-detail');
+const btnStageFork = document.getElementById('btn-stage-fork');
+const btnStageForkLabel = document.getElementById('btn-stage-fork-label');
+const btnStageSignin = document.getElementById('btn-stage-signin');
 const workspacePopover = document.getElementById('workspace-popover');
 const topbarWsTitle = document.getElementById('topbar-ws-title');
 const wsAccessPanel = document.getElementById('ws-access-panel');
@@ -223,14 +227,13 @@ const wsSharedSection = document.getElementById('ws-shared-section');
 const wsSharedListEl = document.getElementById('ws-shared-list');
 const wsSamplesSection = document.getElementById('ws-samples-section');
 const wsSamplesListEl = document.getElementById('ws-samples-list');
-const wsTemplateSection = document.getElementById('ws-template-section');
 const wsImportKicker = document.getElementById('ws-import-kicker');
 const btnWsNewBlank = document.getElementById('btn-ws-new-blank');
 const workspaceListEl = document.getElementById('workspace-list');
-const templateListEl = document.getElementById('template-list');
 const wsRenameForm = document.getElementById('ws-rename-form');
 const wsRenameInput = document.getElementById('ws-rename-input');
 
+const explorerReadonlyBadge = document.getElementById('explorer-readonly-badge');
 const btnExplorerNewFile = document.getElementById('btn-explorer-new-file');
 const btnExplorerImport = document.getElementById('btn-explorer-import');
 const explorerInlineForm = document.getElementById('explorer-inline-form');
@@ -2529,24 +2532,67 @@ function syncCloudTopbarUI() {
   const canPersist = Boolean(ws.session.canPersist);
   const canSaveScratch = Boolean(canPersist && !canWrite && !ws.current.id && count > 0);
   const canForkCurrent = Boolean((canPersist && !canWrite && ws.current.id) || canSaveScratch);
+  const hasReadonlyContext = !canWrite && Boolean(ws.current.id || count > 0);
+  const hasDraftEdits = hasReadonlyContext && (!ws.current.id || ws.hasUnsavedPlaygroundEdits());
+  const showStageSignin = Boolean(hasReadonlyContext && !canPersist && ws.session.authMode === 'proxy' && ws.session.authLoginUrl);
 
-  if (btnForkWorkspace) {
-    btnForkWorkspace.hidden = !canForkCurrent;
-    btnForkWorkspace.title = canSaveScratch
-      ? 'Save this local draft buffer as a persistent server workspace'
-      : 'Fork a writable copy into your own workspaces';
+  if (wsStageBanner) {
+    wsStageBanner.hidden = !hasReadonlyContext;
+    if (hasReadonlyContext) {
+      const modKey = SHORTCUTS.mod;
+      wsStageBanner.dataset.dirty = hasDraftEdits ? 'true' : 'false';
+
+      if (wsStageKicker) {
+        wsStageKicker.textContent = 'READ-ONLY';
+      }
+
+      if (wsStageDetail) {
+        if (!ws.current.id) {
+          wsStageDetail.textContent = 'Local file';
+        } else if (ws.current.ownerId === 'system') {
+          wsStageDetail.textContent = 'Built-in sample';
+        } else if (ws.current.visibility === 'public') {
+          wsStageDetail.textContent = ws.current.ownerLabel
+            ? `Shared by @${ws.current.ownerLabel}`
+            : 'Shared workspace';
+        } else {
+          wsStageDetail.textContent = 'Shared read-only link';
+        }
+      }
+
+      if (btnStageFork) {
+        btnStageFork.hidden = !canForkCurrent;
+        btnStageFork.title = canSaveScratch
+          ? `Save this local file into My Workspaces (${modKey}S)`
+          : `Fork a writable copy into My Workspaces (${modKey}S)`;
+      }
+      if (btnStageForkLabel) {
+        btnStageForkLabel.textContent = canSaveScratch ? 'Save Copy' : 'Fork';
+      }
+      if (btnStageSignin) {
+        if (showStageSignin) {
+          btnStageSignin.href = ws.session.authLoginUrl;
+          btnStageSignin.textContent = 'Sign in';
+          btnStageSignin.title = 'Sign in through authentication proxy to save workspaces';
+          btnStageSignin.hidden = false;
+        } else {
+          btnStageSignin.hidden = true;
+          btnStageSignin.removeAttribute('href');
+        }
+      }
+    } else {
+      delete wsStageBanner.dataset.dirty;
+    }
   }
-  if (btnForkWorkspaceLabel) {
-    btnForkWorkspaceLabel.textContent = canSaveScratch ? 'Save Copy' : 'Fork';
-  }
+
   if (btnWsNewBlank) {
     btnWsNewBlank.hidden = !canPersist;
   }
-  if (wsTemplateSection) {
-    wsTemplateSection.hidden = !canPersist;
-  }
   if (wsImportKicker) {
     wsImportKicker.textContent = canPersist ? 'Import New Workspace' : 'Open Local File in Playground';
+  }
+  if (explorerReadonlyBadge) {
+    explorerReadonlyBadge.hidden = !hasReadonlyContext;
   }
   if (btnExplorerNewFile) {
     btnExplorerNewFile.hidden = !canWrite;
@@ -2556,7 +2602,7 @@ function syncCloudTopbarUI() {
   }
 
   if (wsAccessPanel) {
-    const showReadonly = ws.isSharedAuthMode && !canWrite && Boolean(ws.current.id || count > 0);
+    const showReadonly = hasReadonlyContext;
     const showOwnerShare = ws.isSharedAuthMode && canWrite && Boolean(ws.current.id);
     wsAccessPanel.hidden = !(showReadonly || showOwnerShare);
 
@@ -2565,19 +2611,25 @@ function syncCloudTopbarUI() {
       if (showReadonly && wsReadonlyText) {
         if (!ws.current.id) {
           wsReadonlyText.textContent = canPersist
-            ? 'Local draft buffer · save as server workspace'
+            ? 'Local draft buffer · save to My Workspaces'
             : 'Local scratch buffer · draft saved in browser';
         } else if (ws.current.ownerId === 'system') {
-          wsReadonlyText.textContent = canPersist
-            ? 'Built-in sample · fork to save your changes'
-            : 'Built-in sample · draft auto-saved in browser';
+          if (hasDraftEdits) {
+            wsReadonlyText.textContent = canPersist
+              ? 'Unsaved draft on sample · fork to save'
+              : 'Unsaved sample draft · stored in browser';
+          } else {
+            wsReadonlyText.textContent = canPersist
+              ? 'Built-in sample (read-only) · fork to save'
+              : 'Built-in sample · draft auto-saved in browser';
+          }
         } else if (ws.current.visibility === 'public') {
           wsReadonlyText.textContent = canPersist
-            ? 'Shared server workspace · fork to save your own copy'
+            ? (hasDraftEdits ? 'Unsaved draft on shared workspace · fork to save' : 'Shared server workspace (read-only) · fork to save')
             : 'Shared server workspace · draft auto-saved in browser';
         } else {
           wsReadonlyText.textContent = canPersist
-            ? 'Shared read-only link · fork to save your own copy'
+            ? (hasDraftEdits ? 'Unsaved draft on shared link · fork to save' : 'Shared read-only link · fork to save')
             : 'Shared read-only link · draft auto-saved in browser';
         }
       }
@@ -2659,10 +2711,11 @@ function createSvgSpriteIcon(symbolHref, sizePx) {
   return svg;
 }
 
-function buildWorkspaceListItemEl(item, { ownedCount = 0 } = {}) {
+function buildWorkspaceListItemEl(item) {
   const isCurrent = item.id === ws.current.id;
   const itemWritable = Boolean(item.canWrite && ws.session.canPersist);
-  const canDelete = itemWritable && (ws.isSharedAuthMode ? ownedCount >= 1 : ws.workspaces.length > 1);
+  const canDelete = itemWritable;
+  const canForkRow = !itemWritable && Boolean(ws.session.canPersist && item.id);
 
   let kindTag;
   if (item.ownerId === 'system') {
@@ -2702,9 +2755,20 @@ function buildWorkspaceListItemEl(item, { ownedCount = 0 } = {}) {
   selectBtn.append(nameSpan, badgeSpan);
   li.appendChild(selectBtn);
 
-  if (itemWritable || canDelete) {
+  if (itemWritable || canDelete || canForkRow) {
     const actionsSpan = document.createElement('span');
     actionsSpan.className = 'ws-row-actions';
+    if (canForkRow) {
+      const forkBtn = document.createElement('button');
+      forkBtn.type = 'button';
+      forkBtn.className = 'ws-pop-icon-btn';
+      forkBtn.dataset.wsFork = item.id;
+      forkBtn.dataset.wsTitle = item.title;
+      forkBtn.setAttribute('aria-label', `Fork ${item.title} into My Workspaces`);
+      forkBtn.title = 'Fork writable copy into My Workspaces';
+      forkBtn.appendChild(createSvgSpriteIcon('#ico-fork', 12));
+      actionsSpan.appendChild(forkBtn);
+    }
     if (itemWritable) {
       const renBtn = document.createElement('button');
       renBtn.type = 'button';
@@ -2733,63 +2797,29 @@ function buildWorkspaceListItemEl(item, { ownedCount = 0 } = {}) {
 }
 
 function renderWorkspacePopoverLists() {
-  if (workspaceListEl) {
-    const ownedItems = ws.workspaces.filter((w) => w.canWrite);
-    const ownedCount = ownedItems.length;
+  if (!workspaceListEl) return;
 
-    if (!ws.isSharedAuthMode) {
-      if (wsOwnedSection) wsOwnedSection.hidden = false;
-      if (wsOwnedKicker) wsOwnedKicker.hidden = true;
-      if (wsSharedSection) wsSharedSection.hidden = true;
-      if (wsSamplesSection) wsSamplesSection.hidden = true;
-      workspaceListEl.replaceChildren(
-        ...ws.workspaces.map((item) => buildWorkspaceListItemEl(item, { ownedCount })),
-      );
-    } else {
-      const sharedItems = ws.workspaces.filter((w) => !w.canWrite && w.ownerId !== 'system');
-      const sampleItems = ws.workspaces.filter((w) => w.ownerId === 'system');
+  const ownedItems = ws.workspaces.filter((w) => w.canWrite);
+  const sharedItems = ws.workspaces.filter((w) => !w.canWrite && w.ownerId !== 'system');
+  const sampleItems = ws.workspaces.filter((w) => w.ownerId === 'system');
 
-      if (wsOwnedSection) wsOwnedSection.hidden = ownedItems.length === 0;
-      if (wsOwnedKicker) wsOwnedKicker.hidden = ownedItems.length === 0;
-      workspaceListEl.replaceChildren(
-        ...ownedItems.map((item) => buildWorkspaceListItemEl(item, { ownedCount })),
-      );
+  if (wsOwnedSection) wsOwnedSection.hidden = ownedItems.length === 0;
+  if (wsOwnedKicker) wsOwnedKicker.hidden = ownedItems.length === 0;
+  workspaceListEl.replaceChildren(
+    ...ownedItems.map((item) => buildWorkspaceListItemEl(item)),
+  );
 
-      if (wsSharedSection && wsSharedListEl) {
-        wsSharedSection.hidden = sharedItems.length === 0;
-        wsSharedListEl.replaceChildren(
-          ...sharedItems.map((item) => buildWorkspaceListItemEl(item, { ownedCount })),
-        );
-      }
-
-      if (wsSamplesSection && wsSamplesListEl) {
-        wsSamplesSection.hidden = sampleItems.length === 0;
-        wsSamplesListEl.replaceChildren(
-          ...sampleItems.map((item) => buildWorkspaceListItemEl(item, { ownedCount })),
-        );
-      }
-    }
+  if (wsSharedSection && wsSharedListEl) {
+    wsSharedSection.hidden = sharedItems.length === 0;
+    wsSharedListEl.replaceChildren(
+      ...sharedItems.map((item) => buildWorkspaceListItemEl(item)),
+    );
   }
 
-  if (templateListEl) {
-    templateListEl.replaceChildren(
-      ...ws.templates.map((t) => {
-        const btn = document.createElement('button');
-        btn.type = 'button';
-        btn.className = 'ws-tmpl-btn';
-        btn.dataset.tmplId = t.id;
-
-        const nameSpan = document.createElement('span');
-        nameSpan.className = 'ws-pop-name';
-        nameSpan.textContent = t.title;
-
-        const badgeSpan = document.createElement('span');
-        badgeSpan.className = 'ws-pop-badge';
-        badgeSpan.textContent = t.files.length > 1 ? `${t.files.length} files` : t.activeFile;
-
-        btn.append(nameSpan, badgeSpan);
-        return btn;
-      }),
+  if (wsSamplesSection && wsSamplesListEl) {
+    wsSamplesSection.hidden = sampleItems.length === 0;
+    wsSamplesListEl.replaceChildren(
+      ...sampleItems.map((item) => buildWorkspaceListItemEl(item)),
     );
   }
 }
@@ -2977,6 +3007,37 @@ function wireFileExplorerAndCloudMenu() {
       return;
     }
 
+    const forkRowBtn = e.target.closest('[data-ws-fork]');
+    if (forkRowBtn) {
+      e.stopPropagation();
+      const id = forkRowBtn.dataset.wsFork;
+      closeWorkspaceRenameForm();
+      hidePopoverSafe(workspacePopover);
+      if (!id) return;
+      if (id === ws.current.id) {
+        await handleForkCurrent();
+        return;
+      }
+      const hasPlaygroundDraft = !ws.canWriteCurrent && ws.hasUnsavedPlaygroundEdits();
+      if (hasPlaygroundDraft) {
+        const ok = await askConfirmation({
+          title: 'Discard Unsaved Playground Draft?',
+          desc: `Forking another workspace will discard your unsaved browser edits in "${ws.current.title}".`,
+          note: 'Use Fork / Save Copy on the current workspace first if you want to keep those edits.',
+          confirmLabel: 'Discard & Fork',
+        });
+        if (!ok) return;
+      }
+      try {
+        const forked = await ws.forkWorkspaceById(id);
+        syncBrowserWorkspaceQueryParam();
+        announceStatus(`Forked workspace "${forked.title}"`);
+      } catch (err) {
+        announceStatus(`Fork failed: ${err.message}`);
+      }
+      return;
+    }
+
     const delBtn = e.target.closest('[data-ws-del]');
     if (delBtn) {
       const id = delBtn.dataset.wsDel;
@@ -2985,7 +3046,7 @@ function wireFileExplorerAndCloudMenu() {
       const ok = await askConfirmation({
         title: 'Delete Server Workspace?',
         desc: `Permanently delete "${title}" and all its source files from server workspaces?`,
-        note: 'Built-in templates remain available under New from Template.',
+        note: 'Built-in samples remain available under Built-in Samples.',
         confirmLabel: 'Delete Workspace',
       });
       if (ok) {
@@ -2997,17 +3058,6 @@ function wireFileExplorerAndCloudMenu() {
         }
       }
       return;
-    }
-
-    const tmplBtn = e.target.closest('[data-tmpl-id]');
-    if (tmplBtn) {
-      const tmplId = tmplBtn.dataset.tmplId;
-      hidePopoverSafe(workspacePopover);
-      const snap = await ws.createWorkspace({ templateId: tmplId }).catch((err) => {
-        announceStatus(err.message);
-        return null;
-      });
-      if (snap) announceStatus(`Created workspace ${snap.title}`);
     }
   });
 
@@ -3037,7 +3087,7 @@ function wireFileExplorerAndCloudMenu() {
       announceStatus(`${wasLocalScratch ? 'Save' : 'Fork'} failed: ${err.message}`);
     }
   };
-  btnForkWorkspace?.addEventListener('click', handleForkCurrent);
+  btnStageFork?.addEventListener('click', handleForkCurrent);
   btnWsPopFork?.addEventListener('click', handleForkCurrent);
 
   const prepareForSignInNav = () => {
@@ -3054,6 +3104,7 @@ function wireFileExplorerAndCloudMenu() {
       prepareForSignInNav();
     }
   });
+  btnStageSignin?.addEventListener('click', prepareForSignInNav);
   btnWsPopSignin?.addEventListener('click', prepareForSignInNav);
 
   for (const radio of wsVisRadios) {
@@ -3722,7 +3773,7 @@ function flyToWorld(wx, wy, minZoom = 0.92) {
   setCameraTarget(wx, wy, Math.max(state.camera.zoom, minZoom));
 }
 
-const STAGE_CHROME_SELECTOR = '.floating-toolbar, .board-view-popover, .minimap-dock, .minimap-card, .perf-card, .stage-top-right, .stage-top-left, .pane-edge-tab';
+const STAGE_CHROME_SELECTOR = '.floating-toolbar, .board-view-popover, .minimap-dock, .minimap-card, .perf-card, .stage-top-right, .stage-top-left, .pane-edge-tab, .ws-stage-banner';
 const PRIMARY_DRAG_SLOP_PX = 4;
 const RIGHT_DRAG_SLOP_PX = 3.5;
 

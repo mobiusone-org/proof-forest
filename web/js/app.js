@@ -245,8 +245,17 @@ const fileTreeNav = document.getElementById('file-tree-nav');
 const explorerFileCount = document.getElementById('explorer-file-count');
 
 const engineBadge = document.getElementById('engine-badge');
-const authUserBadge = document.getElementById('auth-user-badge');
-const authActionLink = document.getElementById('auth-action-link');
+const btnSession = document.getElementById('btn-session');
+const sessionBtnDot = document.getElementById('session-btn-dot');
+const sessionPopover = document.getElementById('session-popover');
+const sessionPopTitle = document.getElementById('session-pop-title');
+const sessionPopBadge = document.getElementById('session-pop-badge');
+const sessionUserBox = document.getElementById('session-user-box');
+const sessionUserId = document.getElementById('session-user-id');
+const sessionPopNote = document.getElementById('session-pop-note');
+const sessionPopActions = document.getElementById('session-pop-actions');
+const btnSessionGitCreds = document.getElementById('btn-session-git-creds');
+const sessionActionLink = document.getElementById('session-action-link');
 const btnFontSize = document.getElementById('btn-font-size');
 const fontSizePopover = document.getElementById('font-size-popover');
 const fontBtnLabel = document.getElementById('font-btn-label');
@@ -782,15 +791,16 @@ async function init() {
     gitCtl?.syncTopbarAvailability();
     syncAuthSessionUI(statusRes);
     syncEngineBadge(statusRes);
-
+    await ws.bootstrap(savedWsId, { urlWsId });
     if (!statusRes.canExecute) {
-      engineBadge.textContent = 'AUTH REQUIRED';
       announceStatus('Authentication required — access this server through your configured sign-in proxy.');
-    } else {
-      await ws.bootstrap(savedWsId, { urlWsId });
     }
   } catch (err) {
-    engineBadge.textContent = 'OFFLINE';
+    if (engineBadge) {
+      engineBadge.textContent = 'OFFLINE';
+      engineBadge.title = 'Cannot reach the Proof Forest server';
+    }
+    syncAuthSessionUI({ offline: true });
     announceStatus(err.message || 'Server offline');
   }
 
@@ -2461,69 +2471,181 @@ function syncBrowserWorkspaceQueryParam() {
 }
 
 function syncAuthSessionUI(statusRes = ws.session) {
-  if (!authUserBadge) return;
+  if (!btnSession) return;
+
+  const isOffline = Boolean(statusRes?.offline);
   const mode = statusRes?.authMode || 'none';
+  const authenticated = Boolean(statusRes?.authenticated);
+  const userId = statusRes?.userId || '';
+  const canExecute = statusRes?.canExecute !== undefined ? Boolean(statusRes.canExecute) : true;
+  const canPersist = Boolean(statusRes?.canPersist);
+  const gitDetected = Boolean(statusRes?.gitDetected);
   const loginUrl = statusRes?.authLoginUrl || '';
   const logoutUrl = statusRes?.authLogoutUrl || '';
 
-  const hideAuthAction = () => {
-    if (!authActionLink) return;
-    authActionLink.hidden = true;
-    authActionLink.textContent = '';
-    authActionLink.removeAttribute('href');
+  const showGitCreds = Boolean(!isOffline && canPersist && gitDetected);
+  if (btnSessionGitCreds) {
+    btnSessionGitCreds.hidden = !showGitCreds;
+  }
+
+  const applySessionView = ({
+    dotTone = '',
+    btnTitle = 'Session: Local',
+    title = 'Local Session',
+    badge = 'LOCAL',
+    badgeTone = '',
+    user = '',
+    note = '',
+    action = null,
+  }) => {
+    btnSession.title = btnTitle;
+    btnSession.setAttribute('aria-label', `Account and session (${btnTitle})`);
+
+    if (sessionBtnDot) {
+      sessionBtnDot.hidden = !dotTone;
+      if (dotTone) {
+        sessionBtnDot.dataset.tone = dotTone;
+      } else {
+        delete sessionBtnDot.dataset.tone;
+      }
+    }
+    if (sessionPopTitle) {
+      sessionPopTitle.textContent = title;
+    }
+    if (sessionPopBadge) {
+      sessionPopBadge.textContent = badge;
+      if (badgeTone) {
+        sessionPopBadge.dataset.tone = badgeTone;
+      } else {
+        delete sessionPopBadge.dataset.tone;
+      }
+    }
+    if (sessionUserBox && sessionUserId) {
+      sessionUserId.textContent = user;
+      sessionUserBox.hidden = !user;
+    }
+    if (sessionPopNote) {
+      sessionPopNote.textContent = note;
+    }
+    if (sessionActionLink) {
+      if (action?.href) {
+        sessionActionLink.href = action.href;
+        sessionActionLink.textContent = action.label;
+        sessionActionLink.title = action.title;
+        sessionActionLink.className = action.variant
+          ? `flat-btn compact ${action.variant} session-action-link`
+          : 'flat-btn compact session-action-link';
+        sessionActionLink.hidden = false;
+      } else {
+        sessionActionLink.hidden = true;
+        sessionActionLink.textContent = '';
+        sessionActionLink.removeAttribute('href');
+        sessionActionLink.removeAttribute('title');
+        sessionActionLink.className = 'flat-btn compact session-action-link';
+      }
+    }
+    if (sessionPopActions) {
+      sessionPopActions.hidden = !(showGitCreds || Boolean(action?.href));
+    }
   };
 
-  if (mode === 'public') {
-    authUserBadge.textContent = 'PLAYGROUND';
-    authUserBadge.title = 'Public stateless playground — edits auto-save as a draft in this browser';
-    authUserBadge.hidden = false;
-    hideAuthAction();
-  } else if (mode === 'proxy' && statusRes?.authenticated && statusRes?.userId) {
-    authUserBadge.textContent = statusRes.userId;
-    authUserBadge.title = `Signed in as ${statusRes.userId}`;
-    authUserBadge.hidden = false;
-    if (authActionLink && logoutUrl) {
-      authActionLink.href = logoutUrl;
-      authActionLink.textContent = 'Sign out';
-      authActionLink.title = 'Sign out of current session';
-      authActionLink.hidden = false;
+  if (isOffline) {
+    applySessionView({
+      dotTone: 'amber',
+      btnTitle: 'Server offline',
+      title: 'Server Offline',
+      badge: 'OFFLINE',
+      badgeTone: 'amber',
+      note: 'Cannot reach the Proof Forest server.',
+    });
+  } else if (mode === 'public') {
+    applySessionView({
+      btnTitle: 'Public Playground',
+      title: 'Public Playground',
+      badge: 'PLAYGROUND',
+      note: 'Stateless playground — edits auto-save as a draft in this browser.',
+    });
+  } else if (mode === 'proxy' && authenticated && userId) {
+    applySessionView({
+      dotTone: 'mint',
+      btnTitle: `Signed in as ${userId}`,
+      title: 'Account',
+      badge: 'SIGNED IN',
+      badgeTone: 'mint',
+      user: userId,
+      note: gitDetected
+        ? 'Workspaces and Git credentials persist to your account.'
+        : 'Workspaces persist to your account on this server.',
+      action: logoutUrl
+        ? {
+            href: logoutUrl,
+            label: 'Sign out',
+            title: 'Sign out of current session',
+            variant: 'danger-hover',
+          }
+        : null,
+    });
+  } else if (mode === 'proxy' && !authenticated) {
+    const signinAction = loginUrl
+      ? {
+          href: loginUrl,
+          label: 'Sign in',
+          title: canExecute
+            ? 'Sign in through authentication proxy to save workspaces'
+            : 'Sign in through authentication proxy to open workspaces',
+          variant: 'primary',
+        }
+      : null;
+
+    if (canExecute) {
+      applySessionView({
+        dotTone: 'amber',
+        btnTitle: loginUrl ? 'Guest session — click to sign in' : 'Guest Playground',
+        title: 'Guest Session',
+        badge: 'GUEST',
+        badgeTone: 'amber',
+        note: loginUrl
+          ? 'Edits auto-save as a browser draft. Sign in to create or fork workspaces.'
+          : 'Guest playground session — edits auto-save as a draft in this browser.',
+        action: signinAction,
+      });
     } else {
-      hideAuthAction();
-    }
-  } else if (mode === 'proxy' && !statusRes?.authenticated) {
-    if (statusRes?.canExecute) {
-      authUserBadge.textContent = 'GUEST';
-      authUserBadge.title = 'Guest playground session — sign in to save or fork workspaces';
-      authUserBadge.hidden = false;
-    } else if (loginUrl) {
-      authUserBadge.hidden = true;
-      authUserBadge.textContent = '';
-    } else {
-      authUserBadge.textContent = 'GUEST';
-      authUserBadge.hidden = false;
-    }
-    if (authActionLink && loginUrl) {
-      authActionLink.href = loginUrl;
-      authActionLink.textContent = 'Sign in';
-      authActionLink.title = 'Sign in through authentication proxy to save workspaces';
-      authActionLink.hidden = false;
-    } else {
-      hideAuthAction();
+      applySessionView({
+        dotTone: 'amber',
+        btnTitle: 'Authentication required — click to sign in',
+        title: 'Authentication Required',
+        badge: 'LOCKED',
+        badgeTone: 'amber',
+        note: loginUrl
+          ? 'Sign in through the authentication proxy to run proofs and open workspaces.'
+          : 'Access this server through your configured authentication proxy.',
+        action: signinAction,
+      });
     }
   } else {
-    authUserBadge.hidden = true;
-    authUserBadge.textContent = '';
-    hideAuthAction();
+    applySessionView({
+      btnTitle: 'Local session',
+      title: 'Local Session',
+      badge: 'LOCAL',
+      note: 'Single-user local mode — workspaces save directly to disk.',
+    });
   }
 }
 
 function syncCloudTopbarUI() {
-  const wsTitle = ws.current.title || ws.current.id || 'Workspace';
+  const count = ws.current.files.size;
+  const isAuthLocked = Boolean(
+    ws.session.authMode === 'proxy' &&
+    !ws.session.authenticated &&
+    !ws.session.canExecute,
+  );
+  const wsTitle = isAuthLocked && !ws.current.id && count === 0
+    ? 'Sign in required'
+    : (ws.current.title || ws.current.id || 'Workspace');
   if (topbarWsTitle) topbarWsTitle.textContent = wsTitle;
 
   syncPaneLayoutControls();
 
-  const count = ws.current.files.size;
   if (explorerFileCount) {
     explorerFileCount.textContent = String(count);
   }
@@ -2534,20 +2656,30 @@ function syncCloudTopbarUI() {
   const canForkCurrent = Boolean((canPersist && !canWrite && ws.current.id) || canSaveScratch);
   const hasReadonlyContext = !canWrite && Boolean(ws.current.id || count > 0);
   const hasDraftEdits = hasReadonlyContext && (!ws.current.id || ws.hasUnsavedPlaygroundEdits());
-  const showStageSignin = Boolean(hasReadonlyContext && !canPersist && ws.session.authMode === 'proxy' && ws.session.authLoginUrl);
+  const showStageBanner = isAuthLocked || hasReadonlyContext;
+  const showStageSignin = Boolean(
+    showStageBanner &&
+    !canPersist &&
+    ws.session.authMode === 'proxy' &&
+    ws.session.authLoginUrl,
+  );
 
   if (wsStageBanner) {
-    wsStageBanner.hidden = !hasReadonlyContext;
-    if (hasReadonlyContext) {
+    wsStageBanner.hidden = !showStageBanner;
+    if (showStageBanner) {
       const modKey = SHORTCUTS.mod;
-      wsStageBanner.dataset.dirty = hasDraftEdits ? 'true' : 'false';
+      wsStageBanner.dataset.dirty = (isAuthLocked || hasDraftEdits) ? 'true' : 'false';
 
       if (wsStageKicker) {
-        wsStageKicker.textContent = 'READ-ONLY';
+        wsStageKicker.textContent = isAuthLocked ? 'AUTH REQUIRED' : 'READ-ONLY';
       }
 
       if (wsStageDetail) {
-        if (!ws.current.id) {
+        if (isAuthLocked) {
+          wsStageDetail.textContent = ws.session.authLoginUrl
+            ? 'Sign in to open workspaces'
+            : 'Access via authentication proxy';
+        } else if (!ws.current.id) {
           wsStageDetail.textContent = 'Local file';
         } else if (ws.current.ownerId === 'system') {
           wsStageDetail.textContent = 'Built-in sample';
@@ -2561,7 +2693,7 @@ function syncCloudTopbarUI() {
       }
 
       if (btnStageFork) {
-        btnStageFork.hidden = !canForkCurrent;
+        btnStageFork.hidden = isAuthLocked || !canForkCurrent;
         btnStageFork.title = canSaveScratch
           ? `Save this local file into My Workspaces (${modKey}S)`
           : `Fork a writable copy into My Workspaces (${modKey}S)`;
@@ -2573,7 +2705,9 @@ function syncCloudTopbarUI() {
         if (showStageSignin) {
           btnStageSignin.href = ws.session.authLoginUrl;
           btnStageSignin.textContent = 'Sign in';
-          btnStageSignin.title = 'Sign in through authentication proxy to save workspaces';
+          btnStageSignin.title = isAuthLocked
+            ? 'Sign in through authentication proxy to open workspaces'
+            : 'Sign in through authentication proxy to save workspaces';
           btnStageSignin.hidden = false;
         } else {
           btnStageSignin.hidden = true;
@@ -2602,14 +2736,18 @@ function syncCloudTopbarUI() {
   }
 
   if (wsAccessPanel) {
-    const showReadonly = hasReadonlyContext;
+    const showReadonly = hasReadonlyContext || isAuthLocked;
     const showOwnerShare = ws.isSharedAuthMode && canWrite && Boolean(ws.current.id);
     wsAccessPanel.hidden = !(showReadonly || showOwnerShare);
 
     if (wsReadonlyBanner) {
       wsReadonlyBanner.hidden = !showReadonly;
       if (showReadonly && wsReadonlyText) {
-        if (!ws.current.id) {
+        if (isAuthLocked) {
+          wsReadonlyText.textContent = ws.session.authLoginUrl
+            ? 'Authentication required · sign in to open workspaces'
+            : 'Authentication required · access via proxy';
+        } else if (!ws.current.id) {
           wsReadonlyText.textContent = canPersist
             ? 'Local draft buffer · save to My Workspaces'
             : 'Local scratch buffer · draft saved in browser';
@@ -2634,7 +2772,7 @@ function syncCloudTopbarUI() {
         }
       }
       if (btnWsPopFork) {
-        btnWsPopFork.hidden = !canForkCurrent;
+        btnWsPopFork.hidden = isAuthLocked || !canForkCurrent;
       }
       if (btnWsPopForkLabel) {
         btnWsPopForkLabel.textContent = canSaveScratch ? 'Save Workspace' : 'Fork to Save';
@@ -2643,10 +2781,15 @@ function syncCloudTopbarUI() {
         const showPopSignin = Boolean(!canPersist && ws.session.authMode === 'proxy' && ws.session.authLoginUrl);
         if (showPopSignin) {
           btnWsPopSignin.href = ws.session.authLoginUrl;
+          btnWsPopSignin.textContent = isAuthLocked ? 'Sign in' : 'Sign in to Save';
+          btnWsPopSignin.title = isAuthLocked
+            ? 'Sign in through authentication proxy to open workspaces'
+            : 'Sign in through authentication proxy to save workspaces';
           btnWsPopSignin.hidden = false;
         } else {
           btnWsPopSignin.hidden = true;
           btnWsPopSignin.removeAttribute('href');
+          btnWsPopSignin.removeAttribute('title');
         }
       }
     }
@@ -3093,7 +3236,12 @@ function wireFileExplorerAndCloudMenu() {
   const prepareForSignInNav = () => {
     ws.flushBrowserDraftSync();
   };
-  authActionLink?.addEventListener('click', () => {
+  btnSessionGitCreds?.addEventListener('click', () => {
+    hidePopoverSafe(sessionPopover);
+    gitCtl?.openSettingsDialog();
+  });
+  sessionActionLink?.addEventListener('click', () => {
+    hidePopoverSafe(sessionPopover);
     if (ws.session.authenticated) {
       // Clear browser-side draft & last workspace ID on sign-out to protect shared lab machines.
       ws.clearBrowserDraft();
@@ -3285,8 +3433,13 @@ function syncBoardStaleState() {
   }
 }
 
-function syncEngineBadge({ engineMode = '', leanVersion = '', language = '' } = {}) {
+function syncEngineBadge({ engineMode = '', leanVersion = '', language = '', canExecute = true } = {}) {
   if (!engineBadge) return;
+  if (canExecute === false) {
+    engineBadge.textContent = 'AUTH REQUIRED';
+    engineBadge.title = 'Sign in through the authentication proxy to run the Lean 4 kernel';
+    return;
+  }
   if (engineMode === 'lean4-proof-only') {
     engineBadge.textContent = `${formatShortLeanVersion(leanVersion)} · PROOF ONLY`;
     engineBadge.title = `${leanVersion || 'Lean 4'} (Proof-only kernel mode)`;
@@ -5683,6 +5836,12 @@ function wireToolbarAndShortcuts() {
     placement: 'below',
     gap: 6,
     fallbackWidth: 240,
+  });
+  wirePopoverFallback(btnSession, sessionPopover, {
+    align: 'end',
+    placement: 'below',
+    gap: 6,
+    fallbackWidth: 280,
   });
 
   // Upward-opening Board View Options Popover (Tree Orientation + Fold Deep Subtrees)

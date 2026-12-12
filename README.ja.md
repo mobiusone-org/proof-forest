@@ -87,6 +87,12 @@ go build -o proof-forest .
 1. **ポート `8420` へはリバースプロキシ経由でのみ到達可能にすること。** 同一ホスト上のプロキシからは `PROOF_FOREST_BIND_ADDR=127.0.0.1` を維持し、コンテナ間接続では `8420` を外部公開せず内部ネットワークで接続してください（`0.0.0.0:8420` を公開したまま Docker ブリッジサブネットを `TRUSTED_PROXY_CIDRS` に含めないでください）。
 2. **プロキシ側で外部からの認証・転送ヘッダを破棄・上書きすること。** クライアントが送信した `X-Forwarded-User`（または `PROOF_FOREST_PROXY_USER_HEADER`）・`X-Forwarded-For`・`X-Forwarded-Proto` を未認証リクエストを含め必ず除去／上書きしてください。
 
+手元で `AUTH_MODE=proxy`（`Caddy` 内部 TLS + `Authelia` SSO、検証用アカウント `prof` / `alice` / `bob`・パスワード共通 `proof-forest-lab` ※実運用時はシークレット等を差し替え）を試す場合は、[`deploy/proxy-auth/`](deploy/proxy-auth/compose.yaml) の最小サンプルを起動して `https://127.0.0.1:8443` を開いてください。
+
+```bash
+docker compose -f deploy/proxy-auth/compose.yaml up -d --build
+```
+
 <details>
 <summary>環境変数リファレンス</summary>
 

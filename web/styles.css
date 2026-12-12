@@ -632,6 +632,7 @@ svg[hidden] {
   font-size: var(--fs-sm);
   font-weight: 500;
   line-height: 1.3;
+  text-decoration: none;
   white-space: nowrap;
   cursor: pointer;
 
@@ -818,6 +819,7 @@ svg[hidden] {
 /* Active trigger state while an anchored settings/workspace/outline popover is open */
 #btn-workspace-menu:has(~ #workspace-popover:is(:popover-open, .is-manual-open)),
 #btn-font-size:has(+ #font-size-popover:is(:popover-open, .is-manual-open)),
+#btn-session:has(+ #session-popover:is(:popover-open, .is-manual-open)),
 #btn-source-outline:has(+ #source-outline-popover:is(:popover-open, .is-manual-open)) {
   background: var(--mint-tint);
   border-color: color-mix(in oklab, var(--mint) 32%, var(--border-subtle));
@@ -842,6 +844,7 @@ svg[hidden] {
 }
 
 button:focus-visible,
+a:focus-visible,
 input:not(.flat-input):focus-visible,
 select:focus-visible,
 textarea:focus-visible,
@@ -1295,22 +1298,92 @@ summary:focus-visible,
   background: var(--bg-elevated);
 }
 
-.auth-user-badge {
-  padding: 1px 7px;
+/* Constant-Footprint Topbar Session Trigger & Anchored Session Popover */
+.session-btn {
+  position: relative;
+}
+
+.session-btn-dot {
+  position: absolute;
+  inset-block-start: 3.5px;
+  inset-inline-end: 3.5px;
+  inline-size: 5px;
+  block-size: 5px;
+  border-radius: 50%;
+  background: var(--text-muted);
+  pointer-events: none;
+  forced-color-adjust: none;
+}
+
+.session-btn-dot[data-tone="mint"] {
+  background: var(--mint);
+}
+
+.session-btn-dot[data-tone="amber"] {
+  background: var(--amber);
+}
+
+[popover].session-popover {
+  min-inline-size: min(calc(17.25rem * var(--ui-scale)), 92dvw);
+  max-inline-size: min(calc(24rem * var(--ui-scale)), 92dvw);
+}
+
+.session-pop-badge {
+  flex: none;
+  padding: 0.1rem 0.45rem;
   border-radius: 999px;
   border: 1px solid var(--border-subtle);
   background: var(--bg-elevated);
-  color: var(--text-secondary);
-  max-inline-size: 13rem;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  font-family: var(--font-mono);
+  font-size: var(--fs-2xs);
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  color: var(--text-muted);
 }
 
-.auth-action-link {
-  text-decoration: none;
+.session-pop-badge[data-tone="mint"] {
+  border-color: color-mix(in oklab, var(--mint) 38%, var(--border-subtle));
+  background: var(--mint-tint);
+  color: var(--mint);
+}
+
+.session-pop-badge[data-tone="amber"] {
+  border-color: color-mix(in oklab, var(--amber) 42%, var(--border-subtle));
+  background: var(--amber-tint);
+  color: var(--amber);
+}
+
+.session-user-box {
+  display: flex;
+  align-items: center;
+  min-inline-size: 0;
+  padding: 0.36rem 0.55rem;
+  border-radius: 7px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-elevated);
+}
+
+.session-user-id {
+  min-inline-size: 0;
+  font-family: var(--font-mono);
   font-size: var(--fs-xs);
-  white-space: nowrap;
+  font-weight: 500;
+  color: var(--text-primary);
+  overflow-wrap: anywhere;
+}
+
+.session-pop-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding-block-start: 0.45rem;
+  border-block-start: 1px solid var(--border-subtle);
+}
+
+.session-action-link {
+  margin-inline-start: auto;
 }
 
 .ws-pop-list-group {
@@ -5743,6 +5816,7 @@ dialog::backdrop {
   .floating-toolbar .view-pop-trigger[aria-expanded="true"],
   #btn-workspace-menu:has(~ #workspace-popover:is(:popover-open, .is-manual-open)),
   #btn-font-size:has(+ #font-size-popover:is(:popover-open, .is-manual-open)),
+  #btn-session:has(+ #session-popover:is(:popover-open, .is-manual-open)),
   #btn-source-outline:has(+ #source-outline-popover:is(:popover-open, .is-manual-open)) {
     outline: 2px solid Highlight;
   }
@@ -5760,8 +5834,13 @@ dialog::backdrop {
   }
 
   .tool-switch[aria-pressed="true"] .switch-dot,
+  .session-btn-dot[data-tone="mint"],
   #board-view-dot {
     background: Highlight;
+  }
+
+  .session-btn-dot[data-tone="amber"] {
+    background: ButtonText;
   }
 
   .switch-track,

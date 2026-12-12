@@ -1,0 +1,57 @@
+# Demo configuration for local `deploy/proxy-auth/compose.yaml` (replace secrets & domain before real deployment).
+
+theme: 'dark'
+
+server:
+  address: 'tcp://0.0.0.0:9091/authelia'
+  endpoints:
+    authz:
+      forward-auth:
+        implementation: 'ForwardAuth'
+      auth-request:
+        implementation: 'AuthRequest'
+
+log:
+  level: 'info'
+
+totp:
+  issuer: 'Proof Forest'
+
+identity_validation:
+  reset_password:
+    jwt_secret: 'demo-only-jwt-reset-secret-replace-in-production-0123456789'
+
+authentication_backend:
+  password_reset:
+    disable: true
+  file:
+    path: '/config/users_database.yml'
+
+access_control:
+  default_policy: 'one_factor'
+
+session:
+  secret: 'demo-only-session-secret-replace-in-production-0123456789ab'
+  cookies:
+    - name: 'authelia_session'
+      domain: '127.0.0.1'
+      authelia_url: 'https://127.0.0.1:8443/authelia'
+      default_redirection_url: 'https://127.0.0.1:8443/'
+      same_site: 'lax'
+      expiration: '12h'
+      inactivity: '2h'
+
+regulation:
+  max_retries: 10
+  find_time: '2m'
+  ban_time: '5m'
+
+storage:
+  encryption_key: 'demo-only-storage-key-replace-in-production-0123456789abcd'
+  local:
+    path: '/data/db.sqlite3'
+
+notifier:
+  disable_startup_check: true
+  filesystem:
+    filename: '/data/notification.txt'

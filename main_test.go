@@ -413,6 +413,25 @@ func TestEmbeddedWebAssetsCSPAndProxyAuthURLs(t *testing.T) {
 			if loc := onHandlerRe.FindString(html); loc != "" {
 				t.Fatalf("inline event handler attribute violates CSP: %s", loc)
 			}
+			for _, requiredSnippet := range []string{
+				`id="btn-session"`,
+				`popovertarget="session-popover"`,
+				`id="session-popover"`,
+				`id="session-action-link"`,
+				`id="btn-session-git-creds"`,
+			} {
+				if !strings.Contains(html, requiredSnippet) {
+					t.Fatalf("expected embedded index.html to contain %s", requiredSnippet)
+				}
+			}
+			for _, removedSnippet := range []string{
+				`id="auth-user-badge"`,
+				`id="auth-action-link"`,
+			} {
+				if strings.Contains(html, removedSnippet) {
+					t.Fatalf("expected variable-width topbar element %s to be removed from index.html", removedSnippet)
+				}
+			}
 		}
 	}
 

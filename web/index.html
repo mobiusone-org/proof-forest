@@ -246,11 +246,6 @@
           <svg class="ui-icon ws-picker-caret" width="11" height="11" aria-hidden="true"><use href="#ico-chevron"></use></svg>
         </button>
 
-        <button type="button" id="btn-fork-workspace" class="flat-btn fork-topbar-btn" hidden title="Fork a writable copy into your own workspaces">
-          <svg class="ui-icon" width="14" height="14" aria-hidden="true"><use href="#ico-fork"></use></svg>
-          <span id="btn-fork-workspace-label">Fork</span>
-        </button>
-
         <div id="workspace-popover" popover="auto" class="settings-popover ws-popover" role="region" aria-label="Cloud workspaces">
           <div class="settings-pop-head">
             <span class="settings-pop-title">Workspaces</span>
@@ -336,11 +331,6 @@
           <div id="ws-samples-section" class="ws-pop-section" hidden>
             <span class="ws-pop-kicker">Built-in Samples</span>
             <ul id="ws-samples-list" class="ws-pop-list" role="list"></ul>
-          </div>
-
-          <div id="ws-template-section" class="ws-pop-section">
-            <span class="ws-pop-kicker">New from Template</span>
-            <div id="template-list" class="ws-template-grid"></div>
           </div>
 
           <div class="ws-pop-section">
@@ -445,6 +435,7 @@
             <span id="explorer-file-count" class="section-meta">1</span>
           </span>
           <div class="section-bar-right file-drawer-tools">
+            <span id="explorer-readonly-badge" class="explorer-readonly-badge" hidden title="Read-only workspace — Fork to add, rename, or delete files">Read-only</span>
             <button type="button" id="btn-explorer-import" class="flat-btn icon-btn compact" aria-label="Import files into current workspace" title="Import .lean / .proof-forest.json files into this workspace">
               <svg class="ui-icon" width="13" height="13" aria-hidden="true"><use href="#ico-import"></use></svg>
             </button>
@@ -588,8 +579,20 @@
       <!-- Vertical Resizer for Left File Explorer -->
       <div id="file-resizer" class="drawer-resizer" role="separator" aria-orientation="vertical" aria-label="Resize files explorer width" aria-controls="file-drawer" aria-valuemin="190" aria-valuemax="460" aria-valuenow="276" tabindex="0" title="Drag to resize Files explorer · Double-click to reset"></div>
 
-      <!-- Center Primary Column Unified Edge Collapse / Restore Tabs -->
+      <!-- Center Primary Column Overlays: Read-Only / Draft Overhang & Unified Edge Collapse Tabs -->
       <div class="primary-slot">
+        <div id="ws-stage-banner" class="ws-stage-banner" hidden>
+          <span class="ws-stage-status">
+            <span class="ws-stage-dot" aria-hidden="true"></span>
+            <span id="ws-stage-kicker" class="ws-stage-kicker">READ-ONLY</span>
+            <span id="ws-stage-detail" class="ws-stage-detail">Built-in sample</span>
+          </span>
+          <button type="button" id="btn-stage-fork" class="ws-stage-action" hidden>
+            <svg class="ui-icon" width="12" height="12" aria-hidden="true"><use href="#ico-fork"></use></svg>
+            <span id="btn-stage-fork-label">Fork</span>
+          </button>
+          <a id="btn-stage-signin" class="ws-stage-action" hidden>Sign in to Save</a>
+        </div>
         <button type="button" id="btn-toggle-files" class="pane-edge-tab is-left" aria-expanded="true" aria-controls="file-drawer" aria-label="Files pane" title="Collapse Files pane (E)">
           <svg class="ui-icon" width="13" height="13" aria-hidden="true"><use id="files-edge-icon-use" href="#ico-chevron-left"></use></svg>
         </button>

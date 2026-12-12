@@ -173,15 +173,23 @@ func TestEmbeddedAssetsAndSeededWorkspaces(t *testing.T) {
 }
 
 func TestMultiFileWorkspaceImportsRenamePlaygroundAndFork(t *testing.T) {
-	// Part A: Local disk workspace `04-type-safety` — cross-file `import` resolution, `connect_lemma`, and cross-file rename
+	// Part A: Local AUTH_MODE=none — built-in sample `04-type-safety` is virtual until forked onto disk;
+	//         verify cross-file `import` resolution, `connect_lemma`, and cross-file rename on the forked workspace.
 	wsDir := t.TempDir()
 	_, localMux := mountEmbeddedServer(t, wsDir)
+
+	if _, sysDirErr := os.Stat(filepath.Join(wsDir, "04-type-safety")); !os.IsNotExist(sysDirErr) {
+		t.Fatalf("expected virtual system sample 04-type-safety not pre-materialized onto disk in AUTH_MODE=none (err=%v)", sysDirErr)
+	}
 
 	for _, modFile := range []string{"TypeSafety/Syntax.lean", "TypeSafety/Progress.lean"} {
 		recMod := httptest.NewRecorder()
 		localMux.ServeHTTP(recMod, newAppJSONReq(t, http.MethodGet, "/api/workspaces/04-type-safety?file="+modFile, "127.0.0.1:8420", "", nil))
 		var subSnap server.WorkspaceSnapshot
 		mustDecodeJSON(t, recMod, http.StatusOK, &subSnap)
+		if subSnap.CanWrite {
+			t.Fatalf("expected built-in sample 04-type-safety to report canWrite=false before fork")
+		}
 		if subSnap.Forest == nil || len(subSnap.Forest.Trees) < 2 {
 			t.Fatalf("expected >=2 elaborated trees in %s, got %+v", modFile, subSnap.Forest)
 		}
@@ -192,8 +200,17 @@ func TestMultiFileWorkspaceImportsRenamePlaygroundAndFork(t *testing.T) {
 		}
 	}
 
+	recLocalFork := httptest.NewRecorder()
+	localMux.ServeHTTP(recLocalFork, newAppJSONReq(t, http.MethodPost, "/api/workspaces/04-type-safety/fork", "127.0.0.1:8420", "", map[string]any{}))
+	var localForkSnap server.WorkspaceSnapshot
+	mustDecodeJSON(t, recLocalFork, http.StatusCreated, &localForkSnap)
+	if !localForkSnap.CanWrite {
+		t.Fatalf("expected forked workspace in AUTH_MODE=none to be writable")
+	}
+	localForkID := localForkSnap.ID
+
 	recPres := httptest.NewRecorder()
-	localMux.ServeHTTP(recPres, newAppJSONReq(t, http.MethodGet, "/api/workspaces/04-type-safety?file=TypeSafety/Preservation.lean", "127.0.0.1:8420", "", nil))
+	localMux.ServeHTTP(recPres, newAppJSONReq(t, http.MethodGet, "/api/workspaces/"+localForkID+"?file=TypeSafety/Preservation.lean", "127.0.0.1:8420", "", nil))
 	var presSnap server.WorkspaceSnapshot
 	mustDecodeJSON(t, recPres, http.StatusOK, &presSnap)
 	if presSnap.Forest == nil || len(presSnap.Forest.Trees) != 3 {
@@ -202,7 +219,7 @@ func TestMultiFileWorkspaceImportsRenamePlaygroundAndFork(t *testing.T) {
 
 	recConn := httptest.NewRecorder()
 	localMux.ServeHTTP(recConn, newAppJSONReq(t, http.MethodPost, "/api/mutate", "127.0.0.1:8420", "", lean.MutateRequest{
-		WorkspaceID: "04-type-safety",
+		WorkspaceID: localForkID,
 		Filename:    "TypeSafety/Preservation.lean",
 		Source:      presSnap.Forest.Source,
 		SourceHash:  presSnap.Forest.SourceHash,
@@ -228,7 +245,7 @@ func TestMultiFileWorkspaceImportsRenamePlaygroundAndFork(t *testing.T) {
 	updatedPreservation := strings.Replace(presSnap.Forest.Source, "  sorry", "  exact progress_verified ht", 1)
 
 	recBatch := httptest.NewRecorder()
-	localMux.ServeHTTP(recBatch, newAppJSONReq(t, http.MethodPut, "/api/workspaces/04-type-safety/files", "127.0.0.1:8420", "", map[string]any{
+	localMux.ServeHTTP(recBatch, newAppJSONReq(t, http.MethodPut, "/api/workspaces/"+localForkID+"/files", "127.0.0.1:8420", "", map[string]any{
 		"activeFile": "TypeSafety/Preservation.lean",
 		"elaborate":  true,
 		"files": []map[string]any{

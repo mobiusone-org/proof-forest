@@ -315,9 +315,18 @@ func TestMutateAPIStaleConflictPersistenceAndContextCancel(t *testing.T) {
 	}
 
 	// 2. Owner POST /api/mutate persists updated source on disk via `SaveSourceOnly` while leaving `.proof-forest.json` sidecar untouched
+	recCreate := httptest.NewRecorder()
+	mux.ServeHTTP(recCreate, newJSONReq(t, http.MethodPost, "/api/workspaces", map[string]string{"title": "Mutate Persist"}))
+	if recCreate.Code != http.StatusCreated {
+		t.Fatalf("create workspace failed: %d %s", recCreate.Code, recCreate.Body.String())
+	}
+	var createdWs WorkspaceSnapshot
+	_ = json.Unmarshal(recCreate.Body.Bytes(), &createdWs)
+	wsID := createdWs.ID
+
 	origSrc := "theorem keep_open : True := by\n  sorry\n"
 	recSave := httptest.NewRecorder()
-	mux.ServeHTTP(recSave, newJSONReq(t, http.MethodPut, "/api/workspaces/01-logic/files", map[string]any{
+	mux.ServeHTTP(recSave, newJSONReq(t, http.MethodPut, "/api/workspaces/"+wsID+"/files", map[string]any{
 		"files": []map[string]any{{
 			"path":   "Check.lean",
 			"source": origSrc,
@@ -337,7 +346,7 @@ func TestMutateAPIStaleConflictPersistenceAndContextCancel(t *testing.T) {
 
 	recMut := httptest.NewRecorder()
 	mux.ServeHTTP(recMut, newJSONReq(t, http.MethodPost, "/api/mutate", lean.MutateRequest{
-		WorkspaceID: "01-logic",
+		WorkspaceID: wsID,
 		Filename:    "Check.lean",
 		Source:      origSrc,
 		SourceHash:  lean.ComputeSourceHash(origSrc),
@@ -353,10 +362,10 @@ func TestMutateAPIStaleConflictPersistenceAndContextCancel(t *testing.T) {
 	if err := json.Unmarshal(recMut.Body.Bytes(), &mutOut); err != nil || !mutOut.Persisted {
 		t.Fatalf("expected persisted=true on owner mutate, got %+v err=%v", mutOut, err)
 	}
-	if _, err := os.Stat(filepath.Join(wsDir, "01-logic", "Check.proof-forest.json")); err != nil {
+	if _, err := os.Stat(filepath.Join(wsDir, wsID, "Check.proof-forest.json")); err != nil {
 		t.Fatalf("expected Check.proof-forest.json sidecar preserved after server source mutation: %v", err)
 	}
-	diskAfterMut, err := os.ReadFile(filepath.Join(wsDir, "01-logic", "Check.lean"))
+	diskAfterMut, err := os.ReadFile(filepath.Join(wsDir, wsID, "Check.lean"))
 	if err != nil || !strings.Contains(string(diskAfterMut), "theorem added_after") {
 		t.Fatalf("expected mutated source persisted to Check.lean, got %q err=%v", string(diskAfterMut), err)
 	}
@@ -365,7 +374,7 @@ func TestMutateAPIStaleConflictPersistenceAndContextCancel(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	mutReq := newJSONReq(t, http.MethodPost, "/api/mutate", lean.MutateRequest{
-		WorkspaceID: "01-logic",
+		WorkspaceID: wsID,
 		Filename:    "Check.lean",
 		Source:      string(diskAfterMut),
 		SourceHash:  lean.ComputeSourceHash(string(diskAfterMut)),
@@ -376,7 +385,7 @@ func TestMutateAPIStaleConflictPersistenceAndContextCancel(t *testing.T) {
 	}).WithContext(ctx)
 	mux.ServeHTTP(httptest.NewRecorder(), mutReq)
 
-	onDisk, rErr := os.ReadFile(filepath.Join(wsDir, "01-logic", "Check.lean"))
+	onDisk, rErr := os.ReadFile(filepath.Join(wsDir, wsID, "Check.lean"))
 	if rErr != nil {
 		t.Fatalf("read Check.lean: %v", rErr)
 	}
@@ -430,9 +439,18 @@ func TestMutateWorkerFailuresNeverOverwriteDiskFile(t *testing.T) {
 
 	_, mux := newTestServer(t, wsDir, WithWorkerDispatcher(disp))
 
+	recCreate := httptest.NewRecorder()
+	mux.ServeHTTP(recCreate, newJSONReq(t, http.MethodPost, "/api/workspaces", map[string]string{"title": "Precious Lab"}))
+	if recCreate.Code != http.StatusCreated {
+		t.Fatalf("create workspace failed: %d %s", recCreate.Code, recCreate.Body.String())
+	}
+	var createdWs WorkspaceSnapshot
+	_ = json.Unmarshal(recCreate.Body.Bytes(), &createdWs)
+	wsID := createdWs.ID
+
 	// Save initial file + sidecar layout onto disk
 	recSave := httptest.NewRecorder()
-	mux.ServeHTTP(recSave, newJSONReq(t, http.MethodPut, "/api/workspaces/01-logic/files", map[string]any{
+	mux.ServeHTTP(recSave, newJSONReq(t, http.MethodPut, "/api/workspaces/"+wsID+"/files", map[string]any{
 		"files": []map[string]any{{
 			"path":   "Precious.lean",
 			"source": origSrc,
@@ -468,7 +486,7 @@ func TestMutateWorkerFailuresNeverOverwriteDiskFile(t *testing.T) {
 
 			rec := httptest.NewRecorder()
 			mux.ServeHTTP(rec, newJSONReq(t, http.MethodPost, "/api/mutate", lean.MutateRequest{
-				WorkspaceID: "01-logic",
+				WorkspaceID: wsID,
 				Filename:    "Precious.lean",
 				Source:      origSrc,
 				SourceHash:  lean.ComputeSourceHash(origSrc),
@@ -481,14 +499,14 @@ func TestMutateWorkerFailuresNeverOverwriteDiskFile(t *testing.T) {
 				t.Fatalf("%s: expected HTTP %d, got %d (%s)", tc.name, tc.wantCode, rec.Code, rec.Body.String())
 			}
 
-			diskBytes, rErr := os.ReadFile(filepath.Join(wsDir, "01-logic", "Precious.lean"))
+			diskBytes, rErr := os.ReadFile(filepath.Join(wsDir, wsID, "Precious.lean"))
 			if rErr != nil {
 				t.Fatalf("read Precious.lean: %v", rErr)
 			}
 			if string(diskBytes) != origSrc {
 				t.Fatalf("%s overwrote Precious.lean on disk!\ngot:  %q\nwant: %q", tc.name, string(diskBytes), origSrc)
 			}
-			if _, sErr := os.Stat(filepath.Join(wsDir, "01-logic", "Precious.proof-forest.json")); sErr != nil {
+			if _, sErr := os.Stat(filepath.Join(wsDir, wsID, "Precious.proof-forest.json")); sErr != nil {
 				t.Fatalf("%s lost sidecar Precious.proof-forest.json: %v", tc.name, sErr)
 			}
 		})

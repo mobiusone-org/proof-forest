@@ -47,6 +47,8 @@ func main() {
 	authModeFlag := flag.String("auth-mode", "", "Authentication mode: none (default on loopback) | public (stateless playground) | proxy (or set AUTH_MODE)")
 	trustedProxyCIDRs := flag.String("trusted-proxy-cidrs", "", "Comma-separated trusted reverse proxy CIDRs for proxy auth / X-Forwarded-* (or set TRUSTED_PROXY_CIDRS)")
 	proxyUserHeader := flag.String("proxy-user-header", "", "Authenticated user header trusted in proxy mode (default X-Forwarded-User, or set PROOF_FOREST_PROXY_USER_HEADER)")
+	authLoginURLFlag := flag.String("auth-login-url", "", "Optional sign-in navigation URL in proxy mode (e.g. /oauth2/sign_in, or set PROOF_FOREST_AUTH_LOGIN_URL)")
+	authLogoutURLFlag := flag.String("auth-logout-url", "", "Optional sign-out navigation URL in proxy mode (e.g. /oauth2/sign_out, or set PROOF_FOREST_AUTH_LOGOUT_URL)")
 	allowPublicPlayground := flag.Bool("allow-public-playground", false, "Allow unauthenticated stateless playground access in proxy mode (or set PROOF_FOREST_ALLOW_PUBLIC_PLAYGROUND=1)")
 	allowInsecureNone := flag.Bool("allow-insecure-none", false, "Explicitly permit AUTH_MODE=none on non-loopback hosts (or set PROOF_FOREST_ALLOW_INSECURE_NONE=1)")
 	allowInsecureHTTP := flag.Bool("allow-insecure-http", false, "Explicitly permit plain HTTP on non-loopback proxy requests (or set PROOF_FOREST_ALLOW_INSECURE_HTTP=1)")
@@ -56,6 +58,7 @@ func main() {
 	workspacesFlag := flag.String("workspaces", "", "Persistent server workspaces root directory (or set PROOF_FOREST_WORKSPACES_DIR)")
 	secretsDirFlag := flag.String("secrets-dir", "", "Encrypted VCS credentials vault directory (or set PROOF_FOREST_SECRETS_DIR)")
 	gitAllowedHostsFlag := flag.String("git-allowed-hosts", "", "Comma-separated private/on-prem Git hosts allowed through SSRF guard (or set PROOF_FOREST_GIT_ALLOWED_HOSTS)")
+	gitRestrictHostsFlag := flag.String("git-restrict-hosts", "", "Comma-separated allowlist of permitted outbound Git hosts or .domain suffixes (or set PROOF_FOREST_GIT_RESTRICT_HOSTS)")
 	gitSharedCfgFlag := flag.String("git-shared-config", "", "Path to server-shared Git credentials JSON file (or set PROOF_FOREST_GIT_SHARED_CONFIG)")
 	flag.Parse()
 
@@ -78,6 +81,8 @@ func main() {
 		Mode:                  firstNonEmpty(*authModeFlag, "AUTH_MODE"),
 		TrustedProxyCIDRs:     firstNonEmpty(*trustedProxyCIDRs, "TRUSTED_PROXY_CIDRS"),
 		ProxyUserHeader:       firstNonEmpty(*proxyUserHeader, "PROOF_FOREST_PROXY_USER_HEADER"),
+		LoginURL:              firstNonEmpty(*authLoginURLFlag, "PROOF_FOREST_AUTH_LOGIN_URL"),
+		LogoutURL:             firstNonEmpty(*authLogoutURLFlag, "PROOF_FOREST_AUTH_LOGOUT_URL"),
 		AllowPublicPlayground: *allowPublicPlayground || lean.EnvBool("PROOF_FOREST_ALLOW_PUBLIC_PLAYGROUND"),
 		AllowInsecureNone:     *allowInsecureNone || lean.EnvBool("PROOF_FOREST_ALLOW_INSECURE_NONE"),
 		AllowInsecureHTTP:     *allowInsecureHTTP || lean.EnvBool("PROOF_FOREST_ALLOW_INSECURE_HTTP"),
@@ -134,10 +139,11 @@ func main() {
 		log.Fatalf("invalid shared Git credentials configuration: %v", gErr)
 	}
 	vcsCfg := server.VCSConfig{
-		SecretsDir:         firstNonEmpty(*secretsDirFlag, "PROOF_FOREST_SECRETS_DIR"),
-		MasterKeyRaw:       lean.EnvString("PROOF_FOREST_SECRET_KEY"),
-		AllowedGitHostsCSV: firstNonEmpty(*gitAllowedHostsFlag, "PROOF_FOREST_GIT_ALLOWED_HOSTS"),
-		SharedRules:        sharedGitRules,
+		SecretsDir:          firstNonEmpty(*secretsDirFlag, "PROOF_FOREST_SECRETS_DIR"),
+		MasterKeyRaw:        lean.EnvString("PROOF_FOREST_SECRET_KEY"),
+		AllowedGitHostsCSV:  firstNonEmpty(*gitAllowedHostsFlag, "PROOF_FOREST_GIT_ALLOWED_HOSTS"),
+		RestrictGitHostsCSV: firstNonEmpty(*gitRestrictHostsFlag, "PROOF_FOREST_GIT_RESTRICT_HOSTS"),
+		SharedRules:         sharedGitRules,
 	}
 	if maxGitMB := lean.EnvPositiveInt("PROOF_FOREST_MAX_GIT_WORKSPACE_MB"); maxGitMB > 0 {
 		vcsCfg.MaxGitWorkspaceBytes = int64(maxGitMB) << 20

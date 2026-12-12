@@ -2,10 +2,12 @@ package vcs
 
 import (
 	"context"
+	"errors"
 	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 )
 
@@ -112,5 +114,105 @@ func TestGitBasicCloneCommitAndSyncSmoke(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(wsB, "Basic.lean")); err != nil {
 		t.Fatalf("expected Basic.lean in cloned worktree: %v", err)
+	}
+}
+
+func TestNetGuardRestrictHostsAndDNSRebindingPinning(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. Fail-closed parsing on wildcard / malformed restrict lists
+	for _, badCSV := range []string{"*", "0.0.0.0", "::", ",,,", "github.com,*"} {
+		g := DefaultNetGuard("")
+		if err := g.SetRestrictHostsCSV(badCSV); err == nil {
+			t.Fatalf("expected SetRestrictHostsCSV(%q) to fail closed", badCSV)
+		}
+	}
+
+	// 2. RestrictHosts enforces exact hosts and .domain suffixes while still enforcing BlockedHosts and SSRF
+	guard := DefaultNetGuard("gitlab.intra.ac.jp")
+	if err := guard.SetRestrictHostsCSV("github.com, gitlab.intra.ac.jp, .trusted.edu"); err != nil {
+		t.Fatalf("SetRestrictHostsCSV: %v", err)
+	}
+	guard.AddBlockedHosts("blocked.trusted.edu")
+	guard.LookupIP = func(_ context.Context, host string) ([]net.IP, error) {
+		if host == "rebind.trusted.edu" {
+			return []net.IP{net.ParseIP("192.168.1.50")}, nil
+		}
+		return []net.IP{net.ParseIP("93.184.216.34")}, nil
+	}
+
+	for _, allowedURL := range []string{
+		"https://github.com/org/repo.git",
+		"git@gitlab.intra.ac.jp:lab/proofs.git",
+		"https://git.cs.trusted.edu/course/hw1.git",
+	} {
+		if _, err := guard.ValidateRemote(ctx, allowedURL); err != nil {
+			t.Fatalf("expected %q to pass RestrictHosts, got %v", allowedURL, err)
+		}
+	}
+
+	for _, deniedURL := range []string{
+		"https://gitlab.com/org/repo.git",
+		"https://trusted.edu/org/repo.git",         // .trusted.edu requires subdomain
+		"https://blocked.trusted.edu/org/repo.git", // BlockedHosts wins over RestrictHosts
+		"https://rebind.trusted.edu/org/repo.git",  // SSRF check still applies unless in AllowedHosts
+	} {
+		_, err := guard.ValidateRemote(ctx, deniedURL)
+		if !errors.Is(err, ErrDisallowedRemote) {
+			t.Fatalf("expected ErrDisallowedRemote for %q, got %v", deniedURL, err)
+		}
+	}
+
+	// 3. PAT verification pins validated literal IP (single DNS lookup, immune to TOCTOU DNS rebinding)
+	//    and permits `github.com` -> `api.github.com` while rejecting non-allowlisted forges.
+	var lookupCount atomic.Int32
+	var dialedAddr string
+	pinGuard := DefaultNetGuard("")
+	if err := pinGuard.SetRestrictHostsCSV("github.com,gitlab.trusted.edu"); err != nil {
+		t.Fatal(err)
+	}
+	pinGuard.LookupIP = func(_ context.Context, host string) ([]net.IP, error) {
+		n := lookupCount.Add(1)
+		if n > 1 {
+			// Simulate TOCTOU DNS rebinding returning loopback on any second lookup
+			return []net.IP{net.ParseIP("127.0.0.1")}, nil
+		}
+		if host == "api.github.com" {
+			return []net.IP{net.ParseIP("140.82.112.6")}, nil
+		}
+		return []net.IP{net.ParseIP("93.184.216.34")}, nil
+	}
+	pinGuard.DialContext = func(_ context.Context, _, addr string) (net.Conn, error) {
+		dialedAddr = addr
+		return nil, errors.New("synthetic dial stop")
+	}
+
+	// Non-allowlisted GitLab host rejected before any DNS lookup or TCP dial
+	if _, err := gitlabForge.FetchUserIdentity(ctx, "gitlab.com", "glpat-test", pinGuard); !errors.Is(err, ErrDisallowedRemote) {
+		t.Fatalf("expected gitlab.com PAT check to fail RestrictHosts, got %v", err)
+	}
+	if lookupCount.Load() != 0 {
+		t.Fatalf("expected 0 DNS lookups for rejected host, got %d", lookupCount.Load())
+	}
+
+	// Allowlisted `github.com` resolves `api.github.com` exactly once and dials literal IP `140.82.112.6:443`
+	_, _ = githubForge.FetchUserIdentity(ctx, "github.com", "ghp_test", pinGuard)
+	if lookupCount.Load() != 1 {
+		t.Fatalf("expected exactly 1 DNS lookup (no TOCTOU re-resolution), got %d", lookupCount.Load())
+	}
+	if dialedAddr != "140.82.112.6:443" {
+		t.Fatalf("expected dialer to pin literal IP 140.82.112.6:443, got %q", dialedAddr)
+	}
+
+	// If `api.github.com` itself resolves to a private IP, SSRF check still blocks before dialing
+	dialedAddr = ""
+	pinGuard.LookupIP = func(_ context.Context, _ string) ([]net.IP, error) {
+		return []net.IP{net.ParseIP("10.0.0.5")}, nil
+	}
+	if _, err := githubForge.FetchUserIdentity(ctx, "github.com", "ghp_test", pinGuard); !errors.Is(err, ErrDisallowedRemote) {
+		t.Fatalf("expected private IP on api.github.com to be blocked with ErrDisallowedRemote, got %v", err)
+	}
+	if dialedAddr != "" {
+		t.Fatalf("expected no TCP dial when SSRF IP detected, dialed %q", dialedAddr)
 	}
 }

@@ -16,6 +16,7 @@ type VCSConfig struct {
 	SecretsDir           string
 	MasterKeyRaw         string
 	AllowedGitHostsCSV   string
+	RestrictGitHostsCSV  string
 	AllowPrivateNetworks bool
 	AllowInsecureHTTP    bool
 	AllowFileProtocol    bool // Strictly for isolated local bare-repo tests
@@ -44,6 +45,9 @@ func initServerVCS(workspacesDir string, authMode string, readOnlyDisk bool, opt
 	}
 
 	guard := vcs.DefaultNetGuard(cfg.AllowedGitHostsCSV)
+	if err := guard.SetRestrictHostsCSV(cfg.RestrictGitHostsCSV); err != nil {
+		return nil, nil, err
+	}
 	guard.AllowPrivateNetworks = cfg.AllowPrivateNetworks
 	guard.AllowInsecureHTTP = cfg.AllowInsecureHTTP
 	guard.AllowFileProtocol = cfg.AllowFileProtocol
@@ -586,6 +590,12 @@ func (s *Server) handleUpsertGitCredential(w http.ResponseWriter, r *http.Reques
 	normHost := vcs.NormalizeCredentialHost(req.Host)
 	if normHost != "" {
 		req.Host = normHost
+		if s.vcsEngine != nil && s.vcsEngine.Guard != nil {
+			if err := s.vcsEngine.Guard.ValidateHostPolicy(req.Host); err != nil {
+				writeVCSError(w, err)
+				return
+			}
+		}
 	}
 	if req.Verify && (req.Kind == "" || req.Kind == vcs.AuthPAT) {
 		forge := vcs.DetectForge(req.Host, vcs.NormalizeForgeKind(string(req.Forge)))

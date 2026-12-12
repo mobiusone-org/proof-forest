@@ -80,7 +80,7 @@ go build -o proof-forest .
 
 ### 共有環境・リバースプロキシ配下での公開（`AUTH_MODE=public` / `proxy`）
 
-非ループバック環境で TLS 終端プロキシの背後に公開する場合は、`PROOF_FOREST_ALLOWED_HOSTS`（例：`"proof.example.edu"`）とあわせて、`AUTH_MODE=public`（サーバ側ディスク書き込みゼロの公開プレイグラウンド）または `AUTH_MODE=proxy` + `TRUSTED_PROXY_CIDRS`（認証プロキシと連携したユーザ別ワークスペース保存・`unlisted` リンク共有・ワンクリック Fork。`PROOF_FOREST_ALLOW_PUBLIC_PLAYGROUND=true` で未ログイン試用も併用可）を設定してください。
+非ループバック環境で TLS 終端プロキシの背後に公開する場合は、`PROOF_FOREST_ALLOWED_HOSTS`（例：`"proof.example.edu"`）とあわせて、`AUTH_MODE=public`（サーバ側ディスク書き込みゼロ・ブラウザ側自動ドラフト保護つきの公開プレイグラウンド）または `AUTH_MODE=proxy` + `TRUSTED_PROXY_CIDRS`（認証プロキシと連携したユーザ別ワークスペース保存・`unlisted` リンク共有・サーバ内一覧公開 `public`・ワンクリック Fork。`PROOF_FOREST_ALLOW_PUBLIC_PLAYGROUND=true` および任意の `PROOF_FOREST_AUTH_LOGIN_URL` / `PROOF_FOREST_AUTH_LOGOUT_URL` で未ログイン試用から SSO ログイン保存への引き継ぎも併用可）を設定してください。
 
 `AUTH_MODE=proxy` を使用する際は、ヘッダ偽装によるなりすましを防ぐため以下の **2 条件** を必ず満たしてください。
 
@@ -92,12 +92,13 @@ go build -o proof-forest .
 
 | 環境変数 | 既定値 | 用途 |
 | :--- | :--- | :--- |
-| `AUTH_MODE` | `none` | `none`（ローカル単一ユーザ）、`public`（保存なし公開プレイグラウンド）、`proxy`（認証プロキシ連携＋`unlisted` 共有＋Fork） |
+| `AUTH_MODE` | `none` | `none`（ローカル単一ユーザ）、`public`（保存なし公開プレイグラウンド）、`proxy`（認証プロキシ連携＋`unlisted`/`public` 共有＋Fork） |
 | `PROOF_FOREST_BIND_ADDR` | `127.0.0.1` | `compose.yaml` でのホスト側バインド IP。`AUTH_MODE=none` や `full` モードの誤公開を起動時に防止 |
 | `PROOF_FOREST_ALLOWED_HOSTS` | ループバックのみ | 許可する `Host` ヘッダまたは `.domain` サフィックスのカンマ区切り（例：`proof.example.edu`） |
 | `TRUSTED_PROXY_CIDRS` | `127.0.0.0/8,::1/128` | `X-Forwarded-*` ヘッダを信頼するプロキシ送信元 IP / CIDR リスト |
 | `PROOF_FOREST_PROXY_USER_HEADER` | `X-Forwarded-User` | `proxy` モードで認証済みユーザ ID を受け取るヘッダ名 |
-| `PROOF_FOREST_ALLOW_PUBLIC_PLAYGROUND` | `false` | `proxy` モードで未ログイン訪問者にもプレイグラウンド試用・`unlisted` 閲覧を許可 |
+| `PROOF_FOREST_AUTH_LOGIN_URL` / `PROOF_FOREST_AUTH_LOGOUT_URL` | *(空)* | `proxy` モードでのサインイン／サインアウト遷移先 URL（`/path` または `https://...`、例：`/oauth2/sign_in`） |
+| `PROOF_FOREST_ALLOW_PUBLIC_PLAYGROUND` | `false` | `proxy` モードで未ログイン訪問者にもプレイグラウンド試用・`unlisted`/`public` 閲覧を許可 |
 | `PROOF_FOREST_ALLOW_INSECURE_NONE` / `PROOF_FOREST_ALLOW_INSECURE_HTTP` | `false` | 非ループバックでの `AUTH_MODE=none` 許可 ／ 非ループバック `proxy` での平文 HTTP 許可 |
 | `PROOF_FOREST_WORKSPACES_DIR` | `./workspaces` | ワークスペース永続化ディレクトリ（通常ワークスペースあたり最大 `250` ファイル／`32 MiB`） |
 | `PROOF_FOREST_MAX_WORKSPACES_PER_USER` / `PROOF_FOREST_LEGACY_OWNER` | `64` / *(空)* | 共有モードでのユーザ別最大ワークスペース数 ／ 既存の所有者未設定ワークスペースを引き継ぐユーザ ID |
@@ -108,7 +109,8 @@ go build -o proof-forest .
 | `PROOF_FOREST_MAX_PER_ACTOR_INFLIGHT` / `PROOF_FOREST_MAX_PER_ACTOR_QUEUED` | `1`（4スロット以上は `2`） / `6` | ユーザ／IP ごとの同時実行数・待機数上限 |
 | `PROOF_FOREST_TIMEOUT_STRIKES` / `PROOF_FOREST_TIMEOUT_WINDOW` / `PROOF_FOREST_TIMEOUT_COOLDOWN` | `2` / `60s` / `15s` | 連続タイムアウト検知回数、集計ウィンドウ、クールダウン期間 |
 | `PROOF_FOREST_SECRETS_DIR` / `PROOF_FOREST_SECRET_KEY` | `<workspaces>/.vcs-vault` / *(自動生成)* | Git 認証情報・Deploy Key の暗号化保管ディレクトリとマスター鍵（`AES-256-GCM`） |
-| `PROOF_FOREST_GIT_ALLOWED_HOSTS` / `PROOF_FOREST_GIT_SHARED_CONFIG` | *(公開ホスト)* / *(空)* | SSRF ガードで許可するプライベート／オンプレミス Git ホスト ／ サーバ共有 Git 認証情報 JSON パス |
+| `PROOF_FOREST_GIT_RESTRICT_HOSTS` | *(制限なし)* | サーバからの外向き Git 接続を許可するホストまたは `.domain` サフィックスのホワイトリスト（例：`github.com,gitlab.example.edu`） |
+| `PROOF_FOREST_GIT_ALLOWED_HOSTS` / `PROOF_FOREST_GIT_SHARED_CONFIG` | *(公開ホスト)* / *(空)* | SSRF ガードで例外許可するプライベート／オンプレミス Git ホスト ／ サーバ共有 Git 認証情報 JSON パス |
 | `PROOF_FOREST_GIT_AMBIENT` / `PROOF_FOREST_MAX_GIT_WORKSPACE_MB` | `true`（ホスト `none` 時、`compose` は `false`） / `128` | ホスト OS 側 Git 認証情報の利用許可（`AUTH_MODE=none` 専用） ／ Git ワークスペース最大サイズ（MiB） |
 
 </details>

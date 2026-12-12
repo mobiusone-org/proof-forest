@@ -646,6 +646,8 @@ type StatusResponse struct {
 	UserID            string `json:"userId,omitempty"`
 	CanPersist        bool   `json:"canPersist"`
 	CanExecute        bool   `json:"canExecute"`
+	AuthLoginURL      string `json:"authLoginUrl,omitempty"`
+	AuthLogoutURL     string `json:"authLogoutUrl,omitempty"`
 }
 
 func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
@@ -664,6 +666,12 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		UserID:        userID,
 		CanPersist:    p.CanPersist,
 		CanExecute:    p.CanExecute,
+	}
+	if mode == AuthModeProxy {
+		if ep, ok := s.auth.(AuthEndpointProvider); ok {
+			st.AuthLoginURL = ep.LoginURL()
+			st.AuthLogoutURL = ep.LogoutURL()
+		}
 	}
 	if p.CanExecute {
 		rt := lean.DetectLeanToolchain()
@@ -1225,11 +1233,16 @@ func readBoundedStream(w http.ResponseWriter, reader io.Reader, badMsg string) (
 	return data, true
 }
 
-func (s *Server) finalizeWorkspaceImport(w http.ResponseWriter, r *http.Request, p Principal, customTitle, cleanTarget string, entries []WorkspaceFileEntry) {
+func (s *Server) finalizeWorkspaceImport(w http.ResponseWriter, r *http.Request, p Principal, customTitle, cleanTarget, preferredActive string, entries []WorkspaceFileEntry) {
 	snap, err := s.store.ImportEntries(p.UserID, customTitle, cleanTarget, entries)
 	if err != nil {
 		writeStoreError(w, err)
 		return
+	}
+	if cleanTarget == "" && strings.TrimSpace(preferredActive) != "" {
+		if updated, uErr := s.store.UpdateWorkspaceMeta(snap.ID, "", preferredActive, ""); uErr == nil && updated != nil {
+			snap = updated
+		}
 	}
 	AnnotateSnapshotForPrincipal(snap, p)
 	s.elaborateActiveSnapshot(r, snap)
@@ -1261,13 +1274,15 @@ func (s *Server) handleImportWorkspace(w http.ResponseWriter, r *http.Request) {
 		if customTitle == "" {
 			customTitle = suggestedTitle
 		}
-		s.finalizeWorkspaceImport(w, r, p, customTitle, targetWs, entries)
+		s.finalizeWorkspaceImport(w, r, p, customTitle, targetWs, "", entries)
 		return
 	}
 
 	var req struct {
 		Title             string          `json:"title"`
 		TargetWorkspaceID string          `json:"targetWorkspaceId,omitempty"`
+		ActiveFile        string          `json:"activeFile,omitempty"`
+		PreservePaths     bool            `json:"preservePaths,omitempty"`
 		Files             []RawUploadFile `json:"files"`
 	}
 	if !decodeJSONBody(w, r, &req, "invalid JSON import payload") {
@@ -1284,7 +1299,7 @@ func (s *Server) handleImportWorkspace(w http.ResponseWriter, r *http.Request) {
 	if req.Title != "" {
 		customTitle = req.Title
 	}
-	suggestedTitle, entries, err := PairRawUploadFiles(req.Files)
+	suggestedTitle, entries, err := PairRawUploadFilesWithOptions(req.Files, !req.PreservePaths)
 	if err != nil {
 		writeStoreError(w, err)
 		return
@@ -1292,7 +1307,7 @@ func (s *Server) handleImportWorkspace(w http.ResponseWriter, r *http.Request) {
 	if customTitle == "" {
 		customTitle = suggestedTitle
 	}
-	s.finalizeWorkspaceImport(w, r, p, customTitle, targetWs, entries)
+	s.finalizeWorkspaceImport(w, r, p, customTitle, targetWs, req.ActiveFile, entries)
 }
 
 func (s *Server) handleExportWorkspaceZip(w http.ResponseWriter, r *http.Request) {

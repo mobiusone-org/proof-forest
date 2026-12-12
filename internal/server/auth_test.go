@@ -735,3 +735,164 @@ func TestXForwardedForMultiHeaderPortStrippingMalformedStopAndLoopbackPeerGuard(
 		t.Fatalf("expected 200 OK when loopback proxy sends Host: 127.0.0.2:8420 over plain HTTP, got %d: %s", recLocalPlain.Code, recLocalPlain.Body.String())
 	}
 }
+
+func TestProxyAuthNavigationURLsAndPublicVisibility(t *testing.T) {
+	// 1. ValidateAuthNavigationURL blocks open-redirect, backslash, non-loopback plain HTTP, and script schemes.
+	for _, bad := range []string{
+		"//evil.example.com/login",
+		"/\\evil.example.com/login",
+		"javascript:alert(1)",
+		"data:text/html,<h1>hi</h1>",
+		"http://sso.example.edu/login",
+		"https://user:secret@sso.example.edu/login",
+		"/oauth2/sign_in\r\nX-Injected: 1",
+	} {
+		if _, err := ValidateAuthNavigationURL(bad, false); err == nil {
+			t.Fatalf("expected unsafe auth navigation URL %q to be rejected", bad)
+		}
+	}
+	for _, good := range []string{
+		"",
+		"/oauth2/sign_in",
+		"/oauth2/sign_out?rd=%2F",
+		"https://sso.example.edu/oidc/logout",
+		"http://127.0.0.1:4180/oauth2/sign_in",
+	} {
+		if _, err := ValidateAuthNavigationURL(good, false); err != nil {
+			t.Fatalf("expected auth navigation URL %q to be accepted, got %v", good, err)
+		}
+	}
+
+	wsRoot := t.TempDir()
+	authCfg := AuthConfig{
+		Mode:                  AuthModeProxy,
+		AllowPublicPlayground: true,
+		LoginURL:              "/oauth2/sign_in",
+		LogoutURL:             "https://sso.example.edu/logout",
+	}
+	_, mux := buildAuthTestStack(t, wsRoot, authCfg, StoreConfig{SharedMode: true}, nil)
+
+	// 2. `/api/status` exposes `authLoginUrl` and `authLogoutUrl` in proxy mode for both guest and signed-in users.
+	recGuestStatus := httptest.NewRecorder()
+	mux.ServeHTTP(recGuestStatus, newProxyReq(t, http.MethodGet, "/api/status", "", nil))
+	if recGuestStatus.Code != http.StatusOK {
+		t.Fatalf("guest /api/status: %d %s", recGuestStatus.Code, recGuestStatus.Body.String())
+	}
+	var guestSt StatusResponse
+	_ = json.Unmarshal(recGuestStatus.Body.Bytes(), &guestSt)
+	if guestSt.AuthLoginURL != "/oauth2/sign_in" || guestSt.AuthLogoutURL != "https://sso.example.edu/logout" || guestSt.Authenticated {
+		t.Fatalf("unexpected guest status: %+v", guestSt)
+	}
+
+	// 3. Alice creates 3 workspaces (`private` by default), switches one to `unlisted` and one to `public`.
+	createFor := func(user, title string) WorkspaceSnapshot {
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, newProxyReq(t, http.MethodPost, "/api/workspaces", user, map[string]string{"title": title}))
+		if rec.Code != http.StatusCreated {
+			t.Fatalf("create %q for %s: %d %s", title, user, rec.Code, rec.Body.String())
+		}
+		var snap WorkspaceSnapshot
+		_ = json.Unmarshal(rec.Body.Bytes(), &snap)
+		if snap.Visibility != VisibilityPrivate {
+			t.Fatalf("expected secure default visibility 'private', got %q", snap.Visibility)
+		}
+		return snap
+	}
+
+	wsPriv := createFor("alice@example.edu", "Alice Secret Research")
+	wsUnlisted := createFor("alice@example.edu", "Alice Unlisted Draft")
+	wsPub := createFor("alice@example.edu", "Course Exercise 01")
+
+	recSetUnlisted := httptest.NewRecorder()
+	mux.ServeHTTP(recSetUnlisted, newProxyReq(t, http.MethodPatch, "/api/workspaces/"+wsUnlisted.ID, "alice@example.edu", map[string]string{
+		"visibility": "unlisted",
+	}))
+	if recSetUnlisted.Code != http.StatusOK {
+		t.Fatalf("set unlisted: %d %s", recSetUnlisted.Code, recSetUnlisted.Body.String())
+	}
+
+	recSetPub := httptest.NewRecorder()
+	mux.ServeHTTP(recSetPub, newProxyReq(t, http.MethodPatch, "/api/workspaces/"+wsPub.ID, "alice@example.edu", map[string]string{
+		"visibility": "public",
+	}))
+	if recSetPub.Code != http.StatusOK {
+		t.Fatalf("set public: %d %s", recSetPub.Code, recSetPub.Body.String())
+	}
+
+	// 4. Bob lists workspaces: sees `wsPub` (read-only, raw email redacted, `ownerLabel == "alice"`),
+	//    does NOT see `wsPriv` or `wsUnlisted` in list, cannot mutate `wsPub`, and forks `wsPub` into a `private` copy.
+	recBobList := httptest.NewRecorder()
+	mux.ServeHTTP(recBobList, newProxyReq(t, http.MethodGet, "/api/workspaces", "bob@example.edu", nil))
+	if recBobList.Code != http.StatusOK {
+		t.Fatalf("Bob list workspaces: %d %s", recBobList.Code, recBobList.Body.String())
+	}
+	var bobList struct {
+		Workspaces []WorkspaceMeta `json:"workspaces"`
+	}
+	_ = json.Unmarshal(recBobList.Body.Bytes(), &bobList)
+
+	var sawPub *WorkspaceMeta
+	for i := range bobList.Workspaces {
+		w := &bobList.Workspaces[i]
+		if w.ID == wsPriv.ID || w.ID == wsUnlisted.ID {
+			t.Fatalf("Bob workspace list leaked non-public workspace %q (%s)", w.ID, w.Visibility)
+		}
+		if w.ID == wsPub.ID {
+			sawPub = w
+		}
+	}
+	if sawPub == nil {
+		t.Fatalf("expected Bob to discover Alice's public workspace %q in GET /api/workspaces", wsPub.ID)
+	}
+	if sawPub.CanWrite || sawPub.OwnerID != "" || sawPub.OwnerLabel != "alice" || sawPub.Visibility != VisibilityPublic {
+		t.Fatalf("unexpected public workspace metadata for signed-in peer Bob: %+v", *sawPub)
+	}
+
+	// Guest lists workspaces: sees `wsPub` with BOTH `OwnerID` and `OwnerLabel` empty (zero user handle leak to anonymous visitors).
+	recGuestList := httptest.NewRecorder()
+	mux.ServeHTTP(recGuestList, newProxyReq(t, http.MethodGet, "/api/workspaces", "", nil))
+	var guestList struct {
+		Workspaces []WorkspaceMeta `json:"workspaces"`
+	}
+	_ = json.Unmarshal(recGuestList.Body.Bytes(), &guestList)
+	foundGuestPub := false
+	for _, w := range guestList.Workspaces {
+		if w.ID == wsPub.ID {
+			foundGuestPub = true
+			if w.OwnerID != "" || w.OwnerLabel != "" || w.CanWrite {
+				t.Fatalf("expected anonymous guest view of public workspace to redact ownerId and ownerLabel, got %+v", w)
+			}
+		}
+	}
+	if !foundGuestPub {
+		t.Fatalf("expected anonymous guest in playground mode to discover public workspace")
+	}
+
+	// Bob cannot write or change visibility on Alice's public workspace (`403`), and his fork defaults to `private`.
+	recBobPatch := httptest.NewRecorder()
+	mux.ServeHTTP(recBobPatch, newProxyReq(t, http.MethodPatch, "/api/workspaces/"+wsPub.ID, "bob@example.edu", map[string]string{
+		"title": "Hijacked",
+	}))
+	if recBobPatch.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 when Bob patches Alice public workspace, got %d", recBobPatch.Code)
+	}
+
+	recBobFork := httptest.NewRecorder()
+	mux.ServeHTTP(recBobFork, newProxyReq(t, http.MethodPost, "/api/workspaces/"+wsPub.ID+"/fork", "bob@example.edu", nil))
+	if recBobFork.Code != http.StatusCreated {
+		t.Fatalf("Bob fork public workspace: %d %s", recBobFork.Code, recBobFork.Body.String())
+	}
+	var bobForkSnap WorkspaceSnapshot
+	_ = json.Unmarshal(recBobFork.Body.Bytes(), &bobForkSnap)
+	if bobForkSnap.Visibility != VisibilityPrivate || !bobForkSnap.CanWrite || bobForkSnap.OwnerID != "bob@example.edu" {
+		t.Fatalf("expected forked copy of public workspace to default to private owned by Bob, got %+v", bobForkSnap.WorkspaceMeta)
+	}
+
+	// Rebooting store from `wsRoot` preserves `VisibilityPublic` on disk.
+	_, muxReboot := buildAuthTestStack(t, wsRoot, authCfg, StoreConfig{SharedMode: true}, nil)
+	recBobOpenAfterReboot := httptest.NewRecorder()
+	muxReboot.ServeHTTP(recBobOpenAfterReboot, newProxyReq(t, http.MethodGet, "/api/workspaces/"+wsPub.ID, "bob@example.edu", nil))
+	if recBobOpenAfterReboot.Code != http.StatusOK {
+		t.Fatalf("expected public workspace to survive store reboot, got %d", recBobOpenAfterReboot.Code)
+	}
+}

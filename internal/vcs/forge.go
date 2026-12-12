@@ -113,26 +113,25 @@ func (*githubForgeDriver) BuildChangeRequestURL(webBaseURL, baseBranch, headBran
 }
 
 func (*githubForgeDriver) FetchUserIdentity(ctx context.Context, host, token string, guard *NetGuard) (*GitIdentity, error) {
-	h := strings.ToLower(strings.TrimSpace(host))
+	h := NormalizeCredentialHost(host)
 	if h == "" || token == "" {
 		return nil, nil
 	}
-	apiHost := "api.github.com"
-	apiURL := "https://api.github.com/user"
-	if h != "github.com" {
-		apiHost = h
-		apiURL = fmt.Sprintf("https://%s/api/v3/user", h)
-	}
 	if guard != nil {
-		if _, err := guard.ValidateRemote(ctx, fmt.Sprintf("https://%s/probe/repo.git", apiHost)); err != nil {
+		if err := guard.ValidateHostPolicy(h); err != nil {
 			return nil, err
 		}
+	}
+	apiURL := "https://api.github.com/user"
+	skipRestrictOnDial := h == "github.com"
+	if h != "github.com" {
+		apiURL = fmt.Sprintf("https://%s/api/v3/user", formatHostForURL(h, ""))
 	}
 	body, err := fetchForgeJSON(ctx, apiURL, map[string]string{
 		"Authorization": "Bearer " + token,
 		"Accept":        "application/vnd.github+json",
 		"User-Agent":    "Proof-Forest-VCS",
-	})
+	}, guard, skipRestrictOnDial)
 	if err != nil {
 		return nil, err
 	}
@@ -179,21 +178,21 @@ func (*gitlabForgeDriver) BuildChangeRequestURL(webBaseURL, baseBranch, headBran
 }
 
 func (*gitlabForgeDriver) FetchUserIdentity(ctx context.Context, host, token string, guard *NetGuard) (*GitIdentity, error) {
-	h := strings.ToLower(strings.TrimSpace(host))
+	h := NormalizeCredentialHost(host)
 	if h == "" || token == "" {
 		return nil, nil
 	}
 	if guard != nil {
-		if _, err := guard.ValidateRemote(ctx, fmt.Sprintf("https://%s/probe/repo.git", h)); err != nil {
+		if err := guard.ValidateHostPolicy(h); err != nil {
 			return nil, err
 		}
 	}
-	apiURL := fmt.Sprintf("https://%s/api/v4/user", h)
+	apiURL := fmt.Sprintf("https://%s/api/v4/user", formatHostForURL(h, ""))
 	body, err := fetchForgeJSON(ctx, apiURL, map[string]string{
 		"PRIVATE-TOKEN": token,
 		"Accept":        "application/json",
 		"User-Agent":    "Proof-Forest-VCS",
-	})
+	}, guard, false)
 	if err != nil {
 		return nil, err
 	}
@@ -249,7 +248,7 @@ func firstNonBlank(vals ...string) string {
 	return ""
 }
 
-func fetchForgeJSON(ctx context.Context, targetURL string, headers map[string]string) ([]byte, error) {
+func fetchForgeJSON(ctx context.Context, targetURL string, headers map[string]string, guard *NetGuard, skipRestrictList bool) ([]byte, error) {
 	reqCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 
@@ -260,8 +259,20 @@ func fetchForgeJSON(ctx context.Context, targetURL string, headers map[string]st
 	for k, v := range headers {
 		req.Header.Set(k, v)
 	}
+
+	var transport http.RoundTripper
+	if guard != nil {
+		tr := &http.Transport{
+			DialContext:       guard.DialValidated(skipRestrictList),
+			DisableKeepAlives: true,
+		}
+		defer tr.CloseIdleConnections()
+		transport = tr
+	}
+
 	client := &http.Client{
-		Timeout: 5 * time.Second,
+		Timeout:   5 * time.Second,
+		Transport: transport,
 		CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
 			return http.ErrUseLastResponse
 		},

@@ -75,7 +75,8 @@ func TestEmbeddedAssetsAndSeededWorkspaces(t *testing.T) {
 	scriptTagRe := regexp.MustCompile(`(?i)<script\b[^>]*>`)
 	for _, path := range []string{
 		"/", "/styles.css", "/js/theme-init.js", "/js/app.js", "/js/api.js", "/js/history.js",
-		"/js/editor.js", "/js/ide.js", "/js/workspace.js", "/js/rtree.js", "/js/layout.js", "/js/renderer.js",
+		"/js/editor.js", "/js/ide.js", "/js/workspace.js", "/js/git.js", "/js/math.js",
+		"/js/rtree.js", "/js/layout.js", "/js/renderer.js",
 	} {
 		rec := httptest.NewRecorder()
 		mux.ServeHTTP(rec, newAppJSONReq(t, http.MethodGet, path, "127.0.0.1:8420", "", nil))

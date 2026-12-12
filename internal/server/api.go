@@ -1021,20 +1021,18 @@ func (s *Server) handleListWorkspaces(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"workspaces": list,
-		"templates":  s.store.Templates(),
 	})
 }
 
 func (s *Server) handleCreateWorkspace(w http.ResponseWriter, r *http.Request) {
 	p := principalFromContext(r.Context())
 	var req struct {
-		Title      string `json:"title"`
-		TemplateID string `json:"templateId"`
+		Title string `json:"title"`
 	}
 	if !decodeJSONBody(w, r, &req, "invalid JSON payload") {
 		return
 	}
-	snap, err := s.store.CreateWorkspace(p.UserID, req.Title, req.TemplateID)
+	snap, err := s.store.CreateWorkspace(p.UserID, req.Title)
 	if err != nil {
 		writeStoreError(w, err)
 		return

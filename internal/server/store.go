@@ -122,10 +122,9 @@ func DefaultStoreConfig(authMode string) StoreConfig {
 
 // Store abstracts workspace persistence so `Server` stays decoupled from concrete filesystem storage.
 type Store interface {
-	Templates() []WorkspaceTemplate
 	GetWorkspaceMeta(wsID string) (WorkspaceMeta, bool)
 	ListWorkspaces(p Principal) ([]WorkspaceMeta, error)
-	CreateWorkspace(ownerID, title, templateID string) (*WorkspaceSnapshot, error)
+	CreateWorkspace(ownerID, title string) (*WorkspaceSnapshot, error)
 	ForkWorkspace(sourceWsID, newOwnerID, customTitle, activeFile string, overrides []BatchFileUpdate) (*WorkspaceSnapshot, error)
 	LoadWorkspace(wsID string) (*WorkspaceSnapshot, error)
 	UpdateWorkspaceMeta(wsID, newTitle, activeFile, visibility string) (*WorkspaceSnapshot, error)
@@ -263,10 +262,8 @@ func NewWorkspaceStore(examplesFS fs.FS, rootDir string, cfg StoreConfig) (*Work
 		wsLocks:               make(map[string]*sync.RWMutex),
 		reservedOwners:        make(map[string]string),
 	}
-	if st.sharedMode {
-		if err := st.initVirtualSystemSamples(); err != nil {
-			return nil, err
-		}
+	if err := st.initVirtualSystemSamples(); err != nil {
+		return nil, err
 	}
 	if err := st.bootstrapIndex(); err != nil {
 		return nil, err
@@ -433,21 +430,13 @@ func (s *WorkspaceStore) GetWorkspaceMeta(wsID string) (WorkspaceMeta, bool) {
 	if err := ValidateWorkspaceID(wsID); err != nil {
 		return WorkspaceMeta{}, false
 	}
-	if s.sharedMode {
-		if sysSnap, ok := s.systemSnaps[wsID]; ok {
-			return sysSnap.WorkspaceMeta, true
-		}
+	if sysSnap, ok := s.systemSnaps[wsID]; ok {
+		return sysSnap.WorkspaceMeta, true
 	}
 	s.indexMu.RLock()
 	meta, ok := s.metaIndex[wsID]
 	s.indexMu.RUnlock()
 	return meta, ok
-}
-
-func (s *WorkspaceStore) Templates() []WorkspaceTemplate {
-	out := make([]WorkspaceTemplate, len(s.templates))
-	copy(out, s.templates)
-	return out
 }
 
 func (s *WorkspaceStore) setMetaIndex(wsID string, meta WorkspaceMeta) {
@@ -463,13 +452,11 @@ func (s *WorkspaceStore) acquireExistingWorkspaceLock(wsID string, write bool) (
 	if write && s.readOnlyDisk {
 		return "", nil, ErrWorkspaceReadOnly
 	}
-	if s.sharedMode {
-		if _, isSys := s.systemSnaps[wsID]; isSys {
-			if write {
-				return "", nil, ErrWorkspaceReadOnly
-			}
-			return "", nil, fmt.Errorf("%w: %q", ErrWorkspaceNotFound, wsID)
+	if _, isSys := s.systemSnaps[wsID]; isSys {
+		if write {
+			return "", nil, ErrWorkspaceReadOnly
 		}
+		return "", nil, fmt.Errorf("%w: %q", ErrWorkspaceNotFound, wsID)
 	}
 	wsDir, err := s.resolveWorkspaceDir(wsID)
 	if err != nil {
@@ -620,36 +607,13 @@ func (s *WorkspaceStore) bootstrapIndex() error {
 		return err
 	}
 
-	if !s.sharedMode {
-		hasAnyDir := false
-		for _, ent := range entries {
-			if ent.IsDir() && !strings.HasPrefix(ent.Name(), ".") {
-				hasAnyDir = true
-				break
-			}
-		}
-		if !hasAnyDir {
-			for _, tmpl := range s.templates {
-				meta, mErr := s.materializeTemplateToDisk(tmpl.Slug, tmpl.Title, OwnerLocal, tmpl)
-				if mErr != nil {
-					return mErr
-				}
-				s.metaIndex[tmpl.Slug] = meta
-				s.wsLocks[tmpl.Slug] = &sync.RWMutex{}
-			}
-			return nil
-		}
-	}
-
 	for _, ent := range entries {
 		if !ent.IsDir() || strings.HasPrefix(ent.Name(), ".") {
 			continue
 		}
 		wsID := ent.Name()
-		if s.sharedMode {
-			if _, reservedSys := s.systemSnaps[wsID]; reservedSys {
-				continue
-			}
+		if _, reservedSys := s.systemSnaps[wsID]; reservedSys {
+			continue
 		}
 		wsDir, dErr := s.resolveWorkspaceDir(wsID)
 		if dErr != nil {
@@ -712,49 +676,6 @@ func (s *WorkspaceStore) bootstrapIndex() error {
 	return nil
 }
 
-func (s *WorkspaceStore) materializeTemplateToDisk(wsID, customTitle, ownerID string, tmpl WorkspaceTemplate) (WorkspaceMeta, error) {
-	wsDir, err := s.resolveWorkspaceDir(wsID)
-	if err != nil {
-		return WorkspaceMeta{}, err
-	}
-	if err := os.MkdirAll(wsDir, 0o755); err != nil {
-		return WorkspaceMeta{}, err
-	}
-
-	for _, relPath := range tmpl.Files {
-		rawBytes, readErr := s.readTemplateFile(relPath)
-		if readErr != nil {
-			return WorkspaceMeta{}, readErr
-		}
-		if err := s.writeWorkspaceFile(wsDir, relPath, string(rawBytes), nil, true); err != nil {
-			return WorkspaceMeta{}, err
-		}
-	}
-
-	title := strings.TrimSpace(customTitle)
-	if title == "" {
-		title = tmpl.Title
-	}
-	if ownerID == "" {
-		ownerID = OwnerLocal
-	}
-	meta := WorkspaceMeta{
-		ID:          wsID,
-		Title:       title,
-		Description: tmpl.Description,
-		TemplateID:  tmpl.ID,
-		OwnerID:     ownerID,
-		Visibility:  VisibilityPrivate,
-		ActiveFile:  tmpl.ActiveFile,
-		FileCount:   len(tmpl.Files),
-		UpdatedAt:   time.Now().UTC().Format(time.RFC3339),
-	}
-	if err := writeProjectMetaFile(wsDir, meta); err != nil {
-		return WorkspaceMeta{}, err
-	}
-	return meta, nil
-}
-
 func ValidateWorkspaceID(id string) error {
 	trimmed := strings.TrimSpace(id)
 	if trimmed == "" || len(trimmed) > 64 {
@@ -798,7 +719,8 @@ func (s *WorkspaceStore) uniqueWorkspaceIDInIndexLocked(preferred string) string
 	for i := 2; i < 500; i++ {
 		_, inIdx := s.metaIndex[cand]
 		_, inRes := s.reservedOwners[cand]
-		if !inIdx && !inRes {
+		_, inSys := s.systemSnaps[cand]
+		if !inIdx && !inRes && !inSys {
 			wsDir := filepath.Join(s.rootDir, cand)
 			if _, err := os.Stat(wsDir); os.IsNotExist(err) {
 				return cand
@@ -1279,27 +1201,13 @@ func (s *WorkspaceStore) readWorkspaceSourcesOnly(wsDir string) (map[string]stri
 }
 
 func (s *WorkspaceStore) ListWorkspaces(p Principal) ([]WorkspaceMeta, error) {
-	if !s.sharedMode {
-		s.indexMu.RLock()
-		out := make([]WorkspaceMeta, 0, len(s.metaIndex))
-		for _, meta := range s.metaIndex {
-			out = append(out, AnnotateMetaForPrincipal(meta, p))
-		}
-		s.indexMu.RUnlock()
-
-		sort.Slice(out, func(i, j int) bool {
-			return out[i].ID < out[j].ID
-		})
-		return out, nil
-	}
-
 	var owned []WorkspaceMeta
 	var sharedPublic []WorkspaceMeta
 	s.indexMu.RLock()
 	for _, meta := range s.metaIndex {
-		if p.Authenticated && p.UserID != "" && meta.OwnerID == p.UserID {
+		if CanWriteWorkspace(meta, p) {
 			owned = append(owned, AnnotateMetaForPrincipal(meta, p))
-		} else if meta.Visibility == VisibilityPublic && meta.OwnerID != OwnerSystem {
+		} else if s.sharedMode && meta.Visibility == VisibilityPublic && meta.OwnerID != OwnerSystem {
 			sharedPublic = append(sharedPublic, AnnotateMetaForPrincipal(meta, p))
 		}
 	}
@@ -1327,37 +1235,11 @@ func (s *WorkspaceStore) ListWorkspaces(p Principal) ([]WorkspaceMeta, error) {
 	return out, nil
 }
 
-func (s *WorkspaceStore) CreateWorkspace(ownerID, title, templateID string) (*WorkspaceSnapshot, error) {
+func (s *WorkspaceStore) CreateWorkspace(ownerID, title string) (*WorkspaceSnapshot, error) {
 	if !s.sharedMode && ownerID == "" {
 		ownerID = OwnerLocal
 	}
 	cleanTitle := strings.TrimSpace(title)
-	if templateID != "" {
-		for _, tmpl := range s.templates {
-			if tmpl.ID == templateID || tmpl.Slug == templateID {
-				if cleanTitle == "" {
-					cleanTitle = tmpl.Title
-				}
-				wsID, wsDir, commit, abort, err := s.reserveNewWorkspaceLock(cleanTitle, ownerID)
-				if err != nil {
-					return nil, err
-				}
-				if _, mErr := s.materializeTemplateToDisk(wsID, cleanTitle, ownerID, tmpl); mErr != nil {
-					abort()
-					return nil, mErr
-				}
-				snap, lErr := s.loadWorkspaceFromDir(wsID, wsDir)
-				if lErr != nil {
-					abort()
-					return nil, lErr
-				}
-				commit(snap.WorkspaceMeta)
-				return snap, nil
-			}
-		}
-		return nil, fmt.Errorf("unknown workspace template %q", templateID)
-	}
-
 	if cleanTitle == "" {
 		cleanTitle = "New Proof Workspace"
 	}
@@ -1525,10 +1407,8 @@ func (s *WorkspaceStore) ForkWorkspace(sourceWsID, newOwnerID, customTitle, acti
 }
 
 func (s *WorkspaceStore) LoadWorkspace(wsID string) (*WorkspaceSnapshot, error) {
-	if s.sharedMode {
-		if sysSnap, ok := s.systemSnaps[wsID]; ok {
-			return cloneWorkspaceSnapshot(sysSnap), nil
-		}
+	if sysSnap, ok := s.systemSnaps[wsID]; ok {
+		return cloneWorkspaceSnapshot(sysSnap), nil
 	}
 	wsDir, unlock, err := s.acquireExistingWorkspaceLock(wsID, false)
 	if err != nil {
@@ -1622,36 +1502,8 @@ func (s *WorkspaceStore) DeleteWorkspace(wsID string) error {
 	s.indexMu.Lock()
 	delete(s.metaIndex, wsID)
 	delete(s.wsLocks, wsID)
-	needReseed := !s.sharedMode && len(s.metaIndex) == 0 && len(s.reservedOwners) == 0 && len(s.templates) > 0
 	s.indexMu.Unlock()
 	unlock()
-
-	if needReseed {
-		tmpl := s.templates[0]
-		s.indexMu.Lock()
-		if len(s.metaIndex) == 0 && len(s.reservedOwners) == 0 {
-			s.reservedOwners[tmpl.Slug] = OwnerLocal
-			lk := &sync.RWMutex{}
-			s.wsLocks[tmpl.Slug] = lk
-			s.indexMu.Unlock()
-
-			lk.Lock()
-			if meta, mErr := s.materializeTemplateToDisk(tmpl.Slug, tmpl.Title, OwnerLocal, tmpl); mErr == nil {
-				s.indexMu.Lock()
-				delete(s.reservedOwners, tmpl.Slug)
-				s.metaIndex[tmpl.Slug] = meta
-				s.indexMu.Unlock()
-			} else {
-				s.indexMu.Lock()
-				delete(s.reservedOwners, tmpl.Slug)
-				delete(s.wsLocks, tmpl.Slug)
-				s.indexMu.Unlock()
-			}
-			lk.Unlock()
-		} else {
-			s.indexMu.Unlock()
-		}
-	}
 	return nil
 }
 
@@ -1963,10 +1815,8 @@ func (s *WorkspaceStore) DeleteEntry(wsID, targetPath string) (*WorkspaceSnapsho
 }
 
 func (s *WorkspaceStore) ReadSourceMap(wsID string) (map[string]string, error) {
-	if s.sharedMode {
-		if sysSnap, ok := s.systemSnaps[wsID]; ok {
-			return SourceMapFromEntries(sysSnap.Files), nil
-		}
+	if sysSnap, ok := s.systemSnaps[wsID]; ok {
+		return SourceMapFromEntries(sysSnap.Files), nil
 	}
 	wsDir, unlock, err := s.acquireExistingWorkspaceLock(wsID, false)
 	if err != nil {
@@ -2617,14 +2467,12 @@ func applyWorktreeStatusToMeta(st *vcs.WorktreeStatus, meta *WorkspaceMeta) {
 
 // InspectWorkspaceGit runs a read-only Git inspection under `wsID`'s read lock.
 func (s *WorkspaceStore) InspectWorkspaceGit(ctx context.Context, wsID string, fn func(wsDir string, meta WorkspaceMeta) (*vcs.WorktreeStatus, error)) (*vcs.WorktreeStatus, error) {
-	if s.sharedMode {
-		if _, isSys := s.systemSnaps[wsID]; isSys {
-			return &vcs.WorktreeStatus{
-				Initialized:    false,
-				Clean:          true,
-				SidecarTracked: true,
-			}, nil
-		}
+	if _, isSys := s.systemSnaps[wsID]; isSys {
+		return &vcs.WorktreeStatus{
+			Initialized:    false,
+			Clean:          true,
+			SidecarTracked: true,
+		}, nil
 	}
 	wsDir, unlock, err := s.acquireExistingWorkspaceLock(wsID, false)
 	if err != nil {

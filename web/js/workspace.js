@@ -117,7 +117,6 @@ export class WorkspaceController {
   constructor(callbacks) {
     this.cb = callbacks;
     this.workspaces = [];
-    this.templates = [];
     this.collapsedFolders = new Set();
     this.session = {
       authMode: 'none',
@@ -371,14 +370,12 @@ export class WorkspaceController {
   async bootstrap(preferredWsId = '', { urlWsId = '' } = {}) {
     if (!this.session.canExecute) {
       this.workspaces = [];
-      this.templates = [];
       this.cb.onWorkspaceListChanged?.();
       return;
     }
 
     const listData = await api.listWorkspaces();
     this.workspaces = listData.workspaces || [];
-    this.templates = listData.templates || [];
 
     let draft = this._readSavedBrowserDraft();
     if (
@@ -494,7 +491,6 @@ export class WorkspaceController {
   async refreshWorkspaceList() {
     const listData = await api.listWorkspaces();
     this.workspaces = listData.workspaces || [];
-    if (listData.templates) this.templates = listData.templates;
     this.cb.onWorkspaceListChanged?.();
   }
 
@@ -606,10 +602,24 @@ export class WorkspaceController {
     await this._applySnapshot(snap, { fitAfter: true, clearFiles: true, refreshList: true });
   }
 
-  async createWorkspace({ title = '', templateId = '' } = {}) {
+  async createWorkspace({ title = '' } = {}) {
     this._abortPendingElaboration();
     await this.flushPendingSave();
-    const snap = await api.createWorkspace({ title, templateId });
+    const snap = await api.createWorkspace({ title });
+    this.clearBrowserDraft();
+    return this._applySnapshot(snap, { fitAfter: true, clearFiles: true, refreshList: true });
+  }
+
+  async forkWorkspaceById(wsId, { title = '' } = {}) {
+    const targetId = String(wsId || '').trim();
+    if (!targetId || targetId === this.current.id) {
+      return this.forkCurrentWorkspace({ title });
+    }
+    this._abortPendingElaboration();
+    await this.flushPendingSave();
+    const snap = await api.forkWorkspace(targetId, {
+      title: String(title || '').trim() || undefined,
+    });
     this.clearBrowserDraft();
     return this._applySnapshot(snap, { fitAfter: true, clearFiles: true, refreshList: true });
   }
@@ -743,8 +753,12 @@ export class WorkspaceController {
       this.current.id = '';
       this.current.activePath = '';
       this.current.files.clear();
-      if (this.workspaces.length > 0) {
-        await this.openWorkspace(this.workspaces[0].id);
+      const nextWs =
+        this.workspaces.find((w) => w.canWrite) ||
+        this.workspaces.find((w) => w.id === '01-logic') ||
+        this.workspaces[0];
+      if (nextWs) {
+        await this.openWorkspace(nextWs.id);
       } else {
         this.current.title = 'Proof Forest';
         this.current.description = '';

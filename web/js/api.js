@@ -130,11 +130,11 @@ export const api = {
       timeoutMs: ELABORATE_TIMEOUT_MS,
     });
   },
-  createWorkspace: ({ title = '', templateId = '' } = {}) =>
+  createWorkspace: ({ title = '' } = {}) =>
     requestJSON('/api/workspaces', {
       method: 'POST',
       timeoutMs: ELABORATE_TIMEOUT_MS,
-      body: { title, templateId },
+      body: { title },
     }),
   forkWorkspace: (wsId, payload = {}) =>
     requestJSON(`/api/workspaces/${encodeURIComponent(wsId)}/fork`, {

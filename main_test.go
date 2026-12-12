@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"io/fs"
 	"net/http"
@@ -15,6 +16,16 @@ import (
 	"proof-forest/internal/lean"
 	"proof-forest/internal/server"
 )
+
+type stubDispatcher struct{}
+
+func (stubDispatcher) Dispatch(_ context.Context, _ lean.DispatchContext, filename, cleanSource string, _ lean.WorkspaceResolution) (*lean.ProofForest, error) {
+	return &lean.ProofForest{
+		EngineMode: "lean4-proof-only",
+		Filename:   filename,
+		Source:     cleanSource,
+	}, nil
+}
 
 func mountEmbeddedServer(t *testing.T, wsDir string, opts ...server.ServerOption) (*server.Server, *http.ServeMux) {
 	t.Helper()
@@ -345,5 +356,54 @@ func TestRemovedAuthEnvVarsFailFast(t *testing.T) {
 				t.Fatalf("expected error mentioning %s and %s, got %v", tc.oldName, tc.newName, err)
 			}
 		})
+	}
+}
+
+func TestEmbeddedWebAssetsCSPAndProxyAuthURLs(t *testing.T) {
+	auth, err := server.NewAuthenticator(server.AuthConfig{
+		Mode:                  server.AuthModeProxy,
+		AllowPublicPlayground: true,
+		LoginURL:              "/oauth2/sign_in",
+		LogoutURL:             "/oauth2/sign_out",
+	})
+	if err != nil {
+		t.Fatalf("NewAuthenticator: %v", err)
+	}
+	srv, mux := mountEmbeddedServer(
+		t,
+		t.TempDir(),
+		server.WithAuthenticator(auth),
+		server.WithStoreConfig(server.StoreConfig{SharedMode: true}),
+		server.WithWorkerDispatcher(stubDispatcher{}),
+	)
+	srv.AddAllowedHosts("proof.example.edu")
+
+	scriptTagRe := regexp.MustCompile(`(?i)<script\b[^>]*>`)
+	onHandlerRe := regexp.MustCompile(`(?i)\son[a-z]+\s*=`)
+	for _, assetPath := range []string{"/", "/styles.css", "/js/app.js", "/js/workspace.js", "/js/api.js", "/js/git.js"} {
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, newAppJSONReq(t, http.MethodGet, assetPath, "proof.example.edu", "", nil))
+		if rec.Code != http.StatusOK || rec.Body.Len() == 0 {
+			t.Fatalf("GET %s failed: code=%d len=%d", assetPath, rec.Code, rec.Body.Len())
+		}
+		if assetPath == "/" {
+			html := rec.Body.String()
+			for _, tag := range scriptTagRe.FindAllString(html, -1) {
+				if !strings.Contains(strings.ToLower(tag), "src=") {
+					t.Fatalf("inline <script> tag violates CSP: %s", tag)
+				}
+			}
+			if loc := onHandlerRe.FindString(html); loc != "" {
+				t.Fatalf("inline event handler attribute violates CSP: %s", loc)
+			}
+		}
+	}
+
+	recSt := httptest.NewRecorder()
+	mux.ServeHTTP(recSt, newAppJSONReq(t, http.MethodGet, "/api/status", "proof.example.edu", "", nil))
+	var st server.StatusResponse
+	mustDecodeJSON(t, recSt, http.StatusOK, &st)
+	if st.AuthLoginURL != "/oauth2/sign_in" || st.AuthLogoutURL != "/oauth2/sign_out" {
+		t.Fatalf("expected proxy auth login/logout URLs in /api/status, got %+v", st)
 	}
 }

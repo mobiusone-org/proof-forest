@@ -102,3 +102,75 @@ func TestGitWorkspaceAPISmokeAndAuthBoundary(t *testing.T) {
 		t.Fatalf("Bob clone: %d %s", recBobClone.Code, recBobClone.Body.String())
 	}
 }
+
+func TestGitRestrictHostsEnforcedOnServerAndCredentialsAPI(t *testing.T) {
+	rootFS, webSub := fixtureAssetsFS(t)
+	proxyAuth, err := NewAuthenticator(AuthConfig{Mode: AuthModeProxy})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Malformed wildcard restrict list fails server initialization immediately.
+	if _, badErr := NewWithWorkspaces(
+		rootFS,
+		t.TempDir(),
+		WithAuthenticator(proxyAuth),
+		WithStoreConfig(StoreConfig{SharedMode: true}),
+		WithWorkerDispatcher(defaultMockDispatcher()),
+		WithVCSConfig(VCSConfig{
+			RestrictGitHostsCSV: "*",
+			MasterKeyRaw:        "test-master-key",
+		}),
+	); badErr == nil {
+		t.Fatalf("expected malformed RestrictGitHostsCSV='*' to fail server startup")
+	}
+
+	srv, err := NewWithWorkspaces(
+		rootFS,
+		t.TempDir(),
+		WithAuthenticator(proxyAuth),
+		WithStoreConfig(StoreConfig{SharedMode: true}),
+		WithWorkerDispatcher(defaultMockDispatcher()),
+		WithVCSConfig(VCSConfig{
+			RestrictGitHostsCSV: "github.com,gitlab.lab.ac.jp",
+			MasterKeyRaw:        "test-master-key",
+		}),
+	)
+	if err != nil {
+		t.Fatalf("NewWithWorkspaces: %v", err)
+	}
+	srv.AddAllowedHosts("proof.example.edu")
+	mux := http.NewServeMux()
+	srv.RegisterRoutes(mux, webSub)
+
+	// Disallowed host rejected on credential upsert (`403`)
+	recDeniedCred := httptest.NewRecorder()
+	mux.ServeHTTP(recDeniedCred, newProxyReq(t, http.MethodPut, "/api/git/credentials", "alice@example.edu", map[string]any{
+		"host":   "bitbucket.org",
+		"kind":   "pat",
+		"secret": "secret-token-1234",
+	}))
+	if recDeniedCred.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for disallowed Git credential host, got %d: %s", recDeniedCred.Code, recDeniedCred.Body.String())
+	}
+
+	// Disallowed host rejected on clone (`403`)
+	recDeniedClone := httptest.NewRecorder()
+	mux.ServeHTTP(recDeniedClone, newProxyReq(t, http.MethodPost, "/api/workspaces/clone", "alice@example.edu", map[string]any{
+		"remoteUrl": "https://bitbucket.org/org/repo.git",
+	}))
+	if recDeniedClone.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for disallowed Git clone host, got %d: %s", recDeniedClone.Code, recDeniedClone.Body.String())
+	}
+
+	// Allowed host succeeds on credential upsert (`200`)
+	recAllowedCred := httptest.NewRecorder()
+	mux.ServeHTTP(recAllowedCred, newProxyReq(t, http.MethodPut, "/api/git/credentials", "alice@example.edu", map[string]any{
+		"host":   "gitlab.lab.ac.jp",
+		"kind":   "pat",
+		"secret": "glpat-lab-token-1234",
+	}))
+	if recAllowedCred.Code != http.StatusOK {
+		t.Fatalf("expected 200 for allowed Git credential host, got %d: %s", recAllowedCred.Code, recAllowedCred.Body.String())
+	}
+}

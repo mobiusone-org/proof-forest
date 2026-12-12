@@ -3,6 +3,7 @@
 /lean-worker
 /genbench
 /workspaces/
+/deploy/
 /docs/
 /.git
 /.idea

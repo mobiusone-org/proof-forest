@@ -828,16 +828,11 @@ export class ForestRenderer {
         const bar = barsInView[i];
         if (!bar.ruleName) continue;
         const isOpen = bar.status === 'open';
-        const isHoveredBar = uiState.hoveredBarNodeId === bar.nodeId;
-        const isActiveOpen = isOpen && (
-          isHoveredBar ||
-          uiState.hoveredNodeId === bar.nodeId ||
-          uiState.openMenuNodeId === bar.nodeId
-        );
+        const isHoveredBar = Boolean(bar.canFold) && uiState.hoveredBarNodeId === bar.nodeId;
         ctx.fillStyle = bar.hasError
           ? pal.error
           : isOpen
-            ? (isActiveOpen ? pal.ink : pal.amber)
+            ? pal.amber
             : (bar.folded || isHoveredBar)
               ? pal.ruleFolded
               : pal.rule;

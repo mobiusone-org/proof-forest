@@ -145,7 +145,6 @@ const state = {
     selectedTreeIds: new Set(),
     selectedNoteIds: new Set(),
     activeMarquee: null,
-    openMenuNodeId: null,
     hoveredNodeId: null,
     hoveredBarNodeId: null,
     hoveredStubTargetId: null,
@@ -2051,26 +2050,9 @@ function wirePopoverFallback(triggerEl, popEl, fallbackOpts = null) {
   });
 }
 
-let activeContextMenuKey = '';
-let pendingStageMenuTimer = 0;
-
-function cancelPendingStageMenuOpen() {
-  if (pendingStageMenuTimer) {
-    clearTimeout(pendingStageMenuTimer);
-    pendingStageMenuTimer = 0;
-  }
-}
-
 function hidePopoverSafe(popEl) {
   if (!popEl) return;
-  if (popEl === nodeContextMenu) {
-    cancelPendingStageMenuOpen();
-  }
   hidePopoverElement(popEl);
-  if (popEl === nodeContextMenu) {
-    activeContextMenuKey = '';
-    state.ui.openMenuNodeId = null;
-  }
   const trig = manualFallbackPopovers.get(popEl);
   if (trig?.hasAttribute('aria-expanded')) {
     trig.setAttribute('aria-expanded', 'false');
@@ -2078,7 +2060,6 @@ function hidePopoverSafe(popEl) {
 }
 
 function closeAllOpenPopovers() {
-  cancelPendingStageMenuOpen();
   document.querySelectorAll('[popover]').forEach((pop) => {
     if (isPopoverElementOpen(pop)) hidePopoverSafe(pop);
   });
@@ -4062,7 +4043,6 @@ function wireCanvasInteractions() {
       return; // Allow native vertical scrolling inside a focused overflowing note
     }
     e.preventDefault();
-    cancelPendingStageMenuOpen();
     state.camera.animating = false;
     state.camera.panSmooth.active = false;
 
@@ -4432,7 +4412,6 @@ function wireCanvasInteractions() {
     if (!forcePan && e.button === 0 && !e.shiftKey && (e.target.closest('[data-action]') || activeTextEl)) return;
     if (forcePan || (e.button === 0 && e.shiftKey)) e.preventDefault();
 
-    const prevMenuKey = isContextMenuOpen() ? activeContextMenuKey : '';
     closeAllOpenPopovers();
 
     const rect = canvasStage.getBoundingClientRect();
@@ -4560,7 +4539,7 @@ function wireCanvasInteractions() {
         }
       }
 
-      const clickAction = resolveStageClickTarget(hit, world.x, prevMenuKey);
+      const clickAction = resolveStageClickTarget(hit, world.x);
 
       if (hit && hit.kind === 'stub') {
         const inSel = Boolean(hit.ref.treeId && state.ui.selectedTreeIds.has(hit.ref.treeId));
@@ -4573,13 +4552,12 @@ function wireCanvasInteractions() {
           startSy: sy,
           moved: false,
           clearSelectionOnClick: inSel,
-          clickAction,
         };
         try { canvasStage.setPointerCapture(e.pointerId); } catch {}
         return;
       }
 
-      if (hit && hit.kind === 'bar' && (hit.ref.status === 'open' || world.x >= hit.ref.x2 + 2)) {
+      if (clickAction?.kind === 'fold-bar') {
         const inSel = Boolean(hit.ref.treeId && state.ui.selectedTreeIds.has(hit.ref.treeId));
         if (inSel && boardSelectionCount() > 1) {
           state.drag = {
@@ -4590,7 +4568,6 @@ function wireCanvasInteractions() {
             moved: false,
             origins: null,
             clearSelectionOnClick: true,
-            clickSelectNodeId: hit.ref.status === 'open' ? hit.ref.nodeId : '',
             clickAction,
             preSnap: captureSnapshot('Move selection'),
           };
@@ -4598,9 +4575,6 @@ function wireCanvasInteractions() {
           return;
         }
         clearBoardSelection();
-        if (hit.ref.status === 'open') {
-          selectNode(hit.ref.nodeId, false);
-        }
         state.drag = {
           kind: 'click-target',
           pointerId: e.pointerId,
@@ -4681,7 +4655,6 @@ function wireCanvasInteractions() {
             origins: null,
             clearSelectionOnClick: true,
             clickSelectNodeId: placedNode.id,
-            clickAction: boardSelectionCount() === 1 ? clickAction : null,
             preSnap: captureSnapshot('Move selection'),
           };
           try { canvasStage.setPointerCapture(e.pointerId); } catch {}
@@ -4702,7 +4675,6 @@ function wireCanvasInteractions() {
             origY: 0,
             moved: false,
             preSnap: captureSnapshot('Move theorem'),
-            clickAction,
           };
         } else if (rawTree) {
           const rawNode = rawTree.nodes.find((n) => n.id === placedNode.id);
@@ -4719,7 +4691,6 @@ function wireCanvasInteractions() {
               origWorldCy: placedNode.cy,
               moved: false,
               preSnap: captureSnapshot('Detach branch'),
-              clickAction,
             };
           }
         }
@@ -4783,9 +4754,8 @@ function wireCanvasInteractions() {
           it.kind === 'node' || it.kind === 'bar' || it.kind === 'stub' || it.kind === 'caption'
         );
         state.ui.hoveredNodeId = hit && hit.kind === 'node' ? hit.ref.id : null;
-        state.ui.hoveredBarNodeId = hit && hit.kind === 'bar' && (hit.ref.status === 'open' || world.x >= hit.ref.x2 + 2)
-          ? hit.ref.nodeId
-          : null;
+        const hoverAction = resolveStageClickTarget(hit, world.x);
+        state.ui.hoveredBarNodeId = hoverAction?.kind === 'fold-bar' ? hoverAction.nodeId : null;
         state.ui.hoveredStubTargetId = hit && hit.kind === 'stub' ? hit.ref.targetNodeId : null;
         const onPort = isCaptionPortHit(hit, world);
         state.ui.hoveredCapPortTreeId = onPort ? hit.ref.treeId : null;
@@ -5199,19 +5169,7 @@ function wireCanvasInteractions() {
     }
 
     if (!wasMoved && e?.type === 'pointerup' && clickAction) {
-      if (clickAction.kind === 'open-node-menu') {
-        const cx = e.clientX;
-        const cy = e.clientY;
-        cancelPendingStageMenuOpen();
-        // Defer past the synchronous primary pointerup/mouseup light-dismiss step
-        // so browsers do not immediately close the cursor-anchored popover on `<canvas>` clicks.
-        pendingStageMenuTimer = window.setTimeout(() => {
-          pendingStageMenuTimer = 0;
-          openNodeContextMenu(clickAction.nodeId, cx, cy, clickAction.fromStub, {
-            menuKey: clickAction.menuKey,
-          });
-        }, 0);
-      } else if (clickAction.kind === 'fold-bar') {
+      if (clickAction.kind === 'fold-bar') {
         toggleFoldNode(clickAction.nodeId);
       }
       return;
@@ -7374,13 +7332,6 @@ function wireTheoremModalAndContextMenu() {
   });
 
   // Contextual Proof & Whiteboard Popover click actions
-  nodeContextMenu.addEventListener('toggle', (e) => {
-    if (e.newState === 'closed' && !isContextMenuOpen()) {
-      activeContextMenuKey = '';
-      state.ui.openMenuNodeId = null;
-    }
-  });
-
   nodeContextMenu.addEventListener('click', async (e) => {
     const btn = e.target.closest('[data-ctx-op]');
     if (!btn || btn.disabled) return;
@@ -8077,8 +8028,6 @@ function openCanvasContextMenu(worldX, worldY, clientX, clientY, { focusFirst = 
 
   presentContextMenuAt(html, clientX, clientY, {
     focusFirst,
-    menuKey: 'canvas',
-    nodeId: null,
     menuLabel: 'Whiteboard actions',
   });
 }
@@ -8175,8 +8124,6 @@ function openNoteContextMenu(noteId, clientX, clientY, { focusFirst = false } = 
 
   presentContextMenuAt(html, clientX, clientY, {
     focusFirst,
-    menuKey: `note:${noteId}`,
-    nodeId: sceneNt.resolvedAnchorId || null,
     menuLabel: 'Note actions',
   });
 }
@@ -8257,13 +8204,11 @@ function openTheoremContextMenu(treeId, clientX, clientY, { focusFirst = false }
 
   presentContextMenuAt(html, clientX, clientY, {
     focusFirst,
-    menuKey: `thm:${rawTree.id}`,
-    nodeId: null,
     menuLabel: 'Theorem actions',
   });
 }
 
-function openNodeContextMenu(nodeId, clientX, clientY, fromStub = false, { focusFirst = false, menuKey = '' } = {}) {
+function openNodeContextMenu(nodeId, clientX, clientY, fromStub = false, { focusFirst = false } = {}) {
   const node = state.scene?.nodesById.get(nodeId);
   if (!node) return;
   const stale = isBoardStale();
@@ -8377,11 +8322,8 @@ function openNodeContextMenu(nodeId, clientX, clientY, fromStub = false, { focus
     ${buildPopoverHistoryBarHTML()}
   `;
 
-  const resolvedKey = menuKey || (fromStub ? `stub:${node.id}` : `node:${node.id}`);
   presentContextMenuAt(html, clientX, clientY, {
     focusFirst,
-    menuKey: resolvedKey,
-    nodeId: node.id,
     menuLabel: 'Sequent actions',
   });
 }
@@ -8390,9 +8332,8 @@ function presentContextMenuAt(
   html,
   clientX,
   clientY,
-  { focusFirst = false, menuKey = '', nodeId = null, menuLabel = 'Proof actions' } = {},
+  { focusFirst = false, menuLabel = 'Proof actions' } = {},
 ) {
-  cancelPendingStageMenuOpen();
   nodeContextMenu.setAttribute('aria-label', menuLabel);
   nodeContextMenu.innerHTML = html;
 
@@ -8403,9 +8344,6 @@ function presentContextMenuAt(
       item.setAttribute('role', 'menuitem');
     });
   }
-
-  activeContextMenuKey = menuKey;
-  state.ui.openMenuNodeId = nodeId;
 
   showAnchoredPopoverAtPoint(nodeContextMenu, menuCursorAnchor, '--menu-cursor-anchor', {
     x: clientX,
@@ -8618,7 +8556,7 @@ function computeRenderSignature() {
   const mqKey = mq ? `${mq.minX.toFixed(1)},${mq.minY.toFixed(1)},${mq.maxX.toFixed(1)},${mq.maxY.toFixed(1)}` : '';
   const passiveDragCount = u.passiveMoveTreeIds ? u.passiveMoveTreeIds.size : 0;
   const hasScene = state.scene ? 1 : 0;
-  return `${hasScene}|${sceneEpoch}|${noteSpringEpoch}|${boardSelectionEpoch}|${renderer.resizeEpoch}|${c.x.toFixed(3)}|${c.y.toFixed(3)}|${c.zoom.toFixed(4)}|${u.theme}|${u.fontScalePct}|${u.compactGamma}|${u.showLinks}|${u.minimapOpen}|${u.selectedNodeId}|${u.openMenuNodeId}|${u.hoveredNodeId}|${u.hoveredBarNodeId}|${u.hoveredStubTargetId}|${u.hoveredCapPortTreeId}|${u.connectTargetNodeId}|${wireKey}|${nWireKey}|${mqKey}|${passiveDragCount}|${u.passiveMoveBranchId}|${u.hoveredNoteId}|${u.focusedNoteId}|${u.hoveredNoteAnchorNodeId}|${u.hoveredSymbol}|${u.activeSourceLine}`;
+  return `${hasScene}|${sceneEpoch}|${noteSpringEpoch}|${boardSelectionEpoch}|${renderer.resizeEpoch}|${c.x.toFixed(3)}|${c.y.toFixed(3)}|${c.zoom.toFixed(4)}|${u.theme}|${u.fontScalePct}|${u.compactGamma}|${u.showLinks}|${u.minimapOpen}|${u.selectedNodeId}|${u.hoveredNodeId}|${u.hoveredBarNodeId}|${u.hoveredStubTargetId}|${u.hoveredCapPortTreeId}|${u.connectTargetNodeId}|${wireKey}|${nWireKey}|${mqKey}|${passiveDragCount}|${u.passiveMoveBranchId}|${u.hoveredNoteId}|${u.focusedNoteId}|${u.hoveredNoteAnchorNodeId}|${u.hoveredSymbol}|${u.activeSourceLine}`;
 }
 
 function renderSceneNow() {

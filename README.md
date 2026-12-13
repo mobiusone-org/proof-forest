@@ -12,7 +12,7 @@ An interactive proof environment for **Lean 4** that visualizes and builds forma
   - Renders theorems as sequent derivation trees ($\Gamma \vdash \varphi$) with horizontal inference bars and rule labels, packed automatically without overlap.
   - Freely move trees, detach premise subtrees, attach notes to sequents or the canvas, switch between bottom-up (`Gentzen`) and `Top-Down` orientations, compact long $\Gamma$ contexts, fold deep premises, inspect cross-theorem links, and navigate via a resizable `OVERVIEW` minimap.
 - **Interactive Proof Construction**
-  - Click any open goal (`sorry`) to inspect its context $\Gamma$ and apply context-aware inference rule suggestions synthesized from hypotheses, logical connectives, and in-scope or imported theorems — or enter custom Lean 4 tactics.
+  - Right-click any open goal (`sorry`) — or select it to inspect its context $\Gamma$ in the `Inspector` — to apply context-aware inference rule suggestions synthesized from hypotheses, logical connectives, and in-scope or imported theorems, or enter custom Lean 4 tactics.
   - Create new theorems on the canvas, extract open subgoals into standalone lemmas, and drag a proven theorem's `○` port onto an open `sorry` goal to apply it (automatically reordering declarations when needed).
 - **Two-Way Sync with Lean 4 (`Board` & `Code` Views)**
   - Toggle between a whiteboard-first view (`Board`) and an editor-first view (`Code`); selecting a sequent highlights the corresponding proof line, while editing `.lean` code re-verifies with Lean 4 and preserves custom whiteboard positions.
@@ -62,7 +62,7 @@ Open `http://127.0.0.1:8420` in your browser.
 | **Drag theorem caption / conclusion** | Move an entire derivation tree (anchored notes follow) |
 | **Drag caption `○` port** | Apply a proven theorem onto an open `sorry` goal |
 | **Drag premise sequent** | Detach a subtree onto free space (double-click `◦ ⊢ φ` stub to reattach) |
-| **Click open goal (`sorry`) / Right-click sequent** | Apply inference rules, extract a standalone theorem, fold premises, or reset to `sorry` |
+| **Right-click sequent** | Apply inference rules, extract a standalone theorem, fold premises, or reset to `sorry` |
 | **Right-click empty canvas · `T` / `N`** | Create a new theorem (`T`) or note (`N`; `⇧N` attaches to the selected sequent) |
 | **`Board` / `Code` (`⌘\`) · Fullscreen (`\`)** | Switch whiteboard-first / code-first view · Toggle fullscreen whiteboard (`E` / `B` toggle side panes) |
 | **`\to` + `Space` / `Tab`** | Expand Lean 4 math abbreviations in `Source`, `Inspector`, and dialogs (`?` opens full reference) |

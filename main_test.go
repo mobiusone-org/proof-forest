@@ -439,7 +439,48 @@ func TestEmbeddedWebAssetsCSPAndProxyAuthURLs(t *testing.T) {
 	mux.ServeHTTP(recSt, newAppJSONReq(t, http.MethodGet, "/api/status", "proof.example.edu", "", nil))
 	var st server.StatusResponse
 	mustDecodeJSON(t, recSt, http.StatusOK, &st)
-	if st.AuthLoginURL != "/oauth2/sign_in" || st.AuthLogoutURL != "/oauth2/sign_out" {
-		t.Fatalf("expected proxy auth login/logout URLs in /api/status, got %+v", st)
+	if st.AuthLoginURL != "/oauth2/sign_in" || st.AuthLogoutURL != "/oauth2/sign_out" || !st.AllowPublicListing {
+		t.Fatalf("expected proxy auth login/logout URLs and allowPublicListing=true in /api/status, got %+v", st)
+	}
+}
+
+func TestParseOptionalBoolAndPlaygroundFrontendContracts(t *testing.T) {
+	if v, err := parseOptionalBool(""); err != nil || v != nil {
+		t.Fatalf("expected empty string -> (nil, nil), got (%v, %v)", v, err)
+	}
+	for _, tr := range []string{"true", "TRUE", "1", "yes", "on"} {
+		v, err := parseOptionalBool(tr)
+		if err != nil || v == nil || !*v {
+			t.Fatalf("expected %q -> true, got (%v, %v)", tr, v, err)
+		}
+	}
+	for _, fl := range []string{"false", "FALSE", "0", "no", "off"} {
+		v, err := parseOptionalBool(fl)
+		if err != nil || v == nil || *v {
+			t.Fatalf("expected %q -> false, got (%v, %v)", fl, v, err)
+		}
+	}
+	if _, err := parseOptionalBool("invalid-bool"); err == nil {
+		t.Fatalf("expected invalid boolean value to fail-closed")
+	}
+
+	appJS, err := fs.ReadFile(embeddedAssets, "web/js/app.js")
+	if err != nil {
+		t.Fatalf("read embedded app.js: %v", err)
+	}
+	for _, token := range []string{"'PLAYGROUND'", "'Playground'", "'Sign in to Save'", "'New Scratch'", "openLocalScratchWorkspace", "prepareForSignOut"} {
+		if !strings.Contains(string(appJS), token) {
+			t.Fatalf("expected web/js/app.js to contain %s", token)
+		}
+	}
+
+	wsJS, err := fs.ReadFile(embeddedAssets, "web/js/workspace.js")
+	if err != nil {
+		t.Fatalf("read embedded workspace.js: %v", err)
+	}
+	for _, token := range []string{"'owned-dirty'", "openLocalScratchWorkspace", "hasUnsavedOwnedEdits", "prepareForSignOut"} {
+		if !strings.Contains(string(wsJS), token) {
+			t.Fatalf("expected web/js/workspace.js to contain %s", token)
+		}
 	}
 }

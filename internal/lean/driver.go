@@ -291,13 +291,13 @@ func (s *stubProverDriver) Elaborate(ctx context.Context, _ DispatchContext, fil
 			Line:     1,
 			Column:   1,
 			Severity: "info",
-			Message:  s.displayName + " kernel worker is not configured yet; Source Studio editing and workspace storage are active.",
+			Message:  s.displayName + " kernel integration is planned for a future release; Source Studio editing and workspace storage are active.",
 		}},
 	}, nil
 }
 
 func (s *stubProverDriver) Mutate(_ context.Context, _ DispatchContext, _ MutateRequest, _ map[string]string) (*MutateResponse, error) {
-	return nil, errors.New(s.displayName + " kernel worker is not configured for interactive whiteboard edits")
+	return nil, errors.New(s.displayName + " kernel integration is planned for a future release; interactive whiteboard edits are not available yet")
 }
 
 func (s *stubProverDriver) ExtractEmbeddedLayout(source string) *SidecarLayout {

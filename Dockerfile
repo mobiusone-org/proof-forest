@@ -1,5 +1,7 @@
 # Container 1: Lightweight Proof Forest Web & API Server (zero Lean toolchain inside)
-FROM golang:alpine AS builder
+FROM --platform=$BUILDPLATFORM golang:alpine AS builder
+ARG TARGETOS
+ARG TARGETARCH
 
 WORKDIR /src
 COPY go.mod ./
@@ -8,7 +10,7 @@ COPY internal/ ./internal/
 COPY web/ ./web/
 COPY examples/ ./examples/
 
-RUN CGO_ENABLED=0 go build -ldflags="-s -w" -o /out/proof-forest .
+RUN CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH} go build -ldflags="-s -w" -o /out/proof-forest .
 
 FROM alpine:3.21
 

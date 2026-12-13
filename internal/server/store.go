@@ -32,6 +32,7 @@ const (
 	maxZipEntries                = 250
 	maxZipTotalBytes             = 32 << 20 // 32 MiB
 	defaultMaxWorkspacesPerOwner = 64
+	defaultMaxPublicListed       = 100
 	defaultStarterLeanSource     = "-- Lean 4 Proof Forest Workspace\n\ntheorem starter_goal (P Q : Prop) (hp : P) (hpq : P → Q) : Q := by\n  sorry\n"
 )
 
@@ -42,6 +43,8 @@ var (
 	ErrWorkspaceReadOnly = errors.New("workspace is read-only; fork it to save changes")
 	// ErrWorkspaceQuotaExceeded indicates an owner reached the maximum workspace count (`HTTP 403`).
 	ErrWorkspaceQuotaExceeded = errors.New("workspace limit reached for current user")
+	// ErrPublicListingDisabled indicates setting `visibility: "public"` is disallowed by server policy (`HTTP 403`).
+	ErrPublicListingDisabled = errors.New("server-wide public workspace listing is disabled on this server")
 	// ErrWorkspaceSizeLimit indicates a workspace exceeded the per-workspace file count or byte cap (`HTTP 413`).
 	ErrWorkspaceSizeLimit = errors.New("workspace size limit exceeded")
 )
@@ -108,6 +111,8 @@ type StoreConfig struct {
 	ReadOnlyDisk          bool
 	LegacyOwner           string
 	MaxWorkspacesPerOwner int
+	MaxPublicListed       int
+	AllowPublicListing    *bool
 }
 
 // DefaultStoreConfig builds the baseline `StoreConfig` for a given `AUTH_MODE`.
@@ -117,11 +122,13 @@ func DefaultStoreConfig(authMode string) StoreConfig {
 		SharedMode:            mode != AuthModeNone,
 		ReadOnlyDisk:          mode == AuthModePublic,
 		MaxWorkspacesPerOwner: defaultMaxWorkspacesPerOwner,
+		MaxPublicListed:       defaultMaxPublicListed,
 	}
 }
 
 // Store abstracts workspace persistence so `Server` stays decoupled from concrete filesystem storage.
 type Store interface {
+	AllowPublicListing() bool
 	GetWorkspaceMeta(wsID string) (WorkspaceMeta, bool)
 	ListWorkspaces(p Principal) ([]WorkspaceMeta, error)
 	CreateWorkspace(ownerID, title string) (*WorkspaceSnapshot, error)
@@ -150,6 +157,8 @@ type WorkspaceStore struct {
 	readOnlyDisk          bool
 	legacyOwner           string
 	maxWorkspacesPerOwner int
+	maxPublicListed       int
+	allowPublicListing    bool
 	systemOrder           []string
 	systemSnaps           map[string]WorkspaceSnapshot
 
@@ -217,6 +226,14 @@ func NewWorkspaceStore(examplesFS fs.FS, rootDir string, cfg StoreConfig) (*Work
 	if maxPerOwner <= 0 {
 		maxPerOwner = defaultMaxWorkspacesPerOwner
 	}
+	maxPublic := cfg.MaxPublicListed
+	if maxPublic <= 0 {
+		maxPublic = defaultMaxPublicListed
+	}
+	allowPublicListing := true
+	if cfg.AllowPublicListing != nil {
+		allowPublicListing = *cfg.AllowPublicListing
+	}
 
 	legacyOwner := strings.TrimSpace(cfg.LegacyOwner)
 	if legacyOwner != "" {
@@ -258,6 +275,8 @@ func NewWorkspaceStore(examplesFS fs.FS, rootDir string, cfg StoreConfig) (*Work
 		readOnlyDisk:          cfg.ReadOnlyDisk,
 		legacyOwner:           legacyOwner,
 		maxWorkspacesPerOwner: maxPerOwner,
+		maxPublicListed:       maxPublic,
+		allowPublicListing:    allowPublicListing,
 		metaIndex:             make(map[string]WorkspaceMeta),
 		wsLocks:               make(map[string]*sync.RWMutex),
 		reservedOwners:        make(map[string]string),
@@ -424,6 +443,10 @@ func AnnotateSnapshotForPrincipal(snap *WorkspaceSnapshot, p Principal) {
 		return
 	}
 	snap.WorkspaceMeta = AnnotateMetaForPrincipal(snap.WorkspaceMeta, p)
+}
+
+func (s *WorkspaceStore) AllowPublicListing() bool {
+	return s.allowPublicListing
 }
 
 func (s *WorkspaceStore) GetWorkspaceMeta(wsID string) (WorkspaceMeta, bool) {
@@ -1207,7 +1230,7 @@ func (s *WorkspaceStore) ListWorkspaces(p Principal) ([]WorkspaceMeta, error) {
 	for _, meta := range s.metaIndex {
 		if CanWriteWorkspace(meta, p) {
 			owned = append(owned, AnnotateMetaForPrincipal(meta, p))
-		} else if s.sharedMode && meta.Visibility == VisibilityPublic && meta.OwnerID != OwnerSystem {
+		} else if s.sharedMode && s.allowPublicListing && meta.Visibility == VisibilityPublic && meta.OwnerID != OwnerSystem {
 			sharedPublic = append(sharedPublic, AnnotateMetaForPrincipal(meta, p))
 		}
 	}
@@ -1223,6 +1246,9 @@ func (s *WorkspaceStore) ListWorkspaces(p Principal) ([]WorkspaceMeta, error) {
 	}
 	sortByUpdatedDesc(owned)
 	sortByUpdatedDesc(sharedPublic)
+	if s.maxPublicListed > 0 && len(sharedPublic) > s.maxPublicListed {
+		sharedPublic = sharedPublic[:s.maxPublicListed]
+	}
 
 	out := make([]WorkspaceMeta, 0, len(owned)+len(sharedPublic)+len(s.systemOrder))
 	out = append(out, owned...)
@@ -1458,6 +1484,9 @@ func (s *WorkspaceStore) UpdateWorkspaceMeta(wsID, newTitle, activeFile, visibil
 		normVis, vErr := NormalizeVisibility(visibility)
 		if vErr != nil {
 			return nil, vErr
+		}
+		if normVis == VisibilityPublic && !s.allowPublicListing {
+			return nil, ErrPublicListingDisabled
 		}
 		meta.Visibility = normVis
 	}

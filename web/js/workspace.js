@@ -14,6 +14,8 @@ import {
 const PLAYGROUND_DRAFT_STORAGE_KEY = 'proof-forest.playgroundDraft.v1';
 const MAX_DRAFT_STORAGE_CHARS = 2_400_000;
 const MAX_DRAFT_AGE_MS = 7 * 24 * 60 * 60 * 1000;
+const DEFAULT_STARTER_LEAN_SOURCE =
+  '-- Lean 4 Proof Forest Workspace\n\ntheorem starter_goal (P Q : Prop) (hp : P) (hpq : P → Q) : Q := by\n  sorry\n';
 
 export function hasModuleImports(source, filename = '') {
   if (!source) return false;
@@ -124,6 +126,7 @@ export class WorkspaceController {
       userId: '',
       canPersist: true,
       canExecute: true,
+      allowPublicListing: true,
       gitDetected: false,
       gitAmbientEnabled: false,
       authLoginUrl: '',
@@ -138,6 +141,7 @@ export class WorkspaceController {
       ownerLabel: '',
       visibility: 'private',
       canWrite: true,
+      unsavedLocalBuffer: false,
       activePath: '',
       vcsMode: '',
       gitBranch: '',
@@ -149,17 +153,20 @@ export class WorkspaceController {
     this._saveTimer = null;
     this._draftTimer = null;
     this._draftPersistedOk = true;
+    this._signingOut = false;
     this._inFlightSaves = 0;
     this._elabAbort = null;
   }
 
   setSessionStatus(status = {}) {
+    this._signingOut = false;
     this.session = {
       authMode: status.authMode || 'none',
       authenticated: status.authenticated !== undefined ? Boolean(status.authenticated) : true,
       userId: status.userId || '',
       canPersist: status.canPersist !== undefined ? Boolean(status.canPersist) : true,
       canExecute: status.canExecute !== undefined ? Boolean(status.canExecute) : true,
+      allowPublicListing: status.allowPublicListing !== undefined ? Boolean(status.allowPublicListing) : true,
       gitDetected: Boolean(status.gitDetected),
       gitAmbientEnabled: Boolean(status.gitAmbientEnabled),
       authLoginUrl: status.authLoginUrl || '',
@@ -173,11 +180,36 @@ export class WorkspaceController {
 
   hasUnsavedPlaygroundEdits() {
     if (this.canWriteCurrent) return false;
-    if (!this.current.id && this.current.files.size > 0) return true;
+    if (!this.current.id && this.current.unsavedLocalBuffer && this.current.files.size > 0) return true;
     for (const rec of this.current.files.values()) {
       if (rec.dirty) return true;
     }
     return false;
+  }
+
+  hasUnsavedOwnedEdits() {
+    if (!this.canWriteCurrent || !this.current.id) return false;
+    for (const rec of this.current.files.values()) {
+      if (rec.dirty) return true;
+    }
+    return false;
+  }
+
+  prepareForSignOut() {
+    this._signingOut = true;
+    this.clearBrowserDraft();
+  }
+
+  _hasDormantAuthenticatedDraftInStorage() {
+    if (this.session.authenticated) return false;
+    try {
+      const raw = localStorage.getItem(PLAYGROUND_DRAFT_STORAGE_KEY);
+      if (!raw) return false;
+      const parsed = JSON.parse(raw);
+      return Boolean(typeof parsed?.actorUserId === 'string' && parsed.actorUserId.trim());
+    } catch {
+      return false;
+    }
   }
 
   clearBrowserDraft() {
@@ -192,7 +224,7 @@ export class WorkspaceController {
   }
 
   scheduleBrowserDraftSave(delayMs = 350) {
-    if (this.canWriteCurrent) return;
+    if (this._signingOut) return;
     if (this._draftTimer) clearTimeout(this._draftTimer);
     this._draftTimer = setTimeout(() => {
       this._draftTimer = null;
@@ -205,13 +237,24 @@ export class WorkspaceController {
       clearTimeout(this._draftTimer);
       this._draftTimer = null;
     }
+    if (this._signingOut) {
+      return false;
+    }
     if (captureLive) {
       this.captureOutgoingState();
     }
+
+    const isOwnedDirtyMode = !forceEmergency && this.canWriteCurrent;
     if (!forceEmergency) {
-      if (this.canWriteCurrent) return false;
-      if (!this.hasUnsavedPlaygroundEdits()) {
-        this.clearBrowserDraft();
+      if (isOwnedDirtyMode) {
+        if (!this.hasUnsavedOwnedEdits()) {
+          this.clearBrowserDraft();
+          return false;
+        }
+      } else if (!this.hasUnsavedPlaygroundEdits()) {
+        if (!this._hasDormantAuthenticatedDraftInStorage()) {
+          this.clearBrowserDraft();
+        }
         return false;
       }
     } else if (this.current.files.size === 0) {
@@ -220,18 +263,27 @@ export class WorkspaceController {
 
     const files = [];
     for (const rec of this.current.files.values()) {
+      if (isOwnedDirtyMode && !rec.dirty) continue;
       const normLayout = normalizeLayout(rec.layout);
       const entry = {
         path: rec.path,
         source: rec.source,
       };
+      if (isOwnedDirtyMode) {
+        entry.baseSavedSource = rec.savedSource;
+      }
       if (hasNonDefaultLayout(normLayout)) {
         entry.layout = normLayout;
       }
       files.push(entry);
     }
+    if (files.length === 0) {
+      return false;
+    }
     const payload = JSON.stringify({
       version: 1,
+      draftKind: isOwnedDirtyMode ? 'owned-dirty' : 'playground',
+      authMode: this.session.authMode || 'none',
       savedAt: Date.now(),
       actorUserId: this.session.authenticated ? (this.session.userId || '') : '',
       baseWorkspaceId: forceEmergency ? '' : (this.current.id || ''),
@@ -277,17 +329,23 @@ export class WorkspaceController {
       for (const item of parsed.files) {
         if (!item || typeof item.source !== 'string') continue;
         const normPath = normalizeClientSourcePath(item.path);
-        cleanFiles.push({
+        const cleanItem = {
           path: normPath,
           source: item.source,
           layout: normalizeLayout(item.layout),
-        });
+        };
+        if (typeof item.baseSavedSource === 'string') {
+          cleanItem.baseSavedSource = item.baseSavedSource;
+        }
+        cleanFiles.push(cleanItem);
       }
       if (cleanFiles.length === 0) {
         this.clearBrowserDraft();
         return null;
       }
       return {
+        draftKind: parsed.draftKind === 'owned-dirty' ? 'owned-dirty' : 'playground',
+        authMode: typeof parsed.authMode === 'string' ? parsed.authMode.trim() : '',
         actorUserId: typeof parsed.actorUserId === 'string' ? parsed.actorUserId.trim() : '',
         baseWorkspaceId: typeof parsed.baseWorkspaceId === 'string' ? parsed.baseWorkspaceId.trim() : '',
         title: typeof parsed.title === 'string' && parsed.title.trim() ? parsed.title.trim() : 'Recovered Draft',
@@ -378,13 +436,22 @@ export class WorkspaceController {
     this.workspaces = listData.workspaces || [];
 
     let draft = this._readSavedBrowserDraft();
-    if (
-      draft?.actorUserId &&
-      this.session.authenticated &&
-      this.session.userId &&
-      draft.actorUserId !== this.session.userId
-    ) {
+    let preserveDormantAuthDraft = false;
+    if (draft?.draftKind === 'owned-dirty' && draft.authMode && draft.authMode !== this.session.authMode) {
       this.clearBrowserDraft();
+      draft = null;
+    }
+    if (draft?.actorUserId) {
+      if (!this.session.authenticated) {
+        // Keep the signed-in user's draft sealed in storage without hydrating it into an unauthenticated
+        // session (protecting shared terminals while allowing seamless recovery once SSO re-authenticates).
+        draft = null;
+        preserveDormantAuthDraft = true;
+      } else if (this.session.userId && draft.actorUserId !== this.session.userId) {
+        this.clearBrowserDraft();
+        draft = null;
+      }
+    } else if (draft?.draftKind === 'owned-dirty' && !this.session.authenticated) {
       draft = null;
     }
     const trimmedUrlWs = String(urlWsId || '').trim();
@@ -399,6 +466,7 @@ export class WorkspaceController {
 
     if (draft) {
       const shouldRestore =
+        draft.draftKind === 'owned-dirty' ||
         !draft.baseWorkspaceId ||
         !this.session.canPersist ||
         !preferredWsId ||
@@ -465,6 +533,96 @@ export class WorkspaceController {
             });
             return;
           }
+          if (draft.draftKind === 'owned-dirty') {
+            this.current.files.clear();
+            this._hydrateSnapshot(baseSnap);
+            const applicable = [];
+            const conflictedPaths = [];
+            for (const df of draft.files) {
+              const existing = this.current.files.get(df.path);
+              const dfLayout = normalizeLayout(df.layout);
+              const dfLayoutSig = canonicalLayoutSig(dfLayout);
+              if (existing) {
+                if (existing.savedSource === df.source && existing.savedLayoutSig === dfLayoutSig) {
+                  continue;
+                }
+                if (df.baseSavedSource !== undefined && existing.savedSource !== df.baseSavedSource) {
+                  conflictedPaths.push(df.path);
+                }
+                applicable.push({ df, existing, dfLayout });
+              } else {
+                conflictedPaths.push(df.path);
+                applicable.push({ df, existing: null, dfLayout });
+              }
+            }
+
+            let applyDirty = applicable.length > 0;
+            if (applyDirty && conflictedPaths.length > 0 && typeof this.cb.onConfirmDirtyDraftConflict === 'function') {
+              applyDirty = Boolean(
+                await this.cb.onConfirmDirtyDraftConflict({
+                  title: baseSnap.title || draft.baseWorkspaceId,
+                  paths: conflictedPaths,
+                }),
+              );
+            }
+
+            if (applyDirty) {
+              for (const { df, existing, dfLayout } of applicable) {
+                if (existing) {
+                  existing.source = df.source;
+                  existing.layout = dfLayout;
+                  existing.forest = null;
+                  existing.elaboratedSource = null;
+                  existing.elaboratedAtRev = 0;
+                  this._recomputeDirty(existing);
+                } else {
+                  this.current.files.set(df.path, {
+                    path: df.path,
+                    source: df.source,
+                    savedSource: '',
+                    layout: dfLayout,
+                    savedLayoutSig: '',
+                    dirty: true,
+                    saving: false,
+                    forest: null,
+                    elaboratedSource: null,
+                    elaboratedAtRev: 0,
+                    camera: null,
+                    selectedNodeId: null,
+                    undoStack: [],
+                    redoStack: [],
+                    pendingLayoutMigrations: [],
+                  });
+                }
+              }
+              this.current.sourceRev++;
+              if (draft.activePath && this.current.files.has(draft.activePath)) {
+                this.current.activePath = draft.activePath;
+              }
+            } else {
+              this.clearBrowserDraft();
+            }
+
+            this.cb.onWorkspaceListChanged?.();
+            const active = this.activeFile;
+            if (active?.forest && !applyDirty) {
+              this.cb.onActivateFile(active, { fitAfter: true });
+            } else if (active && baseSnap.elaborationSkipped && !applyDirty) {
+              this.cb.onActivateFile(active, { fitAfter: false, elaborationSkipped: baseSnap.elaborationSkipped });
+            } else if (active) {
+              await this._elaborateAndActivate(active, { fitAfter: true });
+            }
+            this.cb.onTreeChanged?.();
+            this.cb.onWorkspaceGitChanged?.(this.current.id);
+            if (applyDirty) {
+              this.cb.onDraftRestored?.({
+                baseWorkspaceId: draft.baseWorkspaceId,
+                canPersist: this.session.canPersist,
+                ownedDirty: true,
+              });
+            }
+            return;
+          }
           // Base workspace is already writable by the signed-in user; discard obsolete playground draft.
           this.clearBrowserDraft();
         } catch {
@@ -482,7 +640,7 @@ export class WorkspaceController {
       targetId = logicWs ? logicWs.id : (this.workspaces[0]?.id || '');
     }
     if (targetId) {
-      await this.openWorkspace(targetId);
+      await this.openWorkspace(targetId, '', { clearDraft: !preserveDormantAuthDraft });
     } else {
       this.cb.onWorkspaceListChanged?.();
     }
@@ -529,6 +687,7 @@ export class WorkspaceController {
       ownerLabel: snap.ownerLabel || '',
       visibility: snap.visibility || 'private',
       canWrite: snap.canWrite !== undefined ? Boolean(snap.canWrite && this.session.canPersist) : Boolean(this.session.canPersist && snap.id),
+      unsavedLocalBuffer: isUnsavedLocal,
       activePath: snap.activeFile || snap.files?.[0]?.path || '',
       vcsMode: snap.vcsMode || '',
       gitBranch: snap.gitBranch || '',
@@ -575,7 +734,29 @@ export class WorkspaceController {
 
   async applyGitSnapshot(snap, { fitAfter = false, clearFiles = false, refreshList = true } = {}) {
     if (!snap) return null;
+    this.clearBrowserDraft();
     return this._applySnapshot(snap, { fitAfter, clearFiles, refreshList, skipGitRefresh: true });
+  }
+
+  async openLocalScratchWorkspace({ title = 'Scratch Playground' } = {}) {
+    this._abortPendingElaboration();
+    if (!this._hasDormantAuthenticatedDraftInStorage()) {
+      this.clearBrowserDraft();
+    }
+    const cleanTitle = String(title || '').trim() || 'Scratch Playground';
+    return this._applySnapshot(
+      {
+        id: '',
+        title: cleanTitle,
+        fileCount: 1,
+        canWrite: false,
+        unsavedLocalBuffer: false,
+        visibility: 'private',
+        activeFile: 'Main.lean',
+        files: [{ path: 'Main.lean', source: DEFAULT_STARTER_LEAN_SOURCE }],
+      },
+      { fitAfter: true, clearFiles: true, refreshList: false },
+    );
   }
 
   async cloneGitRepository({ remoteUrl, branch = '', title = '', sidecarTracked = true }) {
@@ -689,6 +870,7 @@ export class WorkspaceController {
     this.captureOutgoingState();
     this.current.id = '';
     this.current.canWrite = false;
+    this.current.unsavedLocalBuffer = true;
     this.current.ownerId = '';
     this.current.ownerLabel = '';
     this.current.visibility = 'private';
@@ -750,6 +932,7 @@ export class WorkspaceController {
     const data = await api.deleteWorkspace(wsId);
     this.workspaces = data.workspaces || [];
     if (deletingCurrent) {
+      this.clearBrowserDraft();
       this.current.id = '';
       this.current.activePath = '';
       this.current.files.clear();
@@ -811,9 +994,7 @@ export class WorkspaceController {
     if (currentLayout) cur.layout = normalizeLayout(currentLayout);
     const wasDirty = cur.dirty;
     this._recomputeDirty(cur);
-    if (!this.canWriteCurrent) {
-      this.scheduleBrowserDraftSave();
-    }
+    this.scheduleBrowserDraftSave();
     if (cur.dirty !== wasDirty) {
       this.cb.onTreeChanged?.();
     } else {
@@ -828,8 +1009,8 @@ export class WorkspaceController {
     this._recomputeDirty(cur);
     this.cb.onSyncStatusChanged?.();
 
+    this.scheduleBrowserDraftSave();
     if (!this.canWriteCurrent) {
-      this.scheduleBrowserDraftSave();
       return;
     }
 
@@ -992,6 +1173,7 @@ export class WorkspaceController {
           setActive,
         });
       } catch (err) {
+        this.flushBrowserDraftSync({ captureLive: false });
         this._notifyIfWorkspaceMissing(savingWsId, err);
         throw err;
       }
@@ -1027,6 +1209,12 @@ export class WorkspaceController {
           activeRec.elaboratedSource = data.forest.source || activeRec.source;
           activeRec.elaboratedAtRev = this.current.sourceRev;
         }
+      }
+
+      if (!this.hasUnsavedOwnedEdits()) {
+        this.clearBrowserDraft();
+      } else {
+        this.scheduleBrowserDraftSave(60);
       }
 
       return data;
@@ -1236,6 +1424,7 @@ export class WorkspaceController {
     }
     const snap = data.workspace;
     const newPath = data.newPath || normNew;
+    this.clearBrowserDraft();
     this._hydrateSnapshot(snap);
 
     if (oldRec && this.current.files.has(newPath)) {
@@ -1275,6 +1464,7 @@ export class WorkspaceController {
       this._notifyIfWorkspaceMissing(targetWsId, err);
       throw err;
     }
+    this.clearBrowserDraft();
     await this._applySnapshot(snap, {
       fitAfter: (active) => !active.camera,
       clearFiles: false,
@@ -1301,6 +1491,7 @@ export class WorkspaceController {
       else if (!mergeIntoCurrent) qs.set('title', zipFile.name.replace(/\.zip$/i, ''));
 
       const snap = await api.importWorkspaceZip(qs.toString(), await zipFile.arrayBuffer());
+      this.clearBrowserDraft();
       return this._applySnapshot(snap, {
         fitAfter: mergeIntoCurrent ? (active) => !active.camera : true,
         clearFiles: !mergeIntoCurrent,

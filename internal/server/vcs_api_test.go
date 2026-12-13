@@ -174,3 +174,48 @@ func TestGitRestrictHostsEnforcedOnServerAndCredentialsAPI(t *testing.T) {
 		t.Fatalf("expected 200 for allowed Git credential host, got %d: %s", recAllowedCred.Code, recAllowedCred.Body.String())
 	}
 }
+
+func TestGuestPlaygroundStatusExposesGitDetectedWithoutAmbientLeak(t *testing.T) {
+	if !vcs.DetectGit() {
+		t.Skip("git binary not installed")
+	}
+
+	rootFS, webSub := fixtureAssetsFS(t)
+	openProxyAuth, err := NewAuthenticator(AuthConfig{
+		Mode:                  AuthModeProxy,
+		AllowPublicPlayground: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv, err := NewWithWorkspaces(
+		rootFS,
+		t.TempDir(),
+		WithAuthenticator(openProxyAuth),
+		WithStoreConfig(StoreConfig{SharedMode: true}),
+		WithWorkerDispatcher(defaultMockDispatcher()),
+		WithVCSConfig(VCSConfig{MasterKeyRaw: "test-master-key"}),
+	)
+	if err != nil {
+		t.Fatalf("NewWithWorkspaces: %v", err)
+	}
+	srv.AddAllowedHosts("proof.example.edu")
+	mux := http.NewServeMux()
+	srv.RegisterRoutes(mux, webSub)
+
+	recGuest := httptest.NewRecorder()
+	mux.ServeHTTP(recGuest, newProxyReq(t, http.MethodGet, "/api/status", "", nil))
+	if recGuest.Code != http.StatusOK {
+		t.Fatalf("guest /api/status: %d %s", recGuest.Code, recGuest.Body.String())
+	}
+	var st StatusResponse
+	if err := json.Unmarshal(recGuest.Body.Bytes(), &st); err != nil {
+		t.Fatalf("decode guest status: %v", err)
+	}
+	if !st.CanExecute || st.CanPersist {
+		t.Fatalf("expected guest playground canExecute=true canPersist=false, got %+v", st)
+	}
+	if !st.GitDetected || st.GitAmbientEnabled {
+		t.Fatalf("expected guest playground gitDetected=true gitAmbientEnabled=false, got %+v", st)
+	}
+}

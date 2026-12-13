@@ -21,6 +21,8 @@ import {
 } from './history.js';
 import {
   computeForestLayout,
+  computeLemmaLinkEndpoints,
+  computeSmoothWireCurve,
   resolveStageClickTarget,
   normalizeMarqueeBox,
   queryMarqueeSelection,
@@ -4014,10 +4016,7 @@ function wireCanvasInteractions() {
     };
     state.ui.activeConnectDrag = {
       fromTreeId: rawTree.id,
-      x1: startX,
-      y1: startY,
-      x2: world.x,
-      y2: world.y,
+      ...computeSmoothWireCurve(startX, startY, world.x, world.y),
       hasTarget: false,
     };
     canvasStage.classList.add('is-dragging');
@@ -4839,12 +4838,30 @@ function wireCanvasInteractions() {
       }
       state.drag.targetNodeId = matchedTarget ? matchedTarget.id : null;
       state.ui.connectTargetNodeId = state.drag.targetNodeId;
+      let snapEp = null;
+      if (matchedTarget && state.scene) {
+        const fromTree = state.scene.treesById.get(state.drag.fromTreeId) || null;
+        const fromCap = state.scene.captions.find((c) => c.treeId === state.drag.fromTreeId) || null;
+        snapEp = computeLemmaLinkEndpoints(fromTree, fromCap, matchedTarget, {
+          typoScale: getTypographyMetrics().scale,
+        });
+      }
+      const wireCurve = snapEp || computeSmoothWireCurve(
+        state.drag.startX,
+        state.drag.startY,
+        matchedTarget ? matchedTarget.cx : world.x,
+        matchedTarget ? matchedTarget.cy : world.y,
+      );
       state.ui.activeConnectDrag = {
         fromTreeId: state.drag.fromTreeId,
-        x1: state.drag.startX,
-        y1: state.drag.startY,
-        x2: matchedTarget ? matchedTarget.cx : world.x,
-        y2: matchedTarget ? matchedTarget.cy : world.y,
+        x1: wireCurve.x1,
+        y1: wireCurve.y1,
+        cp1x: wireCurve.cp1x,
+        cp1y: wireCurve.cp1y,
+        cp2x: wireCurve.cp2x,
+        cp2y: wireCurve.cp2y,
+        x2: wireCurve.x2,
+        y2: wireCurve.y2,
         hasTarget: Boolean(matchedTarget),
       };
       return;

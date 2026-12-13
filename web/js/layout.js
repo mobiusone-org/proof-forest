@@ -43,6 +43,7 @@ export function computeForestLayout(forest, layout = null, options = {}) {
   const stubs = [];
   const connectors = [];
   const captions = [];
+  const captionsByTreeId = new Map();
   const lemmaArcs = [];
   const metaArcs = [];
   const noteConnectors = [];
@@ -561,6 +562,7 @@ export function computeForestLayout(forest, layout = null, options = {}) {
         h: CAPTION_H,
       };
       captions.push(capObj);
+      captionsByTreeId.set(bt.tree.id, capObj);
       tMinY = Math.min(tMinY, capObj.y);
       tMaxY = Math.max(tMaxY, capObj.y + capObj.h);
     }
@@ -575,39 +577,6 @@ export function computeForestLayout(forest, layout = null, options = {}) {
       maxX: tMaxX,
       maxY: tMaxY,
     });
-  }
-
-  // Optional Cross-Theorem Lemma Links & Coupled Metavariables
-  if (forest.lemmaLinks) {
-    for (const link of forest.lemmaLinks) {
-      const fromTree = treesById.get(link.fromTreeId);
-      const toNode = nodesById.get(link.toNodeId);
-      if (fromTree && fromTree.rootPlaced && toNode) {
-        lemmaArcs.push({
-          ...link,
-          x1: fromTree.rootPlaced.cx,
-          y1: fromTree.rootPlaced.cy,
-          x2: toNode.cx,
-          y2: toNode.cy,
-        });
-      }
-    }
-  }
-
-  if (forest.metaLinks) {
-    for (const ml of forest.metaLinks) {
-      const a = nodesById.get(ml.fromNode);
-      const b = nodesById.get(ml.toNode);
-      if (a && b) {
-        metaArcs.push({
-          ...ml,
-          x1: a.cx,
-          y1: a.cy,
-          x2: b.cx,
-          y2: b.cy,
-        });
-      }
-    }
   }
 
   function resolveSequentAnchor(anchorNodeId) {
@@ -642,6 +611,77 @@ export function computeForestLayout(forest, layout = null, options = {}) {
     }
 
     return { status: 'orphan', node: null, isFallback: false };
+  }
+
+  function resolveVisibleTargetNode(nodeId) {
+    if (!nodeId) return null;
+    const direct = nodesById.get(nodeId);
+    if (direct) return direct;
+    let cand = nodeId;
+    while (/_r(?:_\d+)+$/.test(cand)) {
+      cand = cand.replace(/_\d+$/, '');
+      const vis = nodesById.get(cand);
+      if (vis) return vis;
+    }
+    return null;
+  }
+
+  // Optional Cross-Theorem Lemma Links & Coupled Metavariables
+  if (forest.lemmaLinks) {
+    for (const link of forest.lemmaLinks) {
+      const fromTree = treesById.get(link.fromTreeId);
+      const toNode = resolveVisibleTargetNode(link.toNodeId);
+      if (fromTree && fromTree.rootPlaced && toNode && toNode.treeId !== link.fromTreeId) {
+        const fromCap = captionsByTreeId.get(link.fromTreeId) || null;
+        const ep = computeLemmaLinkEndpoints(fromTree, fromCap, toNode, {
+          typoScale: typo.scale,
+        });
+        if (ep) {
+          lemmaArcs.push({
+            ...link,
+            resolvedToNodeId: toNode.id,
+            fromRootId: fromTree.rootPlaced.id,
+            x1: ep.x1,
+            y1: ep.y1,
+            cp1x: ep.cp1x,
+            cp1y: ep.cp1y,
+            cp2x: ep.cp2x,
+            cp2y: ep.cp2y,
+            x2: ep.x2,
+            y2: ep.y2,
+          });
+        }
+      }
+    }
+  }
+
+  if (forest.metaLinks) {
+    for (const ml of forest.metaLinks) {
+      const a = resolveVisibleTargetNode(ml.fromNode);
+      const b = resolveVisibleTargetNode(ml.toNode);
+      if (a && b && a.id !== b.id) {
+        const ep = computeMetaLinkEndpoints(a, b, {
+          typoScale: typo.scale,
+        });
+        if (ep) {
+          metaArcs.push({
+            ...ml,
+            resolvedFromId: a.id,
+            resolvedToId: b.id,
+            x1: ep.x1,
+            y1: ep.y1,
+            cp1x: ep.cp1x,
+            cp1y: ep.cp1y,
+            cp2x: ep.cp2x,
+            cp2y: ep.cp2y,
+            x2: ep.x2,
+            y2: ep.y2,
+            labelX: ep.labelX,
+            labelY: ep.labelY,
+          });
+        }
+      }
+    }
   }
 
   function buildNoteConnector(noteObj, anchorNode) {
@@ -886,6 +926,205 @@ export function computeForestLayout(forest, layout = null, options = {}) {
     noteConnectors,
     bounds: { minX: gMinX, minY: gMinY, maxX: gMaxX, maxY: gMaxY },
     rtree,
+  };
+}
+
+/**
+ * Computes continuous cubic Bezier control points between two points `(x1, y1)` and `(x2, y2)`
+ * using a branch-free horizontal/vertical tangent blend (`w = (ux * |ux|, uy * |uy|)`), avoiding
+ * 45-degree orientation flips when dragging trees across the board.
+ */
+export function computeSmoothWireCurve(x1, y1, x2, y2) {
+  const dx = x2 - x1;
+  const dy = y2 - y1;
+  const span = Math.hypot(dx, dy);
+  if (span < 1e-3) {
+    return { x1, y1, cp1x: x1, cp1y: y1, cp2x: x2, cp2y: y2, x2, y2 };
+  }
+  const ux = dx / span;
+  const uy = dy / span;
+  const wx = ux * Math.abs(ux);
+  const wy = uy * Math.abs(uy);
+  const wn = Math.hypot(wx, wy) || 1;
+  const lead = span * 0.45;
+  const ox = (wx / wn) * lead;
+  const oy = (wy / wn) * lead;
+  return {
+    x1,
+    y1,
+    cp1x: x1 + ox,
+    cp1y: y1 + oy,
+    cp2x: x2 - ox,
+    cp2y: y2 - oy,
+    x2,
+    y2,
+  };
+}
+
+/**
+ * Connects two boxes `A` and `B` using strictly 4 fixed cardinal edge-center anchors per box
+ * (Top-Center, Right-Center, Bottom-Center, Left-Center — 1 invariant anchor per edge so multiple
+ * links never sprout from different positions along the same edge).
+ *
+ * Within each of the 4 cardinal quadrants, endpoints stay locked to their box's edge midpoint
+ * and move linearly (`C^∞`) with the box; horizontal vs vertical quadrant selection switches at
+ * the aspect-balanced diagonal `horizGap * |dxCenter| >= vertGap * |dyCenter|` where both
+ * monotonic S-curves have equal steepness and neither doubles back over a box.
+ */
+function computeCardinalLinkCurve(
+  aMinX,
+  aMinY,
+  aMaxX,
+  aMaxY,
+  aCx,
+  aCy,
+  bMinX,
+  bMinY,
+  bMaxX,
+  bMaxY,
+  bCx,
+  bCy,
+  { bowSameRowPx = 0, sameRowBandPx = 16 } = {},
+) {
+  const gapRight = bMinX - aMaxX;
+  const gapLeft = aMinX - bMaxX;
+  const gapBelow = bMinY - aMaxY;
+  const gapAbove = aMinY - bMaxY;
+
+  const horizGap = Math.max(0, gapRight, gapLeft);
+  const vertGap = Math.max(0, gapBelow, gapAbove);
+  if (horizGap < 3 && vertGap < 3) return null;
+
+  const dxCenter = Math.max(1, Math.abs(bCx - aCx));
+  const dyCenter = Math.max(1, Math.abs(bCy - aCy));
+
+  if (horizGap > 0 && (vertGap === 0 || horizGap * dxCenter >= vertGap * dyCenter)) {
+    const x1 = gapRight >= gapLeft ? aMaxX : aMinX;
+    const y1 = aCy;
+    const x2 = gapRight >= gapLeft ? bMinX : bMaxX;
+    const y2 = bCy;
+    const midX = (x1 + x2) * 0.5;
+
+    let bowY = 0;
+    if (bowSameRowPx > 0 && sameRowBandPx > 0) {
+      const rowAlign = Math.max(0, 1 - Math.abs(y2 - y1) / sameRowBandPx);
+      bowY = -bowSameRowPx * (rowAlign * rowAlign);
+    }
+
+    const cp1x = midX;
+    const cp1y = y1 + bowY;
+    const cp2x = midX;
+    const cp2y = y2 + bowY;
+    return {
+      x1,
+      y1,
+      cp1x,
+      cp1y,
+      cp2x,
+      cp2y,
+      x2,
+      y2,
+      orient: 'horizontal',
+      midX,
+      midY: 0.125 * (y1 + y2) + 0.375 * (cp1y + cp2y),
+    };
+  }
+
+  const x1 = aCx;
+  const y1 = gapBelow >= gapAbove ? aMaxY : aMinY;
+  const x2 = bCx;
+  const y2 = gapBelow >= gapAbove ? bMinY : bMaxY;
+  const midY = (y1 + y2) * 0.5;
+  return {
+    x1,
+    y1,
+    cp1x: x1,
+    cp1y: midY,
+    cp2x: x2,
+    cp2y: midY,
+    x2,
+    y2,
+    orient: 'vertical',
+    midX: (x1 + x2) * 0.5,
+    midY,
+  };
+}
+
+/**
+ * Computes 4-anchor outer-edge attachment endpoints and Bezier control points for a cross-theorem
+ * lemma application link (`fromTree` / `fromCap` -> `toNode`), matching note connector cardinal anchors.
+ */
+export function computeLemmaLinkEndpoints(
+  fromTree,
+  fromCap,
+  toNode,
+  { typoScale = 1 } = {},
+) {
+  const src = fromCap || fromTree?.rootPlaced;
+  if (!src || !toNode) return null;
+
+  const srcLeftPad = fromCap
+    ? 3
+    : ((src.status === 'open' || src.hasError) ? Math.round(9 * typoScale) : 4);
+  const srcRightPad = fromCap ? 3 : 4;
+  const toLeftPad = (toNode.status === 'open' || toNode.hasError)
+    ? Math.round(9 * typoScale)
+    : 4;
+
+  return computeCardinalLinkCurve(
+    src.x - srcLeftPad,
+    src.y - 3,
+    src.x + src.w + srcRightPad,
+    src.y + src.h + 3,
+    src.cx,
+    src.cy,
+    toNode.x - toLeftPad,
+    toNode.y - 3,
+    toNode.x + toNode.w + 4,
+    toNode.y + toNode.h + 3,
+    toNode.cx,
+    toNode.cy,
+  );
+}
+
+/**
+ * Computes 4-anchor outer-edge attachment endpoints and Bezier control points between two sequents
+ * sharing a coupled metavariable (`?w`).
+ */
+export function computeMetaLinkEndpoints(
+  a,
+  b,
+  { typoScale = 1 } = {},
+) {
+  if (!a || !b) return null;
+
+  const leftPadA = (a.status === 'open' || a.hasError) ? Math.round(9 * typoScale) : 4;
+  const leftPadB = (b.status === 'open' || b.hasError) ? Math.round(9 * typoScale) : 4;
+
+  const curve = computeCardinalLinkCurve(
+    a.x - leftPadA,
+    a.y - 3,
+    a.x + a.w + 4,
+    a.y + a.h + 3,
+    a.cx,
+    a.cy,
+    b.x - leftPadB,
+    b.y - 3,
+    b.x + b.w + 4,
+    b.y + b.h + 3,
+    b.cx,
+    b.cy,
+    {
+      bowSameRowPx: 11 * typoScale,
+      sameRowBandPx: 18 * typoScale,
+    },
+  );
+  if (!curve) return null;
+
+  return {
+    ...curve,
+    labelX: curve.midX,
+    labelY: curve.midY - Math.round(9 * typoScale),
   };
 }
 

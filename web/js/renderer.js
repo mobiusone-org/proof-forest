@@ -288,7 +288,7 @@ export class ForestRenderer {
     // 3. Optional Dependency & Metavariable Arcs (only when toggled on or hovering ?m)
     if (uiState.showLinks) {
       for (let i = 0; i < scene.lemmaArcs.length; i++) {
-        this._drawLemmaArc(ctx, scene.lemmaArcs[i], z, pal);
+        this._drawLemmaArc(ctx, scene.lemmaArcs[i], z, uiState, pal);
       }
     }
     if (uiState.showLinks || (uiState.hoveredSymbol && uiState.hoveredSymbol.startsWith('?'))) {
@@ -688,12 +688,17 @@ export class ForestRenderer {
     const dy = wire.y2 - wire.y1;
     ctx.beginPath();
     ctx.moveTo(wire.x1, wire.y1);
-    if (Math.abs(dx) > Math.abs(dy)) {
-      const midX = (wire.x1 + wire.x2) * 0.5;
-      ctx.bezierCurveTo(midX, wire.y1, midX, wire.y2, wire.x2, wire.y2);
+    if (Number.isFinite(wire.cp1x)) {
+      ctx.bezierCurveTo(wire.cp1x, wire.cp1y, wire.cp2x, wire.cp2y, wire.x2, wire.y2);
     } else {
-      const midY = (wire.y1 + wire.y2) * 0.5;
-      ctx.bezierCurveTo(wire.x1, midY, wire.x2, midY, wire.x2, wire.y2);
+      const useHorizontal = wire.orient ? wire.orient === 'horizontal' : Math.abs(dx) > Math.abs(dy);
+      if (useHorizontal) {
+        const midX = (wire.x1 + wire.x2) * 0.5;
+        ctx.bezierCurveTo(midX, wire.y1, midX, wire.y2, wire.x2, wire.y2);
+      } else {
+        const midY = (wire.y1 + wire.y2) * 0.5;
+        ctx.bezierCurveTo(wire.x1, midY, wire.x2, midY, wire.x2, wire.y2);
+      }
     }
     ctx.setLineDash([5, 3.5]);
     ctx.strokeStyle = wireColor;
@@ -879,8 +884,8 @@ export class ForestRenderer {
         ctx.fillStyle = pal.mint;
         for (let i = 0; i < metaArcs.length; i++) {
           const ml = metaArcs[i];
-          const midX = (ml.x1 + ml.x2) * 0.5;
-          const midY = Math.min(ml.y1, ml.y2) - 24;
+          const midX = ml.labelX ?? ((ml.x1 + ml.x2) * 0.5);
+          const midY = ml.labelY ?? (Math.min(ml.y1, ml.y2) - 24);
           const p = toScreen(midX, midY);
           ctx.fillText(ml.metaVar, p.x, p.y);
         }
@@ -943,32 +948,81 @@ export class ForestRenderer {
     ctx.restore();
   }
 
-  _drawLemmaArc(ctx, arc, z, pal) {
+  _drawLemmaArc(ctx, arc, z, uiState, pal) {
     ctx.save();
-    const midY = Math.max(arc.y1, arc.y2) + 64;
+    const targetNodeId = arc.resolvedToNodeId || arc.toNodeId;
+    const isHighlighted = Boolean(
+      uiState && (
+        uiState.selectedNodeId === targetNodeId ||
+        uiState.hoveredNodeId === targetNodeId ||
+        uiState.selectedNodeId === arc.toNodeId ||
+        uiState.hoveredNodeId === arc.toNodeId ||
+        uiState.selectedTreeIds?.has(arc.fromTreeId) ||
+        uiState.hoveredCapPortTreeId === arc.fromTreeId ||
+        (arc.fromRootId && (uiState.selectedNodeId === arc.fromRootId || uiState.hoveredNodeId === arc.fromRootId))
+      ),
+    );
+    const stroke = isHighlighted ? pal.mint : pal.lemmaLine;
+
     ctx.beginPath();
-    ctx.moveTo(arc.x1, arc.y1 + 12);
-    ctx.quadraticCurveTo((arc.x1 + arc.x2) * 0.5, midY, arc.x2, arc.y2 + 6);
-    ctx.setLineDash([4, 4]);
-    ctx.strokeStyle = pal.lemmaLine;
-    ctx.lineWidth = 1.2;
+    ctx.moveTo(arc.x1, arc.y1);
+    if (Number.isFinite(arc.cp1x)) {
+      ctx.bezierCurveTo(arc.cp1x, arc.cp1y, arc.cp2x, arc.cp2y, arc.x2, arc.y2);
+    } else {
+      const midX = (arc.x1 + arc.x2) * 0.5;
+      ctx.bezierCurveTo(midX, arc.y1, midX, arc.y2, arc.x2, arc.y2);
+    }
+    ctx.setLineDash([4, 3.5]);
+    ctx.strokeStyle = stroke;
+    if (isHighlighted) ctx.globalAlpha = 0.88;
+    ctx.lineWidth = (isHighlighted ? 1.5 : 1.15) / clamp(z, 0.5, 1.15);
     ctx.stroke();
     ctx.setLineDash([]);
+
+    ctx.beginPath();
+    ctx.arc(arc.x2, arc.y2, isHighlighted ? 2.5 : 2.0, 0, Math.PI * 2);
+    ctx.fillStyle = stroke;
+    ctx.fill();
     ctx.restore();
   }
 
   _drawMetaArc(ctx, ml, z, uiState, pal) {
     ctx.save();
-    const midX = (ml.x1 + ml.x2) * 0.5;
-    const midY = Math.min(ml.y1, ml.y2) - 34;
+    const fromId = ml.resolvedFromId || ml.fromNode;
+    const toId = ml.resolvedToId || ml.toNode;
+    const isHighlighted = Boolean(
+      uiState && (
+        uiState.hoveredSymbol === ml.metaVar ||
+        uiState.selectedNodeId === fromId ||
+        uiState.selectedNodeId === toId ||
+        uiState.hoveredNodeId === fromId ||
+        uiState.hoveredNodeId === toId
+      ),
+    );
+    const stroke = isHighlighted ? pal.mint : pal.metaLine;
+
     ctx.beginPath();
-    ctx.moveTo(ml.x1, ml.y1 - 8);
-    ctx.quadraticCurveTo(midX, midY, ml.x2, ml.y2 - 8);
+    ctx.moveTo(ml.x1, ml.y1);
+    if (Number.isFinite(ml.cp1x)) {
+      ctx.bezierCurveTo(ml.cp1x, ml.cp1y, ml.cp2x, ml.cp2y, ml.x2, ml.y2);
+    } else {
+      const midX = (ml.x1 + ml.x2) * 0.5;
+      ctx.bezierCurveTo(midX, ml.y1 - 10, midX, ml.y2 - 10, ml.x2, ml.y2);
+    }
     ctx.setLineDash([2.5, 3]);
-    ctx.strokeStyle = uiState.hoveredSymbol === ml.metaVar ? pal.mint : pal.metaLine;
-    ctx.lineWidth = 1.25;
+    ctx.strokeStyle = stroke;
+    ctx.lineWidth = (isHighlighted ? 1.45 : 1.15) / clamp(z, 0.5, 1.15);
     ctx.stroke();
     ctx.setLineDash([]);
+
+    const dotR = isHighlighted ? 2.3 : 1.85;
+    ctx.fillStyle = stroke;
+    ctx.beginPath();
+    ctx.arc(ml.x1, ml.y1, dotR, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.beginPath();
+    ctx.arc(ml.x2, ml.y2, dotR, 0, Math.PI * 2);
+    ctx.fill();
     ctx.restore();
   }
 

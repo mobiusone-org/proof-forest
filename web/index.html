@@ -606,17 +606,19 @@
 
       <!-- Center Primary Column Overlays: Read-Only / Draft Overhang & Unified Edge Collapse Tabs -->
       <div class="primary-slot">
-        <div id="ws-stage-banner" class="ws-stage-banner" hidden>
-          <span class="ws-stage-status">
-            <span class="ws-stage-dot" aria-hidden="true"></span>
-            <span id="ws-stage-kicker" class="ws-stage-kicker">READ-ONLY</span>
-            <span id="ws-stage-detail" class="ws-stage-detail">Built-in sample</span>
-          </span>
-          <button type="button" id="btn-stage-fork" class="ws-stage-action" hidden>
-            <svg class="ui-icon" width="12" height="12" aria-hidden="true"><use href="#ico-fork"></use></svg>
-            <span id="btn-stage-fork-label">Fork</span>
-          </button>
-          <a id="btn-stage-signin" class="ws-stage-action" hidden>Sign in to Save</a>
+        <div class="ws-stage-banner-track">
+          <div id="ws-stage-banner" class="ws-stage-banner" hidden>
+            <span class="ws-stage-status">
+              <span class="ws-stage-dot" aria-hidden="true"></span>
+              <span id="ws-stage-kicker" class="ws-stage-kicker">READ-ONLY</span>
+              <span id="ws-stage-detail" class="ws-stage-detail">Built-in sample</span>
+            </span>
+            <button type="button" id="btn-stage-fork" class="ws-stage-action" hidden>
+              <svg class="ui-icon" width="12" height="12" aria-hidden="true"><use href="#ico-fork"></use></svg>
+              <span id="btn-stage-fork-label">Fork</span>
+            </button>
+            <a id="btn-stage-signin" class="ws-stage-action" hidden>Sign in to Save</a>
+          </div>
         </div>
         <button type="button" id="btn-toggle-files" class="pane-edge-tab is-left" aria-expanded="true" aria-controls="file-drawer" aria-label="Files pane" title="Collapse Files pane (E)">
           <svg class="ui-icon" width="13" height="13" aria-hidden="true"><use id="files-edge-icon-use" href="#ico-chevron-left"></use></svg>

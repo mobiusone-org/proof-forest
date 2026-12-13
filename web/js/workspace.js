@@ -429,6 +429,7 @@ export class WorkspaceController {
     if (!this.session.canExecute) {
       this.workspaces = [];
       this.cb.onWorkspaceListChanged?.();
+      this.cb.onWorkspaceGitChanged?.('');
       return;
     }
 

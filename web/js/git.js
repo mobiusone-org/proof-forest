@@ -41,6 +41,7 @@ export class GitController {
     this.summaryBadge = document.getElementById('git-summary-badge');
     this.readonlyView = document.getElementById('git-readonly-view');
     this.readonlyText = document.getElementById('git-readonly-text');
+    this.unavailableHint = document.getElementById('git-unavailable-hint');
     this.uninitView = document.getElementById('git-uninit-view');
     this.activeView = document.getElementById('git-active-view');
 
@@ -342,10 +343,10 @@ export class GitController {
       this._setFeedback('');
       if (this.branchForm) this.branchForm.hidden = true;
     }
-    if (!wsId || !this.ws.session.gitDetected) {
+    if (!wsId || !this.ws.session.canExecute || !this.ws.session.gitDetected) {
       this.status = null;
       this.fileStatusByPath.clear();
-      this.panel.hidden = true;
+      this._renderDrawerPanel();
       this.onFileBadgesChanged();
       return;
     }
@@ -357,7 +358,10 @@ export class GitController {
       this._applyStatus(st);
     } catch {
       if (seq !== this._refreshSeq) return;
-      this.panel.hidden = true;
+      this.status = null;
+      this.fileStatusByPath.clear();
+      this._renderDrawerPanel();
+      this.onFileBadgesChanged();
     }
   }
 
@@ -400,26 +404,72 @@ export class GitController {
     }
   }
 
+  _describeUnavailableReason({ hasReadOnlyRepo = false } = {}) {
+    const sess = this.ws.session;
+    if (!sess.canExecute) {
+      return 'Sign in to use Git.';
+    }
+    if (!sess.gitDetected) {
+      return 'Not available on this server.';
+    }
+    if (sess.authMode === 'public' && !sess.canPersist) {
+      return hasReadOnlyRepo
+        ? 'Read-only in Playground.'
+        : 'Not available in Playground.';
+    }
+    if (!sess.canPersist) {
+      return hasReadOnlyRepo
+        ? 'Read-only · sign in and fork to edit.'
+        : 'Sign in to use Git.';
+    }
+    if (!this.ws.current.id) {
+      return 'Save to My Workspaces to use Git.';
+    }
+    if (this.ws.current.ownerId === 'system') {
+      return 'Fork this sample to use Git.';
+    }
+    return hasReadOnlyRepo
+      ? 'Read-only · fork to commit or push.'
+      : 'Fork this workspace to use Git.';
+  }
+
   _renderDrawerPanel() {
     if (!this.panel) return;
     const st = this.status;
-    const writable = this.ws.canWriteCurrent;
-
-    if (!writable && !st?.initialized) {
-      this.panel.hidden = true;
-      return;
-    }
+    const writable = Boolean(this.ws.canWriteCurrent && this.ws.session.gitDetected);
     this.panel.hidden = false;
 
-    if (!writable && st?.initialized) {
+    if (!writable) {
       this.readonlyView.hidden = false;
       this.uninitView.hidden = true;
       this.activeView.hidden = true;
-      const br = st.branch || 'HEAD';
-      this.summaryBadge.textContent = br;
-      this.readonlyText.textContent = st.headCommit
-        ? `Branch ${br} · ${st.headCommit}`
-        : `Branch ${br}`;
+
+      if (st?.initialized) {
+        const br = st.branch || 'HEAD';
+        this.summaryBadge.textContent = br;
+        this.summaryBadge.dataset.tone = 'muted';
+        if (this.readonlyText) {
+          this.readonlyText.hidden = false;
+          this.readonlyText.textContent = st.headCommit
+            ? `Branch ${br} · ${st.headCommit}`
+            : `Branch ${br}`;
+        }
+        if (this.unavailableHint) {
+          this.unavailableHint.hidden = false;
+          this.unavailableHint.textContent = this._describeUnavailableReason({ hasReadOnlyRepo: true });
+        }
+      } else {
+        this.summaryBadge.textContent = 'Unavailable';
+        this.summaryBadge.dataset.tone = 'unavailable';
+        if (this.readonlyText) {
+          this.readonlyText.hidden = true;
+          this.readonlyText.textContent = '';
+        }
+        if (this.unavailableHint) {
+          this.unavailableHint.hidden = false;
+          this.unavailableHint.textContent = this._describeUnavailableReason({ hasReadOnlyRepo: false });
+        }
+      }
       return;
     }
 

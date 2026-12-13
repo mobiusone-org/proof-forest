@@ -635,19 +635,20 @@ func (s *Server) isAllowedRequestHost(rawHost string) bool {
 // StatusResponse exposes only UI-visible engine and session capabilities without internal worker URLs,
 // host filesystem paths, CPU architecture, or worker slot counts.
 type StatusResponse struct {
-	EngineMode        string `json:"engineMode,omitempty"`
-	LeanMode          string `json:"leanMode,omitempty"`
-	LeanDetected      bool   `json:"leanDetected"`
-	LeanVersion       string `json:"leanVersion,omitempty"`
-	GitDetected       bool   `json:"gitDetected,omitempty"`
-	GitAmbientEnabled bool   `json:"gitAmbientEnabled,omitempty"`
-	AuthMode          string `json:"authMode"`
-	Authenticated     bool   `json:"authenticated"`
-	UserID            string `json:"userId,omitempty"`
-	CanPersist        bool   `json:"canPersist"`
-	CanExecute        bool   `json:"canExecute"`
-	AuthLoginURL      string `json:"authLoginUrl,omitempty"`
-	AuthLogoutURL     string `json:"authLogoutUrl,omitempty"`
+	EngineMode         string `json:"engineMode,omitempty"`
+	LeanMode           string `json:"leanMode,omitempty"`
+	LeanDetected       bool   `json:"leanDetected"`
+	LeanVersion        string `json:"leanVersion,omitempty"`
+	GitDetected        bool   `json:"gitDetected,omitempty"`
+	GitAmbientEnabled  bool   `json:"gitAmbientEnabled,omitempty"`
+	AuthMode           string `json:"authMode"`
+	Authenticated      bool   `json:"authenticated"`
+	UserID             string `json:"userId,omitempty"`
+	CanPersist         bool   `json:"canPersist"`
+	CanExecute         bool   `json:"canExecute"`
+	AllowPublicListing bool   `json:"allowPublicListing"`
+	AuthLoginURL       string `json:"authLoginUrl,omitempty"`
+	AuthLogoutURL      string `json:"authLogoutUrl,omitempty"`
 }
 
 func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
@@ -661,11 +662,12 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		userID = ""
 	}
 	st := StatusResponse{
-		AuthMode:      mode,
-		Authenticated: p.Authenticated,
-		UserID:        userID,
-		CanPersist:    p.CanPersist,
-		CanExecute:    p.CanExecute,
+		AuthMode:           mode,
+		Authenticated:      p.Authenticated,
+		UserID:             userID,
+		CanPersist:         p.CanPersist,
+		CanExecute:         p.CanExecute,
+		AllowPublicListing: s.store == nil || s.store.AllowPublicListing(),
 	}
 	if mode == AuthModeProxy {
 		if ep, ok := s.auth.(AuthEndpointProvider); ok {
@@ -752,7 +754,7 @@ func writeStoreError(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusNotFound, ErrWorkspaceNotFound.Error())
 		return
 	}
-	if errors.Is(err, ErrWorkspaceReadOnly) || errors.Is(err, ErrWorkspaceQuotaExceeded) {
+	if errors.Is(err, ErrWorkspaceReadOnly) || errors.Is(err, ErrWorkspaceQuotaExceeded) || errors.Is(err, ErrPublicListingDisabled) {
 		writeError(w, http.StatusForbidden, err.Error())
 		return
 	}

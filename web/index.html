@@ -253,7 +253,7 @@
             <span class="settings-pop-title">Workspaces</span>
             <button type="button" id="btn-ws-new-blank" class="flat-btn compact" title="Create a clean empty workspace on server">
               <svg class="ui-icon" width="11" height="11" aria-hidden="true"><use href="#ico-plus"></use></svg>
-              <span>Blank Project</span>
+              <span id="btn-ws-new-blank-label">Blank Project</span>
             </button>
           </div>
 
@@ -276,7 +276,7 @@
                   <input type="radio" id="ws-vis-unlisted" name="ws-visibility" value="unlisted" class="sr-only">
                   <label for="ws-vis-unlisted" class="ws-vis-pill">Unlisted Link</label>
                   <input type="radio" id="ws-vis-public" name="ws-visibility" value="public" class="sr-only">
-                  <label for="ws-vis-public" class="ws-vis-pill">Server Public</label>
+                  <label for="ws-vis-public" id="ws-vis-public-pill" class="ws-vis-pill">Server Public</label>
                 </div>
               </fieldset>
               <div id="ws-share-link-row" class="ws-share-link-row" hidden>

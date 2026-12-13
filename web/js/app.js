@@ -219,6 +219,8 @@ const btnWsPopForkLabel = document.getElementById('btn-ws-pop-fork-label');
 const btnWsPopSignin = document.getElementById('btn-ws-pop-signin');
 const wsOwnerShareBox = document.getElementById('ws-owner-share-box');
 const wsVisRadios = Array.from(document.querySelectorAll('input[name="ws-visibility"]'));
+const wsVisPublicInput = document.getElementById('ws-vis-public');
+const wsVisPublicPill = document.getElementById('ws-vis-public-pill');
 const wsShareLinkRow = document.getElementById('ws-share-link-row');
 const wsShareUrlInput = document.getElementById('ws-share-url-input');
 const wsOwnedSection = document.getElementById('ws-owned-section');
@@ -229,6 +231,7 @@ const wsSamplesSection = document.getElementById('ws-samples-section');
 const wsSamplesListEl = document.getElementById('ws-samples-list');
 const wsImportKicker = document.getElementById('ws-import-kicker');
 const btnWsNewBlank = document.getElementById('btn-ws-new-blank');
+const btnWsNewBlankLabel = document.getElementById('btn-ws-new-blank-label');
 const workspaceListEl = document.getElementById('workspace-list');
 const wsRenameForm = document.getElementById('ws-rename-form');
 const wsRenameInput = document.getElementById('ws-rename-input');
@@ -521,14 +524,26 @@ const ws = new WorkspaceController({
     gitCtl?.refreshStatus();
   },
 
-  onDraftRestored({ baseWorkspaceId, canPersist }) {
+  onDraftRestored({ baseWorkspaceId, canPersist, ownedDirty }) {
     announceStatus(
-      canPersist
-        ? (baseWorkspaceId
-            ? 'Restored unsaved playground draft — click Fork to save onto the server'
-            : 'Restored local draft — click Save Copy to persist onto the server')
-        : 'Restored unsaved playground draft from this browser',
+      ownedDirty
+        ? `Restored unsaved browser edits — press ${SHORTCUTS.mod}S to save to server`
+        : canPersist
+          ? (baseWorkspaceId
+              ? 'Restored unsaved playground draft — click Fork to save onto the server'
+              : 'Restored local draft — click Save Copy to persist onto the server')
+          : 'Restored unsaved playground draft from this browser',
     );
+  },
+
+  onConfirmDirtyDraftConflict({ title, paths }) {
+    const fileNote = paths.length === 1 ? paths[0] : `${paths.length} files (${paths.slice(0, 3).join(', ')})`;
+    return askConfirmation({
+      title: 'Restore Unsaved Browser Edits?',
+      desc: `"${title}" was updated on the server since your unsaved browser edits in ${fileNote}.`,
+      note: `Restoring loads your browser draft as unsaved changes (server files stay untouched until you press ${SHORTCUTS.mod}S).`,
+      confirmLabel: 'Restore Draft',
+    });
   },
 
   onWorkspaceMissing(missingWsId) {
@@ -537,6 +552,10 @@ const ws = new WorkspaceController({
 
   onSaveError(err) {
     if (err?.status === 404) return;
+    if (err?.status === 401 && ws.isDraftPersistedInStorage) {
+      announceStatus('Save failed (session expired) — unsaved edits are backed up in this browser; sign in again to save.');
+      return;
+    }
     announceStatus(`Save failed: ${err.message}`);
   },
 });
@@ -2652,10 +2671,12 @@ function syncCloudTopbarUI() {
 
   const canWrite = ws.canWriteCurrent;
   const canPersist = Boolean(ws.session.canPersist);
+  const canExecute = Boolean(ws.session.canExecute);
+  const isGuestPlayground = Boolean(canExecute && !canPersist);
   const canSaveScratch = Boolean(canPersist && !canWrite && !ws.current.id && count > 0);
   const canForkCurrent = Boolean((canPersist && !canWrite && ws.current.id) || canSaveScratch);
   const hasReadonlyContext = !canWrite && Boolean(ws.current.id || count > 0);
-  const hasDraftEdits = hasReadonlyContext && (!ws.current.id || ws.hasUnsavedPlaygroundEdits());
+  const hasDraftEdits = hasReadonlyContext && ws.hasUnsavedPlaygroundEdits();
   const showStageBanner = isAuthLocked || hasReadonlyContext;
   const showStageSignin = Boolean(
     showStageBanner &&
@@ -2671,7 +2692,13 @@ function syncCloudTopbarUI() {
       wsStageBanner.dataset.dirty = (isAuthLocked || hasDraftEdits) ? 'true' : 'false';
 
       if (wsStageKicker) {
-        wsStageKicker.textContent = isAuthLocked ? 'AUTH REQUIRED' : 'READ-ONLY';
+        if (isAuthLocked) {
+          wsStageKicker.textContent = 'AUTH REQUIRED';
+        } else if (isGuestPlayground) {
+          wsStageKicker.textContent = 'PLAYGROUND';
+        } else {
+          wsStageKicker.textContent = 'READ-ONLY';
+        }
       }
 
       if (wsStageDetail) {
@@ -2680,7 +2707,7 @@ function syncCloudTopbarUI() {
             ? 'Sign in to open workspaces'
             : 'Access via authentication proxy';
         } else if (!ws.current.id) {
-          wsStageDetail.textContent = 'Local file';
+          wsStageDetail.textContent = ws.current.unsavedLocalBuffer ? 'Local buffer' : 'Scratch buffer';
         } else if (ws.current.ownerId === 'system') {
           wsStageDetail.textContent = 'Built-in sample';
         } else if (ws.current.visibility === 'public') {
@@ -2688,7 +2715,7 @@ function syncCloudTopbarUI() {
             ? `Shared by @${ws.current.ownerLabel}`
             : 'Shared workspace';
         } else {
-          wsStageDetail.textContent = 'Shared read-only link';
+          wsStageDetail.textContent = isGuestPlayground ? 'Shared link' : 'Shared read-only link';
         }
       }
 
@@ -2704,7 +2731,7 @@ function syncCloudTopbarUI() {
       if (btnStageSignin) {
         if (showStageSignin) {
           btnStageSignin.href = ws.session.authLoginUrl;
-          btnStageSignin.textContent = 'Sign in';
+          btnStageSignin.textContent = isAuthLocked ? 'Sign in' : 'Sign in to Save';
           btnStageSignin.title = isAuthLocked
             ? 'Sign in through authentication proxy to open workspaces'
             : 'Sign in through authentication proxy to save workspaces';
@@ -2720,13 +2747,28 @@ function syncCloudTopbarUI() {
   }
 
   if (btnWsNewBlank) {
-    btnWsNewBlank.hidden = !canPersist;
+    btnWsNewBlank.hidden = !(canPersist || canExecute);
+    btnWsNewBlank.title = canPersist
+      ? 'Create a clean empty workspace on server'
+      : 'Start a clean local scratch buffer in Playground';
+  }
+  if (btnWsNewBlankLabel) {
+    btnWsNewBlankLabel.textContent = canPersist ? 'Blank Project' : 'New Scratch';
   }
   if (wsImportKicker) {
     wsImportKicker.textContent = canPersist ? 'Import New Workspace' : 'Open Local File in Playground';
   }
   if (explorerReadonlyBadge) {
     explorerReadonlyBadge.hidden = !hasReadonlyContext;
+    if (hasReadonlyContext) {
+      if (isGuestPlayground) {
+        explorerReadonlyBadge.textContent = 'Playground';
+        explorerReadonlyBadge.title = 'Playground mode — edits & derivations run live and stay in this browser';
+      } else {
+        explorerReadonlyBadge.textContent = 'Read-only';
+        explorerReadonlyBadge.title = 'Read-only workspace — Fork to add, rename, or delete files';
+      }
+    }
   }
   if (btnExplorerNewFile) {
     btnExplorerNewFile.hidden = !canWrite;
@@ -2768,7 +2810,7 @@ function syncCloudTopbarUI() {
         } else {
           wsReadonlyText.textContent = canPersist
             ? (hasDraftEdits ? 'Unsaved draft on shared link · fork to save' : 'Shared read-only link · fork to save')
-            : 'Shared read-only link · draft auto-saved in browser';
+            : 'Shared workspace link · draft auto-saved in browser';
         }
       }
       if (btnWsPopFork) {
@@ -2798,6 +2840,13 @@ function syncCloudTopbarUI() {
       wsOwnerShareBox.hidden = !showOwnerShare;
       if (showOwnerShare) {
         const curVis = ws.current.visibility || 'private';
+        const allowPublic = ws.session.allowPublicListing !== false;
+        if (wsVisPublicInput && wsVisPublicPill) {
+          const hidePublicOption = !allowPublic && curVis !== 'public';
+          wsVisPublicInput.hidden = hidePublicOption;
+          wsVisPublicPill.hidden = hidePublicOption;
+          wsVisPublicInput.disabled = !allowPublic;
+        }
         for (const r of wsVisRadios) {
           r.checked = r.value === curVis;
         }
@@ -3205,6 +3254,27 @@ function wireFileExplorerAndCloudMenu() {
   });
 
   btnWsNewBlank?.addEventListener('click', async () => {
+    if (!ws.session.canPersist) {
+      closeWorkspaceRenameForm();
+      hidePopoverSafe(workspacePopover);
+      if (!ws.canWriteCurrent && ws.hasUnsavedPlaygroundEdits()) {
+        const ok = await askConfirmation({
+          title: 'Discard Unsaved Playground Draft?',
+          desc: `Starting a new scratch buffer will discard your unsaved browser edits in "${ws.current.title}".`,
+          note: 'Use Export (.zip / .lean) first if you want to keep a copy.',
+          confirmLabel: 'Discard & Reset',
+        });
+        if (!ok) return;
+      }
+      try {
+        await ws.openLocalScratchWorkspace({ title: 'Scratch Playground' });
+        syncBrowserWorkspaceQueryParam();
+        announceStatus('Opened clean Playground scratch buffer');
+      } catch (err) {
+        announceStatus(err.message);
+      }
+      return;
+    }
     const snap = await ws.createWorkspace({ title: 'Untitled Proof' }).catch((err) => {
       announceStatus(err.message);
       return null;
@@ -3244,7 +3314,7 @@ function wireFileExplorerAndCloudMenu() {
     hidePopoverSafe(sessionPopover);
     if (ws.session.authenticated) {
       // Clear browser-side draft & last workspace ID on sign-out to protect shared lab machines.
-      ws.clearBrowserDraft();
+      ws.prepareForSignOut();
       try {
         localStorage.removeItem(STORAGE_KEYS.lastWorkspaceId);
       } catch {}

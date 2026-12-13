@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"go/ast"
 	"go/parser"
 	"go/token"
@@ -894,5 +895,139 @@ func TestProxyAuthNavigationURLsAndPublicVisibility(t *testing.T) {
 	muxReboot.ServeHTTP(recBobOpenAfterReboot, newProxyReq(t, http.MethodGet, "/api/workspaces/"+wsPub.ID, "bob@example.edu", nil))
 	if recBobOpenAfterReboot.Code != http.StatusOK {
 		t.Fatalf("expected public workspace to survive store reboot, got %d", recBobOpenAfterReboot.Code)
+	}
+}
+
+func TestPublicListingGovernanceAndCap(t *testing.T) {
+	authCfg := AuthConfig{
+		Mode:                  AuthModeProxy,
+		AllowPublicPlayground: true,
+	}
+
+	// Part A: `AllowPublicListing: false` rejects promoting workspaces to `public`, suppresses any
+	// pre-existing `public` workspace from `GET /api/workspaces`, and exposes `allowPublicListing: false` in `/api/status`.
+	wsRoot := t.TempDir()
+	_, muxOpen := buildAuthTestStack(t, wsRoot, authCfg, StoreConfig{SharedMode: true}, nil)
+
+	createPublicFor := func(mux *http.ServeMux, user, title string) WorkspaceSnapshot {
+		t.Helper()
+		recCreate := httptest.NewRecorder()
+		mux.ServeHTTP(recCreate, newProxyReq(t, http.MethodPost, "/api/workspaces", user, map[string]string{"title": title}))
+		if recCreate.Code != http.StatusCreated {
+			t.Fatalf("create %s: %d %s", title, recCreate.Code, recCreate.Body.String())
+		}
+		var snap WorkspaceSnapshot
+		_ = json.Unmarshal(recCreate.Body.Bytes(), &snap)
+
+		recPatch := httptest.NewRecorder()
+		mux.ServeHTTP(recPatch, newProxyReq(t, http.MethodPatch, "/api/workspaces/"+snap.ID, user, map[string]string{
+			"visibility": VisibilityPublic,
+		}))
+		if recPatch.Code != http.StatusOK {
+			t.Fatalf("publish %s: %d %s", title, recPatch.Code, recPatch.Body.String())
+		}
+		_ = json.Unmarshal(recPatch.Body.Bytes(), &snap)
+		return snap
+	}
+
+	preExistingPub := createPublicFor(muxOpen, "alice@example.edu", "Pre-Exam Public Demo")
+
+	allowFalse := false
+	_, muxExam := buildAuthTestStack(t, wsRoot, authCfg, StoreConfig{
+		SharedMode:         true,
+		AllowPublicListing: &allowFalse,
+	}, nil)
+
+	recSt := httptest.NewRecorder()
+	muxExam.ServeHTTP(recSt, newProxyReq(t, http.MethodGet, "/api/status", "alice@example.edu", nil))
+	if recSt.Code != http.StatusOK {
+		t.Fatalf("/api/status: %d", recSt.Code)
+	}
+	var st StatusResponse
+	_ = json.Unmarshal(recSt.Body.Bytes(), &st)
+	if st.AllowPublicListing {
+		t.Fatalf("expected allowPublicListing=false in /api/status, got %+v", st)
+	}
+
+	// Creating a new workspace and trying to promote it to `public` is rejected `403`, whereas `unlisted` succeeds.
+	recNew := httptest.NewRecorder()
+	muxExam.ServeHTTP(recNew, newProxyReq(t, http.MethodPost, "/api/workspaces", "alice@example.edu", map[string]string{"title": "Exam Submission"}))
+	var examWs WorkspaceSnapshot
+	_ = json.Unmarshal(recNew.Body.Bytes(), &examWs)
+
+	recPubDenied := httptest.NewRecorder()
+	muxExam.ServeHTTP(recPubDenied, newProxyReq(t, http.MethodPatch, "/api/workspaces/"+examWs.ID, "alice@example.edu", map[string]string{
+		"visibility": VisibilityPublic,
+	}))
+	if recPubDenied.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 when promoting to public with AllowPublicListing=false, got %d: %s", recPubDenied.Code, recPubDenied.Body.String())
+	}
+
+	recUnlistedOK := httptest.NewRecorder()
+	muxExam.ServeHTTP(recUnlistedOK, newProxyReq(t, http.MethodPatch, "/api/workspaces/"+examWs.ID, "alice@example.edu", map[string]string{
+		"visibility": VisibilityUnlisted,
+	}))
+	if recUnlistedOK.Code != http.StatusOK {
+		t.Fatalf("expected unlisted link sharing to remain permitted, got %d: %s", recUnlistedOK.Code, recUnlistedOK.Body.String())
+	}
+
+	// Pre-existing `public` workspace on disk is omitted from Bob's and Guest's `GET /api/workspaces`,
+	// while owner Alice can still demote it back to `private`.
+	for _, actor := range []string{"bob@example.edu", ""} {
+		recList := httptest.NewRecorder()
+		muxExam.ServeHTTP(recList, newProxyReq(t, http.MethodGet, "/api/workspaces", actor, nil))
+		var listResp struct {
+			Workspaces []WorkspaceMeta `json:"workspaces"`
+		}
+		_ = json.Unmarshal(recList.Body.Bytes(), &listResp)
+		for _, w := range listResp.Workspaces {
+			if w.ID == preExistingPub.ID {
+				t.Fatalf("expected pre-existing public workspace %q to be suppressed from listing for actor %q", preExistingPub.ID, actor)
+			}
+		}
+	}
+
+	recDemote := httptest.NewRecorder()
+	muxExam.ServeHTTP(recDemote, newProxyReq(t, http.MethodPatch, "/api/workspaces/"+preExistingPub.ID, "alice@example.edu", map[string]string{
+		"visibility": VisibilityPrivate,
+	}))
+	if recDemote.Code != http.StatusOK {
+		t.Fatalf("expected owner to be able to demote pre-existing public workspace to private, got %d: %s", recDemote.Code, recDemote.Body.String())
+	}
+
+	// Part B: `MaxPublicListed` caps the number of `sharedPublic` workspaces returned in `GET /api/workspaces`.
+	capRoot := t.TempDir()
+	_, muxCapped := buildAuthTestStack(t, capRoot, authCfg, StoreConfig{
+		SharedMode:      true,
+		MaxPublicListed: 3,
+	}, nil)
+
+	for i := 1; i <= 5; i++ {
+		createPublicFor(muxCapped, fmt.Sprintf("student%d@example.edu", i), fmt.Sprintf("Public Proof %d", i))
+	}
+	createPublicFor(muxCapped, "viewer@example.edu", "Viewer Own Public")
+
+	recViewerList := httptest.NewRecorder()
+	muxCapped.ServeHTTP(recViewerList, newProxyReq(t, http.MethodGet, "/api/workspaces", "viewer@example.edu", nil))
+	var cappedList struct {
+		Workspaces []WorkspaceMeta `json:"workspaces"`
+	}
+	_ = json.Unmarshal(recViewerList.Body.Bytes(), &cappedList)
+
+	ownedCount := 0
+	sharedPublicCount := 0
+	sampleCount := 0
+	for _, w := range cappedList.Workspaces {
+		switch {
+		case w.CanWrite:
+			ownedCount++
+		case w.OwnerID == OwnerSystem:
+			sampleCount++
+		default:
+			sharedPublicCount++
+		}
+	}
+	if ownedCount != 1 || sharedPublicCount != 3 || sampleCount < 5 {
+		t.Fatalf("expected 1 owned, 3 capped sharedPublic, and >=5 samples, got owned=%d shared=%d samples=%d", ownedCount, sharedPublicCount, sampleCount)
 	}
 }

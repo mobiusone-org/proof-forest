@@ -4,14 +4,16 @@
 #   - `worker-full` (opt-in):  Adds `bin/lean` + `Lean` namespace (~2.1 GB, local single-user full mode)
 # Multi-arch (`linux/arm64` & `linux/amd64`), non-root, zero runtime curl/compiler bloat, read-only rootfs ready.
 
-FROM golang:alpine AS go-builder
+FROM --platform=$BUILDPLATFORM golang:alpine AS go-builder
+ARG TARGETOS
+ARG TARGETARCH
 
 WORKDIR /src
 COPY go.mod ./
 COPY internal/ ./internal/
 COPY cmd/lean-worker/ ./cmd/lean-worker/
 
-RUN CGO_ENABLED=0 go build -ldflags="-s -w" -o /out/lean-worker ./cmd/lean-worker
+RUN CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH} go build -ldflags="-s -w" -o /out/lean-worker ./cmd/lean-worker
 
 FROM debian:bookworm-slim AS lean-builder
 

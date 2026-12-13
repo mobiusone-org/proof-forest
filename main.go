@@ -28,6 +28,23 @@ func firstNonEmpty(flagVal, envName string) string {
 	return lean.EnvString(envName)
 }
 
+func parseOptionalBool(raw string) (*bool, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return nil, nil
+	}
+	switch strings.ToLower(trimmed) {
+	case "1", "true", "yes", "on":
+		v := true
+		return &v, nil
+	case "0", "false", "no", "off":
+		v := false
+		return &v, nil
+	default:
+		return nil, fmt.Errorf("expected boolean value (true|false), got %q", raw)
+	}
+}
+
 func checkRemovedEnvVars() error {
 	for _, removed := range [][2]string{
 		{"PROOF_FOREST_AUTH_MODE", "AUTH_MODE"},
@@ -50,6 +67,7 @@ func main() {
 	authLoginURLFlag := flag.String("auth-login-url", "", "Optional sign-in navigation URL in proxy mode (e.g. /oauth2/sign_in, or set PROOF_FOREST_AUTH_LOGIN_URL)")
 	authLogoutURLFlag := flag.String("auth-logout-url", "", "Optional sign-out navigation URL in proxy mode (e.g. /oauth2/sign_out, or set PROOF_FOREST_AUTH_LOGOUT_URL)")
 	allowPublicPlayground := flag.Bool("allow-public-playground", false, "Allow unauthenticated stateless playground access in proxy mode (or set PROOF_FOREST_ALLOW_PUBLIC_PLAYGROUND=1)")
+	allowPublicListingFlag := flag.String("allow-public-listing", "", "Allow server-wide public workspace listing in shared auth modes (true|false, default true, or set PROOF_FOREST_ALLOW_PUBLIC_LISTING)")
 	allowInsecureNone := flag.Bool("allow-insecure-none", false, "Explicitly permit AUTH_MODE=none on non-loopback hosts (or set PROOF_FOREST_ALLOW_INSECURE_NONE=1)")
 	allowInsecureHTTP := flag.Bool("allow-insecure-http", false, "Explicitly permit plain HTTP on non-loopback proxy requests (or set PROOF_FOREST_ALLOW_INSECURE_HTTP=1)")
 	allowedHosts := flag.String("allowed-hosts", "", "Comma-separated allowed Host headers or .domain suffixes (or set PROOF_FOREST_ALLOWED_HOSTS)")
@@ -122,6 +140,14 @@ func main() {
 	storeCfg.LegacyOwner = lean.EnvString("PROOF_FOREST_LEGACY_OWNER")
 	if maxWS := lean.EnvPositiveInt("PROOF_FOREST_MAX_WORKSPACES_PER_USER"); maxWS > 0 {
 		storeCfg.MaxWorkspacesPerOwner = maxWS
+	}
+	if maxPub := lean.EnvPositiveInt("PROOF_FOREST_MAX_PUBLIC_LISTED"); maxPub > 0 {
+		storeCfg.MaxPublicListed = maxPub
+	}
+	if allowPub, pubErr := parseOptionalBool(firstNonEmpty(*allowPublicListingFlag, "PROOF_FOREST_ALLOW_PUBLIC_LISTING")); pubErr != nil {
+		log.Fatalf("invalid PROOF_FOREST_ALLOW_PUBLIC_LISTING / -allow-public-listing: %v", pubErr)
+	} else {
+		storeCfg.AllowPublicListing = allowPub
 	}
 
 	queueCfg := server.QueueConfig{

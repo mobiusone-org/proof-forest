@@ -385,3 +385,21 @@ func TestWorkerTimeoutScalingShutdownRaceAndHealthPayload(t *testing.T) {
 		t.Fatalf("unexpected round-tripped WorkerHealthResponse: %+v (err=%v)", decoded, err)
 	}
 }
+
+func TestRocqStubProverDriverDiagnostics(t *testing.T) {
+	drv := DriverForFilename("Example.v")
+	forest, err := drv.Elaborate(context.Background(), DispatchContext{}, "Example.v", "Theorem t : True. Proof. exact I. Qed.\n", nil)
+	if err != nil {
+		t.Fatalf("Rocq stub Elaborate returned unexpected error: %v", err)
+	}
+	if forest == nil || len(forest.Diagnostics) != 1 {
+		t.Fatalf("expected 1 info diagnostic from Rocq stub, got %+v", forest)
+	}
+	msg := forest.Diagnostics[0].Message
+	if !strings.Contains(msg, "planned for a future release") || strings.Contains(msg, "not configured") {
+		t.Fatalf("expected roadmap diagnostic message without 'not configured', got %q", msg)
+	}
+	if _, mErr := drv.Mutate(context.Background(), DispatchContext{}, MutateRequest{}, nil); mErr == nil || strings.Contains(mErr.Error(), "not configured") {
+		t.Fatalf("expected roadmap mutation error without 'not configured', got %v", mErr)
+	}
+}

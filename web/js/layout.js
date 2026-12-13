@@ -107,7 +107,8 @@ export function computeForestLayout(forest, layout = null, options = {}) {
       const cardW = Math.max(44, textW + 12);
       const cardH = NODE_H;
 
-      const isFolded = Boolean(foldedNodes[nodeId] && n.premiseIds && n.premiseIds.length > 0);
+      const canFold = Boolean(n.premiseIds && n.premiseIds.length > 0);
+      const isFolded = Boolean(foldedNodes[nodeId] && canFold);
       const hiddenCount = isFolded ? countHiddenDescendants(nodeId) : 0;
 
       let ruleLabel = n.ruleName || '';
@@ -214,6 +215,7 @@ export function computeForestLayout(forest, layout = null, options = {}) {
         ruleKind: n.ruleKind,
         status: n.status,
         hasError: Boolean(n.hasError),
+        canFold,
         folded: isFolded,
         hiddenCount,
       };
@@ -442,6 +444,7 @@ export function computeForestLayout(forest, layout = null, options = {}) {
         ruleKind: lb.ruleKind,
         status: lb.status,
         hasError: lb.hasError,
+        canFold: lb.canFold,
         folded: lb.folded,
         hiddenCount: lb.hiddenCount,
       };
@@ -1203,43 +1206,14 @@ export function stepExponentialPan(camera, ps, dtSec) {
 
 /**
  * Resolves the post-release (`pointerup` without drag) action for a primary click on the whiteboard.
- * Deferring menu presentation until after pointer release and synchronous light-dismiss keeps the rule menu open,
- * while preserving drag-to-move / drag-to-detach / drag-to-pan when pointer movement exceeds drag slop.
+ * Proof actions and rule menus use secondary click (`contextmenu`); primary click on a foldable
+ * inference bar's right-hand rule label folds or unfolds its premise subtree.
  */
-export function resolveStageClickTarget(hit, worldX, prevMenuKey = '') {
+export function resolveStageClickTarget(hit, worldX) {
   if (!hit) return null;
 
-  if (hit.kind === 'bar') {
-    if (hit.ref.status === 'open') {
-      const menuKey = `node:${hit.ref.nodeId}`;
-      return prevMenuKey === menuKey
-        ? { kind: 'dismiss-menu', nodeId: hit.ref.nodeId }
-        : { kind: 'open-node-menu', nodeId: hit.ref.nodeId, fromStub: false, menuKey };
-    }
-    if (worldX >= hit.ref.x2 + 2) {
-      return { kind: 'fold-bar', nodeId: hit.ref.nodeId };
-    }
-    return null;
-  }
-
-  if (hit.kind === 'node') {
-    if (hit.ref.canEdit || hit.ref.hasError) {
-      const menuKey = `node:${hit.ref.id}`;
-      return prevMenuKey === menuKey
-        ? { kind: 'dismiss-menu', nodeId: hit.ref.id }
-        : { kind: 'open-node-menu', nodeId: hit.ref.id, fromStub: false, menuKey };
-    }
-    return null;
-  }
-
-  if (hit.kind === 'stub') {
-    if (hit.ref.status === 'open') {
-      const menuKey = `stub:${hit.ref.targetNodeId}`;
-      return prevMenuKey === menuKey
-        ? { kind: 'dismiss-menu', nodeId: hit.ref.targetNodeId }
-        : { kind: 'open-node-menu', nodeId: hit.ref.targetNodeId, fromStub: true, menuKey };
-    }
-    return null;
+  if (hit.kind === 'bar' && hit.ref.canFold && worldX >= hit.ref.x2 + 2) {
+    return { kind: 'fold-bar', nodeId: hit.ref.nodeId };
   }
 
   return null;

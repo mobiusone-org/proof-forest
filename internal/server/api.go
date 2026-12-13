@@ -682,11 +682,11 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		st.LeanDetected = rt.LeanDetected
 		st.LeanVersion = rt.LeanVersion
 	}
-	if p.CanPersist && s.vcsEngine != nil {
+	if p.CanExecute && s.vcsEngine != nil {
 		st.GitDetected = vcs.DetectGit()
-		if s.vcsBroker != nil {
-			st.GitAmbientEnabled = s.vcsBroker.AllowAmbient()
-		}
+	}
+	if p.CanPersist && s.vcsEngine != nil && s.vcsBroker != nil {
+		st.GitAmbientEnabled = s.vcsBroker.AllowAmbient()
 	}
 	writeJSON(w, http.StatusOK, st)
 }

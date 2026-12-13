@@ -5963,6 +5963,11 @@ dialog::backdrop {
   color: var(--mint);
 }
 
+.git-summary-badge[data-tone="unavailable"] {
+  background: transparent;
+  color: var(--text-muted);
+}
+
 .git-drawer-content {
   display: flex;
   flex-direction: column;
@@ -5985,6 +5990,12 @@ dialog::backdrop {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.git-readonly-view {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
 }
 
 .git-uninit-view,

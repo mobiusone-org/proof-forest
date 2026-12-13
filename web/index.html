@@ -492,7 +492,7 @@
         <nav id="file-tree-nav" class="file-drawer-body" aria-label="Workspace files"></nav>
 
         <!-- Git / VCS Source Control Section directly below Files -->
-        <section id="git-drawer-panel" class="git-drawer-panel" aria-label="Git version control" hidden>
+        <section id="git-drawer-panel" class="git-drawer-panel" aria-label="Git version control">
           <details id="git-drawer-details" class="git-drawer-details" open>
             <summary class="git-drawer-summary">
               <span class="git-summary-left">
@@ -500,13 +500,14 @@
                 <svg class="ui-icon" width="13" height="13" aria-hidden="true"><use href="#ico-git-branch"></use></svg>
                 <span>Git</span>
               </span>
-              <span id="git-summary-badge" class="git-summary-badge">Local</span>
+              <span id="git-summary-badge" class="git-summary-badge" data-tone="unavailable">Unavailable</span>
             </summary>
 
             <div class="git-drawer-content">
-              <!-- Read-only Git Summary (unlisted shared views) -->
-              <div id="git-readonly-view" class="git-readonly-view" hidden>
-                <span id="git-readonly-text" class="git-meta-text"></span>
+              <!-- Read-only / Unavailable Git Summary -->
+              <div id="git-readonly-view" class="git-readonly-view">
+                <span id="git-readonly-text" class="git-meta-text" hidden></span>
+                <p id="git-unavailable-hint" class="git-hint-text">Fork this sample to use Git.</p>
               </div>
 
               <!-- Writable Non-Git Workspace -->

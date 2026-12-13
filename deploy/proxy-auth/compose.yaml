@@ -29,6 +29,7 @@ services:
     restart: unless-stopped
 
   proof-forest:
+    image: proof-forest-app:local
     build:
       context: ../..
       dockerfile: Dockerfile
@@ -64,6 +65,7 @@ services:
     restart: unless-stopped
 
   lean-worker:
+    image: proof-forest-lean-worker:worker-slim
     build:
       context: ../..
       dockerfile: Dockerfile.lean

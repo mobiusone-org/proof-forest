@@ -980,6 +980,8 @@ summary:focus-visible,
    Swaps #canvas-stage and #source-pane between [main] and [drawer]/[sub] purely via CSS Grid
    without ever detaching or reparenting DOM nodes (preserving CSS.highlights, focus, undo, and scroll). */
 .workspace-layout {
+  --stage-outer-left: calc(clamp(190px, var(--file-drawer-width), 460px) + 1px);
+  --stage-outer-right: calc(clamp(280px, var(--drawer-width), 70vw) + 1px);
   display: grid;
   grid-template-columns:
     [files] minmax(190px, min(var(--file-drawer-width), 460px))
@@ -1055,6 +1057,7 @@ summary:focus-visible,
 }
 
 .workspace-layout.files-collapsed {
+  --stage-outer-left: 0px;
   grid-template-columns:
     [main] minmax(0, 1fr)
     [drawer-split] 1px
@@ -1062,6 +1065,7 @@ summary:focus-visible,
 }
 
 .workspace-layout.drawer-collapsed {
+  --stage-outer-right: 0px;
   grid-template-columns:
     [files] minmax(190px, min(var(--file-drawer-width), 460px))
     [file-split] 1px
@@ -1069,11 +1073,15 @@ summary:focus-visible,
 }
 
 .workspace-layout.files-collapsed.drawer-collapsed {
+  --stage-outer-left: 0px;
+  --stage-outer-right: 0px;
   grid-template-columns: [main] minmax(0, 1fr);
 }
 
 @media (max-width: 54em) {
   .workspace-layout:not(.files-collapsed):not(.drawer-collapsed) {
+    --stage-outer-left: calc(clamp(145px, var(--file-drawer-width), 28vw) + 1px);
+    --stage-outer-right: calc(clamp(220px, var(--drawer-width), 46vw) + 1px);
     grid-template-columns:
       [files] minmax(145px, min(var(--file-drawer-width), 28vw))
       [file-split] 1px
@@ -1119,14 +1127,47 @@ summary:focus-visible,
   margin-inline-start: 1px;
 }
 
-/* Overhanging Main-Area Read-Only Floating Bar (initial theme palette with invariant wording & size) */
+/* Overhanging Top Read-Only / Playground Floating Bar
+   Centered across the entire viewport width in Board view (aligning below the topbar workspace picker),
+   while yielding smoothly inside the stage safe band if a side drawer is resized close to center. */
+.ws-stage-banner-track {
+  --stage-pad-left: calc(4.25rem * var(--ui-scale));
+  --stage-pad-right: calc(3.75rem * var(--ui-scale));
+  --stage-total-left: calc(var(--stage-outer-left, 0px) + var(--stage-pad-left));
+  --stage-total-right: calc(var(--stage-outer-right, 0px) + var(--stage-pad-right));
+  position: absolute;
+  inset: 0 var(--stage-pad-right) auto var(--stage-pad-left);
+  display: flex;
+  align-items: flex-start;
+  pointer-events: none;
+  z-index: 28;
+}
+
+.ws-stage-banner-track:has(> .ws-stage-banner[hidden]) {
+  display: none;
+}
+
+.ws-stage-banner-track::before,
+.ws-stage-banner-track::after {
+  content: "";
+  min-inline-size: 0;
+  pointer-events: none;
+}
+
+.ws-stage-banner-track::before {
+  flex: 0 10000 max(0px, calc(var(--stage-total-right) - var(--stage-total-left)));
+}
+
+.ws-stage-banner-track::after {
+  flex: 0 10000 max(0px, calc(var(--stage-total-left) - var(--stage-total-right)));
+}
+
 .ws-stage-banner {
   --ws-stage-ease: 0.32s cubic-bezier(0.22, 1, 0.36, 1);
-  position: absolute;
-  top: 0;
-  left: 50%;
-  translate: -50% 0;
-  max-inline-size: calc(100% - 7.5rem);
+  flex: 0 1 auto;
+  min-inline-size: 0;
+  max-inline-size: 100%;
+  margin-inline: auto;
   display: inline-flex;
   align-items: stretch;
   border-radius: 0 0 9px 9px;
@@ -1136,7 +1177,6 @@ summary:focus-visible,
   box-shadow: var(--shadow-float);
   pointer-events: auto;
   overflow: hidden;
-  z-index: 28;
   transition: border-color var(--ws-stage-ease);
 }
 
@@ -1144,12 +1184,17 @@ summary:focus-visible,
   display: none;
 }
 
+.workspace-layout.is-code-first .ws-stage-banner-track {
+  inset: calc(3.05rem * var(--ui-scale)) 16px auto 16px;
+}
+
+.workspace-layout.is-code-first .ws-stage-banner-track::before,
+.workspace-layout.is-code-first .ws-stage-banner-track::after {
+  display: none;
+}
+
 .workspace-layout.is-code-first .ws-stage-banner {
-  top: calc(3.05rem * var(--ui-scale));
-  right: 16px;
-  left: auto;
-  translate: none;
-  max-inline-size: calc(100% - 32px);
+  margin-inline: auto 0;
   border-block-start: 1px solid var(--border-mid);
   border-radius: 8px;
 }

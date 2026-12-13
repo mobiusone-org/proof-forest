@@ -2889,6 +2889,20 @@ hr.popover-sep {
 /* Multi-Kernel Source Studio (3-Layer Mirror Overlay + Span Gutter + Outline Switcher) */
 .source-bar {
   gap: 6px;
+  transition: border-color 0.14s ease;
+}
+
+.source-bar .section-tab > .ui-icon {
+  color: var(--text-muted);
+  transition: color 0.14s ease;
+}
+
+#source-pane:has(.lean-editor:focus) .source-bar {
+  border-bottom-color: var(--border-mid);
+}
+
+#source-pane:has(.lean-editor:focus) .source-bar .section-tab > .ui-icon {
+  color: var(--mint);
 }
 
 .source-bar-left {
@@ -3253,9 +3267,9 @@ hr.popover-sep {
   resize: none;
   overflow: auto;
 
+  &:focus,
   &:focus-visible {
-    outline: 2px solid var(--mint);
-    outline-offset: -2px;
+    outline: none;
   }
 }
 
@@ -3271,6 +3285,11 @@ hr.popover-sep {
   .lean-editor {
     color: CanvasText;
     caret-color: CanvasText;
+
+    &:focus-visible {
+      outline: 2px solid Highlight;
+      outline-offset: -2px;
+    }
   }
 }
 

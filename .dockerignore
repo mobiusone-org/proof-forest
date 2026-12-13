@@ -5,6 +5,8 @@
 /workspaces/
 /deploy/
 /docs/
+/Makefile
+/README*.md
 /.git
 /.idea
 .DS_Store

@@ -3,11 +3,12 @@ name: proof-forest
 services:
   # 1. Frontend & Proof Forest API Server (lightweight static Go container)
   proof-forest:
+    image: proof-forest-app:local
     build:
       context: .
       dockerfile: Dockerfile
     ports:
-      - "${PROOF_FOREST_BIND_ADDR:-127.0.0.1}:8420:8420"
+      - "${PROOF_FOREST_BIND_ADDR:-127.0.0.1}:${PROOF_FOREST_PORT:-8080}:8420"
     environment:
       - LEAN_WORKER_URL=http://lean-worker:8421
       - LEAN_WORKER_PROCS=${LEAN_WORKER_PROCS:-2}
@@ -61,6 +62,7 @@ services:
 
   # 2. Isolated Lean 4 InfoTree Kernel Worker (default `worker-slim` proof-only image, no internet, read-only rootfs)
   lean-worker:
+    image: proof-forest-lean-worker:${LEAN_WORKER_TARGET:-worker-slim}
     build:
       context: .
       dockerfile: Dockerfile.lean

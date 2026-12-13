@@ -38,7 +38,7 @@ Starts the web server alongside an isolated Lean 4 worker container. Workspaces 
 docker compose up -d --build
 ```
 
-- Open `http://127.0.0.1:8420` in your browser.
+- Open `http://127.0.0.1:8080` in your browser.
 - Run `docker compose down` to stop.
 
 ### Standalone Binary
@@ -87,7 +87,7 @@ When running `AUTH_MODE=proxy`, **both** conditions below must hold so clients c
 1. **Port `8420` is reachable only through the reverse proxy.** Keep `PROOF_FOREST_BIND_ADDR=127.0.0.1` for a same-host proxy, or use an internal Docker network without publishing `8420` externally. Never add a Docker bridge subnet to `TRUSTED_PROXY_CIDRS` while `0.0.0.0:8420` is published.
 2. **The proxy strips and overwrites incoming identity headers.** Discard client-supplied `X-Forwarded-User` (or `PROOF_FOREST_PROXY_USER_HEADER`), `X-Forwarded-For`, and `X-Forwarded-Proto` headers on every request, including unauthenticated requests.
 
-To test `AUTH_MODE=proxy` locally with TLS and forward-auth SSO (`Caddy` + `Authelia`, demo users `prof` / `alice` / `bob` with password `proof-forest-lab` — replace secrets before real use), run the example in [`deploy/proxy-auth/`](deploy/proxy-auth/compose.yaml) and open `https://127.0.0.1:8443`:
+To test `AUTH_MODE=proxy` locally with TLS and forward-auth SSO (`Caddy` + `Authelia`, demo users `prof` / `alice` / `bob` with password `proof-forest-lab` — replace secrets before real use), run the example in [`deploy/proxy-auth/`](deploy/proxy-auth/compose.yaml) and open `https://127.0.0.1:8443` (can stay running alongside no-auth `http://127.0.0.1:8080`; `make verify-up` / `make verify-status` / `make verify-down` manage both together):
 
 ```bash
 docker compose -f deploy/proxy-auth/compose.yaml up -d --build
@@ -99,7 +99,7 @@ docker compose -f deploy/proxy-auth/compose.yaml up -d --build
 | Variable | Default | Purpose |
 | :--- | :--- | :--- |
 | `AUTH_MODE` | `none` | `none` (local single-user), `public` (stateless playground), or `proxy` (authenticated workspaces + `unlisted`/`public` sharing + Fork) |
-| `PROOF_FOREST_BIND_ADDR` | `127.0.0.1` | Host bind IP in `compose.yaml`; `AUTH_MODE=none` and `full` mode refuse accidental non-loopback exposure |
+| `PROOF_FOREST_BIND_ADDR` / `PROOF_FOREST_PORT` | `127.0.0.1` / `8080` | Host bind IP and published HTTP port in `compose.yaml`; `AUTH_MODE=none` and `full` mode refuse accidental non-loopback exposure |
 | `PROOF_FOREST_ALLOWED_HOSTS` | loopback only | Comma-separated allowed `Host` headers or `.domain` suffixes (e.g., `proof.example.edu`) |
 | `TRUSTED_PROXY_CIDRS` | `127.0.0.0/8,::1/128` | Proxy peer IP/CIDR allowlist trusted to supply `X-Forwarded-*` headers |
 | `PROOF_FOREST_PROXY_USER_HEADER` | `X-Forwarded-User` | Header carrying the authenticated user ID in `proxy` mode |

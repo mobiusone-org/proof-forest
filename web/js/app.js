@@ -54,6 +54,7 @@ import {
 } from './math.js';
 import { WorkspaceController, buildFolderTree } from './workspace.js';
 import { GitController } from './git.js';
+import { TutorialController, TUTORIAL_STORAGE_KEY } from './tutorial.js';
 import {
   SourceStudio,
   attachMathAbbreviationInput,
@@ -96,6 +97,7 @@ const STORAGE_KEYS = {
   fontScale: 'proof-forest.fontScale.v3',
   theme: 'proof-forest.theme',
   lastWorkspaceId: 'proof-forest.lastWorkspaceId',
+  tutorialSeen: TUTORIAL_STORAGE_KEY,
 };
 
 const history = new HistoryController(50);
@@ -334,6 +336,8 @@ const confirmDialogNote = document.getElementById('confirm-dialog-note');
 const btnConfirmAccept = document.getElementById('btn-confirm-accept');
 
 const helpDialog = document.getElementById('help-dialog');
+const gitCloneDialog = document.getElementById('git-clone-dialog');
+const gitSettingsDialog = document.getElementById('git-settings-dialog');
 const btnTheme = document.getElementById('btn-theme');
 const btnOpenHelp = document.getElementById('btn-open-help');
 const helpMathGrid = document.getElementById('help-math-grid');
@@ -420,6 +424,23 @@ function selectNodeForSourceLine(line, { announceKind = '' } = {}) {
 
 let savedBoardCamera = null;
 let gitCtl = null;
+let tutorialCtl = null;
+
+function findFirstOpenGoalNode() {
+  if (!state.scene) return null;
+  const selId = state.ui.selectedNodeId;
+  if (selId && state.scene.nodesById.has(selId)) {
+    const sel = state.scene.nodesById.get(selId);
+    if (sel?.status === 'open') return sel;
+  }
+  for (const n of state.scene.visibleNodes || []) {
+    if (n.status === 'open') return n;
+  }
+  for (const n of state.scene.nodesById.values()) {
+    if (n.status === 'open') return n;
+  }
+  return null;
+}
 
 const ws = new WorkspaceController({
   onActivateFile(rec, { fitAfter = false, elaborationSkipped = '' } = {}) {
@@ -757,9 +778,11 @@ async function init() {
     }
     clampDrawerWidthToViewport();
     syncCanvasViewport();
+    tutorialCtl?.notifyLayoutGeometryChanged();
   });
 
   window.addEventListener('storage', (e) => {
+    tutorialCtl?.handleStorageEvent(e);
     if (e.key === STORAGE_KEYS.theme && (e.newValue === 'light' || e.newValue === 'dark')) {
       applyTheme(e.newValue, false);
     } else if (e.key === STORAGE_KEYS.layoutMode && (e.newValue === 'board' || e.newValue === 'code')) {
@@ -819,6 +842,47 @@ async function init() {
     onFileBadgesChanged: () => renderFileExplorerTree(),
   });
 
+  tutorialCtl = new TutorialController({
+    shortcuts: SHORTCUTS,
+    isCompactViewport,
+    getState: () => state,
+    findFirstOpenGoalNode,
+    onFocusOpenGoal: (node) => {
+      if (state.ui.layoutMode === 'code' && workspaceLayout.classList.contains('drawer-collapsed')) {
+        setPaneVisibility({ inspectorOpen: true });
+      }
+      selectNode(node.id, false, true);
+      focusTheoremTreeOnBoard(node.treeId, node, { preferStep: true, instant: false });
+      announceStatus(`Focused open goal in ${node.treeName}`);
+    },
+    onFitForest: () => {
+      fitForestToScreen(false);
+      announceStatus('Fitted proof forest to viewport');
+    },
+    onInspectOpenGoal: (node) => {
+      preFullscreenPanes.active = false;
+      if (workspaceLayout.classList.contains('drawer-collapsed')) {
+        setPaneVisibility({ inspectorOpen: true });
+      }
+      selectNode(node.id, false, true);
+      focusTheoremTreeOnBoard(node.treeId, node, { preferStep: true, instant: false });
+      requestAnimationFrame(() => {
+        const firstRule =
+          inspectorBody?.querySelector('.rule-chip:not([aria-disabled="true"])') ||
+          document.getElementById('insp-tactic-input');
+        firstRule?.focus?.({ preventScroll: true });
+      });
+      announceStatus(`Inspecting open goal in ${node.treeName}`);
+    },
+    onToggleLinks: () => {
+      document.getElementById('btn-toggle-links')?.click();
+    },
+    onToggleLayoutMode: () => {
+      toggleLayoutMode();
+    },
+    announceStatus,
+  });
+
   try {
     let savedWsId = '';
     try { savedWsId = localStorage.getItem(STORAGE_KEYS.lastWorkspaceId) || ''; } catch {}
@@ -832,6 +896,11 @@ async function init() {
     await ws.bootstrap(savedWsId, { urlWsId });
     if (!statusRes.canExecute) {
       announceStatus('Authentication required — access this server through your configured sign-in proxy.');
+    } else {
+      tutorialCtl?.maybeAutoStart({
+        urlSearch: window.location.search,
+        canExecute: Boolean(statusRes.canExecute),
+      });
     }
   } catch (err) {
     if (engineBadge) {
@@ -1077,6 +1146,15 @@ function recordVtPointerEvent(e) {
   }
 }
 
+function findOpenTutorialButtonAtPoint(x, y) {
+  if (!tutorialCtl?.isOpen || !tutorialCtl.popover) return null;
+  if (!isPointInsideElement(x, y, tutorialCtl.popover)) return null;
+  for (const btn of tutorialCtl.popover.querySelectorAll('button:not(:disabled)')) {
+    if (isPointInsideElement(x, y, btn)) return btn;
+  }
+  return null;
+}
+
 function syncVtPointerState() {
   const root = document.documentElement;
   const active = hasVtPointerCoords && isUiVtActive();
@@ -1084,9 +1162,11 @@ function syncVtPointerState() {
   const y = lastVtPointerY;
   const overLayout = active && isPointInsideElement(x, y, layoutSwitch);
   const overTheme = active && isPointInsideElement(x, y, btnTheme);
+  const overTourBtn = active && Boolean(findOpenTutorialButtonAtPoint(x, y));
   const keepPointer =
     overLayout ||
     overTheme ||
+    overTourBtn ||
     (active &&
       (isPointInsideElement(x, y, btnFontSize) || isPointInsideElement(x, y, btnOpenHelp)));
 
@@ -1137,7 +1217,10 @@ document.addEventListener('click', (e) => {
     return;
   }
   recordVtPointerEvent(e);
-  if (isPointInsideElement(e.clientX, e.clientY, btnTheme)) {
+  const tourBtn = findOpenTutorialButtonAtPoint(e.clientX, e.clientY);
+  if (tourBtn) {
+    tourBtn.click();
+  } else if (isPointInsideElement(e.clientX, e.clientY, btnTheme)) {
     const next = (pendingThemeTarget || state.ui.theme) === 'dark' ? 'light' : 'dark';
     toggleThemeWithTransition(next);
   } else if (isPointInsideElement(e.clientX, e.clientY, layoutSwitch)) {
@@ -1433,6 +1516,7 @@ function syncCanvasViewport() {
       fitForestToScreen(true);
     }
     renderSceneNow();
+    tutorialCtl?.notifyLayoutGeometryChanged();
     return true;
   }
   return false;
@@ -2103,7 +2187,7 @@ function hidePopoverSafe(popEl) {
 }
 
 function closeAllOpenPopovers() {
-  document.querySelectorAll('[popover]').forEach((pop) => {
+  document.querySelectorAll('[popover]:not(#tutorial-popover)').forEach((pop) => {
     if (isPopoverElementOpen(pop)) hidePopoverSafe(pop);
   });
 }
@@ -2302,6 +2386,7 @@ function setLayoutMode(mode, { persist = true } = {}) {
   hidePopoverSafe(nodeContextMenu);
   sourceStudio.refreshAfterLayoutChange();
   syncCanvasViewport();
+  tutorialCtl?.notifyLayoutModeChanged();
   if (state.scene) {
     if (isCode && state.ui.selectedNodeId && state.scene.nodesById.has(state.ui.selectedNodeId)) {
       const selNode = state.scene.nodesById.get(state.ui.selectedNodeId);
@@ -2427,6 +2512,7 @@ function setPaneVisibility({ filesOpen, inspectorOpen, persist = true } = {}) {
   syncPaneLayoutControls();
   hidePopoverSafe(nodeContextMenu);
   syncCanvasViewport();
+  tutorialCtl?.notifyLayoutGeometryChanged();
 }
 
 function toggleFullscreenMode() {
@@ -3711,6 +3797,7 @@ function applyForest(forest, fitAfter = false, preferredNodeId = null) {
     state.ui.selectedNodeId = null;
     inspRuleKind.textContent = '—';
     inspectorBody.innerHTML = '<p class="empty-hint">No declarations found. Write a theorem in Source or press "New Theorem" (T) on the board.</p>';
+    tutorialCtl?.notifyForestApplied();
   }
 }
 
@@ -5861,6 +5948,7 @@ function selectNode(nodeId, fly = false, syncSource = true) {
     });
   }
   renderInspector(node);
+  tutorialCtl?.notifyNodeSelected(node);
 
   if (fly) {
     flyToWorld(node.cx, node.cy, 0.95);
@@ -6338,6 +6426,7 @@ function wireToolbarAndShortcuts() {
   btnLinks.addEventListener('click', () => {
     state.ui.showLinks = !state.ui.showLinks;
     btnLinks.setAttribute('aria-pressed', String(state.ui.showLinks));
+    tutorialCtl?.notifyLinksToggled(state.ui.showLinks);
   });
 
   // Add New Theorem on Whiteboard
@@ -6399,7 +6488,14 @@ function wireToolbarAndShortcuts() {
   });
 
   const isAnyDialogOpen = () =>
-    Boolean(exportDialog.open || theoremDialog.open || confirmDialog.open || helpDialog?.open);
+    Boolean(
+      exportDialog.open ||
+      theoremDialog.open ||
+      confirmDialog.open ||
+      helpDialog?.open ||
+      gitCloneDialog?.open ||
+      gitSettingsDialog?.open,
+    );
 
   window.addEventListener('keydown', (e) => {
     if (isImeComposingEvent(e)) return;
@@ -6489,6 +6585,11 @@ function wireToolbarAndShortcuts() {
       if (hasBoardSelection()) {
         e.preventDefault();
         clearBoardSelection({ silent: false });
+        return;
+      }
+      if (tutorialCtl?.isOpen) {
+        e.preventDefault();
+        tutorialCtl.dismiss({ reason: 'dismissed', restoreFocus: false });
         return;
       }
     }
@@ -7598,6 +7699,9 @@ async function mutateProof(payload) {
     });
 
     const focusedNode = state.scene?.nodesById.get(state.ui.selectedNodeId);
+    if (!focusedNode?.hasError) {
+      tutorialCtl?.notifyProofMutated();
+    }
     if (focusedNode?.hasError && focusedNode.errors?.length) {
       if (submittedCustomTac) {
         state.ui.lastFailedTactic = { nodeId: focusedNode.id, tactic: submittedCustomTac };

@@ -199,6 +199,7 @@ const filesEdgeIconUse = document.getElementById('files-edge-icon-use');
 const btnToggleInspector = document.getElementById('btn-toggle-inspector');
 const inspectorEdgeIconUse = document.getElementById('inspector-edge-icon-use');
 const statActiveFile = document.getElementById('stat-active-file');
+const stageTopLeft = document.querySelector('.stage-top-left');
 const sourceActiveFile = document.getElementById('source-active-file');
 
 const canvasStage = document.getElementById('canvas-stage');
@@ -712,9 +713,12 @@ async function init() {
   if (typeof ResizeObserver === 'function' && canvasStage) {
     const stageObserver = new ResizeObserver(() => {
       syncCanvasViewport();
+      syncStageBannerInsets();
     });
     stageObserver.observe(canvasStage);
     if (minimapCanvas) stageObserver.observe(minimapCanvas);
+    if (leanEditor) stageObserver.observe(leanEditor);
+    if (stageTopLeft) stageObserver.observe(stageTopLeft);
   }
   const reducedMotionMql = window.matchMedia('(prefers-reduced-motion: reduce)');
   reducedMotionMql.addEventListener?.('change', (e) => {
@@ -1008,10 +1012,11 @@ function formatShortLeanVersion(raw) {
 }
 
 let pendingThemeTarget = null;
+let pendingLayoutTarget = null;
 
 function applyTheme(next, persist = true) {
   const scheme = next === 'light' ? 'light' : 'dark';
-  pendingThemeTarget = null;
+  if (pendingThemeTarget === scheme) pendingThemeTarget = null;
   const root = document.documentElement;
   root.classList.add('theme-switching');
   state.ui.theme = scheme;
@@ -1135,10 +1140,8 @@ document.addEventListener('click', (e) => {
   if (isPointInsideElement(e.clientX, e.clientY, btnTheme)) {
     const next = (pendingThemeTarget || state.ui.theme) === 'dark' ? 'light' : 'dark';
     toggleThemeWithTransition(next);
-  } else if (isPointInsideElement(e.clientX, e.clientY, btnLayoutBoard)) {
-    selectLayoutMode('board');
-  } else if (isPointInsideElement(e.clientX, e.clientY, btnLayoutCode)) {
-    selectLayoutMode('code');
+  } else if (isPointInsideElement(e.clientX, e.clientY, layoutSwitch)) {
+    toggleLayoutMode();
   }
 });
 
@@ -2276,6 +2279,7 @@ function ensureNodeVisibleInStage(placedNode, { minZoom = 0, instant = false } =
 function setLayoutMode(mode, { persist = true } = {}) {
   const prevMode = state.ui.layoutMode;
   const nextMode = mode === 'code' ? 'code' : 'board';
+  if (pendingLayoutTarget === nextMode) pendingLayoutTarget = null;
   const isCode = nextMode === 'code';
 
   if (prevMode === 'board' && isCode && state.scene) {
@@ -2333,7 +2337,8 @@ function selectLayoutMode(mode) {
     compact &&
     (!workspaceLayout.classList.contains('files-collapsed') ||
       !workspaceLayout.classList.contains('drawer-collapsed'));
-  if (!wasFullscreen && !compactHasOpenDrawer && state.ui.layoutMode === targetMode) return;
+  if (!wasFullscreen && !compactHasOpenDrawer && (pendingLayoutTarget || state.ui.layoutMode) === targetMode) return;
+  pendingLayoutTarget = targetMode;
 
   const isCode = targetMode === 'code';
   const activeEl = document.activeElement;
@@ -2385,7 +2390,8 @@ function toggleLayoutMode() {
     selectLayoutMode('code');
     return;
   }
-  selectLayoutMode(state.ui.layoutMode === 'code' ? 'board' : 'code');
+  const curMode = pendingLayoutTarget || state.ui.layoutMode;
+  selectLayoutMode(curMode === 'code' ? 'board' : 'code');
 }
 
 function setPaneVisibility({ filesOpen, inspectorOpen, persist = true } = {}) {
@@ -2466,6 +2472,11 @@ function syncPaneLayoutControls() {
 
   btnLayoutBoard?.setAttribute('aria-pressed', String(!isCode));
   btnLayoutCode?.setAttribute('aria-pressed', String(isCode));
+  if (layoutSwitch) {
+    layoutSwitch.title = isCode
+      ? `View: Code First · Click for Board (${SHORTCUTS.mod}\\)`
+      : `View: Board First · Click for Code (${SHORTCUTS.mod}\\)`;
+  }
 
   if (btnFullscreen) {
     const fsLabel = isFullscreen ? 'Exit Fullscreen whiteboard' : 'Fullscreen whiteboard';
@@ -2503,6 +2514,27 @@ function syncPaneLayoutControls() {
   if (sourceActiveFile) {
     sourceActiveFile.textContent = activePath;
     sourceActiveFile.hidden = !showSourceMetaFile;
+  }
+  syncStageBannerInsets();
+}
+
+let lastEditorScrollbarW = -1;
+let lastBoardTopLeftClear = -1;
+
+function syncStageBannerInsets() {
+  if (!workspaceLayout || !wsStageBanner || wsStageBanner.hidden) return;
+  const sbw = leanEditor ? Math.max(0, leanEditor.offsetWidth - leanEditor.clientWidth) : 0;
+  if (sbw !== lastEditorScrollbarW) {
+    lastEditorScrollbarW = sbw;
+    workspaceLayout.style.setProperty('--editor-scrollbar-w', `${sbw}px`);
+  }
+  const isCode = state.ui.layoutMode === 'code';
+  const leftClear = !isCode && stageTopLeft && stageTopLeft.offsetWidth > 0
+    ? stageTopLeft.offsetLeft + stageTopLeft.offsetWidth + 10
+    : 0;
+  if (leftClear !== lastBoardTopLeftClear) {
+    lastBoardTopLeftClear = leftClear;
+    workspaceLayout.style.setProperty('--board-top-left-clear', `${leftClear}px`);
   }
 }
 
@@ -2792,6 +2824,7 @@ function syncCloudTopbarUI() {
     } else {
       delete wsStageBanner.dataset.dirty;
     }
+    syncStageBannerInsets();
   }
 
   if (btnWsNewBlank) {
@@ -3147,14 +3180,9 @@ function wireFileExplorerAndCloudMenu() {
     fallbackWidth: 320,
   });
 
-  btnLayoutBoard?.addEventListener('click', (e) => {
+  layoutSwitch?.addEventListener('click', (e) => {
     if (e.detail > 0) recordVtPointerEvent(e);
-    selectLayoutMode('board');
-  });
-
-  btnLayoutCode?.addEventListener('click', (e) => {
-    if (e.detail > 0) recordVtPointerEvent(e);
-    selectLayoutMode('code');
+    toggleLayoutMode();
   });
 
   layoutSwitch?.addEventListener('keydown', (e) => {
@@ -6175,8 +6203,6 @@ function syncPlatformShortcutLabels() {
   if (btnElab) btnElab.title = `Elaborate & save proof source (${SHORTCUTS.mod}Enter / ${SHORTCUTS.mod}S)`;
   if (btnUndo) btnUndo.title = `Undo (${SHORTCUTS.mod}Z)`;
   if (btnRedo) btnRedo.title = `Redo (${SHORTCUTS.modShift}Z)`;
-  if (btnLayoutBoard) btnLayoutBoard.title = `Board-first view: Derivation whiteboard in center (${SHORTCUTS.mod}\\)`;
-  if (btnLayoutCode) btnLayoutCode.title = `Code-first view: Source studio in center, map on side (${SHORTCUTS.mod}\\)`;
   if (btnSourceNextIssue) btnSourceNextIssue.title = `Jump to next open goal or diagnostic (${SHORTCUTS.altKey}+Down)`;
 
   document.querySelectorAll('[data-mod-kbd]').forEach((kbd) => {

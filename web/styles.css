@@ -491,7 +491,6 @@ svg[hidden] {
 
   @media (hover: hover) {
     &:is(:hover, .is-vt-hover):not(:active, [aria-pressed="true"]) {
-      color: var(--text-primary);
       background: var(--bg-elevated);
     }
   }
@@ -507,6 +506,12 @@ svg[hidden] {
 
   &:active {
     background: color-mix(in oklab, var(--bg-surface) 89%, var(--mint) 11%);
+  }
+}
+
+@media (hover: hover) {
+  .layout-switch:is(:hover, .is-vt-hover) .layout-switch-btn:not(:active, [aria-pressed="true"]) {
+    color: var(--text-primary);
   }
 }
 
@@ -1015,6 +1020,8 @@ summary:focus-visible,
   grid-column: main;
   grid-row: 1 / -1;
   position: relative;
+  container-type: inline-size;
+  container-name: primary;
   min-width: 0;
   min-height: 0;
   pointer-events: none;
@@ -1160,20 +1167,27 @@ summary:focus-visible,
   margin-inline-start: 1px;
 }
 
-/* Overhanging Top Read-Only / Playground Floating Bar
-   Centered across the entire viewport width in Board view (aligning below the topbar workspace picker),
-   while yielding smoothly inside the stage safe band if a side drawer is resized close to center. */
+/* Floating Read-Only / Playground Stage Badge
+   Unified rounded pill in both Board and Code views:
+   - Board view: floats near top-center across the entire viewport width (aligned with top stage pills),
+     yielding smoothly inside the stage safe band if a side drawer is resized close to center.
+   - Code view: floats at top-right below .source-bar with symmetric 0.75rem top/right spacing
+     aligned to the Elaborate button (and clearing any classic editor scrollbar gutter). */
 .ws-stage-banner-track {
-  --stage-pad-left: calc(4.25rem * var(--ui-scale));
-  --stage-pad-right: calc(3.75rem * var(--ui-scale));
+  --stage-pad-left: max(calc(4.75rem * var(--ui-scale)), var(--board-top-left-clear, 0px));
+  --stage-pad-right: max(60px, calc(3.875rem * var(--ui-scale)));
   --stage-total-left: calc(var(--stage-outer-left, 0px) + var(--stage-pad-left));
   --stage-total-right: calc(var(--stage-outer-right, 0px) + var(--stage-pad-right));
   position: absolute;
-  inset: 0 var(--stage-pad-right) auto var(--stage-pad-left);
+  inset: 14px var(--stage-pad-right) auto var(--stage-pad-left);
   display: flex;
   align-items: flex-start;
   pointer-events: none;
   z-index: 28;
+
+  @media (pointer: coarse) {
+    --stage-pad-right: max(66px, calc(4.125rem * var(--ui-scale)));
+  }
 }
 
 .ws-stage-banner-track:has(> .ws-stage-banner[hidden]) {
@@ -1203,9 +1217,8 @@ summary:focus-visible,
   margin-inline: auto;
   display: inline-flex;
   align-items: stretch;
-  border-radius: 0 0 9px 9px;
+  border-radius: 8px;
   border: 1px solid var(--border-mid);
-  border-block-start-width: 0;
   background-color: var(--bg-surface);
   box-shadow: var(--shadow-float);
   pointer-events: auto;
@@ -1218,7 +1231,13 @@ summary:focus-visible,
 }
 
 .workspace-layout.is-code-first .ws-stage-banner-track {
-  inset: calc(3.05rem * var(--ui-scale)) 16px auto 16px;
+  --source-bar-h: max(2.5rem, calc(2rem * var(--ui-scale) + 0.5rem + 1px), calc(1.3 * var(--fs-sm) + 0.9rem + 3px));
+  --code-banner-gap: 0.75rem;
+  inset:
+    calc(var(--source-bar-h) + var(--code-banner-gap))
+    calc(var(--code-banner-gap) + var(--editor-scrollbar-w, 0px))
+    auto
+    var(--code-banner-gap);
 }
 
 .workspace-layout.is-code-first .ws-stage-banner-track::before,
@@ -1228,8 +1247,6 @@ summary:focus-visible,
 
 .workspace-layout.is-code-first .ws-stage-banner {
   margin-inline: auto 0;
-  border-block-start: 1px solid var(--border-mid);
-  border-radius: 8px;
 }
 
 .ws-stage-status {
@@ -1338,6 +1355,26 @@ summary:focus-visible,
 
 .ws-stage-action[hidden] {
   display: none;
+}
+
+@container primary (max-width: 38em) {
+  .workspace-layout:not(.is-code-first) .ws-stage-banner-track {
+    --stage-pad-left: max(calc(4.125rem * var(--ui-scale)), var(--board-top-left-clear, 0px));
+    --stage-pad-right: max(58px, calc(3.625rem * var(--ui-scale)));
+    inset-block-start: 10px;
+  }
+}
+
+@container primary (max-width: 26em) {
+  .ws-stage-detail {
+    display: none;
+  }
+}
+
+@container primary (max-width: 14.5em) {
+  .ws-stage-banner-track {
+    display: none;
+  }
 }
 
 @media (max-width: 48em) {
@@ -5849,6 +5886,10 @@ dialog::backdrop {
     --stage-meta-px: 0.55rem;
   }
 
+  .workspace-layout:has(#ws-stage-banner:not([hidden])) .meta-file {
+    max-inline-size: clamp(4.25rem, 22cqi, 8.5rem);
+  }
+
   .floating-toolbar {
     --dock-btn-size: 32px;
     --dock-icon-size: 15px;
@@ -5929,6 +5970,7 @@ dialog::backdrop {
   .theme-switch,
   .stage-corner-btn,
   .stage-meta,
+  .ws-stage-banner,
   .pane-edge-tab,
   .view-pop-switch,
   .toolbar-island,
@@ -5946,6 +5988,7 @@ dialog::backdrop {
   .radio-item + .radio-item,
   .layout-switch::after,
   .theme-switch::after,
+  .ws-stage-action,
   .stage-meta:has(> .meta-file:not([hidden])) > .meta-zoom-btn {
     border-inline-start: 1px solid ButtonText;
   }

@@ -237,14 +237,14 @@
           <span class="brand-logo-mark"><span>Γ</span><span>⊢</span></span>
         </span>
         <span class="brand-name">Proof Forest</span>
-        <span class="status-dot" aria-hidden="true"></span>
+        <span class="status-dot" id="engine-status-dot" data-tone="pending" aria-hidden="true"></span>
         <span class="engine-status" id="engine-badge">CHECKING KERNEL…</span>
       </div>
 
       <div class="module-group">
         <button type="button" id="btn-workspace-menu" class="flat-btn ws-picker-btn" popovertarget="workspace-popover" title="Switch, share, or import workspace">
           <svg class="ui-icon" width="14" height="14" aria-hidden="true"><use href="#ico-folder"></use></svg>
-          <span id="topbar-ws-title" class="ws-picker-label">01 · Intuitionistic Logic &amp; ¬¬</span>
+          <span id="topbar-ws-title" class="ws-picker-label">Loading…</span>
           <svg class="ui-icon ws-picker-caret" width="11" height="11" aria-hidden="true"><use href="#ico-chevron"></use></svg>
         </button>
 
@@ -633,6 +633,15 @@
           <canvas id="forest-canvas"></canvas>
           <div id="dom-overlay" class="dom-overlay"></div>
 
+          <div id="stage-empty-status" class="stage-empty-status" data-mode="loading" hidden>
+            <progress id="stage-status-spinner" class="loading-spinner" aria-labelledby="stage-status-label"></progress>
+            <span id="stage-status-label" class="stage-status-label">Loading workspace…</span>
+            <button type="button" id="btn-stage-retry-elaborate" class="flat-btn compact stage-retry-btn" hidden>
+              <svg class="ui-icon" width="11" height="11" aria-hidden="true"><use href="#ico-play"></use></svg>
+              <span>Elaborate</span>
+            </button>
+          </div>
+
           <!-- Top-Left Stage Status -->
           <div class="stage-top-left">
             <div class="stage-meta">
@@ -821,7 +830,7 @@
           </div>
         </div>
         <div id="inspector-body" class="inspector-body">
-          <p class="empty-hint">Select any sequent on the canvas to inspect its full context Γ, rule application, and proof tactic line.</p>
+          <p class="empty-hint">Loading workspace…</p>
         </div>
       </section>
 

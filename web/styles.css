@@ -1,5 +1,23 @@
 /* Proof Forest — Flat Minimalist Theme & bussproofs.sty Typography */
 
+@property --arc-start {
+  syntax: "<angle>";
+  inherits: false;
+  initial-value: 0deg;
+}
+
+@property --arc-end {
+  syntax: "<angle>";
+  inherits: false;
+  initial-value: 0deg;
+}
+
+@property --progress-dash-animation {
+  syntax: "*";
+  inherits: false;
+  initial-value: , progress-dash 3s ease-in-out infinite;
+}
+
 :root {
   color-scheme: light dark;
 
@@ -394,6 +412,18 @@ svg[hidden] {
   flex: none;
 }
 
+.status-dot[data-tone="pending"] {
+  background: var(--text-muted);
+}
+
+.status-dot[data-tone="warn"] {
+  background: var(--amber);
+}
+
+.status-dot[data-tone="offline"] {
+  background: var(--danger);
+}
+
 .engine-status {
   font-size: var(--fs-2xs);
   font-weight: 500;
@@ -763,6 +793,10 @@ svg[hidden] {
     background: color-mix(in oklab, var(--bg-surface) 92%, var(--amber) 8%);
     color: var(--amber);
   }
+}
+
+.elaborate-btn.is-busy {
+  opacity: 0.72;
 }
 
 /* Reversible rewind actions (e.g. Reset to sorry): neutral at rest, semantic danger tint on hover/press */
@@ -2315,6 +2349,13 @@ summary:focus-visible,
   font-size: var(--fs-md);
   line-height: 1.5;
   margin: 0;
+}
+
+.insp-empty-actions {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 10px;
 }
 
 .insp-group {
@@ -3940,6 +3981,149 @@ hr.popover-sep {
   inset: 0;
   pointer-events: none;
   overflow: hidden;
+}
+
+/* Non-modal Empty-Stage Verification Status & 1-Click Retry Pill */
+.stage-empty-status {
+  position: absolute;
+  inset-block-start: 50%;
+  inset-inline-start: 50%;
+  translate: -50% -50%;
+  z-index: 12;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  max-inline-size: min(26rem, calc(100% - 2rem));
+  padding: 0.42rem 0.78rem;
+  border-radius: 8px;
+  border: 1px solid var(--border-subtle);
+  background: color-mix(in oklab, var(--bg-surface) 92%, transparent);
+  color: var(--text-secondary);
+  font-size: var(--fs-xs);
+  line-height: 1.35;
+  pointer-events: none;
+
+  @media (prefers-reduced-motion: no-preference) {
+    transition: opacity 0.16s ease-out;
+
+    @starting-style {
+      opacity: 0;
+    }
+  }
+}
+
+.stage-empty-status[data-mode="unverified"] {
+  pointer-events: auto;
+  border-color: var(--border-mid);
+}
+
+.stage-status-label {
+  min-inline-size: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.stage-retry-btn {
+  margin-inline-start: 2px;
+}
+
+progress.loading-spinner:indeterminate::-webkit-progress-bar {
+  display: none;
+  background: none;
+}
+
+progress.loading-spinner:indeterminate::-webkit-progress-value {
+  display: none;
+  background: none;
+}
+
+progress.loading-spinner:indeterminate::-moz-progress-bar {
+  display: none;
+  background: none;
+}
+
+progress.loading-spinner:indeterminate::slider-fill {
+  display: none;
+  background: none;
+}
+
+progress.loading-spinner:indeterminate {
+  --_from: calc(90deg + var(--arc-start, 0deg));
+  --_to: calc(90deg + var(--arc-end, 158deg));
+  --size: calc(0.95rem * var(--ui-scale));
+  --thickness: 1.75px;
+  --spinner-color: var(--mint);
+  --track-color: var(--border-mid);
+  --spinner-duration: 1.35s;
+  --_used-spinner-duration: var(--spinner-duration);
+
+  position: relative;
+  flex: none;
+  width: var(--size);
+  height: var(--size);
+  border-radius: 50%;
+  contain: layout paint;
+  appearance: none;
+  background: conic-gradient(
+      from var(--_from),
+      var(--spinner-color) calc(var(--_to) - var(--_from)),
+      transparent 0
+    )
+    var(--track-color);
+
+  @supports (background-clip: border-area) {
+    background-clip: border-area;
+    border: var(--thickness) solid transparent;
+    background-origin: border-box;
+  }
+
+  @supports not (background-clip: border-area) {
+    --clip-boundary: calc(100% - var(--thickness));
+    mask-image: radial-gradient(
+      farthest-side,
+      transparent calc(var(--clip-boundary) - 0.5px),
+      black var(--clip-boundary)
+    );
+    border: 0;
+  }
+
+  @media (forced-colors: active) {
+    forced-color-adjust: none;
+    --spinner-color: CanvasText;
+    --track-color: Canvas;
+  }
+
+  animation:
+    progress-spin var(--_used-spinner-duration) linear infinite
+    var(--progress-dash-animation, );
+
+  @media (prefers-reduced-motion: reduce) {
+    --_used-spinner-duration: 6s;
+    --progress-dash-animation: ;
+    --arc-end: 158deg;
+  }
+}
+
+@keyframes progress-spin {
+  to {
+    rotate: 1turn;
+  }
+}
+
+@keyframes progress-dash {
+  from {
+    --arc-start: 0deg;
+    --arc-end: 3deg;
+  }
+  50% {
+    --arc-start: 100deg;
+    --arc-end: 358deg;
+  }
+  to {
+    --arc-start: 360deg;
+    --arc-end: 363deg;
+  }
 }
 
 .v-sequent-row {
@@ -5924,7 +6108,8 @@ dialog::backdrop {
 
 @container stage (max-width: 14.5em) {
   .floating-toolbar,
-  .stage-top-left {
+  .stage-top-left,
+  .stage-empty-status {
     display: none;
   }
 }
@@ -5984,6 +6169,7 @@ dialog::backdrop {
   .stage-corner-btn,
   .stage-meta,
   .ws-stage-banner,
+  .stage-empty-status,
   .pane-edge-tab,
   .view-pop-switch,
   .toolbar-island,

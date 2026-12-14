@@ -156,6 +156,11 @@ export class WorkspaceController {
     this._signingOut = false;
     this._inFlightSaves = 0;
     this._elabAbort = null;
+    this._bootstrapped = false;
+  }
+
+  get isBootstrapped() {
+    return this._bootstrapped;
   }
 
   setSessionStatus(status = {}) {
@@ -358,6 +363,43 @@ export class WorkspaceController {
     }
   }
 
+  _createUnsavedDraftRecord(path, source, layout) {
+    return {
+      path,
+      source,
+      savedSource: '',
+      layout,
+      savedLayoutSig: '',
+      dirty: true,
+      saving: false,
+      forest: null,
+      elaboratedSource: null,
+      elaboratedAtRev: 0,
+      camera: null,
+      selectedNodeId: null,
+      undoStack: [],
+      redoStack: [],
+      pendingLayoutMigrations: [],
+    };
+  }
+
+  async _activateHydratedDraft(draftRestoredInfo = null) {
+    this._bootstrapped = true;
+    this.cb.onWorkspaceListChanged?.();
+    this.cb.onTreeChanged?.();
+    this.cb.onWorkspaceGitChanged?.(this.current.id);
+    const active = this.activeFile;
+    if (active) {
+      this.cb.onActivateFile(active, { fitAfter: false, verifying: true });
+    }
+    if (draftRestoredInfo) {
+      this.cb.onDraftRestored?.(draftRestoredInfo);
+    }
+    if (active) {
+      await this._elaborateAndActivate(active, { fitAfter: true, stage2: true });
+    }
+  }
+
   async _hydrateLocalDraftAsScratch(draft) {
     const activeFile = draft.files.some((f) => f.path === draft.activePath)
       ? draft.activePath
@@ -427,6 +469,7 @@ export class WorkspaceController {
 
   async bootstrap(preferredWsId = '', { urlWsId = '' } = {}) {
     if (!this.session.canExecute) {
+      this._bootstrapped = true;
       this.workspaces = [];
       this.cb.onWorkspaceListChanged?.();
       this.cb.onWorkspaceGitChanged?.('');
@@ -458,13 +501,14 @@ export class WorkspaceController {
     const trimmedUrlWs = String(urlWsId || '').trim();
     if (trimmedUrlWs && (!draft || draft.baseWorkspaceId !== trimmedUrlWs)) {
       try {
-        await this.openWorkspace(trimmedUrlWs, '', { clearDraft: false });
+        await this.openWorkspace(trimmedUrlWs, '', { clearDraft: false, refreshList: false });
         return;
       } catch (err) {
         this.cb.onUrlWorkspaceRejected?.(trimmedUrlWs, err);
       }
     }
 
+    let prefetchedBaseSnap = null;
     if (draft) {
       const shouldRestore =
         draft.draftKind === 'owned-dirty' ||
@@ -477,161 +521,115 @@ export class WorkspaceController {
       if (shouldRestore) {
         if (!draft.baseWorkspaceId) {
           await this._hydrateLocalDraftAsScratch(draft);
-          this.cb.onWorkspaceListChanged?.();
           this.cb.onDraftRestored?.({ baseWorkspaceId: '', canPersist: this.session.canPersist });
           return;
         }
+        let baseSnap = null;
         try {
-          const baseSnap = await api.openWorkspace(draft.baseWorkspaceId);
-          if (!baseSnap.canWrite) {
-            this.current.files.clear();
-            this._hydrateSnapshot(baseSnap);
-            for (const df of draft.files) {
-              const existing = this.current.files.get(df.path);
+          baseSnap = await api.openWorkspace(draft.baseWorkspaceId, '', { elaborate: false });
+        } catch {
+          await this._hydrateLocalDraftAsScratch(draft);
+          this.cb.onDraftRestored?.({ baseWorkspaceId: '', canPersist: this.session.canPersist });
+          return;
+        }
+
+        if (!baseSnap.canWrite) {
+          this.current.files.clear();
+          this._hydrateSnapshot(baseSnap);
+          for (const df of draft.files) {
+            const existing = this.current.files.get(df.path);
+            const dfLayout = normalizeLayout(df.layout);
+            if (existing) {
+              existing.source = df.source;
+              existing.layout = dfLayout;
+              existing.forest = null;
+              existing.elaboratedSource = null;
+              existing.elaboratedAtRev = 0;
+              this._recomputeDirty(existing);
+            } else {
+              this.current.files.set(df.path, this._createUnsavedDraftRecord(df.path, df.source, dfLayout));
+            }
+          }
+          this.current.sourceRev++;
+          if (draft.activePath && this.current.files.has(draft.activePath)) {
+            this.current.activePath = draft.activePath;
+          }
+          await this._activateHydratedDraft({
+            baseWorkspaceId: draft.baseWorkspaceId,
+            canPersist: this.session.canPersist,
+          });
+          return;
+        }
+
+        if (draft.draftKind === 'owned-dirty') {
+          this.current.files.clear();
+          this._hydrateSnapshot(baseSnap);
+          const applicable = [];
+          const conflictedPaths = [];
+          for (const df of draft.files) {
+            const existing = this.current.files.get(df.path);
+            const dfLayout = normalizeLayout(df.layout);
+            const dfLayoutSig = canonicalLayoutSig(dfLayout);
+            if (existing) {
+              if (existing.savedSource === df.source && existing.savedLayoutSig === dfLayoutSig) {
+                continue;
+              }
+              if (df.baseSavedSource !== undefined && existing.savedSource !== df.baseSavedSource) {
+                conflictedPaths.push(df.path);
+              }
+              applicable.push({ df, existing, dfLayout });
+            } else {
+              conflictedPaths.push(df.path);
+              applicable.push({ df, existing: null, dfLayout });
+            }
+          }
+
+          let applyDirty = applicable.length > 0;
+          if (applyDirty && conflictedPaths.length > 0 && typeof this.cb.onConfirmDirtyDraftConflict === 'function') {
+            applyDirty = Boolean(
+              await this.cb.onConfirmDirtyDraftConflict({
+                title: baseSnap.title || draft.baseWorkspaceId,
+                paths: conflictedPaths,
+              }),
+            );
+          }
+
+          if (applyDirty) {
+            for (const { df, existing, dfLayout } of applicable) {
               if (existing) {
                 existing.source = df.source;
-                existing.layout = normalizeLayout(df.layout);
+                existing.layout = dfLayout;
                 existing.forest = null;
                 existing.elaboratedSource = null;
                 existing.elaboratedAtRev = 0;
                 this._recomputeDirty(existing);
               } else {
-                const layout = normalizeLayout(df.layout);
-                const rec = {
-                  path: df.path,
-                  source: df.source,
-                  savedSource: '',
-                  layout,
-                  savedLayoutSig: '',
-                  dirty: true,
-                  saving: false,
-                  forest: null,
-                  elaboratedSource: null,
-                  elaboratedAtRev: 0,
-                  camera: null,
-                  selectedNodeId: null,
-                  undoStack: [],
-                  redoStack: [],
-                  pendingLayoutMigrations: [],
-                };
-                this.current.files.set(df.path, rec);
+                this.current.files.set(df.path, this._createUnsavedDraftRecord(df.path, df.source, dfLayout));
               }
             }
             this.current.sourceRev++;
             if (draft.activePath && this.current.files.has(draft.activePath)) {
               this.current.activePath = draft.activePath;
             }
-            this.cb.onWorkspaceListChanged?.();
-            const active = this.activeFile;
-            if (active) {
-              await this._elaborateAndActivate(active, { fitAfter: true });
-            }
-            this.cb.onTreeChanged?.();
-            this.cb.onWorkspaceGitChanged?.(this.current.id);
-            this.cb.onDraftRestored?.({
-              baseWorkspaceId: draft.baseWorkspaceId,
-              canPersist: this.session.canPersist,
-            });
-            return;
+          } else {
+            this.clearBrowserDraft();
           }
-          if (draft.draftKind === 'owned-dirty') {
-            this.current.files.clear();
-            this._hydrateSnapshot(baseSnap);
-            const applicable = [];
-            const conflictedPaths = [];
-            for (const df of draft.files) {
-              const existing = this.current.files.get(df.path);
-              const dfLayout = normalizeLayout(df.layout);
-              const dfLayoutSig = canonicalLayoutSig(dfLayout);
-              if (existing) {
-                if (existing.savedSource === df.source && existing.savedLayoutSig === dfLayoutSig) {
-                  continue;
-                }
-                if (df.baseSavedSource !== undefined && existing.savedSource !== df.baseSavedSource) {
-                  conflictedPaths.push(df.path);
-                }
-                applicable.push({ df, existing, dfLayout });
-              } else {
-                conflictedPaths.push(df.path);
-                applicable.push({ df, existing: null, dfLayout });
-              }
-            }
 
-            let applyDirty = applicable.length > 0;
-            if (applyDirty && conflictedPaths.length > 0 && typeof this.cb.onConfirmDirtyDraftConflict === 'function') {
-              applyDirty = Boolean(
-                await this.cb.onConfirmDirtyDraftConflict({
-                  title: baseSnap.title || draft.baseWorkspaceId,
-                  paths: conflictedPaths,
-                }),
-              );
-            }
-
-            if (applyDirty) {
-              for (const { df, existing, dfLayout } of applicable) {
-                if (existing) {
-                  existing.source = df.source;
-                  existing.layout = dfLayout;
-                  existing.forest = null;
-                  existing.elaboratedSource = null;
-                  existing.elaboratedAtRev = 0;
-                  this._recomputeDirty(existing);
-                } else {
-                  this.current.files.set(df.path, {
-                    path: df.path,
-                    source: df.source,
-                    savedSource: '',
-                    layout: dfLayout,
-                    savedLayoutSig: '',
-                    dirty: true,
-                    saving: false,
-                    forest: null,
-                    elaboratedSource: null,
-                    elaboratedAtRev: 0,
-                    camera: null,
-                    selectedNodeId: null,
-                    undoStack: [],
-                    redoStack: [],
-                    pendingLayoutMigrations: [],
-                  });
+          await this._activateHydratedDraft(
+            applyDirty
+              ? {
+                  baseWorkspaceId: draft.baseWorkspaceId,
+                  canPersist: this.session.canPersist,
+                  ownedDirty: true,
                 }
-              }
-              this.current.sourceRev++;
-              if (draft.activePath && this.current.files.has(draft.activePath)) {
-                this.current.activePath = draft.activePath;
-              }
-            } else {
-              this.clearBrowserDraft();
-            }
-
-            this.cb.onWorkspaceListChanged?.();
-            const active = this.activeFile;
-            if (active?.forest && !applyDirty) {
-              this.cb.onActivateFile(active, { fitAfter: true });
-            } else if (active && baseSnap.elaborationSkipped && !applyDirty) {
-              this.cb.onActivateFile(active, { fitAfter: false, elaborationSkipped: baseSnap.elaborationSkipped });
-            } else if (active) {
-              await this._elaborateAndActivate(active, { fitAfter: true });
-            }
-            this.cb.onTreeChanged?.();
-            this.cb.onWorkspaceGitChanged?.(this.current.id);
-            if (applyDirty) {
-              this.cb.onDraftRestored?.({
-                baseWorkspaceId: draft.baseWorkspaceId,
-                canPersist: this.session.canPersist,
-                ownedDirty: true,
-              });
-            }
-            return;
-          }
-          // Base workspace is already writable by the signed-in user; discard obsolete playground draft.
-          this.clearBrowserDraft();
-        } catch {
-          await this._hydrateLocalDraftAsScratch(draft);
-          this.cb.onWorkspaceListChanged?.();
-          this.cb.onDraftRestored?.({ baseWorkspaceId: '', canPersist: this.session.canPersist });
+              : null,
+          );
           return;
         }
+
+        // Base workspace is already writable by the signed-in user; discard obsolete playground draft.
+        this.clearBrowserDraft();
+        prefetchedBaseSnap = baseSnap;
       }
     }
 
@@ -641,8 +639,17 @@ export class WorkspaceController {
       targetId = logicWs ? logicWs.id : (this.workspaces[0]?.id || '');
     }
     if (targetId) {
-      await this.openWorkspace(targetId, '', { clearDraft: !preserveDormantAuthDraft });
+      if (prefetchedBaseSnap && prefetchedBaseSnap.id === targetId) {
+        if (!preserveDormantAuthDraft) {
+          this.clearBrowserDraft();
+        }
+        await this._applySnapshot(prefetchedBaseSnap, { fitAfter: true, clearFiles: true, refreshList: false });
+      } else {
+        await this.openWorkspace(targetId, '', { clearDraft: !preserveDormantAuthDraft, refreshList: false });
+      }
     } else {
+      this._bootstrapped = true;
+      this.cb.onWorkspaceCleared?.();
       this.cb.onWorkspaceListChanged?.();
     }
   }
@@ -714,21 +721,30 @@ export class WorkspaceController {
       this.current.files.clear();
     }
     this._hydrateSnapshot(snap);
-    if (refreshList) {
-      await this.refreshWorkspaceList();
+    this._bootstrapped = true;
+
+    this.cb.onWorkspaceListChanged?.();
+    this.cb.onTreeChanged?.();
+    if (!skipGitRefresh) {
+      this.cb.onWorkspaceGitChanged?.(this.current.id);
     }
+    const listRefreshPromise = refreshList
+      ? this.refreshWorkspaceList().catch(() => {})
+      : null;
+
     const active = this.activeFile;
+    const shouldFit = typeof fitAfter === 'function' ? fitAfter(active) : fitAfter;
     if (active?.forest) {
-      const shouldFit = typeof fitAfter === 'function' ? fitAfter(active) : fitAfter;
       this.cb.onActivateFile(active, { fitAfter: shouldFit });
     } else if (active && snap.elaborationSkipped) {
       this.cb.onActivateFile(active, { fitAfter: false, elaborationSkipped: snap.elaborationSkipped });
     } else if (active) {
-      await this._elaborateAndActivate(active, { fitAfter: true });
+      this.cb.onActivateFile(active, { fitAfter: false, verifying: true });
+      await this._elaborateAndActivate(active, { fitAfter: shouldFit, stage2: true });
     }
-    this.cb.onTreeChanged?.();
-    if (!skipGitRefresh) {
-      this.cb.onWorkspaceGitChanged?.(this.current.id);
+
+    if (listRefreshPromise) {
+      await listRefreshPromise;
     }
     return snap;
   }
@@ -774,14 +790,14 @@ export class WorkspaceController {
     return res;
   }
 
-  async openWorkspace(wsId, preferredFile = '', { clearDraft = true } = {}) {
+  async openWorkspace(wsId, preferredFile = '', { clearDraft = true, refreshList = true } = {}) {
     this._abortPendingElaboration();
     await this.flushPendingSave();
-    const snap = await api.openWorkspace(wsId, preferredFile);
+    const snap = await api.openWorkspace(wsId, preferredFile, { elaborate: false });
     if (clearDraft) {
       this.clearBrowserDraft();
     }
-    await this._applySnapshot(snap, { fitAfter: true, clearFiles: true, refreshList: true });
+    await this._applySnapshot(snap, { fitAfter: true, clearFiles: true, refreshList });
   }
 
   async createWorkspace({ title = '' } = {}) {
@@ -1298,7 +1314,12 @@ export class WorkspaceController {
       return;
     }
 
-    await this._elaborateAndActivate(next, { fitAfter: !next.camera });
+    this.cb.onActivateFile(next, { fitAfter: false, verifying: true });
+    await this._elaborateAndActivate(next, { fitAfter: !next.camera, stage2: true });
+  }
+
+  cancelPendingElaboration() {
+    this._abortPendingElaboration();
   }
 
   _abortPendingElaboration() {
@@ -1308,9 +1329,10 @@ export class WorkspaceController {
     }
   }
 
-  async _elaborateAndActivate(rec, { fitAfter = false } = {}) {
+  async _elaborateAndActivate(rec, { fitAfter = false, stage2 = false } = {}) {
     this._abortPendingElaboration();
     const targetWsId = this.current.id;
+    const sendingSource = rec.source;
     const ctl = new AbortController();
     this._elabAbort = ctl;
     try {
@@ -1319,20 +1341,35 @@ export class WorkspaceController {
           workspaceId: targetWsId,
           workspaceFiles: this.getPlaygroundOverlayFiles(rec.path),
           filename: rec.path,
-          source: rec.source,
+          source: sendingSource,
         },
         { signal: ctl.signal },
       );
       if (this._elabAbort !== ctl || this.current.id !== targetWsId) return;
+      const isStillActive = !this.current.activePath || this.current.activePath === rec.path;
+      if (rec.source !== sendingSource) {
+        if (isStillActive) {
+          this.cb.onActivateFile(rec, { fitAfter: false, elaborationSkipped: '', stage2 });
+        }
+        return;
+      }
       rec.forest = forest;
-      rec.elaboratedSource = forest.source || rec.source;
+      rec.elaboratedSource = forest.source || sendingSource;
       rec.elaboratedAtRev = this.current.sourceRev;
-      if (!this.current.activePath || this.current.activePath === rec.path) {
-        this.cb.onActivateFile(rec, { fitAfter });
+      if (isStillActive) {
+        this.cb.onActivateFile(rec, { fitAfter, stage2 });
       }
     } catch (err) {
       if (isAbortError(err)) return;
-      throw err;
+      if (this._elabAbort !== ctl || this.current.id !== targetWsId) return;
+      this._notifyIfWorkspaceMissing(targetWsId, err);
+      if (!this.current.activePath || this.current.activePath === rec.path) {
+        this.cb.onActivateFile(rec, {
+          fitAfter: false,
+          elaborationSkipped: err?.message || 'Verification unavailable',
+          stage2,
+        });
+      }
     } finally {
       if (this._elabAbort === ctl) {
         this._elabAbort = null;

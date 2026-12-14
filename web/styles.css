@@ -163,7 +163,9 @@ html.vt-keep-pointer::view-transition {
 ::view-transition-old(vt-main-stage),
 ::view-transition-new(vt-main-stage),
 ::view-transition-old(vt-sub-stage),
-::view-transition-new(vt-sub-stage) {
+::view-transition-new(vt-sub-stage),
+html.theme-vt-active::view-transition-old(vt-tutorial-popover),
+html.theme-vt-active::view-transition-new(vt-tutorial-popover) {
   animation-duration: 0.26s;
   animation-timing-function: cubic-bezier(0.37, 0, 0.2, 1);
 }
@@ -176,15 +178,26 @@ html.layout-vt-active .layout-switch {
   view-transition-name: vt-layout-switch;
 }
 
+html:is(.theme-vt-active, .layout-vt-active) [popover].tutorial-popover:is(:popover-open, .is-manual-open) {
+  view-transition-name: vt-tutorial-popover;
+}
+
+::view-transition-group(vt-tutorial-popover) {
+  z-index: 100;
+}
+
 ::view-transition-old(theme-toggle),
-::view-transition-old(vt-layout-switch) {
+::view-transition-old(vt-layout-switch),
+html.layout-vt-active::view-transition-old(vt-tutorial-popover) {
   display: none;
 }
 
 ::view-transition-group(theme-toggle),
 ::view-transition-group(vt-layout-switch),
 ::view-transition-new(theme-toggle),
-::view-transition-new(vt-layout-switch) {
+::view-transition-new(vt-layout-switch),
+html.layout-vt-active::view-transition-group(vt-tutorial-popover),
+html.layout-vt-active::view-transition-new(vt-tutorial-popover) {
   animation: none;
 }
 
@@ -5979,6 +5992,9 @@ dialog::backdrop {
   .minimap-card,
   .perf-card,
   .settings-popover,
+  .tutorial-popover,
+  .tutorial-shortcut-list,
+  .tutorial-action-bar,
   dialog:modal {
     border: 1px solid ButtonText;
   }
@@ -6075,6 +6091,15 @@ dialog::backdrop {
 
   .subexpr.is-linked::before {
     outline: 1px solid Highlight;
+  }
+
+  .tutorial-dot-btn[aria-current="step"] > .tutorial-dot-pip,
+  .tutorial-action-bar[data-done] .tutorial-action-dot {
+    background: Highlight;
+  }
+
+  .tutorial-action-bar[data-done] {
+    border-color: Highlight;
   }
 }
 
@@ -6581,4 +6606,457 @@ dialog::backdrop {
   border-color: color-mix(in oklab, var(--mint) 45%, var(--border-subtle));
   background: var(--mint-tint);
   color: var(--mint);
+}
+
+/* ==========================================================================
+   Lightweight Non-Modal Quick Tour Popover (`popover="manual"` + Anchor Pos)
+   ========================================================================== */
+
+.dialog-head-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.dialog-head-actions > form {
+  display: inline-flex;
+  margin: 0;
+}
+
+.stage-top-left {
+  anchor-name: --tour-anchor-stage;
+}
+
+#inspector-pane {
+  anchor-name: --tour-anchor-inspector;
+}
+
+#board-toolbar {
+  anchor-name: --tour-anchor-toolbar;
+}
+
+#layout-switch {
+  anchor-name: --tour-anchor-layout;
+}
+
+[popover].tutorial-popover {
+  position: fixed;
+  inset: auto 0.875rem 0.875rem auto;
+  margin: 0;
+  inline-size: min(calc(24.5rem * var(--ui-scale)), calc(100dvw - 1.5rem));
+  max-inline-size: calc(100dvw - 1.5rem);
+  max-block-size: calc(100dvh - 1.5rem);
+  padding: 0;
+  border-radius: 12px;
+  border: 1px solid color-mix(in oklab, var(--mint) 34%, var(--border-mid));
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  box-shadow: var(--shadow-popover);
+  overflow: hidden;
+  contain: layout paint;
+  flex-direction: column;
+  gap: 0;
+  z-index: 65;
+
+  opacity: 0;
+  transition-property: opacity, transform, display, overlay;
+  transition-duration: 0.2s;
+  transition-timing-function: ease-out;
+  transition-behavior: allow-discrete;
+
+  @media (prefers-reduced-motion: no-preference) {
+    transform: translateY(4px) scale(0.985);
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    transition-duration: 0.08s;
+  }
+}
+
+[popover].tutorial-popover[data-anchor="floating-left"] {
+  inset: auto auto 0.875rem 0.875rem;
+}
+
+[popover].tutorial-popover:is(:popover-open, .is-manual-open) {
+  display: flex;
+}
+
+:is([popover].tutorial-popover:popover-open, [popover].tutorial-popover.is-manual-open):where(:not([data-closing])) {
+  opacity: 1;
+
+  @starting-style {
+    opacity: 0;
+  }
+
+  @media (prefers-reduced-motion: no-preference) {
+    transform: translateY(0) scale(1);
+
+    @starting-style {
+      transform: translateY(4px) scale(0.985);
+    }
+  }
+}
+
+@supports not selector(:popover-open) {
+  [popover].tutorial-popover:not(.is-manual-open) {
+    display: none;
+  }
+}
+
+@supports (position-area: block-end) {
+  [popover].tutorial-popover[data-anchor="stage"] {
+    inset: auto;
+    margin: 0;
+    margin-block-start: 10px;
+    position-anchor: --tour-anchor-stage;
+    position-area: block-end span-inline-end;
+    position-try-fallbacks: flip-block, flip-inline, flip-block flip-inline;
+  }
+
+  [popover].tutorial-popover[data-anchor="inspector"] {
+    inset: auto;
+    margin: 0;
+    margin-inline-end: 12px;
+    margin-block-start: 8px;
+    position-anchor: --tour-anchor-inspector;
+    position-area: inline-start span-block-end;
+    position-try-fallbacks: flip-inline, block-end span-inline-start, flip-block;
+  }
+
+  [popover].tutorial-popover[data-anchor="toolbar"] {
+    inset: auto;
+    margin: 0;
+    margin-block-end: 12px;
+    position-anchor: --tour-anchor-toolbar;
+    position-area: block-start;
+    position-try-fallbacks: flip-block, block-start span-inline-end, block-start span-inline-start;
+  }
+
+  [popover].tutorial-popover[data-anchor="layout"] {
+    inset: auto;
+    margin: 0;
+    margin-block-start: 10px;
+    position-anchor: --tour-anchor-layout;
+    position-area: block-end span-inline-start;
+    position-try-fallbacks: flip-inline, flip-block, flip-block flip-inline;
+  }
+}
+
+/* Zone 1: Framed Header Bar */
+.tutorial-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  padding: 0.65rem 1rem;
+  border-block-end: 1px solid var(--border-subtle);
+  background: color-mix(in oklab, var(--bg-surface) 64%, var(--bg-elevated) 36%);
+  flex: none;
+}
+
+.tutorial-kicker-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.5rem;
+  min-inline-size: 0;
+}
+
+.tutorial-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 0.14rem 0.45rem;
+  border-radius: 5px;
+  border: 1px solid color-mix(in oklab, var(--mint) 42%, var(--border-subtle));
+  background: var(--mint-tint);
+  color: var(--mint);
+  font-family: var(--font-mono);
+  font-size: calc(0.68rem * var(--ui-scale));
+  font-weight: 700;
+  letter-spacing: 0.05em;
+  line-height: 1.25;
+  flex: none;
+}
+
+.tutorial-kicker {
+  font-family: var(--font-mono);
+  font-size: var(--fs-2xs);
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.tutorial-skip-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  flex: none;
+}
+
+/* Zone 2: Structured Scrollable Content Body */
+.tutorial-content {
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
+  padding: 0.9rem 1rem;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  flex: 1 1 auto;
+  min-block-size: 0;
+}
+
+.tutorial-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+}
+
+.tutorial-title {
+  margin: 0;
+  font-size: var(--fs-md);
+  font-weight: 600;
+  line-height: 1.35;
+  color: var(--text-primary);
+}
+
+.tutorial-body {
+  margin: 0;
+  font-size: var(--fs-sm);
+  line-height: 1.52;
+  color: var(--text-secondary);
+}
+
+.tutorial-body code {
+  padding: 0.05rem 0.3rem;
+  border-radius: 4px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-elevated);
+  font-family: var(--font-mono);
+  font-size: var(--fs-xs);
+  color: var(--text-primary);
+}
+
+.tutorial-math {
+  font-family: var(--font-math);
+  font-size: var(--fs-md);
+  color: var(--text-primary);
+}
+
+/* Structured 3-Row Keybindings Card */
+.tutorial-shortcut-list {
+  margin: 0;
+  border-radius: 8px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-elevated);
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+}
+
+.tutorial-shortcut-row {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: center;
+  gap: 0.75rem;
+  padding: 0.38rem 0.65rem;
+}
+
+.tutorial-shortcut-row + .tutorial-shortcut-row {
+  border-block-start: 1px solid var(--border-subtle);
+}
+
+.tutorial-shortcut-row dt {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  font-family: var(--font-mono);
+  font-size: var(--fs-2xs);
+  white-space: nowrap;
+}
+
+.tutorial-shortcut-row kbd {
+  display: inline-block;
+  padding: 1px 5px;
+  border-radius: 4px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
+  font-family: var(--font-mono);
+  font-size: var(--fs-2xs);
+  font-weight: 600;
+  line-height: 1.35;
+  color: var(--text-primary);
+}
+
+.tutorial-kbd-sep {
+  color: var(--text-muted);
+  padding-inline: 1px;
+}
+
+.tutorial-shortcut-row dd {
+  margin: 0;
+  font-size: var(--fs-xs);
+  line-height: 1.35;
+  color: var(--text-secondary);
+  text-align: right;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+@media (max-width: 24em) {
+  .tutorial-shortcut-row {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 2px;
+  }
+
+  .tutorial-shortcut-row dd {
+    text-align: left;
+    white-space: normal;
+  }
+}
+
+/* Dedicated Interactive Action Row (separated from pagination footer) */
+.tutorial-action-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.65rem;
+  padding: 0.45rem 0.55rem 0.45rem 0.7rem;
+  border-radius: 8px;
+  border: 1px solid var(--border-subtle);
+  background: color-mix(in oklab, var(--bg-elevated) 50%, var(--bg-surface) 50%);
+}
+
+.tutorial-action-bar[data-done] {
+  border-color: color-mix(in oklab, var(--mint) 40%, var(--border-subtle));
+  background: var(--mint-tint);
+}
+
+.tutorial-action-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45rem;
+  min-inline-size: 0;
+  flex: 1 1 auto;
+}
+
+.tutorial-action-dot {
+  inline-size: 6px;
+  block-size: 6px;
+  border-radius: 999px;
+  background: var(--border-strong);
+  flex: none;
+}
+
+.tutorial-action-bar[data-done] .tutorial-action-dot {
+  background: var(--mint);
+}
+
+.tutorial-action-hint {
+  font-size: var(--fs-xs);
+  font-weight: 500;
+  line-height: 1.35;
+  color: var(--text-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.tutorial-action-bar[data-done] .tutorial-action-hint {
+  color: var(--mint);
+}
+
+.tutorial-try-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  min-inline-size: calc(6.75rem * var(--ui-scale));
+  flex: none;
+  color: var(--mint);
+  border-color: color-mix(in oklab, var(--mint) 36%, var(--border-subtle));
+  background: var(--bg-surface);
+}
+
+/* Zone 3: Symmetric 3-Column Pagination Footer */
+.tutorial-foot {
+  display: grid;
+  grid-template-columns: 1fr auto 1fr;
+  align-items: center;
+  gap: 0.5rem;
+  padding: 0.65rem 1rem;
+  border-block-start: 1px solid var(--border-subtle);
+  background: color-mix(in oklab, var(--bg-surface) 64%, var(--bg-elevated) 36%);
+  flex: none;
+}
+
+.tutorial-nav-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-inline-size: calc(4.5rem * var(--ui-scale));
+}
+
+#btn-tutorial-prev {
+  justify-self: start;
+}
+
+#btn-tutorial-next {
+  justify-self: end;
+}
+
+.tutorial-dots {
+  justify-self: center;
+  display: inline-flex;
+  align-items: center;
+  gap: 0;
+}
+
+.tutorial-dot-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-inline-size: 24px;
+  min-block-size: 24px;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  cursor: pointer;
+
+  @media (pointer: coarse) {
+    min-inline-size: 32px;
+    min-block-size: 32px;
+  }
+
+  &:focus-visible {
+    outline: 2px solid var(--mint);
+    outline-offset: -2px;
+  }
+}
+
+.tutorial-dot-pip {
+  display: block;
+  inline-size: 7px;
+  block-size: 7px;
+  border-radius: 999px;
+  background: var(--border-strong);
+
+  @media (prefers-reduced-motion: no-preference) {
+    transition: inline-size 0.16s ease, background-color 0.16s ease;
+  }
+}
+
+.tutorial-dot-btn:hover > .tutorial-dot-pip {
+  background: var(--text-secondary);
+}
+
+.tutorial-dot-btn[aria-current="step"] > .tutorial-dot-pip {
+  inline-size: 18px;
+  background: var(--mint);
 }

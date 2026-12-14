@@ -420,7 +420,7 @@
           <p class="settings-pop-note">Scales UI panels, code editor, and derivation sequents together.</p>
         </div>
 
-        <button type="button" id="btn-open-help" class="flat-btn icon-btn" aria-label="Shortcuts and math input reference" title="Shortcuts &amp; Math Input (?)">
+        <button type="button" id="btn-open-help" class="flat-btn icon-btn" aria-label="Quick tour, shortcuts, and math input reference" title="Quick Tour, Shortcuts &amp; Math Input (?)">
           <svg class="ui-icon" width="14" height="14" aria-hidden="true"><use href="#ico-help"></use></svg>
         </button>
 
@@ -1120,12 +1120,18 @@
       <div class="dialog-header-block">
         <div class="dialog-head">
           <h1 id="help-dialog-title">Shortcuts &amp; Math Input</h1>
-          <form method="dialog">
-            <button type="submit" value="close" class="flat-btn compact" autofocus aria-label="Close shortcuts reference">
-              <svg class="ui-icon" width="13" height="13" aria-hidden="true"><use href="#ico-close"></use></svg>
-              <span>Close</span>
+          <div class="dialog-head-actions">
+            <button type="button" id="btn-start-tour-from-help" class="flat-btn primary compact">
+              <svg class="ui-icon" width="13" height="13" aria-hidden="true"><use href="#ico-wand"></use></svg>
+              <span>Quick Tour</span>
             </button>
-          </form>
+            <form method="dialog">
+              <button type="submit" value="close" class="flat-btn compact" autofocus aria-label="Close shortcuts reference">
+                <svg class="ui-icon" width="13" height="13" aria-hidden="true"><use href="#ico-close"></use></svg>
+                <span>Close</span>
+              </button>
+            </form>
+          </div>
         </div>
         <p class="dialog-desc">
           Whiteboard navigation, panel controls, and backslash math symbol abbreviations for the active language profile.
@@ -1146,7 +1152,7 @@
             <div class="shortcut-row"><dt><kbd>Right-Click</kbd> sequent</dt><dd>Open rule &amp; proof action menu</dd></div>
             <div class="shortcut-row"><dt>Drag <kbd>○</kbd> port</dt><dd>Connect proven theorem onto open <code>sorry</code></dd></div>
             <div class="shortcut-row"><dt><kbd data-mod-kbd="mod">⌘</kbd> + <kbd>Z</kbd></dt><dd>Undo proof or layout action (<kbd data-mod-kbd="shift-z">⇧Z</kbd> Redo)</dd></div>
-            <div class="shortcut-row"><dt><kbd>?</kbd></dt><dd>Open this reference</dd></div>
+            <div class="shortcut-row"><dt><kbd>?</kbd></dt><dd>Open this reference &amp; Quick Tour</dd></div>
           </dl>
 
           <h2 class="help-section-title">Source Studio &amp; Navigation</h2>
@@ -1170,6 +1176,62 @@
       </div>
     </div>
   </dialog>
+
+  <!-- Persistent Non-Modal First-Run Quick Tour Popover (Structured 3-Zone Dialog) -->
+  <div
+    id="tutorial-popover"
+    popover="manual"
+    class="tutorial-popover"
+    role="dialog"
+    aria-labelledby="tutorial-title"
+    aria-describedby="tutorial-body"
+    data-anchor="stage"
+  >
+    <div class="tutorial-head">
+      <div class="tutorial-kicker-group">
+        <span class="tutorial-pill">QUICK TOUR</span>
+        <span id="tutorial-step-kicker" class="tutorial-kicker">1 / 4 · DERIVATION TREES</span>
+      </div>
+      <button
+        type="button"
+        id="btn-tutorial-skip"
+        class="flat-btn compact tutorial-skip-btn"
+        popovertarget="tutorial-popover"
+        popovertargetaction="hide"
+        aria-label="Skip quick tour"
+        title="Skip tour (Esc)"
+      >
+        <span>Skip</span>
+        <svg class="ui-icon" width="12" height="12" aria-hidden="true"><use href="#ico-close"></use></svg>
+      </button>
+    </div>
+
+    <div class="tutorial-content">
+      <div class="tutorial-copy">
+        <h2 id="tutorial-title" class="tutorial-title">Proofs as Interactive Derivation Trees</h2>
+        <p id="tutorial-body" class="tutorial-body"></p>
+      </div>
+
+      <dl id="tutorial-shortcuts" class="tutorial-shortcut-list"></dl>
+
+      <div id="tutorial-action-bar" class="tutorial-action-bar">
+        <div class="tutorial-action-status">
+          <span id="tutorial-action-dot" class="tutorial-action-dot" aria-hidden="true"></span>
+          <span id="tutorial-action-hint" class="tutorial-action-hint">Open obligation ready on canvas</span>
+        </div>
+        <button type="button" id="btn-tutorial-try" class="flat-btn compact tutorial-try-btn">
+          <svg class="ui-icon" width="12" height="12" aria-hidden="true"><use href="#ico-wand"></use></svg>
+          <span id="btn-tutorial-try-label">Focus sorry</span>
+        </button>
+      </div>
+    </div>
+
+    <div class="tutorial-foot">
+      <button type="button" id="btn-tutorial-prev" class="flat-btn compact tutorial-nav-btn" disabled>Back</button>
+      <div id="tutorial-dots" class="tutorial-dots" role="group" aria-label="Tour steps"></div>
+      <button type="button" id="btn-tutorial-next" class="flat-btn primary compact tutorial-nav-btn">Next</button>
+    </div>
+  </div>
 
   <!-- Native Modal Dialog: Clone Git Repository into New Workspace -->
   <dialog id="git-clone-dialog" class="dialog-compact" closedby="any" aria-labelledby="git-clone-dialog-title">

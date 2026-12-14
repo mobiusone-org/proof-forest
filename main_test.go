@@ -86,7 +86,7 @@ func TestEmbeddedAssetsAndSeededWorkspaces(t *testing.T) {
 	scriptTagRe := regexp.MustCompile(`(?i)<script\b[^>]*>`)
 	for _, path := range []string{
 		"/", "/styles.css", "/js/theme-init.js", "/js/app.js", "/js/api.js", "/js/history.js",
-		"/js/editor.js", "/js/ide.js", "/js/workspace.js", "/js/git.js", "/js/math.js",
+		"/js/editor.js", "/js/ide.js", "/js/workspace.js", "/js/git.js", "/js/tutorial.js", "/js/math.js",
 		"/js/rtree.js", "/js/layout.js", "/js/renderer.js",
 	} {
 		rec := httptest.NewRecorder()
@@ -397,7 +397,7 @@ func TestEmbeddedWebAssetsCSPAndProxyAuthURLs(t *testing.T) {
 
 	scriptTagRe := regexp.MustCompile(`(?i)<script\b[^>]*>`)
 	onHandlerRe := regexp.MustCompile(`(?i)\son[a-z]+\s*=`)
-	for _, assetPath := range []string{"/", "/styles.css", "/js/app.js", "/js/workspace.js", "/js/api.js", "/js/git.js"} {
+	for _, assetPath := range []string{"/", "/styles.css", "/js/app.js", "/js/workspace.js", "/js/api.js", "/js/git.js", "/js/tutorial.js"} {
 		rec := httptest.NewRecorder()
 		mux.ServeHTTP(rec, newAppJSONReq(t, http.MethodGet, assetPath, "proof.example.edu", "", nil))
 		if rec.Code != http.StatusOK || rec.Body.Len() == 0 {
@@ -481,6 +481,57 @@ func TestParseOptionalBoolAndPlaygroundFrontendContracts(t *testing.T) {
 	for _, token := range []string{"'owned-dirty'", "openLocalScratchWorkspace", "hasUnsavedOwnedEdits", "prepareForSignOut"} {
 		if !strings.Contains(string(wsJS), token) {
 			t.Fatalf("expected web/js/workspace.js to contain %s", token)
+		}
+	}
+}
+
+func TestOnboardingTutorialFrontendContracts(t *testing.T) {
+	indexHTML, err := fs.ReadFile(embeddedAssets, "web/index.html")
+	if err != nil {
+		t.Fatalf("read embedded index.html: %v", err)
+	}
+	htmlStr := string(indexHTML)
+	for _, snippet := range []string{
+		`id="tutorial-popover"`,
+		`popover="manual"`,
+		`role="dialog"`,
+		`aria-labelledby="tutorial-title"`,
+		`id="btn-tutorial-skip"`,
+		`popovertargetaction="hide"`,
+		`id="btn-start-tour-from-help"`,
+	} {
+		if !strings.Contains(htmlStr, snippet) {
+			t.Fatalf("expected web/index.html to contain %s", snippet)
+		}
+	}
+
+	tutorialJS, err := fs.ReadFile(embeddedAssets, "web/js/tutorial.js")
+	if err != nil {
+		t.Fatalf("read embedded tutorial.js: %v", err)
+	}
+	for _, token := range []string{
+		"proof-forest.tutorial.v1",
+		"TutorialController",
+		"maybeAutoStart",
+		"focusOnOpen: false",
+		"syncModalDialogState",
+	} {
+		if !strings.Contains(string(tutorialJS), token) {
+			t.Fatalf("expected web/js/tutorial.js to contain %s", token)
+		}
+	}
+
+	appJS, err := fs.ReadFile(embeddedAssets, "web/js/app.js")
+	if err != nil {
+		t.Fatalf("read embedded app.js: %v", err)
+	}
+	for _, token := range []string{
+		"TutorialController",
+		"[popover]:not(#tutorial-popover)",
+		"maybeAutoStart",
+	} {
+		if !strings.Contains(string(appJS), token) {
+			t.Fatalf("expected web/js/app.js to contain %s", token)
 		}
 	}
 }

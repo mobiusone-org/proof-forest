@@ -315,6 +315,7 @@ svg[hidden] {
   background: var(--bg-surface);
   border-bottom: 1px solid var(--border-subtle);
   overflow-x: auto;
+  overscroll-behavior-x: contain;
   scrollbar-width: none;
   z-index: 30;
 
@@ -1088,6 +1089,38 @@ summary:focus-visible,
       [main] minmax(140px, 1fr)
       [drawer-split] 1px
       [drawer] minmax(220px, min(var(--drawer-width), 46vw));
+  }
+}
+
+@media (max-width: 48em) {
+  :root {
+    --file-drawer-width: min(260px, 72vw);
+    --drawer-width: min(380px, 80vw);
+  }
+
+  .workspace-layout.files-collapsed:not(.drawer-collapsed) {
+    --stage-outer-left: 0px;
+    --stage-outer-right: calc(clamp(220px, var(--drawer-width), calc(100vw - 68px)) + 1px);
+    grid-template-columns:
+      [main] minmax(64px, 1fr)
+      [drawer-split] 1px
+      [drawer] minmax(220px, min(var(--drawer-width), calc(100vw - 68px)));
+  }
+
+  .workspace-layout.drawer-collapsed:not(.files-collapsed) {
+    --stage-outer-left: calc(clamp(180px, var(--file-drawer-width), calc(100vw - 68px)) + 1px);
+    --stage-outer-right: 0px;
+    grid-template-columns:
+      [files] minmax(180px, min(var(--file-drawer-width), calc(100vw - 68px)))
+      [file-split] 1px
+      [main] minmax(64px, 1fr);
+  }
+}
+
+@media (max-width: 36em) {
+  .workspace-layout:not(.files-collapsed) .ws-stage-banner-track,
+  .workspace-layout:not(.drawer-collapsed) .ws-stage-banner-track {
+    display: none;
   }
 }
 
@@ -2094,7 +2127,7 @@ summary:focus-visible,
   touch-action: none;
 }
 
-/* Generous 9px hit area along full height without layout bloat */
+/* Generous 9px hit area along full height without layout bloat (21px on touch) */
 .drawer-resizer::before {
   content: "";
   position: absolute;
@@ -2102,6 +2135,11 @@ summary:focus-visible,
   bottom: 0;
   left: -4px;
   right: -4px;
+
+  @media (pointer: coarse) {
+    left: -10px;
+    right: -10px;
+  }
 }
 
 .drawer-resizer:hover,
@@ -2134,6 +2172,11 @@ summary:focus-visible,
   right: 0;
   top: -4px;
   bottom: -4px;
+
+  @media (pointer: coarse) {
+    top: -10px;
+    bottom: -10px;
+  }
 }
 
 .pane-resizer:hover,
@@ -2518,6 +2561,14 @@ summary:focus-visible,
     &:hover:not(:disabled, :focus-visible) {
       border-color: var(--border-mid);
     }
+  }
+}
+
+@media (hover: none) and (pointer: coarse) {
+  .flat-input:not(.ws-share-url),
+  .git-branch-select,
+  .git-ssh-textarea {
+    font-size: max(16px, var(--fs-md));
   }
 }
 
@@ -5801,14 +5852,26 @@ dialog::backdrop {
   .floating-toolbar {
     --dock-btn-size: 32px;
     --dock-icon-size: 15px;
-    bottom: 8px;
+    bottom: max(8px, calc(env(safe-area-inset-bottom, 0px) + 6px));
     gap: 4px;
     max-inline-size: calc(100% - 12px);
+
+    @media (pointer: coarse) {
+      --dock-btn-size: clamp(34px, 9.2cqi, 38px);
+      --dock-icon-size: 16px;
+    }
   }
 
   .floating-toolbar :is(.seg-btn, .tool-switch, .tool-action) {
     min-inline-size: var(--dock-btn-size);
     min-block-size: var(--dock-btn-size);
+  }
+}
+
+@container stage (max-width: 14.5em) {
+  .floating-toolbar,
+  .stage-top-left {
+    display: none;
   }
 }
 
@@ -5826,6 +5889,33 @@ dialog::backdrop {
 
   .export-topbar-btn > span {
     display: none;
+  }
+}
+
+@media (max-width: 42em) {
+  .topbar {
+    gap: 8px;
+    padding-inline: 0.55rem;
+  }
+
+  .brand-name,
+  .topbar .v-divider {
+    display: none;
+  }
+
+  .module-group,
+  .topbar-actions {
+    gap: 6px;
+  }
+
+  .ws-picker-btn {
+    min-inline-size: 4.75rem;
+    max-inline-size: 38vw;
+  }
+
+  .layout-switch-btn {
+    min-inline-size: calc(3.85rem * var(--ui-scale));
+    padding-inline: 0.5rem;
   }
 }
 

@@ -78,6 +78,12 @@ import {
 
 const SHORTCUTS = formatPlatformShortcuts();
 
+const COMPACT_LAYOUT_QUERY = '(max-width: 48em)';
+
+function isCompactViewport() {
+  return window.matchMedia(COMPACT_LAYOUT_QUERY).matches;
+}
+
 const STORAGE_KEYS = {
   layoutMode: 'proof-forest.layoutMode',
   fileDrawerWidth: 'proof-forest.fileDrawerWidth.v3',
@@ -737,6 +743,14 @@ async function init() {
     if (Math.abs(curRemPx - lastRootRemPx) > 0.05) {
       applyFontScale(state.ui.fontScalePct, false);
     }
+    if (
+      isCompactViewport() &&
+      !workspaceLayout.classList.contains('files-collapsed') &&
+      !workspaceLayout.classList.contains('drawer-collapsed')
+    ) {
+      workspaceLayout.classList.add('files-collapsed');
+      syncPaneLayoutControls();
+    }
     clampDrawerWidthToViewport();
     syncCanvasViewport();
   });
@@ -839,13 +853,17 @@ function restoreWorkspacePreferences() {
     if (Number.isFinite(savedFilesW) && savedFilesW >= 190 && savedFilesW <= 460) {
       setFileDrawerWidth(savedFilesW, false);
     }
-    const savedFilesOpen = localStorage.getItem(STORAGE_KEYS.filesOpen);
-    if (savedFilesOpen === 'false') {
-      workspaceLayout.classList.add('files-collapsed');
-    }
-    const savedInspOpen = localStorage.getItem(STORAGE_KEYS.inspectorOpen);
-    if (savedInspOpen === 'false') {
-      workspaceLayout.classList.add('drawer-collapsed');
+    if (isCompactViewport()) {
+      workspaceLayout.classList.add('files-collapsed', 'drawer-collapsed');
+    } else {
+      const savedFilesOpen = localStorage.getItem(STORAGE_KEYS.filesOpen);
+      if (savedFilesOpen === 'false') {
+        workspaceLayout.classList.add('files-collapsed');
+      }
+      const savedInspOpen = localStorage.getItem(STORAGE_KEYS.inspectorOpen);
+      if (savedInspOpen === 'false') {
+        workspaceLayout.classList.add('drawer-collapsed');
+      }
     }
     const savedWidth = Number(localStorage.getItem(STORAGE_KEYS.drawerWidth));
     if (Number.isFinite(savedWidth) && savedWidth >= 280 && savedWidth <= 2400) {
@@ -1177,39 +1195,48 @@ function syncDocumentTitle(forest) {
 }
 
 function setFileDrawerWidth(px, persist = true) {
+  const compact = isCompactViewport();
+  const shouldPersist = persist && !compact;
   if (px === null) {
     document.documentElement.style.removeProperty('--file-drawer-width');
-    if (persist) {
+    if (shouldPersist) {
       try { localStorage.removeItem(STORAGE_KEYS.fileDrawerWidth); } catch {}
     }
     const actual = Math.round(fileDrawer?.getBoundingClientRect().width || 276);
     fileResizer?.setAttribute('aria-valuenow', String(actual));
     return;
   }
-  const clamped = clamp(Math.round(px), 190, 460);
+  const minAllowed = compact ? 180 : 190;
+  const maxAllowed = compact ? Math.max(180, Math.min(460, window.innerWidth - 68)) : 460;
+  const clamped = clamp(Math.round(px), minAllowed, maxAllowed);
   document.documentElement.style.setProperty('--file-drawer-width', `${clamped}px`);
   fileResizer?.setAttribute('aria-valuenow', String(clamped));
-  if (persist) {
+  if (shouldPersist) {
     try { localStorage.setItem(STORAGE_KEYS.fileDrawerWidth, String(clamped)); } catch {}
   }
 }
 
 function setDrawerWidth(px, persist = true) {
-  const maxAllowed = Math.max(340, Math.floor(window.innerWidth * 0.6));
+  const compact = isCompactViewport();
+  const shouldPersist = persist && !compact;
+  const minAllowed = compact ? 220 : 280;
+  const maxAllowed = compact
+    ? Math.max(220, window.innerWidth - 68)
+    : Math.max(340, Math.floor(window.innerWidth * 0.6));
   drawerResizer.setAttribute('aria-valuemax', String(maxAllowed));
   if (px === null) {
     document.documentElement.style.removeProperty('--drawer-width');
-    if (persist) {
+    if (shouldPersist) {
       try { localStorage.removeItem(STORAGE_KEYS.drawerWidth); } catch {}
     }
     const actual = Math.round(inspectorPane?.getBoundingClientRect().width || 460);
     drawerResizer.setAttribute('aria-valuenow', String(actual));
     return;
   }
-  const clamped = clamp(Math.round(px), 280, maxAllowed);
+  const clamped = clamp(Math.round(px), minAllowed, maxAllowed);
   document.documentElement.style.setProperty('--drawer-width', `${clamped}px`);
   drawerResizer.setAttribute('aria-valuenow', String(clamped));
-  if (persist) {
+  if (shouldPersist) {
     try { localStorage.setItem(STORAGE_KEYS.drawerWidth, String(clamped)); } catch {}
   }
 }
@@ -1940,9 +1967,17 @@ function installModernWebFallbacks() {
     helpDialog.returnValue = '';
   });
 
-  // Dismiss manual fallback popovers on outside pointerdown or Escape
+  // Dismiss manual fallback popovers (or touch long-press manual context menu) on outside pointerdown or Escape
+  const isManualContextMenuOpen = () =>
+    (nodeContextMenu.classList.contains('is-manual-open') || nodeContextMenu.getAttribute('popover') === 'manual') &&
+    isPopoverElementOpen(nodeContextMenu);
+  nodeContextMenu.addEventListener('toggle', (e) => {
+    if (e.newState === 'closed' && nodeContextMenu.getAttribute('popover') === 'manual') {
+      nodeContextMenu.setAttribute('popover', '');
+    }
+  });
   document.addEventListener('pointerdown', (e) => {
-    if (nodeContextMenu.classList.contains('is-manual-open') && !nodeContextMenu.contains(e.target)) {
+    if (isManualContextMenuOpen() && !nodeContextMenu.contains(e.target)) {
       hidePopoverSafe(nodeContextMenu);
     }
     for (const [popEl, triggerEl] of manualFallbackPopovers) {
@@ -1957,7 +1992,7 @@ function installModernWebFallbacks() {
   });
   document.addEventListener('keydown', (e) => {
     if (e.key !== 'Escape' || isImeComposingEvent(e)) return;
-    if (nodeContextMenu.classList.contains('is-manual-open')) {
+    if (isManualContextMenuOpen()) {
       hidePopoverSafe(nodeContextMenu);
     }
     for (const popEl of manualFallbackPopovers.keys()) {
@@ -2055,6 +2090,9 @@ function wirePopoverFallback(triggerEl, popEl, fallbackOpts = null) {
 function hidePopoverSafe(popEl) {
   if (!popEl) return;
   hidePopoverElement(popEl);
+  if (popEl === nodeContextMenu && popEl.getAttribute('popover') === 'manual') {
+    popEl.setAttribute('popover', '');
+  }
   const trig = manualFallbackPopovers.get(popEl);
   if (trig?.hasAttribute('aria-expanded')) {
     trig.setAttribute('aria-expanded', 'false');
@@ -2290,7 +2328,12 @@ function setLayoutMode(mode, { persist = true } = {}) {
 function selectLayoutMode(mode) {
   const targetMode = mode === 'code' ? 'code' : 'board';
   const wasFullscreen = preFullscreenPanes.active;
-  if (!wasFullscreen && state.ui.layoutMode === targetMode) return;
+  const compact = isCompactViewport();
+  const compactHasOpenDrawer =
+    compact &&
+    (!workspaceLayout.classList.contains('files-collapsed') ||
+      !workspaceLayout.classList.contains('drawer-collapsed'));
+  if (!wasFullscreen && !compactHasOpenDrawer && state.ui.layoutMode === targetMode) return;
 
   const isCode = targetMode === 'code';
   const activeEl = document.activeElement;
@@ -2304,7 +2347,15 @@ function selectLayoutMode(mode) {
     );
 
   const commitLayoutChange = () => {
-    if (wasFullscreen) {
+    if (compact) {
+      preFullscreenPanes.active = false;
+      setPaneVisibility({
+        filesOpen: false,
+        inspectorOpen: false,
+        persist: false,
+      });
+      setLayoutMode(targetMode, { persist: true });
+    } else if (wasFullscreen) {
       const restoreFiles = preFullscreenPanes.filesOpen;
       const restoreInsp = isCode ? true : preFullscreenPanes.inspectorOpen;
       preFullscreenPanes.active = false;
@@ -2325,7 +2376,7 @@ function selectLayoutMode(mode) {
 
   runUiViewTransition(
     commitLayoutChange,
-    wasFullscreen ? ['layout-vt-active'] : ['layout-vt-active', 'layout-vt-slots'],
+    (wasFullscreen || compactHasOpenDrawer) ? ['layout-vt-active'] : ['layout-vt-active', 'layout-vt-slots'],
   );
 }
 
@@ -2338,18 +2389,32 @@ function toggleLayoutMode() {
 }
 
 function setPaneVisibility({ filesOpen, inspectorOpen, persist = true } = {}) {
-  if (typeof filesOpen === 'boolean') {
-    workspaceLayout.classList.toggle('files-collapsed', !filesOpen);
-    if (persist) {
-      try { localStorage.setItem(STORAGE_KEYS.filesOpen, String(filesOpen)); } catch {}
+  const compact = isCompactViewport();
+  const shouldPersist = persist && !compact;
+  let nextFilesOpen = filesOpen;
+  let nextInspOpen = inspectorOpen;
+  if (compact) {
+    if (nextFilesOpen === true && nextInspOpen === true) {
+      nextFilesOpen = false;
+    } else if (nextFilesOpen === true && typeof nextInspOpen !== 'boolean') {
+      nextInspOpen = false;
+    } else if (nextInspOpen === true && typeof nextFilesOpen !== 'boolean') {
+      nextFilesOpen = false;
     }
   }
-  if (typeof inspectorOpen === 'boolean') {
-    workspaceLayout.classList.toggle('drawer-collapsed', !inspectorOpen);
-    if (persist) {
-      try { localStorage.setItem(STORAGE_KEYS.inspectorOpen, String(inspectorOpen)); } catch {}
+
+  if (typeof nextFilesOpen === 'boolean') {
+    workspaceLayout.classList.toggle('files-collapsed', !nextFilesOpen);
+    if (shouldPersist) {
+      try { localStorage.setItem(STORAGE_KEYS.filesOpen, String(nextFilesOpen)); } catch {}
     }
-    if (inspectorOpen) {
+  }
+  if (typeof nextInspOpen === 'boolean') {
+    workspaceLayout.classList.toggle('drawer-collapsed', !nextInspOpen);
+    if (shouldPersist) {
+      try { localStorage.setItem(STORAGE_KEYS.inspectorOpen, String(nextInspOpen)); } catch {}
+    }
+    if (nextInspOpen) {
       sourceStudio.refreshAfterLayoutChange();
     }
   }
@@ -3981,7 +4046,11 @@ function flyToWorld(wx, wy, minZoom = 0.92) {
 
 const STAGE_CHROME_SELECTOR = '.floating-toolbar, .board-view-popover, .minimap-dock, .minimap-card, .perf-card, .stage-top-right, .stage-top-left, .pane-edge-tab, .ws-stage-banner';
 const PRIMARY_DRAG_SLOP_PX = 4;
+const TOUCH_DRAG_SLOP_PX = 8;
 const RIGHT_DRAG_SLOP_PX = 3.5;
+const TOUCH_LONG_PRESS_MS = 460;
+const TOUCH_DOUBLE_TAP_MS = 320;
+const TOUCH_DOUBLE_TAP_DIST_PX = 26;
 
 function isStageChromeTarget(target) {
   return Boolean(target?.closest?.(STAGE_CHROME_SELECTOR));
@@ -3996,8 +4065,37 @@ function syncCanvasCursorMode() {
 }
 
 function wireCanvasInteractions() {
+  const activeTouchPointers = new Map(); // pointerId -> { sx, sy, clientX, clientY }
+  let touchLongPressTimer = 0;
+  let longPressConsumedPointerId = null;
+  let suppressLongPressClick = false;
+  let lastTouchDownTs = 0;
+  let lastTouchStartedOnNote = false;
+  let lastTouchTap = null;
+  let lastTouchDoubleTapTs = 0;
+
+  const clearTouchLongPress = () => {
+    if (touchLongPressTimer) {
+      clearTimeout(touchLongPressTimer);
+      touchLongPressTimer = 0;
+    }
+  };
+
+  window.addEventListener('pointerdown', () => {
+    suppressLongPressClick = false;
+  }, true);
+  window.addEventListener('click', (e) => {
+    if (suppressLongPressClick) {
+      suppressLongPressClick = false;
+      e.preventDefault();
+      e.stopPropagation();
+    }
+  }, true);
+
   const beginConnectLemmaDrag = (e, rawTree, startX, startY, sx, sy, world, selectNodeId = null) => {
+    clearTouchLongPress();
     if (isBoardStale()) {
+      activeTouchPointers.delete(e.pointerId);
       announceStatus(`Source has un-elaborated edits — press Elaborate (${SHORTCUTS.mod}↵) before connecting theorems`);
       return true;
     }
@@ -4108,25 +4206,30 @@ function wireCanvasInteractions() {
 
   const marqueeQueryScratch = [];
 
-  canvasStage.addEventListener('dblclick', (e) => {
-    if (isPanModeActive()) return;
-    if (isStageChromeTarget(e.target) || e.target?.closest?.('.v-board-note')) return;
-    if (!state.scene) return;
+  const activateStageDoubleHitAt = (clientX, clientY) => {
+    if (!state.scene) return false;
     hidePopoverSafe(nodeContextMenu);
     const rect = canvasStage.getBoundingClientRect();
-    const world = renderer.screenToWorld(e.clientX - rect.left, e.clientY - rect.top, state.camera);
+    const world = renderer.screenToWorld(clientX - rect.left, clientY - rect.top, state.camera);
     const hit = state.scene.rtree.hitTest(world.x, world.y, (it) =>
       it.kind === 'node' || it.kind === 'bar' || it.kind === 'stub'
     );
-    if (hit) {
-      if (hit.kind === 'stub') {
-        pushCurrentStateToUndo('Snap branch back');
-        resetNodePin(hit.ref.targetNodeId);
-        return;
-      }
+    if (!hit) return false;
+    if (hit.kind === 'stub') {
+      pushCurrentStateToUndo('Snap branch back');
+      resetNodePin(hit.ref.targetNodeId);
+    } else {
       const nodeId = hit.kind === 'bar' ? hit.ref.nodeId : hit.ref.id;
       toggleFoldNode(nodeId);
     }
+    return true;
+  };
+
+  canvasStage.addEventListener('dblclick', (e) => {
+    if (performance.now() - lastTouchDoubleTapTs < 450) return;
+    if (isPanModeActive()) return;
+    if (isStageChromeTarget(e.target) || e.target?.closest?.('.v-board-note')) return;
+    activateStageDoubleHitAt(e.clientX, e.clientY);
   });
 
   const supportsFieldSizing = typeof CSS !== 'undefined' && CSS.supports?.('field-sizing', 'content');
@@ -4371,8 +4474,118 @@ function wireCanvasInteractions() {
     openCanvasContextMenu(world.x, world.y, clientX, clientY, { focusFirst: fromKeyboard });
   };
 
+  const clearActiveDragTransientState = () => {
+    state.draggingPinnedId = null;
+    state.ui.passiveMoveTreeIds = null;
+    state.ui.passiveMoveBranchId = null;
+    state.ui.activeConnectDrag = null;
+    state.ui.activeNoteAnchorDrag = null;
+    state.ui.activeMarquee = null;
+    state.ui.connectTargetNodeId = null;
+    canvasStage.classList.remove('is-dragging', 'is-marquee');
+    state.drag = null;
+  };
+
+  const rollbackCancelledDragLayout = (wasMoved, dragKind, preSnap) => {
+    if (wasMoved && preSnap?.layout && ['multi-move', 'tree', 'branch', 'note'].includes(dragKind)) {
+      state.layout = normalizeLayout(preSnap.layout, state.orientation);
+      clearNoteSprings();
+      rebuildScene();
+    }
+  };
+
+  const abortActiveSingleDragForTouchTransition = () => {
+    if (!state.drag) return;
+    const wasMoved = Boolean(state.drag.moved);
+    const dragKind = state.drag.kind;
+    const preSnap = state.drag.preSnap;
+    state.camera.panSmooth.active = false;
+    resetPanVelocityBuffer(panVelocityBuf);
+    clearActiveDragTransientState();
+    rollbackCancelledDragLayout(wasMoved, dragKind, preSnap);
+  };
+
+  const beginPinchFromActiveTouches = () => {
+    const iter = activeTouchPointers.entries();
+    const first = iter.next().value;
+    const second = iter.next().value;
+    if (!first || !second) return false;
+    const [idA, pA] = first;
+    const [idB, pB] = second;
+
+    state.camera.animating = false;
+    state.camera.wheelZoom.active = false;
+    state.camera.panSmooth.active = false;
+    resetPanVelocityBuffer(panVelocityBuf);
+
+    const midSx = (pA.sx + pB.sx) * 0.5;
+    const midSy = (pA.sy + pB.sy) * 0.5;
+    const startDist = Math.max(12, Math.hypot(pB.sx - pA.sx, pB.sy - pA.sy));
+    const startZoom = state.camera.zoom;
+    const anchorWorld = renderer.screenToWorld(midSx, midSy, state.camera);
+
+    state.drag = {
+      kind: 'pinch',
+      pointerType: 'touch',
+      pinchIdA: idA,
+      pinchIdB: idB,
+      startDist,
+      startZoom,
+      anchorWx: anchorWorld.x,
+      anchorWy: anchorWorld.y,
+      moved: true,
+    };
+    canvasStage.classList.remove('is-marquee');
+    canvasStage.classList.add('is-dragging');
+    clearCanvasHoverState();
+    return true;
+  };
+
+  const armTouchLongPress = (pointerId, startSx, startSy, clientX, clientY) => {
+    clearTouchLongPress();
+    touchLongPressTimer = window.setTimeout(() => {
+      touchLongPressTimer = 0;
+      if (!state.scene || isPanModeActive() || activeTouchPointers.size !== 1) return;
+      const pt = activeTouchPointers.get(pointerId);
+      if (!pt) return;
+      if (Math.hypot(pt.sx - startSx, pt.sy - startSy) > TOUCH_DRAG_SLOP_PX) return;
+      if (state.drag && state.drag.moved) return;
+
+      longPressConsumedPointerId = pointerId;
+      lastTouchTap = null;
+      abortActiveSingleDragForTouchTransition();
+      suppressNextContextMenuUntil = performance.now() + 800;
+      try { navigator.vibrate?.(10); } catch {}
+      closeAllOpenPopovers();
+      nodeContextMenu.setAttribute('popover', 'manual');
+      openStageContextMenuAt(pt.clientX ?? clientX, pt.clientY ?? clientY);
+    }, TOUCH_LONG_PRESS_MS);
+  };
+
   canvasStage.addEventListener('pointerdown', (e) => {
     if (isStageChromeTarget(e.target)) return;
+
+    if (e.pointerType === 'touch' && activeTouchPointers.size >= 1) {
+      e.preventDefault();
+      clearTouchLongPress();
+      lastTouchTap = null;
+      longPressConsumedPointerId = null;
+      closeAllOpenPopovers();
+      const rect = canvasStage.getBoundingClientRect();
+      activeTouchPointers.set(e.pointerId, {
+        sx: e.clientX - rect.left,
+        sy: e.clientY - rect.top,
+        clientX: e.clientX,
+        clientY: e.clientY,
+      });
+      try { canvasStage.setPointerCapture(e.pointerId); } catch {}
+      if (activeTouchPointers.size === 2) {
+        abortActiveSingleDragForTouchTransition();
+        beginPinchFromActiveTouches();
+      }
+      return;
+    }
+
     if (state.drag) return;
 
     const isSecondaryGesture =
@@ -4416,6 +4629,16 @@ function wireCanvasInteractions() {
     const rect = canvasStage.getBoundingClientRect();
     const sx = e.clientX - rect.left;
     const sy = e.clientY - rect.top;
+    if (e.pointerType === 'touch') {
+      lastTouchDownTs = performance.now();
+      lastTouchStartedOnNote = Boolean(e.target?.closest?.('.v-board-note'));
+      activeTouchPointers.set(e.pointerId, { sx, sy, clientX: e.clientX, clientY: e.clientY });
+      if (!forcePan && !e.target.closest('[data-note-port]')) {
+        armTouchLongPress(e.pointerId, sx, sy, e.clientX, e.clientY);
+      } else {
+        clearTouchLongPress();
+      }
+    }
     const world = renderer.screenToWorld(sx, sy, state.camera);
     state.camera.animating = false;
     state.camera.wheelZoom.active = false;
@@ -4695,6 +4918,9 @@ function wireCanvasInteractions() {
         }
         if (state.drag) {
           try { canvasStage.setPointerCapture(e.pointerId); } catch {}
+        } else {
+          activeTouchPointers.delete(e.pointerId);
+          clearTouchLongPress();
         }
         return;
       }
@@ -4741,7 +4967,44 @@ function wireCanvasInteractions() {
     const sx = e.clientX - rect.left;
     const sy = e.clientY - rect.top;
 
+    if (e.pointerType === 'touch' && activeTouchPointers.has(e.pointerId)) {
+      const pt = activeTouchPointers.get(e.pointerId);
+      pt.sx = sx;
+      pt.sy = sy;
+      pt.clientX = e.clientX;
+      pt.clientY = e.clientY;
+    }
+
+    if (e.pointerType === 'touch' && e.pointerId === longPressConsumedPointerId) {
+      return;
+    }
+
+    if (state.drag?.kind === 'pinch') {
+      if (e.pointerId !== state.drag.pinchIdA && e.pointerId !== state.drag.pinchIdB) return;
+      const pA = activeTouchPointers.get(state.drag.pinchIdA);
+      const pB = activeTouchPointers.get(state.drag.pinchIdB);
+      if (!pA || !pB) return;
+
+      const midSx = (pA.sx + pB.sx) * 0.5;
+      const midSy = (pA.sy + pB.sy) * 0.5;
+      const dist = Math.max(12, Math.hypot(pB.sx - pA.sx, pB.sy - pA.sy));
+      const rawZoom = state.drag.startZoom * (dist / state.drag.startDist);
+      const nextZoom = clamp(rawZoom, 0.08, 4.00);
+      state.camera.zoom = nextZoom;
+      state.camera.x = state.drag.anchorWx - (midSx - renderer.width * 0.5) / nextZoom;
+      state.camera.y = state.drag.anchorWy - (midSy - renderer.height * 0.5) / nextZoom;
+
+      if (Math.abs(rawZoom - nextZoom) > 1e-6) {
+        state.drag.startDist = dist;
+        state.drag.startZoom = nextZoom;
+        state.drag.anchorWx = (midSx - renderer.width * 0.5) / nextZoom + state.camera.x;
+        state.drag.anchorWy = (midSy - renderer.height * 0.5) / nextZoom + state.camera.y;
+      }
+      return;
+    }
+
     if (!state.drag) {
+      if (e.pointerType === 'touch') return;
       if (isPanModeActive()) {
         if (canvasStage.style.cursor) canvasStage.style.cursor = '';
         return;
@@ -4777,10 +5040,12 @@ function wireCanvasInteractions() {
 
     if (state.drag.pointerId != null && e.pointerId !== state.drag.pointerId) return;
 
+    const primarySlopPx = e.pointerType === 'touch' ? TOUCH_DRAG_SLOP_PX : PRIMARY_DRAG_SLOP_PX;
+
     if (state.drag.kind === 'reanchor-note') {
       const dxScreen = sx - state.drag.startSx;
       const dyScreen = sy - state.drag.startSy;
-      if (!state.drag.moved && Math.hypot(dxScreen, dyScreen) <= PRIMARY_DRAG_SLOP_PX) {
+      if (!state.drag.moved && Math.hypot(dxScreen, dyScreen) <= primarySlopPx) {
         return;
       }
       if (!state.drag.moved) {
@@ -4871,7 +5136,10 @@ function wireCanvasInteractions() {
     const dyScreen = sy - state.drag.startSy;
     const exceededSlop = state.drag.isSecondary
       ? Math.hypot(dxScreen, dyScreen) > RIGHT_DRAG_SLOP_PX
-      : Math.hypot(dxScreen, dyScreen) > PRIMARY_DRAG_SLOP_PX;
+      : Math.hypot(dxScreen, dyScreen) > primarySlopPx;
+    if (exceededSlop) {
+      clearTouchLongPress();
+    }
 
     if (state.drag.kind === 'click-target') {
       if (exceededSlop && !state.drag.moved) {
@@ -5023,10 +5291,64 @@ function wireCanvasInteractions() {
   });
 
   const endDrag = async (e) => {
+    const wasTrackedTouch = Boolean(e?.pointerId != null && activeTouchPointers.has(e.pointerId));
+    const isTouchEvent = e?.pointerType === 'touch' || wasTrackedTouch;
+    if (wasTrackedTouch) {
+      activeTouchPointers.delete(e.pointerId);
+      try { canvasStage.releasePointerCapture(e.pointerId); } catch {}
+    }
+    if (activeTouchPointers.size === 0) {
+      clearTouchLongPress();
+    }
+
+    if (e?.pointerId != null && e.pointerId === longPressConsumedPointerId) {
+      longPressConsumedPointerId = null;
+      if (e.type === 'pointerup') {
+        suppressLongPressClick = true;
+      }
+      return;
+    }
+
+    if (state.drag?.kind === 'pinch') {
+      if (e?.type === 'lostpointercapture' && !wasTrackedTouch) {
+        return;
+      }
+      clearTouchLongPress();
+      lastTouchTap = null;
+      if (activeTouchPointers.size >= 2) {
+        beginPinchFromActiveTouches();
+        return;
+      }
+      if (activeTouchPointers.size === 1) {
+        const [remId, remPt] = activeTouchPointers.entries().next().value;
+        state.camera.panSmooth.active = false;
+        resetPanVelocityBuffer(panVelocityBuf);
+        recordPanSample(panVelocityBuf, remPt.sx, remPt.sy, performance.now());
+        state.drag = {
+          kind: 'pan',
+          pointerId: remId,
+          pointerType: 'touch',
+          startSx: remPt.sx,
+          startSy: remPt.sy,
+          origX: state.camera.x,
+          origY: state.camera.y,
+          moved: true,
+          clearSelectionOnClick: false,
+        };
+        return;
+      }
+      clearActiveDragTransientState();
+      return;
+    }
+
     if (!state.drag) return;
     if (state.drag.pointerId != null && e?.pointerId != null && e.pointerId !== state.drag.pointerId) return;
+    clearTouchLongPress();
 
     const wasMoved = state.drag.moved;
+    if (wasMoved && isTouchEvent) {
+      lastTouchTap = null;
+    }
     const dragKind = state.drag.kind;
     const isSecondary = Boolean(state.drag.isSecondary);
     const clickAction = state.drag.clickAction || null;
@@ -5045,22 +5367,14 @@ function wireCanvasInteractions() {
     const preSnap = state.drag.preSnap;
     const releasePtrId = state.drag.pointerId;
     const isCanceled = e?.type === 'pointercancel';
-    state.draggingPinnedId = null;
-    state.ui.passiveMoveTreeIds = null;
-    state.ui.passiveMoveBranchId = null;
-    state.ui.activeConnectDrag = null;
-    state.ui.activeNoteAnchorDrag = null;
-    state.ui.activeMarquee = null;
-    state.ui.connectTargetNodeId = null;
-    canvasStage.classList.remove('is-dragging', 'is-marquee');
-    state.drag = null;
+    clearActiveDragTransientState();
     if (releasePtrId != null) {
       try { canvasStage.releasePointerCapture(releasePtrId); } catch {}
     }
-    if (e?.type === 'pointerup' && !isPanModeActive() && Number.isFinite(e.clientX) && Number.isFinite(e.clientY)) {
+    if (!isTouchEvent && e?.type === 'pointerup' && !isPanModeActive() && Number.isFinite(e.clientX) && Number.isFinite(e.clientY)) {
       const elUnder = document.elementFromPoint(e.clientX, e.clientY);
       state.ui.hoveredSymbol = elUnder?.closest?.('.subexpr')?.dataset?.subexpr || '';
-    } else if (isCanceled || isPanModeActive()) {
+    } else if (isTouchEvent || isCanceled || isPanModeActive()) {
       state.ui.hoveredSymbol = '';
     }
 
@@ -5124,11 +5438,7 @@ function wireCanvasInteractions() {
     }
 
     if (isCanceled) {
-      if (wasMoved && preSnap?.layout && ['multi-move', 'tree', 'branch', 'note'].includes(dragKind)) {
-        state.layout = normalizeLayout(preSnap.layout, state.orientation);
-        clearNoteSprings();
-        rebuildScene();
-      }
+      rollbackCancelledDragLayout(wasMoved, dragKind, preSnap);
       return;
     }
 
@@ -5186,10 +5496,39 @@ function wireCanvasInteractions() {
     }
 
     if (!wasMoved && e?.type === 'pointerup' && clickAction) {
+      lastTouchTap = null;
       if (clickAction.kind === 'fold-bar') {
         toggleFoldNode(clickAction.nodeId);
       }
       return;
+    }
+
+    if (
+      !wasMoved &&
+      isTouchEvent &&
+      !lastTouchStartedOnNote &&
+      e?.type === 'pointerup' &&
+      !isPanModeActive() &&
+      Number.isFinite(e.clientX) &&
+      Number.isFinite(e.clientY)
+    ) {
+      const nowUp = performance.now();
+      if (nowUp - lastTouchDownTs <= 300) {
+        if (
+          lastTouchTap &&
+          nowUp - lastTouchTap.time <= TOUCH_DOUBLE_TAP_MS &&
+          Math.hypot(e.clientX - lastTouchTap.clientX, e.clientY - lastTouchTap.clientY) <= TOUCH_DOUBLE_TAP_DIST_PX
+        ) {
+          lastTouchTap = null;
+          if (activateStageDoubleHitAt(e.clientX, e.clientY)) {
+            lastTouchDoubleTapTs = nowUp;
+          }
+        } else {
+          lastTouchTap = { time: nowUp, clientX: e.clientX, clientY: e.clientY };
+        }
+      } else {
+        lastTouchTap = null;
+      }
     }
 
     // Snap back inline automatically if the user drops a detached branch back onto its own `⊢ φ` stub!
@@ -5222,7 +5561,17 @@ function wireCanvasInteractions() {
   canvasStage.addEventListener('pointerup', endDrag);
   canvasStage.addEventListener('pointercancel', endDrag);
   canvasStage.addEventListener('lostpointercapture', endDrag);
+  const pruneEndedWindowTouch = (e) => {
+    if (e.pointerId != null && activeTouchPointers.has(e.pointerId)) {
+      endDrag(e);
+    }
+  };
+  window.addEventListener('pointerup', pruneEndedWindowTouch);
+  window.addEventListener('pointercancel', pruneEndedWindowTouch);
   window.addEventListener('blur', () => {
+    clearTouchLongPress();
+    activeTouchPointers.clear();
+    longPressConsumedPointerId = null;
     if (state.drag) endDrag({ type: 'pointercancel' });
   });
 

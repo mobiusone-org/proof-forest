@@ -34,6 +34,9 @@ import {
   stepNoteSpringsMap,
   snapWheelZoomToTarget,
   stepCursorPinnedWheelZoom,
+  stepCameraFlight,
+  WHEEL_ZOOM_TAU_DISCRETE,
+  WHEEL_ZOOM_TAU_PINCH,
   PAN_DRAG_TAU,
   PAN_GLIDE_TAU,
   createPanVelocityBuffer,
@@ -45,6 +48,7 @@ import {
 import { ForestRenderer } from './renderer.js';
 import {
   formatFormulaHTML,
+  hitTestSequentSubexpr,
   escapeHTML,
   statusBadgeMeta,
   verdictBadgeMeta,
@@ -132,6 +136,7 @@ const state = {
       anchorWy: 0,
       anchorSx: 0,
       anchorSy: 0,
+      tau: WHEEL_ZOOM_TAU_DISCRETE,
     },
     panSmooth: {
       active: false,
@@ -170,11 +175,13 @@ const state = {
     hoveredNoteAnchorNodeId: null,
     hoveredSymbol: '',
     activeSourceLine: 0,
+    zoomInteracting: false,
     pendingParamAction: null,
     pendingTheoremPos: null,
     lastFailedTactic: null,
   },
 
+  zoomHoldUntil: 0,
   mutating: false,
   drag: null,
   draggingPinnedId: null,
@@ -283,7 +290,9 @@ const btnFontDec = document.getElementById('btn-font-dec');
 const btnFontInc = document.getElementById('btn-font-inc');
 const perfDetails = document.getElementById('perf-details');
 const statFps = document.getElementById('stat-fps');
+const statFrameP95 = document.getElementById('stat-frame-p95');
 const statRenderMs = document.getElementById('stat-render-ms');
+const statLayoutMs = document.getElementById('stat-layout-ms');
 const statNodes = document.getElementById('stat-nodes');
 const statCulled = document.getElementById('stat-culled');
 const statParse = document.getElementById('stat-parse');
@@ -468,6 +477,8 @@ const ws = new WorkspaceController({
       syncOrientationButtons(state.orientation);
       state.camera.wheelZoom.active = false;
       state.camera.panSmooth.active = false;
+      state.zoomHoldUntil = 0;
+      state.ui.zoomInteracting = false;
       clearBoardSelection();
 
       if (rec.camera && !fitAfter) {
@@ -671,6 +682,8 @@ const sourceStudio = new SourceStudio({
   getWorkspaceFiles: () => ws.current.files,
   getForest: () => state.forest,
   canMutate: () => !state.mutating,
+  isSourceVisible: () =>
+    state.ui.layoutMode === 'code' || !workspaceLayout?.classList.contains('drawer-collapsed'),
 
   onSourceEdited(nextSource) {
     ws.markEditorEdited(nextSource, state.layout);
@@ -697,6 +710,12 @@ const sourceStudio = new SourceStudio({
       focusTheoremTreeOnBoard(targetTreeId, bestNode, { preferStep: !onDeclHeader });
     } else if (reason === 'click' || reason === 'keyboard') {
       ensureNodeVisibleInStage(bestNode, { minZoom: reason === 'click' ? 0.72 : 0 });
+    } else if (reason === 'input' && state.ui.layoutMode === 'code' && renderer?.stageVisible) {
+      if (layoutTree && treeChanged) {
+        focusTheoremTreeOnBoard(targetTreeId, bestNode, { preferStep: !onDeclHeader });
+      } else {
+        ensureNodeVisibleInStage(bestNode);
+      }
     }
   },
 
@@ -755,6 +774,8 @@ async function init() {
     state.reducedMotion = e.matches;
     if (e.matches) {
       clearNoteSprings();
+      state.zoomHoldUntil = 0;
+      state.ui.zoomInteracting = false;
       if (state.camera.panSmooth.active) {
         state.camera.x = state.camera.panSmooth.targetX;
         state.camera.y = state.camera.panSmooth.targetY;
@@ -773,6 +794,7 @@ async function init() {
   });
 
   window.addEventListener('resize', () => {
+    invalidateStageRectCache();
     const curRemPx = parseFloat(getComputedStyle(document.documentElement).fontSize) || 16;
     if (Math.abs(curRemPx - lastRootRemPx) > 0.05) {
       applyFontScale(state.ui.fontScalePct, false);
@@ -789,6 +811,7 @@ async function init() {
     syncCanvasViewport();
     tutorialCtl?.notifyLayoutGeometryChanged();
   });
+  window.addEventListener('scroll', invalidateStageRectCache, { passive: true });
 
   window.addEventListener('storage', (e) => {
     tutorialCtl?.handleStorageEvent(e);
@@ -1142,7 +1165,11 @@ let lastVtPointerY = -1;
 
 function isUiVtActive() {
   const root = document.documentElement;
-  return root.classList.contains('theme-vt-active') || root.classList.contains('layout-vt-active');
+  return (
+    root.classList.contains('theme-vt-active') ||
+    root.classList.contains('layout-vt-active') ||
+    root.classList.contains('pane-vt-active')
+  );
 }
 
 function isPointInsideElement(x, y, el) {
@@ -1184,10 +1211,16 @@ function syncVtPointerState() {
   const overLayout = active && isPointInsideElement(x, y, layoutSwitch);
   const overTheme = active && isPointInsideElement(x, y, btnTheme);
   const overTourBtn = active && Boolean(findOpenTutorialButtonAtPoint(x, y));
+  const overPaneCtrl =
+    active &&
+    (isPointInsideElement(x, y, btnToggleFiles) ||
+      isPointInsideElement(x, y, btnToggleInspector) ||
+      isPointInsideElement(x, y, btnFullscreen));
   const keepPointer =
     overLayout ||
     overTheme ||
     overTourBtn ||
+    overPaneCtrl ||
     (active &&
       (isPointInsideElement(x, y, btnFontSize) || isPointInsideElement(x, y, btnOpenHelp)));
 
@@ -1198,7 +1231,7 @@ function syncVtPointerState() {
   btnTheme?.classList.toggle('is-vt-hover', overTheme);
 }
 
-const UI_VT_CLASSES = ['theme-vt-active', 'layout-vt-active', 'layout-vt-slots'];
+const UI_VT_CLASSES = ['theme-vt-active', 'layout-vt-active', 'layout-vt-slots', 'pane-vt-active'];
 
 function clearUiVtClasses() {
   document.documentElement.classList.remove(...UI_VT_CLASSES);
@@ -1246,6 +1279,12 @@ document.addEventListener('click', (e) => {
     toggleThemeWithTransition(next);
   } else if (isPointInsideElement(e.clientX, e.clientY, layoutSwitch)) {
     toggleLayoutMode();
+  } else if (isPointInsideElement(e.clientX, e.clientY, btnFullscreen)) {
+    toggleFullscreenMode();
+  } else if (isPointInsideElement(e.clientX, e.clientY, btnToggleFiles)) {
+    btnToggleFiles.click();
+  } else if (isPointInsideElement(e.clientX, e.clientY, btnToggleInspector)) {
+    btnToggleInspector.click();
   }
 });
 
@@ -1522,9 +1561,25 @@ function setMinimapSize(w, h, persist = true, { clampToStage = true } = {}) {
 
 let pendingFitOnReveal = false;
 let pendingFocusTreeIdOnReveal = null;
+let cachedStageRect = null;
+
+function invalidateStageRectCache() {
+  cachedStageRect = null;
+}
+
+function getStageRect(forceFresh = false) {
+  if (!canvasStage) {
+    return { left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0 };
+  }
+  if (forceFresh || !cachedStageRect || cachedStageRect.width <= 0 || cachedStageRect.height <= 0) {
+    cachedStageRect = canvasStage.getBoundingClientRect();
+  }
+  return cachedStageRect;
+}
 
 function syncCanvasViewport() {
   if (!renderer) return false;
+  invalidateStageRectCache();
   clampMinimapSizeToStage();
   if (renderer.resize()) {
     if (pendingFocusTreeIdOnReveal && state.scene) {
@@ -1765,7 +1820,11 @@ function wireSplitResizers() {
       }
       const nextOpen = isCollapsed();
       preFullscreenPanes.active = false;
-      setPaneVisibility(side === 'files' ? { filesOpen: nextOpen } : { inspectorOpen: nextOpen });
+      setPaneVisibility(
+        side === 'files'
+          ? { filesOpen: nextOpen, animate: true }
+          : { inspectorOpen: nextOpen, animate: true },
+      );
       if (nextOpen) {
         showTabNow();
         scheduleHideTab(480);
@@ -2427,10 +2486,17 @@ function setLayoutMode(mode, { persist = true } = {}) {
       savedBoardCamera = null;
     }
     lastRenderSig = '';
-    if (renderer.stageVisible) renderSceneNow();
+    if (renderer.stageVisible) {
+      // Reuse ceiling-mip chunks during View Transition snapshot capture so large forests transition with <2ms startup
+      if (isUiVtActive() && state.scene.visibleNodes.length > 96) {
+        markActiveZoomHold(performance.now(), 110);
+      }
+      renderSceneNow();
+    }
     requestAnimationFrame(() => {
-      syncCanvasViewport();
-      if (state.scene && renderer.stageVisible) renderSceneNow();
+      if (syncCanvasViewport() && state.scene && renderer.stageVisible) {
+        renderSceneNow();
+      }
     });
   }
 }
@@ -2500,40 +2566,54 @@ function toggleLayoutMode() {
   selectLayoutMode(curMode === 'code' ? 'board' : 'code');
 }
 
-function setPaneVisibility({ filesOpen, inspectorOpen, persist = true } = {}) {
-  const compact = isCompactViewport();
-  const shouldPersist = persist && !compact;
-  let nextFilesOpen = filesOpen;
-  let nextInspOpen = inspectorOpen;
-  if (compact) {
-    if (nextFilesOpen === true && nextInspOpen === true) {
-      nextFilesOpen = false;
-    } else if (nextFilesOpen === true && typeof nextInspOpen !== 'boolean') {
-      nextInspOpen = false;
-    } else if (nextInspOpen === true && typeof nextFilesOpen !== 'boolean') {
-      nextFilesOpen = false;
+function setPaneVisibility({ filesOpen, inspectorOpen, persist = true, animate = false } = {}) {
+  const applyChange = () => {
+    const compact = isCompactViewport();
+    const shouldPersist = persist && !compact;
+    let nextFilesOpen = filesOpen;
+    let nextInspOpen = inspectorOpen;
+    if (compact) {
+      if (nextFilesOpen === true && nextInspOpen === true) {
+        nextFilesOpen = false;
+      } else if (nextFilesOpen === true && typeof nextInspOpen !== 'boolean') {
+        nextInspOpen = false;
+      } else if (nextInspOpen === true && typeof nextFilesOpen !== 'boolean') {
+        nextFilesOpen = false;
+      }
     }
-  }
 
-  if (typeof nextFilesOpen === 'boolean') {
-    workspaceLayout.classList.toggle('files-collapsed', !nextFilesOpen);
-    if (shouldPersist) {
-      try { localStorage.setItem(STORAGE_KEYS.filesOpen, String(nextFilesOpen)); } catch {}
+    if (typeof nextFilesOpen === 'boolean') {
+      workspaceLayout.classList.toggle('files-collapsed', !nextFilesOpen);
+      if (shouldPersist) {
+        try { localStorage.setItem(STORAGE_KEYS.filesOpen, String(nextFilesOpen)); } catch {}
+      }
     }
+    if (typeof nextInspOpen === 'boolean') {
+      workspaceLayout.classList.toggle('drawer-collapsed', !nextInspOpen);
+      if (shouldPersist) {
+        try { localStorage.setItem(STORAGE_KEYS.inspectorOpen, String(nextInspOpen)); } catch {}
+      }
+      if (nextInspOpen) {
+        sourceStudio.refreshAfterLayoutChange();
+      }
+    }
+    syncPaneLayoutControls();
+    hidePopoverSafe(nodeContextMenu);
+    const resized = syncCanvasViewport();
+    if (resized && state.scene && renderer?.stageVisible) {
+      if (isUiVtActive() && state.scene.visibleNodes.length > 96) {
+        markActiveZoomHold(performance.now(), 95);
+      }
+      renderSceneNow();
+    }
+    tutorialCtl?.notifyLayoutGeometryChanged();
+  };
+
+  if (animate) {
+    runUiViewTransition(applyChange, ['pane-vt-active']);
+  } else {
+    applyChange();
   }
-  if (typeof nextInspOpen === 'boolean') {
-    workspaceLayout.classList.toggle('drawer-collapsed', !nextInspOpen);
-    if (shouldPersist) {
-      try { localStorage.setItem(STORAGE_KEYS.inspectorOpen, String(nextInspOpen)); } catch {}
-    }
-    if (nextInspOpen) {
-      sourceStudio.refreshAfterLayoutChange();
-    }
-  }
-  syncPaneLayoutControls();
-  hidePopoverSafe(nodeContextMenu);
-  syncCanvasViewport();
-  tutorialCtl?.notifyLayoutGeometryChanged();
 }
 
 function toggleFullscreenMode() {
@@ -2541,35 +2621,41 @@ function toggleFullscreenMode() {
   const inspectorOpen = !workspaceLayout.classList.contains('drawer-collapsed');
   const isFullscreen = state.ui.layoutMode === 'board' && !filesOpen && !inspectorOpen;
 
-  if (!isFullscreen) {
-    preFullscreenPanes = {
-      filesOpen,
-      inspectorOpen,
-      layoutMode: state.ui.layoutMode,
-      active: true,
-    };
-    if (state.ui.layoutMode !== 'board') {
-      setLayoutMode('board', { persist: false });
+  const commitFullscreenToggle = () => {
+    if (!isFullscreen) {
+      preFullscreenPanes = {
+        filesOpen,
+        inspectorOpen,
+        layoutMode: state.ui.layoutMode,
+        active: true,
+      };
+      if (state.ui.layoutMode !== 'board') {
+        setLayoutMode('board', { persist: false });
+      }
+      setPaneVisibility({ filesOpen: false, inspectorOpen: false, persist: false });
+      announceStatus('Entered Fullscreen whiteboard');
+    } else {
+      const restoreMode = preFullscreenPanes.active ? preFullscreenPanes.layoutMode : 'board';
+      const hadAnyOpen = preFullscreenPanes.active && (preFullscreenPanes.filesOpen || preFullscreenPanes.inspectorOpen);
+      const restoreFiles = preFullscreenPanes.active
+        ? (hadAnyOpen || restoreMode === 'code' ? preFullscreenPanes.filesOpen : true)
+        : true;
+      const restoreInsp = preFullscreenPanes.active
+        ? (hadAnyOpen || restoreMode === 'code' ? preFullscreenPanes.inspectorOpen : true)
+        : true;
+      preFullscreenPanes.active = false;
+      setPaneVisibility({ filesOpen: restoreFiles, inspectorOpen: restoreInsp, persist: false });
+      if (restoreMode !== state.ui.layoutMode) {
+        setLayoutMode(restoreMode, { persist: false });
+      }
+      announceStatus('Exited Fullscreen whiteboard');
     }
-    setPaneVisibility({ filesOpen: false, inspectorOpen: false, persist: false });
-    announceStatus('Entered Fullscreen whiteboard');
-  } else {
-    const restoreMode = preFullscreenPanes.active ? preFullscreenPanes.layoutMode : 'board';
-    const hadAnyOpen = preFullscreenPanes.active && (preFullscreenPanes.filesOpen || preFullscreenPanes.inspectorOpen);
-    const restoreFiles = preFullscreenPanes.active
-      ? (hadAnyOpen || restoreMode === 'code' ? preFullscreenPanes.filesOpen : true)
-      : true;
-    const restoreInsp = preFullscreenPanes.active
-      ? (hadAnyOpen || restoreMode === 'code' ? preFullscreenPanes.inspectorOpen : true)
-      : true;
-    preFullscreenPanes.active = false;
-    setPaneVisibility({ filesOpen: restoreFiles, inspectorOpen: restoreInsp, persist: false });
-    if (restoreMode !== state.ui.layoutMode) {
-      setLayoutMode(restoreMode, { persist: false });
-    }
-    announceStatus('Exited Fullscreen whiteboard');
-  }
+  };
+
+  runUiViewTransition(commitFullscreenToggle, ['pane-vt-active']);
 }
+
+let pendingInspectorNodeId = null;
 
 function syncPaneLayoutControls() {
   const filesCollapsed = workspaceLayout.classList.contains('files-collapsed');
@@ -2621,6 +2707,14 @@ function syncPaneLayoutControls() {
   if (sourceActiveFile) {
     sourceActiveFile.textContent = activePath;
     sourceActiveFile.hidden = !showSourceMetaFile;
+  }
+  if (!inspCollapsed && pendingInspectorNodeId) {
+    const pid = pendingInspectorNodeId;
+    pendingInspectorNodeId = null;
+    const pNode = state.scene?.nodesById.get(pid);
+    if (pNode) {
+      renderInspector(pNode);
+    }
   }
   syncStageBannerInsets();
 }
@@ -3806,6 +3900,11 @@ function resetUnrenderedBoardState({
   hidePopoverSafe(nodeContextMenu);
   clearNoteSprings();
   clearBoardSelection();
+  pendingSceneRebuild = false;
+  pendingSceneGeometryOnly = true;
+  pendingInspectorNodeId = null;
+  state.zoomHoldUntil = 0;
+  state.ui.zoomInteracting = false;
   state.forest = null;
   state.scene = null;
   sceneEpoch++;
@@ -3932,6 +4031,7 @@ function applyForest(forest, fitAfter = false, preferredNodeId = null) {
     selectNode(forest.trees[0].rootId, false);
   } else {
     state.ui.selectedNodeId = null;
+    pendingInspectorNodeId = null;
     inspRuleKind.textContent = '—';
     inspectorBody.innerHTML = '<p class="empty-hint">No declarations found. Write a theorem in Source or press "New Theorem" (T) on the board.</p>';
     tutorialCtl?.notifyForestApplied();
@@ -4153,7 +4253,7 @@ function clearCanvasHoverState() {
   state.ui.hoveredCapPortTreeId = null;
   state.ui.hoveredNoteId = null;
   const focusedNt = state.ui.focusedNoteId
-    ? state.scene?.notes?.find((n) => n.id === state.ui.focusedNoteId)
+    ? state.scene?.notesById?.get(state.ui.focusedNoteId)
     : null;
   state.ui.hoveredNoteAnchorNodeId = focusedNt?.resolvedAnchorId || null;
   state.ui.hoveredSymbol = '';
@@ -4181,46 +4281,49 @@ function seedNoteSpringsForActiveDrag() {
   }
 }
 
-function syncToolbarState() {
+function syncToolbarState({ geometryOnly = false } = {}) {
   const btnFold = document.getElementById('btn-fold-depth');
   const btnArrange = document.getElementById('btn-reset-layout');
 
-  let totalDeep = 0;
-  let foldedDeep = 0;
   const trees = state.forest?.trees || [];
-  const foldedMap = state.layout?.foldedNodes || {};
   const hasManualTreeOffsets = hasAnyTreeOffsets(state.layout, trees);
 
-  for (const t of trees) {
-    for (const n of t.nodes || []) {
-      if (n.depth >= 2 && n.premiseIds && n.premiseIds.length > 0) {
-        totalDeep++;
-        if (foldedMap[n.id]) foldedDeep++;
+  if (!geometryOnly) {
+    let totalDeep = 0;
+    let foldedDeep = 0;
+    const foldedMap = state.layout?.foldedNodes || {};
+
+    for (const t of trees) {
+      for (const n of t.nodes || []) {
+        if (n.depth >= 2 && n.premiseIds && n.premiseIds.length > 0) {
+          totalDeep++;
+          if (foldedMap[n.id]) foldedDeep++;
+        }
       }
     }
-  }
 
-  const foldDisabled = totalDeep === 0;
-  const foldPressed = !foldDisabled && foldedDeep === totalDeep;
-  state.deepFolded = foldPressed;
+    const foldDisabled = totalDeep === 0;
+    const foldPressed = !foldDisabled && foldedDeep === totalDeep;
+    state.deepFolded = foldPressed;
 
-  if (btnFold) {
-    if (foldPressed !== prevFoldPressed) {
-      prevFoldPressed = foldPressed;
-      btnFold.setAttribute('aria-pressed', String(foldPressed));
-    }
-    if (foldDisabled !== prevFoldDisabled) {
-      prevFoldDisabled = foldDisabled;
-      btnFold.setAttribute('aria-disabled', String(foldDisabled));
-      const foldTip = document.getElementById('fold-depth-tip');
-      if (foldTip) {
-        foldTip.textContent = foldDisabled
-          ? 'No subtrees at depth ≥ 2 in current proof'
-          : 'Collapse premises at depth ≥ 2';
+    if (btnFold) {
+      if (foldPressed !== prevFoldPressed) {
+        prevFoldPressed = foldPressed;
+        btnFold.setAttribute('aria-pressed', String(foldPressed));
+      }
+      if (foldDisabled !== prevFoldDisabled) {
+        prevFoldDisabled = foldDisabled;
+        btnFold.setAttribute('aria-disabled', String(foldDisabled));
+        const foldTip = document.getElementById('fold-depth-tip');
+        if (foldTip) {
+          foldTip.textContent = foldDisabled
+            ? 'No subtrees at depth ≥ 2 in current proof'
+            : 'Collapse premises at depth ≥ 2';
+        }
       }
     }
+    syncBoardViewIndicator();
   }
-  syncBoardViewIndicator();
 
   const arrangeDisabled = !hasManualTreeOffsets;
   if (btnArrange && arrangeDisabled !== prevArrangeDisabled) {
@@ -4235,16 +4338,82 @@ function syncToolbarState() {
   }
 }
 
-function rebuildScene() {
+let lastLayoutMs = 0;
+let pendingSceneRebuild = false;
+let pendingSceneGeometryOnly = true;
+
+function scheduleSceneRebuild({ geometryOnly = false } = {}) {
+  pendingSceneRebuild = true;
+  if (!geometryOnly) {
+    pendingSceneGeometryOnly = false;
+  }
+}
+
+function flushPendingSceneRebuild() {
+  if (!pendingSceneRebuild) return false;
+  const geometryOnly = pendingSceneGeometryOnly;
+  pendingSceneRebuild = false;
+  pendingSceneGeometryOnly = true;
+  rebuildScene({ geometryOnly });
+
+  // Compensate once for any parent inference-bar collapse on branch detach (>0.75px absorbs 0.5px Math.round jitter)
+  if (
+    state.drag?.kind === 'branch' &&
+    state.drag.moved &&
+    state.drag.nodeRef?.id &&
+    Number.isFinite(state.drag.lastTargetWorldCx) &&
+    Number.isFinite(state.drag.lastTargetWorldCy)
+  ) {
+    const nid = state.drag.nodeRef.id;
+    const placedAfter = state.scene?.nodesById.get(nid);
+    if (placedAfter) {
+      const driftX = state.drag.lastTargetWorldCx - placedAfter.cx;
+      const driftY = state.drag.lastTargetWorldCy - placedAfter.cy;
+      if (Math.abs(driftX) > 0.75 || Math.abs(driftY) > 0.75) {
+        state.drag.origX += driftX;
+        state.drag.origY += driftY;
+        const dxW = state.drag.lastDxWorld || 0;
+        const dyW = state.drag.lastDyWorld || 0;
+        state.layout.nodeOffsets[nid] = {
+          x: Math.round(state.drag.origX + dxW),
+          y: Math.round(state.drag.origY + dyW),
+        };
+        rebuildScene({ geometryOnly: true });
+      }
+    }
+  }
+  return true;
+}
+
+function rebuildScene({ geometryOnly = false } = {}) {
+  pendingSceneRebuild = false;
+  pendingSceneGeometryOnly = true;
   if (!state.forest) return;
   sceneEpoch++;
+  const t0 = performance.now();
   state.scene = computeForestLayout(state.forest, state.layout, {
     orientation: state.orientation,
     compactGamma: state.ui.compactGamma,
     draggingPinnedId: state.draggingPinnedId,
   });
+  lastLayoutMs = performance.now() - t0;
   pruneStaleBoardSelection();
-  syncToolbarState();
+  syncToolbarState({ geometryOnly });
+}
+
+const ZOOM_SETTLE_HOLD_MS = 200;
+
+function markActiveZoomHold(now = performance.now(), holdMs = ZOOM_SETTLE_HOLD_MS) {
+  state.zoomHoldUntil = Math.max(state.zoomHoldUntil, now + holdMs);
+  state.ui.zoomInteracting = true;
+}
+
+function computeIsZoomInteracting(now) {
+  if (now < state.zoomHoldUntil) return true;
+  if (state.camera.wheelZoom.active) return true;
+  if (state.drag?.kind === 'pinch') return true;
+  if (state.camera.animating && Math.abs(state.camera.targetZoom - state.camera.zoom) > 0.001) return true;
+  return false;
 }
 
 function setCameraTarget(wx, wy, zoom, { instant = false } = {}) {
@@ -4255,11 +4424,16 @@ function setCameraTarget(wx, wy, zoom, { instant = false } = {}) {
     state.camera.y = state.camera.targetY = wy;
     state.camera.zoom = state.camera.targetZoom = zoom;
     state.camera.animating = false;
+    state.zoomHoldUntil = 0;
+    state.ui.zoomInteracting = false;
   } else {
     state.camera.targetX = wx;
     state.camera.targetY = wy;
     state.camera.targetZoom = zoom;
     state.camera.animating = true;
+    if (Math.abs(zoom - state.camera.zoom) > 0.001) {
+      markActiveZoomHold();
+    }
   }
 }
 
@@ -4396,14 +4570,18 @@ function wireCanvasInteractions() {
     state.camera.panSmooth.active = false;
 
     const now = performance.now();
-    const rect = canvasStage.getBoundingClientRect();
+    const rect = getStageRect();
     const sx = e.clientX - rect.left;
     const sy = e.clientY - rect.top;
 
-    if (!e.ctrlKey && !e.metaKey && Math.abs(e.deltaX) > 0) {
+    const isActivelyWheelZooming = state.camera.wheelZoom.active || (now - lastWheelZoomTs < 140);
+    const hasIntentionalHorizontal =
+      Math.abs(e.deltaX) > 0 &&
+      (!isActivelyWheelZooming || Math.abs(e.deltaX) > 2.5 || Math.abs(e.deltaX) > Math.abs(e.deltaY) * 0.35);
+    if (!e.ctrlKey && !e.metaKey && hasIntentionalHorizontal) {
       trackpadGlideUntil = now + 160;
     }
-    const isTrackpadGlide = !e.ctrlKey && !e.metaKey && (Math.abs(e.deltaX) > 0 || now < trackpadGlideUntil);
+    const isTrackpadGlide = !e.ctrlKey && !e.metaKey && (hasIntentionalHorizontal || now < trackpadGlideUntil);
     if (isTrackpadGlide) {
       state.camera.wheelZoom.active = false;
       state.camera.x += e.deltaX / state.camera.zoom;
@@ -4419,27 +4597,32 @@ function wireCanvasInteractions() {
     const dtWheel = now - lastWheelZoomTs;
     lastWheelZoomTs = now;
 
-    // Keep continuous 60-120Hz trackpad pinch & trackpad momentum streams 1:1 direct (no double-inertia)
+    // Detect high-rate trackpad pinch / continuous scroll streams vs discrete notched wheel ticks.
+    // Unified through `stepCursorPinnedWheelZoom` so mode transitions never discard in-flight zoom delta:
+    // - Trackpad pinch/streams use ultra-short `WHEEL_ZOOM_TAU_PINCH` (14ms) for 1:1 finger feel + VSync beat smoothing.
+    // - Discrete notched mouse wheels use `WHEEL_ZOOM_TAU_DISCRETE` (42ms) for crisp onset + smooth landing.
     const isFineTrackpadPinch = e.ctrlKey && e.deltaMode === 0 && Math.abs(pixelDeltaY) < 40;
-    if (!e.ctrlKey && e.deltaMode === 0 && dtWheel < 22 && Math.abs(pixelDeltaY) < 14) {
-      continuousTrackpadZoomUntil = now + 140;
+    if (!e.ctrlKey && e.deltaMode === 0 && dtWheel < 26 && Math.abs(pixelDeltaY) < 16) {
+      continuousTrackpadZoomUntil = now + 160;
     }
-    const useDirectZoom = state.reducedMotion || isFineTrackpadPinch || now < continuousTrackpadZoomUntil;
+    const usePinchTau = isFineTrackpadPinch || now < continuousTrackpadZoomUntil;
 
     const sensitivity = e.ctrlKey ? 0.0085 : 0.0018;
     const factor = Math.exp(-pixelDeltaY * sensitivity);
 
-    if (useDirectZoom) {
+    if (state.reducedMotion) {
       state.camera.wheelZoom.active = false;
       const worldBefore = renderer.screenToWorld(sx, sy, state.camera);
       const nextZoom = clamp(state.camera.zoom * factor, 0.08, 4.00);
+      if (Math.abs(nextZoom - state.camera.zoom) > 1e-6) {
+        markActiveZoomHold(now);
+      }
       state.camera.zoom = nextZoom;
       state.camera.x = worldBefore.x - (sx - renderer.width * 0.5) / nextZoom;
       state.camera.y = worldBefore.y - (sy - renderer.height * 0.5) / nextZoom;
       return;
     }
 
-    // Discrete notched mouse wheel: smooth short log-zoom interpolation pinned strictly at cursor `(sx, sy)`
     const wz = state.camera.wheelZoom;
     const baseZoom = wz.active ? wz.targetZoom : state.camera.zoom;
     const nextTargetZoom = clamp(baseZoom * factor, 0.08, 4.00);
@@ -4450,7 +4633,11 @@ function wireCanvasInteractions() {
     wz.anchorSx = sx;
     wz.anchorSy = sy;
     wz.targetZoom = nextTargetZoom;
-    wz.active = Math.abs(Math.log(nextTargetZoom / state.camera.zoom)) > 0.0007;
+    wz.tau = usePinchTau ? WHEEL_ZOOM_TAU_PINCH : WHEEL_ZOOM_TAU_DISCRETE;
+    wz.active = Math.abs(Math.log(nextTargetZoom / state.camera.zoom)) > 0.00045;
+    if (Math.abs(nextTargetZoom - state.camera.zoom) > 1e-6) {
+      markActiveZoomHold(now);
+    }
     if (!wz.active) {
       snapWheelZoomToTarget(state.camera, renderer.width, renderer.height, nextTargetZoom);
     }
@@ -4542,28 +4729,32 @@ function wireCanvasInteractions() {
     }
   });
 
+  const resolveHoveredSubexprAtWorld = (world, hit = null) => {
+    if (!state.scene || state.camera.zoom < 0.28) return '';
+    const targetHit = hit || state.scene.rtree.hitTest(world.x, world.y, (it) => it.kind === 'node');
+    if (!targetHit || targetHit.kind !== 'node') return '';
+    const placedNode = targetHit.ref;
+    if (Math.abs(world.y - placedNode.cy) > placedNode.h * 0.52) return '';
+    return hitTestSequentSubexpr(placedNode.seqLayout, world.x - placedNode.cx);
+  };
+
   domOverlay.addEventListener('mouseover', (e) => {
     if (state.drag || isPanModeActive()) return;
-    const sub = e.target.closest('.subexpr');
-    state.ui.hoveredSymbol = sub ? sub.dataset.subexpr || '' : '';
-
     const noteCard = e.target.closest('.v-board-note');
-    if (noteCard && state.scene?.notes) {
-      const sNt = state.scene.notes.find((n) => n.id === noteCard.dataset.noteId);
+    if (noteCard && state.scene?.notesById) {
+      state.ui.hoveredSymbol = '';
+      const sNt = state.scene.notesById.get(noteCard.dataset.noteId);
       state.ui.hoveredNoteId = sNt ? sNt.id : null;
       state.ui.hoveredNoteAnchorNodeId = sNt?.resolvedAnchorId || null;
     }
   });
   domOverlay.addEventListener('mouseout', (e) => {
     if (state.drag) return;
-    if (e.target.closest('.subexpr')) {
-      state.ui.hoveredSymbol = '';
-    }
     const noteCard = e.target.closest('.v-board-note');
     if (noteCard && (!e.relatedTarget || !noteCard.contains(e.relatedTarget))) {
       state.ui.hoveredNoteId = null;
       const focusedNt = state.ui.focusedNoteId
-        ? state.scene?.notes?.find((n) => n.id === state.ui.focusedNoteId)
+        ? state.scene?.notesById?.get(state.ui.focusedNoteId)
         : null;
       state.ui.hoveredNoteAnchorNodeId = focusedNt?.resolvedAnchorId || null;
     }
@@ -4787,6 +4978,7 @@ function wireCanvasInteractions() {
       anchorWy: anchorWorld.y,
       moved: true,
     };
+    state.ui.zoomInteracting = true;
     canvasStage.classList.remove('is-marquee');
     canvasStage.classList.add('is-dragging');
     clearCanvasHoverState();
@@ -4823,7 +5015,7 @@ function wireCanvasInteractions() {
       lastTouchTap = null;
       longPressConsumedPointerId = null;
       closeAllOpenPopovers();
-      const rect = canvasStage.getBoundingClientRect();
+      const rect = getStageRect(true);
       activeTouchPointers.set(e.pointerId, {
         sx: e.clientX - rect.left,
         sy: e.clientY - rect.top,
@@ -4849,7 +5041,7 @@ function wireCanvasInteractions() {
       if (activeTextEl && document.activeElement === activeTextEl) return;
       closeAllOpenPopovers();
 
-      const rect = canvasStage.getBoundingClientRect();
+      const rect = getStageRect(true);
       const startSx = e.clientX - rect.left;
       const startSy = e.clientY - rect.top;
       state.camera.animating = false;
@@ -4878,7 +5070,7 @@ function wireCanvasInteractions() {
 
     closeAllOpenPopovers();
 
-    const rect = canvasStage.getBoundingClientRect();
+    const rect = getStageRect(true);
     const sx = e.clientX - rect.left;
     const sy = e.clientY - rect.top;
     if (e.pointerType === 'touch') {
@@ -4925,7 +5117,8 @@ function wireCanvasInteractions() {
             startSy: sy,
             moved: false,
             origins: null,
-            preSnap: captureSnapshot('Move selection'),
+            snapLabel: 'Move selection',
+            preSnap: null,
           };
           try { canvasStage.setPointerCapture(e.pointerId); } catch {}
           return;
@@ -4956,7 +5149,8 @@ function wireCanvasInteractions() {
             wireStartY: Math.round(btnWorld.y),
             targetNodeId: null,
             moved: false,
-            preSnap: captureSnapshot('Anchor note'),
+            snapLabel: 'Anchor note',
+            preSnap: null,
           };
           try { canvasStage.setPointerCapture(e.pointerId); } catch {}
           return;
@@ -4978,7 +5172,8 @@ function wireCanvasInteractions() {
               moved: false,
               origins: null,
               clearSelectionOnClick: true,
-              preSnap: captureSnapshot('Move selection'),
+              snapLabel: 'Move selection',
+              preSnap: null,
             };
             try { canvasStage.setPointerCapture(e.pointerId); } catch {}
             return;
@@ -5006,7 +5201,8 @@ function wireCanvasInteractions() {
             origOffsetX: anchorNode ? sceneNt.x - anchorNode.cx : 0,
             origOffsetY: anchorNode ? sceneNt.y - anchorNode.cy : 0,
             moved: false,
-            preSnap: captureSnapshot('Move note'),
+            snapLabel: 'Move note',
+            preSnap: null,
           };
           try { canvasStage.setPointerCapture(e.pointerId); } catch {}
           return;
@@ -5043,7 +5239,8 @@ function wireCanvasInteractions() {
             origins: null,
             clearSelectionOnClick: true,
             clickAction,
-            preSnap: captureSnapshot('Move selection'),
+            snapLabel: 'Move selection',
+            preSnap: null,
           };
           try { canvasStage.setPointerCapture(e.pointerId); } catch {}
           return;
@@ -5092,7 +5289,8 @@ function wireCanvasInteractions() {
               origins: null,
               clearSelectionOnClick: true,
               clickSelectNodeId: layoutTree.rootPlaced?.id || '',
-              preSnap: captureSnapshot('Move selection'),
+              snapLabel: 'Move selection',
+              preSnap: null,
             };
             try { canvasStage.setPointerCapture(e.pointerId); } catch {}
             return;
@@ -5108,7 +5306,8 @@ function wireCanvasInteractions() {
             origX: 0,
             origY: 0,
             moved: false,
-            preSnap: captureSnapshot('Move theorem'),
+            snapLabel: 'Move theorem',
+            preSnap: null,
           };
           try { canvasStage.setPointerCapture(e.pointerId); } catch {}
           return;
@@ -5129,7 +5328,8 @@ function wireCanvasInteractions() {
             origins: null,
             clearSelectionOnClick: true,
             clickSelectNodeId: placedNode.id,
-            preSnap: captureSnapshot('Move selection'),
+            snapLabel: 'Move selection',
+            preSnap: null,
           };
           try { canvasStage.setPointerCapture(e.pointerId); } catch {}
           return;
@@ -5148,7 +5348,8 @@ function wireCanvasInteractions() {
             origX: 0,
             origY: 0,
             moved: false,
-            preSnap: captureSnapshot('Move theorem'),
+            snapLabel: 'Move theorem',
+            preSnap: null,
           };
         } else if (rawTree) {
           const rawNode = rawTree.nodes.find((n) => n.id === placedNode.id);
@@ -5164,7 +5365,8 @@ function wireCanvasInteractions() {
               origWorldCx: placedNode.cx,
               origWorldCy: placedNode.cy,
               moved: false,
-              preSnap: captureSnapshot('Detach branch'),
+              snapLabel: 'Detach branch',
+              preSnap: null,
             };
           }
         }
@@ -5215,7 +5417,7 @@ function wireCanvasInteractions() {
   });
 
   canvasStage.addEventListener('pointermove', (e) => {
-    const rect = canvasStage.getBoundingClientRect();
+    const rect = getStageRect();
     const sx = e.clientX - rect.left;
     const sy = e.clientY - rect.top;
 
@@ -5262,12 +5464,22 @@ function wireCanvasInteractions() {
         return;
       }
       if (isContextMenuOpen()) return;
+      if (isStageChromeTarget(e.target) || e.target?.closest?.('.v-board-note')) {
+        state.ui.hoveredNodeId = null;
+        state.ui.hoveredBarNodeId = null;
+        state.ui.hoveredStubTargetId = null;
+        state.ui.hoveredCapPortTreeId = null;
+        state.ui.hoveredSymbol = '';
+        if (canvasStage.style.cursor) canvasStage.style.cursor = '';
+        return;
+      }
       if (state.scene) {
         const world = renderer.screenToWorld(sx, sy, state.camera);
         const hit = state.scene.rtree.hitTest(world.x, world.y, (it) =>
           it.kind === 'node' || it.kind === 'bar' || it.kind === 'stub' || it.kind === 'caption'
         );
         state.ui.hoveredNodeId = hit && hit.kind === 'node' ? hit.ref.id : null;
+        state.ui.hoveredSymbol = hit && hit.kind === 'node' ? resolveHoveredSubexprAtWorld(world, hit) : '';
         const hoverAction = resolveStageClickTarget(hit, world.x);
         state.ui.hoveredBarNodeId = hoverAction?.kind === 'fold-bar' ? hoverAction.nodeId : null;
         state.ui.hoveredStubTargetId = hit && hit.kind === 'stub' ? hit.ref.targetNodeId : null;
@@ -5281,7 +5493,7 @@ function wireCanvasInteractions() {
           canvasStage.style.cursor = 'crosshair';
         } else if (onCaptionBody || onSelectedTreeNode) {
           canvasStage.style.cursor = 'grab';
-        } else if (state.ui.hoveredBarNodeId || state.ui.hoveredStubTargetId) {
+        } else if (state.ui.hoveredNodeId || state.ui.hoveredBarNodeId || state.ui.hoveredStubTargetId) {
           canvasStage.style.cursor = 'pointer';
         } else {
           canvasStage.style.cursor = '';
@@ -5301,6 +5513,9 @@ function wireCanvasInteractions() {
         return;
       }
       if (!state.drag.moved) {
+        if (!state.drag.preSnap && state.drag.snapLabel) {
+          state.drag.preSnap = captureSnapshot(state.drag.snapLabel);
+        }
         state.drag.moved = true;
         canvasStage.classList.add('is-dragging');
         canvasStage.style.cursor = '';
@@ -5420,6 +5635,9 @@ function wireCanvasInteractions() {
     }
 
     if (exceededSlop && !state.drag.moved) {
+      if (!state.drag.preSnap && state.drag.snapLabel) {
+        state.drag.preSnap = captureSnapshot(state.drag.snapLabel);
+      }
       if (state.drag.kind === 'shift-select') {
         ensureBoardEntitySelected(state.drag.entity);
         state.drag.kind = 'multi-move';
@@ -5489,39 +5707,25 @@ function wireCanvasInteractions() {
       }
     } else if (state.drag.kind === 'multi-move') {
       applyMultiMoveDelta(state.layout, state.drag.origins, dxWorld, dyWorld);
-      rebuildScene();
+      scheduleSceneRebuild({ geometryOnly: true });
     } else if (state.drag.kind === 'tree') {
       setTreeOffset(state.layout, state.drag.treeRef, {
         x: Math.round(state.drag.origX + dxWorld),
         y: Math.round(state.drag.origY + dyWorld),
       });
-      rebuildScene();
+      scheduleSceneRebuild({ geometryOnly: true });
     } else if (state.drag.kind === 'branch') {
       const nid = state.drag.nodeRef.id;
       state.draggingPinnedId = nid;
-      const targetWorldCx = state.drag.origWorldCx + dxWorld;
-      const targetWorldCy = state.drag.origWorldCy + dyWorld;
+      state.drag.lastTargetWorldCx = state.drag.origWorldCx + dxWorld;
+      state.drag.lastTargetWorldCy = state.drag.origWorldCy + dyWorld;
+      state.drag.lastDxWorld = dxWorld;
+      state.drag.lastDyWorld = dyWorld;
       state.layout.nodeOffsets[nid] = {
         x: Math.round(state.drag.origX + dxWorld),
         y: Math.round(state.drag.origY + dyWorld),
       };
-      rebuildScene();
-
-      // Compensate for any parent width collapse on detach so the dragged premise stays glued to the cursor
-      const placedAfter = state.scene?.nodesById.get(nid);
-      if (placedAfter) {
-        const driftX = targetWorldCx - placedAfter.cx;
-        const driftY = targetWorldCy - placedAfter.cy;
-        if (Math.abs(driftX) > 0.1 || Math.abs(driftY) > 0.1) {
-          state.drag.origX += driftX;
-          state.drag.origY += driftY;
-          state.layout.nodeOffsets[nid] = {
-            x: Math.round(state.drag.origX + dxWorld),
-            y: Math.round(state.drag.origY + dyWorld),
-          };
-          rebuildScene();
-        }
-      }
+      scheduleSceneRebuild({ geometryOnly: true });
     } else if (state.drag.kind === 'note') {
       if (state.drag.resolvedAnchorId) {
         const anchorNode = state.scene?.nodesById.get(state.drag.resolvedAnchorId);
@@ -5538,7 +5742,7 @@ function wireCanvasInteractions() {
         state.drag.noteRef.x = Math.round(state.drag.origX + dxWorld);
         state.drag.noteRef.y = Math.round(state.drag.origY + dyWorld);
       }
-      rebuildScene();
+      scheduleSceneRebuild({ geometryOnly: true });
     }
   });
 
@@ -5596,6 +5800,7 @@ function wireCanvasInteractions() {
     if (!state.drag) return;
     if (state.drag.pointerId != null && e?.pointerId != null && e.pointerId !== state.drag.pointerId) return;
     clearTouchLongPress();
+    flushPendingSceneRebuild();
 
     const wasMoved = state.drag.moved;
     if (wasMoved && isTouchEvent) {
@@ -5624,8 +5829,13 @@ function wireCanvasInteractions() {
       try { canvasStage.releasePointerCapture(releasePtrId); } catch {}
     }
     if (!isTouchEvent && e?.type === 'pointerup' && !isPanModeActive() && Number.isFinite(e.clientX) && Number.isFinite(e.clientY)) {
-      const elUnder = document.elementFromPoint(e.clientX, e.clientY);
-      state.ui.hoveredSymbol = elUnder?.closest?.('.subexpr')?.dataset?.subexpr || '';
+      if (!isStageChromeTarget(e.target) && !e.target?.closest?.('.v-board-note')) {
+        const rect = getStageRect();
+        const world = renderer.screenToWorld(e.clientX - rect.left, e.clientY - rect.top, state.camera);
+        state.ui.hoveredSymbol = resolveHoveredSubexprAtWorld(world);
+      } else {
+        state.ui.hoveredSymbol = '';
+      }
     } else if (isTouchEvent || isCanceled || isPanModeActive()) {
       state.ui.hoveredSymbol = '';
     }
@@ -5813,6 +6023,11 @@ function wireCanvasInteractions() {
   canvasStage.addEventListener('pointerup', endDrag);
   canvasStage.addEventListener('pointercancel', endDrag);
   canvasStage.addEventListener('lostpointercapture', endDrag);
+  canvasStage.addEventListener('pointerleave', () => {
+    if (!state.drag) {
+      clearCanvasHoverState();
+    }
+  });
   const pruneEndedWindowTouch = (e) => {
     if (e.pointerId != null && activeTouchPointers.has(e.pointerId)) {
       endDrag(e);
@@ -6224,6 +6439,13 @@ function wireInspectorActions() {
 }
 
 function renderInspector(node) {
+  if (!node) return;
+  if (workspaceLayout?.classList.contains('drawer-collapsed')) {
+    pendingInspectorNodeId = node.id;
+    return;
+  }
+  pendingInspectorNodeId = null;
+
   const meta = statusBadgeMeta(node);
   const verdictMeta = verdictBadgeMeta(node.treeVerdict || 'verified');
   const stale = isBoardStale();
@@ -6761,11 +6983,11 @@ function wireToolbarAndShortcuts() {
     else if (boardKey === 'e') {
       preFullscreenPanes.active = false;
       const open = workspaceLayout.classList.contains('files-collapsed');
-      setPaneVisibility({ filesOpen: open });
+      setPaneVisibility({ filesOpen: open, animate: true });
     } else if (boardKey === 'b') {
       preFullscreenPanes.active = false;
       const open = workspaceLayout.classList.contains('drawer-collapsed');
-      setPaneVisibility({ inspectorOpen: open });
+      setPaneVisibility({ inspectorOpen: open, animate: true });
     } else if (boardKey === 'v') btnToolSelect?.click();
     else if (boardKey === 'h') btnToolPan?.click();
     else if (boardKey === 'n') {
@@ -9214,10 +9436,13 @@ function computeRenderSignature() {
   const mqKey = mq ? `${mq.minX.toFixed(1)},${mq.minY.toFixed(1)},${mq.maxX.toFixed(1)},${mq.maxY.toFixed(1)}` : '';
   const passiveDragCount = u.passiveMoveTreeIds ? u.passiveMoveTreeIds.size : 0;
   const hasScene = state.scene ? 1 : 0;
-  return `${hasScene}|${sceneEpoch}|${noteSpringEpoch}|${boardSelectionEpoch}|${renderer.resizeEpoch}|${c.x.toFixed(3)}|${c.y.toFixed(3)}|${c.zoom.toFixed(4)}|${u.theme}|${u.fontScalePct}|${u.compactGamma}|${u.showLinks}|${u.minimapOpen}|${u.selectedNodeId}|${u.hoveredNodeId}|${u.hoveredBarNodeId}|${u.hoveredStubTargetId}|${u.hoveredCapPortTreeId}|${u.connectTargetNodeId}|${wireKey}|${nWireKey}|${mqKey}|${passiveDragCount}|${u.passiveMoveBranchId}|${u.hoveredNoteId}|${u.focusedNoteId}|${u.hoveredNoteAnchorNodeId}|${u.hoveredSymbol}|${u.activeSourceLine}`;
+  const zoomFlag = u.zoomInteracting ? 1 : 0;
+  return `${hasScene}|${sceneEpoch}|${noteSpringEpoch}|${boardSelectionEpoch}|${renderer.resizeEpoch}|${c.x.toFixed(3)}|${c.y.toFixed(3)}|${c.zoom.toFixed(4)}|${zoomFlag}|${u.theme}|${u.fontScalePct}|${u.compactGamma}|${u.showLinks}|${u.minimapOpen}|${u.selectedNodeId}|${u.hoveredNodeId}|${u.hoveredBarNodeId}|${u.hoveredStubTargetId}|${u.hoveredCapPortTreeId}|${u.connectTargetNodeId}|${wireKey}|${nWireKey}|${mqKey}|${passiveDragCount}|${u.passiveMoveBranchId}|${u.hoveredNoteId}|${u.focusedNoteId}|${u.hoveredNoteAnchorNodeId}|${u.hoveredSymbol}|${u.activeSourceLine}`;
 }
 
-function renderSceneNow() {
+function renderSceneNow(now = performance.now()) {
+  flushPendingSceneRebuild();
+  state.ui.zoomInteracting = computeIsZoomInteracting(now);
   const t0 = performance.now();
   renderer.render(state.scene, state.camera, state.ui);
   const elapsed = performance.now() - t0;
@@ -9234,12 +9459,13 @@ function startRenderLoop() {
   let lastHudStamp = performance.now();
   let lastRenderTimestamp = 0;
   let lastTickStamp = 0;
+  let wasActivePrevTick = false;
   let smoothedRenderMs = 0;
   const recentFrameDts = [];
 
   function flushPerfHud(now) {
     if (!perfDetails?.open) return;
-    const isStreaming = (now - lastRenderTimestamp <= 220) && recentFrameDts.length >= 2;
+    const isStreaming = (now - lastRenderTimestamp <= 240) && recentFrameDts.length >= 2;
     if (isStreaming) {
       let sumDt = 0;
       for (let i = 0; i < recentFrameDts.length; i++) sumDt += recentFrameDts[i];
@@ -9248,13 +9474,26 @@ function startRenderLoop() {
       statFps.textContent = String(fps);
       statFps.classList.add('accent-mint');
       statFps.classList.remove('is-idle');
-    } else if (now - lastRenderTimestamp > 220) {
+      if (statFrameP95) {
+        const sortedDts = recentFrameDts.slice().sort((a, b) => a - b);
+        const p95Idx = Math.min(sortedDts.length - 1, Math.floor(sortedDts.length * 0.95));
+        statFrameP95.textContent = `${sortedDts[p95Idx].toFixed(1)} ms`;
+        statFrameP95.classList.remove('is-idle');
+      }
+    } else if (now - lastRenderTimestamp > 240) {
       statFps.textContent = 'IDLE';
       statFps.classList.remove('accent-mint');
       statFps.classList.add('is-idle');
+      if (statFrameP95) {
+        statFrameP95.textContent = 'IDLE';
+        statFrameP95.classList.add('is-idle');
+      }
     }
     if (statRenderMs) {
       statRenderMs.textContent = `${smoothedRenderMs.toFixed(2)} ms`;
+    }
+    if (statLayoutMs) {
+      statLayoutMs.textContent = lastLayoutMs > 0 ? `${lastLayoutMs.toFixed(2)} ms` : '0.00 ms';
     }
     statCulled.textContent = `${renderer.stats.culledVisible} / ${renderer.stats.mountedDom}`;
     statLod.textContent = renderer.stats.lodTier;
@@ -9265,24 +9504,27 @@ function startRenderLoop() {
   });
 
   function tick(now) {
-    const dtSec = lastTickStamp > 0 ? clamp((now - lastTickStamp) * 0.001, 0.0005, 0.034) : 1 / 60;
+    const rawTickDt = lastTickStamp > 0 ? (now - lastTickStamp) : 0;
+    const dtSec = rawTickDt > 0 ? clamp(rawTickDt * 0.001, 0.0005, 0.034) : 1 / 60;
     lastTickStamp = now;
 
-    if (state.camera.animating) {
-      const lerp = 0.18;
-      state.camera.x += (state.camera.targetX - state.camera.x) * lerp;
-      state.camera.y += (state.camera.targetY - state.camera.y) * lerp;
-      state.camera.zoom += (state.camera.targetZoom - state.camera.zoom) * lerp;
+    // Record true VSync presentation duration of the immediately preceding rendered frame
+    // (excludes idle frames between discrete wheel/trackpad events while capturing any real VSync miss)
+    if (wasActivePrevTick && rawTickDt > 2 && rawTickDt <= 250) {
+      recentFrameDts.push(rawTickDt);
+      if (recentFrameDts.length > 24) recentFrameDts.shift();
+    }
 
-      if (
-        Math.abs(state.camera.targetX - state.camera.x) < 0.35 &&
-        Math.abs(state.camera.targetY - state.camera.y) < 0.35 &&
-        Math.abs(state.camera.targetZoom - state.camera.zoom) < 0.001
-      ) {
+    flushPendingSceneRebuild();
+
+    if (state.camera.animating) {
+      if (state.reducedMotion) {
         state.camera.x = state.camera.targetX;
         state.camera.y = state.camera.targetY;
         state.camera.zoom = state.camera.targetZoom;
         state.camera.animating = false;
+      } else {
+        stepCameraFlight(state.camera, dtSec);
       }
     } else if (state.camera.wheelZoom.active) {
       if (state.reducedMotion) {
@@ -9308,20 +9550,20 @@ function startRenderLoop() {
       }
     }
 
+    state.ui.zoomInteracting = computeIsZoomInteracting(now);
+
     // Demand-driven rendering: skip full 6-megapixel Canvas + DOM reconciliation when stationary
     // so UI overlays (context menus, dialogs, inspector) run with zero main-thread/GPU contention!
-    if (computeRenderSignature() !== lastRenderSig) {
-      const elapsed = renderSceneNow();
-      smoothedRenderMs = smoothedRenderMs === 0 ? elapsed : (smoothedRenderMs * 0.7 + elapsed * 0.3);
-
-      const dt = now - lastRenderTimestamp;
-      lastRenderTimestamp = now;
-      if (dt > 2 && dt <= 120) {
-        recentFrameDts.push(dt);
-        if (recentFrameDts.length > 12) recentFrameDts.shift();
-      } else {
+    if (renderer.hasPendingMipUpgrade || computeRenderSignature() !== lastRenderSig) {
+      if (now - lastRenderTimestamp > 320) {
         recentFrameDts.length = 0;
       }
+      const elapsed = renderSceneNow(now);
+      smoothedRenderMs = smoothedRenderMs === 0 ? elapsed : (smoothedRenderMs * 0.7 + elapsed * 0.3);
+      lastRenderTimestamp = now;
+      wasActivePrevTick = true;
+    } else {
+      wasActivePrevTick = false;
     }
 
     if (perfDetails?.open && now - lastHudStamp >= 180) {

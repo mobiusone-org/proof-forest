@@ -535,3 +535,47 @@ func TestOnboardingTutorialFrontendContracts(t *testing.T) {
 		}
 	}
 }
+
+func TestTwoStageHydrationAndStageLoadingFrontendContracts(t *testing.T) {
+	indexHTML, err := fs.ReadFile(embeddedAssets, "web/index.html")
+	if err != nil {
+		t.Fatalf("read embedded index.html: %v", err)
+	}
+	htmlStr := string(indexHTML)
+	for _, snippet := range []string{
+		`<span id="topbar-ws-title" class="ws-picker-label">Loading…</span>`,
+		`id="stage-empty-status"`,
+		`<progress id="stage-status-spinner" class="loading-spinner"`,
+		`id="btn-stage-retry-elaborate"`,
+	} {
+		if !strings.Contains(htmlStr, snippet) {
+			t.Fatalf("expected web/index.html to contain %s", snippet)
+		}
+	}
+	if strings.Contains(htmlStr, `<span id="topbar-ws-title" class="ws-picker-label">01 ·`) {
+		t.Fatalf("expected #topbar-ws-title not to hardcode sample 01 title in initial HTML")
+	}
+
+	apiJS, err := fs.ReadFile(embeddedAssets, "web/js/api.js")
+	if err != nil {
+		t.Fatalf("read embedded api.js: %v", err)
+	}
+	if !strings.Contains(string(apiJS), "params.set('elaborate', 'false')") {
+		t.Fatalf("expected web/js/api.js openWorkspace to support elaborate=false")
+	}
+
+	wsJS, err := fs.ReadFile(embeddedAssets, "web/js/workspace.js")
+	if err != nil {
+		t.Fatalf("read embedded workspace.js: %v", err)
+	}
+	for _, token := range []string{
+		"elaborate: false",
+		"verifying: true",
+		"stage2: true",
+		"cancelPendingElaboration",
+	} {
+		if !strings.Contains(string(wsJS), token) {
+			t.Fatalf("expected web/js/workspace.js to contain %s", token)
+		}
+	}
+}

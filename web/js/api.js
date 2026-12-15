@@ -124,10 +124,13 @@ export const api = {
       body: payload,
     }),
   listWorkspaces: () => requestJSON('/api/workspaces'),
-  openWorkspace: (wsId, preferredFile = '') => {
-    const qs = preferredFile ? `?file=${encodeURIComponent(preferredFile)}` : '';
+  openWorkspace: (wsId, preferredFile = '', { elaborate = true } = {}) => {
+    const params = new URLSearchParams();
+    if (preferredFile) params.set('file', preferredFile);
+    if (!elaborate) params.set('elaborate', 'false');
+    const qs = params.size > 0 ? `?${params.toString()}` : '';
     return requestJSON(`/api/workspaces/${encodeURIComponent(wsId)}${qs}`, {
-      timeoutMs: ELABORATE_TIMEOUT_MS,
+      timeoutMs: elaborate ? ELABORATE_TIMEOUT_MS : DEFAULT_TIMEOUT_MS,
     });
   },
   createWorkspace: ({ title = '' } = {}) =>

@@ -258,6 +258,11 @@ const fileTreeNav = document.getElementById('file-tree-nav');
 const explorerFileCount = document.getElementById('explorer-file-count');
 
 const engineBadge = document.getElementById('engine-badge');
+const engineStatusDot = document.getElementById('engine-status-dot');
+const stageEmptyStatus = document.getElementById('stage-empty-status');
+const stageStatusSpinner = document.getElementById('stage-status-spinner');
+const stageStatusLabel = document.getElementById('stage-status-label');
+const btnStageRetryElaborate = document.getElementById('btn-stage-retry-elaborate');
 const btnSession = document.getElementById('btn-session');
 const sessionBtnDot = document.getElementById('session-btn-dot');
 const sessionPopover = document.getElementById('session-popover');
@@ -443,42 +448,46 @@ function findFirstOpenGoalNode() {
 }
 
 const ws = new WorkspaceController({
-  onActivateFile(rec, { fitAfter = false, elaborationSkipped = '' } = {}) {
-    flushActiveNoteEdit({ save: false });
-    if (liveElabAbort) {
-      liveElabAbort.abort();
-      liveElabAbort = null;
-    }
-    if (restoreElabAbort) {
-      restoreElabAbort.abort();
-      restoreElabAbort = null;
-    }
-    inFlightRestoreSnap = null;
-    savedBoardCamera = null;
-    history.loadStacks(rec.undoStack, rec.redoStack);
-    syncHistoryButtons();
-
-    state.layout = normalizeLayout(rec.layout);
-    syncOrientationButtons(state.orientation);
-    state.camera.wheelZoom.active = false;
-    state.camera.panSmooth.active = false;
-    clearBoardSelection();
-
-    if (rec.camera && !fitAfter) {
-      state.camera.x = state.camera.targetX = rec.camera.x;
-      state.camera.y = state.camera.targetY = rec.camera.y;
-      state.camera.zoom = state.camera.targetZoom = rec.camera.zoom;
-      state.camera.animating = false;
-    }
-
-    try {
-      if (ws.current.id && ws.workspaces.some((w) => w.id === ws.current.id)) {
-        localStorage.setItem(STORAGE_KEYS.lastWorkspaceId, ws.current.id);
+  onActivateFile(rec, { fitAfter = false, elaborationSkipped = '', verifying = false, stage2 = false } = {}) {
+    if (!stage2) {
+      flushActiveNoteEdit({ save: false });
+      if (liveElabAbort) {
+        liveElabAbort.abort();
+        liveElabAbort = null;
       }
-    } catch {}
-    syncBrowserWorkspaceQueryParam();
+      if (restoreElabAbort) {
+        restoreElabAbort.abort();
+        restoreElabAbort = null;
+      }
+      inFlightRestoreSnap = null;
+      savedBoardCamera = null;
+      history.loadStacks(rec.undoStack, rec.redoStack);
+      syncHistoryButtons();
 
-    if (rec.forest) {
+      state.layout = normalizeLayout(rec.layout);
+      syncOrientationButtons(state.orientation);
+      state.camera.wheelZoom.active = false;
+      state.camera.panSmooth.active = false;
+      clearBoardSelection();
+
+      if (rec.camera && !fitAfter) {
+        state.camera.x = state.camera.targetX = rec.camera.x;
+        state.camera.y = state.camera.targetY = rec.camera.y;
+        state.camera.zoom = state.camera.targetZoom = rec.camera.zoom;
+        state.camera.animating = false;
+      }
+
+      try {
+        if (ws.current.id && ws.workspaces.some((w) => w.id === ws.current.id)) {
+          localStorage.setItem(STORAGE_KEYS.lastWorkspaceId, ws.current.id);
+        }
+      } catch {}
+      syncBrowserWorkspaceQueryParam();
+    }
+
+    if (verifying) {
+      applyVerifyingSource(rec.path, rec.source);
+    } else if (rec.forest) {
       applyForest(rec.forest, fitAfter, rec.selectedNodeId);
     } else {
       applyUnverifiedSource(rec.path, rec.source, elaborationSkipped);
@@ -883,6 +892,9 @@ async function init() {
     announceStatus,
   });
 
+  startRenderLoop();
+  setStageEmptyStatus('loading', 'Loading workspace…');
+
   try {
     let savedWsId = '';
     try { savedWsId = localStorage.getItem(STORAGE_KEYS.lastWorkspaceId) || ''; } catch {}
@@ -895,6 +907,10 @@ async function init() {
     syncEngineBadge(statusRes);
     await ws.bootstrap(savedWsId, { urlWsId });
     if (!statusRes.canExecute) {
+      setStageEmptyStatus('hidden');
+      if (inspectorBody) {
+        inspectorBody.innerHTML = '<p class="empty-hint">Sign in to open workspaces and verify proofs.</p>';
+      }
       announceStatus('Authentication required — access this server through your configured sign-in proxy.');
     } else {
       tutorialCtl?.maybeAutoStart({
@@ -903,15 +919,20 @@ async function init() {
       });
     }
   } catch (err) {
+    setStageEmptyStatus('hidden');
     if (engineBadge) {
       engineBadge.textContent = 'OFFLINE';
       engineBadge.title = 'Cannot reach the Proof Forest server';
     }
+    if (engineStatusDot) {
+      engineStatusDot.dataset.tone = 'offline';
+    }
+    if (!state.scene && inspectorBody) {
+      inspectorBody.innerHTML = '<p class="empty-hint">Cannot reach the Proof Forest server.</p>';
+    }
     syncAuthSessionUI({ offline: true });
     announceStatus(err.message || 'Server offline');
   }
-
-  startRenderLoop();
 }
 
 function restoreWorkspacePreferences() {
@@ -2826,7 +2847,9 @@ function syncCloudTopbarUI() {
   );
   const wsTitle = isAuthLocked && !ws.current.id && count === 0
     ? 'Sign in required'
-    : (ws.current.title || ws.current.id || 'Workspace');
+    : !ws.isBootstrapped && !ws.current.id && count === 0
+      ? 'Loading…'
+      : (ws.current.title || ws.current.id || 'Workspace');
   if (topbarWsTitle) topbarWsTitle.textContent = wsTitle;
 
   syncPaneLayoutControls();
@@ -3665,30 +3688,121 @@ function syncBoardStaleState() {
   }
 }
 
+const STAGE_LOADING_REVEAL_DELAY_MS = 160;
+const STAGE_LOADING_SLOW_HINT_MS = 3500;
+let stageLoadingRevealTimer = 0;
+let stageLoadingSlowTimer = 0;
+let stageLoadingStartedAt = 0;
+
+function clearStageLoadingTimers() {
+  if (stageLoadingRevealTimer) {
+    clearTimeout(stageLoadingRevealTimer);
+    stageLoadingRevealTimer = 0;
+  }
+  if (stageLoadingSlowTimer) {
+    clearTimeout(stageLoadingSlowTimer);
+    stageLoadingSlowTimer = 0;
+  }
+}
+
+function setStageEmptyStatus(mode, label = '') {
+  clearStageLoadingTimers();
+  if (!stageEmptyStatus) return;
+
+  if (mode === 'hidden' || state.scene !== null) {
+    stageLoadingStartedAt = 0;
+    stageEmptyStatus.hidden = true;
+    return;
+  }
+
+  if (mode === 'unverified') {
+    stageLoadingStartedAt = 0;
+    stageEmptyStatus.dataset.mode = 'unverified';
+    if (stageStatusSpinner) stageStatusSpinner.hidden = true;
+    if (stageStatusLabel) stageStatusLabel.textContent = label || 'Verification pending';
+    if (btnStageRetryElaborate) btnStageRetryElaborate.hidden = false;
+    stageEmptyStatus.hidden = false;
+    return;
+  }
+
+  const now = performance.now();
+  if (!stageLoadingStartedAt) {
+    stageLoadingStartedAt = now;
+  }
+  const elapsedMs = Math.max(0, now - stageLoadingStartedAt);
+
+  stageEmptyStatus.dataset.mode = 'loading';
+  if (stageStatusSpinner) stageStatusSpinner.hidden = false;
+  if (btnStageRetryElaborate) btnStageRetryElaborate.hidden = true;
+  if (stageStatusLabel) {
+    stageStatusLabel.textContent = elapsedMs >= STAGE_LOADING_SLOW_HINT_MS
+      ? 'Waiting for Lean 4 kernel…'
+      : (label || 'Verifying proof…');
+  }
+
+  if (stageEmptyStatus.hidden) {
+    const revealWaitMs = Math.max(0, STAGE_LOADING_REVEAL_DELAY_MS - elapsedMs);
+    if (revealWaitMs === 0) {
+      stageEmptyStatus.hidden = false;
+    } else {
+      stageLoadingRevealTimer = window.setTimeout(() => {
+        stageLoadingRevealTimer = 0;
+        if (!state.scene && stageEmptyStatus.dataset.mode === 'loading') {
+          stageEmptyStatus.hidden = false;
+        }
+      }, revealWaitMs);
+    }
+  }
+
+  if (elapsedMs < STAGE_LOADING_SLOW_HINT_MS) {
+    stageLoadingSlowTimer = window.setTimeout(() => {
+      stageLoadingSlowTimer = 0;
+      if (!state.scene && stageEmptyStatus.dataset.mode === 'loading') {
+        stageEmptyStatus.hidden = false;
+        if (stageStatusLabel) {
+          stageStatusLabel.textContent = 'Waiting for Lean 4 kernel…';
+        }
+      }
+    }, STAGE_LOADING_SLOW_HINT_MS - elapsedMs);
+  }
+}
+
 function syncEngineBadge({ engineMode = '', leanVersion = '', language = '', canExecute = true } = {}) {
   if (!engineBadge) return;
   if (canExecute === false) {
     engineBadge.textContent = 'AUTH REQUIRED';
     engineBadge.title = 'Sign in through the authentication proxy to run the Lean 4 kernel';
+    if (engineStatusDot) engineStatusDot.dataset.tone = 'warn';
     return;
   }
   if (engineMode === 'lean4-proof-only') {
     engineBadge.textContent = `${formatShortLeanVersion(leanVersion)} · PROOF ONLY`;
     engineBadge.title = `${leanVersion || 'Lean 4'} (Proof-only kernel mode)`;
+    if (engineStatusDot) delete engineStatusDot.dataset.tone;
   } else if (engineMode === 'lean4-kernel') {
     engineBadge.textContent = `${formatShortLeanVersion(leanVersion)} · FULL KERNEL`;
     engineBadge.title = `${leanVersion || 'Lean 4'} (Full kernel mode)`;
+    if (engineStatusDot) delete engineStatusDot.dataset.tone;
   } else if (language && language !== 'lean4') {
     const prof = resolveLanguageProfile({ language });
     engineBadge.textContent = `${prof.displayName.toUpperCase()} · SOURCE ONLY`;
     engineBadge.title = 'No kernel worker configured for this language';
+    if (engineStatusDot) engineStatusDot.dataset.tone = 'warn';
   } else {
     engineBadge.textContent = 'NO LEAN KERNEL';
     engineBadge.title = 'Lean 4 toolchain not detected';
+    if (engineStatusDot) engineStatusDot.dataset.tone = 'warn';
   }
 }
 
-function applyEmptyWorkspaceState() {
+function resetUnrenderedBoardState({
+  filename = 'Main.lean',
+  source = '',
+  boardStale = false,
+  stageMode = 'hidden',
+  stageLabel = '',
+  openGoalBadge = '',
+} = {}) {
   hidePopoverSafe(nodeContextMenu);
   clearNoteSprings();
   clearBoardSelection();
@@ -3697,33 +3811,8 @@ function applyEmptyWorkspaceState() {
   sceneEpoch++;
   state.ui.selectedNodeId = null;
   state.ui.pendingParamAction = null;
-  state.ui.boardStale = false;
-
-  sourceStudio.setForest({ filename: 'Main.lean', source: '', trees: [], diagnostics: [] }, { filename: 'Main.lean' });
-  renderDiagnostics([]);
-  syncToolbarState();
-
-  inspRuleKind.textContent = '—';
-  statNodes.textContent = '0';
-  statParse.textContent = '—';
-  statOpenGoals.textContent = '';
-  statOpenGoals.hidden = true;
-  inspectorBody.innerHTML = '<p class="empty-hint">No workspace open. Create a workspace or import proof files from the top-left Workspaces menu.</p>';
-  if (renderer.stageVisible) {
-    renderSceneNow();
-  }
-}
-
-function applyUnverifiedSource(filename, source, reason = '') {
-  hidePopoverSafe(nodeContextMenu);
-  clearNoteSprings();
-  clearBoardSelection();
-  state.forest = null;
-  state.scene = null;
-  sceneEpoch++;
-  state.ui.selectedNodeId = null;
-  state.ui.pendingParamAction = null;
-  state.ui.boardStale = true;
+  state.ui.boardStale = boardStale;
+  setStageEmptyStatus(stageMode, stageLabel);
 
   sourceStudio.setForest({ filename, source, trees: [], diagnostics: [] }, { filename });
   renderDiagnostics([]);
@@ -3732,9 +3821,56 @@ function applyUnverifiedSource(filename, source, reason = '') {
   inspRuleKind.textContent = '—';
   statNodes.textContent = '0';
   statParse.textContent = '—';
-  statOpenGoals.textContent = 'PENDING';
-  statOpenGoals.hidden = false;
-  inspectorBody.innerHTML = `<p class="empty-hint">Verification skipped while server is busy — press Elaborate (${SHORTCUTS.elaborate}) to verify.</p>`;
+  statOpenGoals.textContent = openGoalBadge;
+  statOpenGoals.hidden = !openGoalBadge;
+}
+
+function applyEmptyWorkspaceState() {
+  resetUnrenderedBoardState({
+    filename: 'Main.lean',
+    source: '',
+    boardStale: false,
+    stageMode: 'hidden',
+  });
+  inspectorBody.innerHTML = '<p class="empty-hint">No workspace open. Create a workspace or import proof files from the top-left Workspaces menu.</p>';
+  if (renderer.stageVisible) {
+    renderSceneNow();
+  }
+}
+
+function applyVerifyingSource(filename, source) {
+  resetUnrenderedBoardState({
+    filename,
+    source,
+    boardStale: true,
+    stageMode: 'loading',
+    stageLabel: 'Verifying proof…',
+    openGoalBadge: 'VERIFYING',
+  });
+  inspectorBody.innerHTML = '<p class="empty-hint">Verifying proof in Lean 4 kernel…</p>';
+  if (renderer.stageVisible) {
+    renderSceneNow();
+  }
+}
+
+function applyUnverifiedSource(filename, source, reason = '') {
+  resetUnrenderedBoardState({
+    filename,
+    source,
+    boardStale: true,
+    stageMode: 'unverified',
+    stageLabel: reason ? 'Verification skipped' : 'Verification pending',
+    openGoalBadge: 'PENDING',
+  });
+  const detailText = reason
+    ? `Verification skipped (${escapeHTML(reason)}) — press Elaborate (${SHORTCUTS.elaborate}) to verify.`
+    : `Source modified — press Elaborate (${SHORTCUTS.elaborate}) to verify.`;
+  inspectorBody.innerHTML = `
+    <div class="insp-empty-actions">
+      <p class="empty-hint">${detailText}</p>
+      <button type="button" class="flat-btn compact" data-action="retry-elaborate">Elaborate</button>
+    </div>
+  `;
   if (renderer.stageVisible) {
     renderSceneNow();
   }
@@ -3745,6 +3881,7 @@ function applyUnverifiedSource(filename, source, reason = '') {
 
 function applyForest(forest, fitAfter = false, preferredNodeId = null) {
   hidePopoverSafe(nodeContextMenu);
+  setStageEmptyStatus('hidden');
   const activeRec = ws.activeFile;
   if (activeRec?.pendingLayoutMigrations?.length > 0) {
     const { changed, remaining } = drainPendingLayoutMigrations(
@@ -4159,7 +4296,7 @@ function flyToWorld(wx, wy, minZoom = 0.92) {
   setCameraTarget(wx, wy, Math.max(state.camera.zoom, minZoom));
 }
 
-const STAGE_CHROME_SELECTOR = '.floating-toolbar, .board-view-popover, .minimap-dock, .minimap-card, .perf-card, .stage-top-right, .stage-top-left, .pane-edge-tab, .ws-stage-banner';
+const STAGE_CHROME_SELECTOR = '.floating-toolbar, .board-view-popover, .minimap-dock, .minimap-card, .perf-card, .stage-top-right, .stage-top-left, .pane-edge-tab, .ws-stage-banner, .stage-empty-status';
 const PRIMARY_DRAG_SLOP_PX = 4;
 const TOUCH_DRAG_SLOP_PX = 8;
 const RIGHT_DRAG_SLOP_PX = 3.5;
@@ -5986,6 +6123,11 @@ function wireInspectorActions() {
   });
 
   inspectorBody.addEventListener('click', async (e) => {
+    if (e.target.closest('[data-action="retry-elaborate"]')) {
+      await elaborateEditorSource(false);
+      return;
+    }
+
     const jumpChip = e.target.closest('[data-jump-thm-name]');
     if (jumpChip) {
       await jumpToTheoremDefinition({
@@ -6753,6 +6895,10 @@ function wireEditorAndExport() {
     elaborateEditorSource();
   });
 
+  btnStageRetryElaborate?.addEventListener('click', () => {
+    elaborateEditorSource(false);
+  });
+
   // Import files / .zip / folder into a new or active cloud workspace
   fileOpenInput.addEventListener('change', async () => {
     if (!fileOpenInput.files?.length) return;
@@ -7074,6 +7220,7 @@ async function elaborateEditorSource(announceSaved = false) {
   const active = ws.activeFile;
   const targetWsId = ws.current.id;
   if (!active) return;
+  ws.cancelPendingElaboration();
   if (liveElabAbort) {
     liveElabAbort.abort();
     liveElabAbort = null;
@@ -7084,6 +7231,12 @@ async function elaborateEditorSource(announceSaved = false) {
     ? captureSnapshot('Edit source')
     : null;
   const targetPath = active.path;
+  const btnElaborate = document.getElementById('btn-elaborate');
+  btnElaborate?.setAttribute('aria-busy', 'true');
+  btnElaborate?.classList.add('is-busy');
+  if (!state.scene) {
+    setStageEmptyStatus('loading', 'Verifying proof…');
+  }
 
   try {
     active.source = leanEditor.value;
@@ -7128,8 +7281,12 @@ async function elaborateEditorSource(announceSaved = false) {
             : `Elaborated & saved ${data.forest.stats?.totalNodes || 0} nodes in ${data.forest.parseTimeUs} µs`,
       );
     } else if (data?.elaborationSkipped) {
-      syncBoardStaleState();
-      announceStatus(`Saved ${active.path}; verification skipped (${data.elaborationSkipped}) — press ${SHORTCUTS.elaborate} to retry`);
+      if (!state.scene) {
+        applyUnverifiedSource(active.path, active.source, data.elaborationSkipped);
+      } else {
+        syncBoardStaleState();
+        announceStatus(`Saved ${active.path}; verification skipped (${data.elaborationSkipped}) — press ${SHORTCUTS.elaborate} to retry`);
+      }
     }
   } catch (err) {
     if (isAbortError(err) || reqId !== elabReqSeq) return;
@@ -7137,10 +7294,15 @@ async function elaborateEditorSource(announceSaved = false) {
       await maybeRecoverMissingWorkspace(targetWsId);
       return;
     }
+    if (!state.scene) {
+      setStageEmptyStatus('unverified', 'Verification failed');
+    }
     announceStatus(`Elaborate/save failed: ${err.message}`);
   } finally {
     if (reqId === elabReqSeq) {
       liveElabAbort = null;
+      btnElaborate?.removeAttribute('aria-busy');
+      btnElaborate?.classList.remove('is-busy');
     }
   }
 }

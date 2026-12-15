@@ -512,3 +512,57 @@ func TestMutateWorkerFailuresNeverOverwriteDiskFile(t *testing.T) {
 		})
 	}
 }
+
+func TestGetWorkspaceElaborateFalseSkipsDispatcher(t *testing.T) {
+	var dispatchCount atomic.Int32
+	rootFS, webSub := fixtureAssetsFS(t)
+	srv, err := NewWithWorkspaces(rootFS, t.TempDir(), WithWorkerDispatcher(funcDispatcher(
+		func(_ context.Context, _ lean.DispatchContext, filename, cleanSource string, _ lean.WorkspaceResolution) (*lean.ProofForest, error) {
+			dispatchCount.Add(1)
+			return syntheticForest(filename, cleanSource), nil
+		},
+	)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	mux := http.NewServeMux()
+	srv.RegisterRoutes(mux, webSub)
+
+	for _, query := range []string{"?elaborate=false", "?elaborate=0", "?file=TypeSafety/Progress.lean&elaborate=false"} {
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, newLoopbackReq(http.MethodGet, "/api/workspaces/04-type-safety"+query, nil, ""))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET /api/workspaces/04-type-safety%s failed: status=%d body=%s", query, rec.Code, rec.Body.String())
+		}
+		var snap WorkspaceSnapshot
+		if err := json.Unmarshal(rec.Body.Bytes(), &snap); err != nil {
+			t.Fatalf("unmarshal snapshot (%s): %v", query, err)
+		}
+		if snap.Forest != nil {
+			t.Fatalf("expected Forest==nil for %s, got %+v", query, snap.Forest)
+		}
+		if len(snap.Files) != 3 {
+			t.Fatalf("expected all 3 workspace files returned for %s, got %d", query, len(snap.Files))
+		}
+		if strings.Contains(query, "Progress.lean") && snap.ActiveFile != "TypeSafety/Progress.lean" {
+			t.Fatalf("expected ActiveFile=TypeSafety/Progress.lean, got %q", snap.ActiveFile)
+		}
+	}
+	if got := dispatchCount.Load(); got != 0 {
+		t.Fatalf("expected 0 worker dispatches for elaborate=false queries, got %d", got)
+	}
+
+	// Default GET (no elaborate query) preserves backward compatibility and elaborates synchronously
+	recDefault := httptest.NewRecorder()
+	mux.ServeHTTP(recDefault, newLoopbackReq(http.MethodGet, "/api/workspaces/04-type-safety", nil, ""))
+	if recDefault.Code != http.StatusOK {
+		t.Fatalf("default GET failed: status=%d body=%s", recDefault.Code, recDefault.Body.String())
+	}
+	var defaultSnap WorkspaceSnapshot
+	if err := json.Unmarshal(recDefault.Body.Bytes(), &defaultSnap); err != nil {
+		t.Fatalf("unmarshal default snapshot: %v", err)
+	}
+	if defaultSnap.Forest == nil || dispatchCount.Load() != 1 {
+		t.Fatalf("expected default GET to elaborate once (forest=%v dispatches=%d)", defaultSnap.Forest, dispatchCount.Load())
+	}
+}

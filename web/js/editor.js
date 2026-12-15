@@ -572,6 +572,7 @@ export class SourceStudio {
     getWorkspaceFiles,
     getForest,
     canMutate,
+    isSourceVisible,
     onSourceEdited,
     onCursorNavigate,
     onSelectTree,
@@ -614,6 +615,7 @@ export class SourceStudio {
     this.getWorkspaceFiles = getWorkspaceFiles || (() => null);
     this.getForest = getForest || (() => null);
     this.canMutate = canMutate || (() => true);
+    this.isSourceVisible = isSourceVisible || (() => true);
     this.onSourceEdited = onSourceEdited || (() => {});
     this.onCursorNavigate = onCursorNavigate || (() => {});
     this.onSelectTree = onSelectTree || (() => {});
@@ -659,6 +661,21 @@ export class SourceStudio {
     this._lastTokenizedSrc = null;
     this._lastTokenizedProfileId = '';
     this._lastTokens = [];
+    this._gutterStructureDirty = true;
+    this._renderedGutterLineCount = 0;
+    this._renderedGutterActiveLine = 0;
+    this._renderedGutterSpanRange = null;
+    this._outlineListDirty = true;
+    this._renderedOutlineActiveId = '';
+    this._deferredFocusScroll = false;
+    this._highlightsNeedRefresh = true;
+    this._wasHiddenWhileRendered = false;
+    this._bandInstantOnce = true;
+    this._scrollAnimRafId = 0;
+    this._scrollAnimPos = 0;
+    this._scrollAnimTarget = 0;
+    this._scrollAnimLastTs = 0;
+    this._applyingProgrammaticScroll = false;
 
     this._initDOM();
     this._bindEvents();
@@ -709,6 +726,9 @@ export class SourceStudio {
     if (!this.textarea) return;
 
     this.textarea.addEventListener('scroll', () => {
+      if (!this._applyingProgrammaticScroll && this._scrollAnimRafId) {
+        this._cancelScrollAnim();
+      }
       this.syncScroll();
       if (this._isSuggestOpen()) {
         this._closeSuggestPopover();
@@ -716,6 +736,10 @@ export class SourceStudio {
       if (this._isRenameOpen() && this._activeRenamePlan) {
         this._positionIdePopoverAtOffset(this.renamePopover, this._activeRenamePlan.activeTokenRange.start);
       }
+    }, { passive: true });
+
+    this.textarea.addEventListener('wheel', () => {
+      this._cancelScrollAnim();
     }, { passive: true });
 
     this.textarea.addEventListener('input', (e) => {
@@ -730,6 +754,7 @@ export class SourceStudio {
     });
 
     this.textarea.addEventListener('keydown', (e) => {
+      this._cancelScrollAnim();
       if (isImeComposingEvent(e)) return;
 
       // Ctrl + Space or Alt + Escape : Manual sequent-aware completion trigger
@@ -953,6 +978,7 @@ export class SourceStudio {
       this._pointerDownInTextarea = false;
     };
     this.textarea.addEventListener('pointerdown', () => {
+      this._cancelScrollAnim();
       this._pointerDownInTextarea = true;
     });
     window.addEventListener('pointerup', clearPointerFlag);
@@ -982,7 +1008,10 @@ export class SourceStudio {
     // Gutter click & wheel forwarding (keeps transform-synced gutter scrollable under pointer)
     this.gutterEl?.addEventListener('wheel', (e) => {
       if (!this.textarea) return;
-      this.textarea.scrollTop += e.deltaY;
+      this._cancelScrollAnim();
+      const unit = e.deltaMode === 1 ? (this._cachedLineHeight || 21) : (e.deltaMode === 2 ? (this.textarea.clientHeight || 240) : 1);
+      if (e.deltaY) this.textarea.scrollTop += e.deltaY * unit;
+      if (e.deltaX) this.textarea.scrollLeft += e.deltaX * unit;
       this.syncScroll();
     }, { passive: true });
 
@@ -1005,6 +1034,7 @@ export class SourceStudio {
     // Outline popover item selection & fallback anchor positioning
     this.outlinePopover?.addEventListener('toggle', (e) => {
       if (e.newState === 'open') {
+        this._flushOutlineListDOM();
         positionDropdownPopoverFallback(this.outlineBtn, this.outlinePopover, {
           align: 'start',
           placement: 'below',
@@ -1141,6 +1171,10 @@ export class SourceStudio {
       }));
     }
 
+    if (nextFile !== prevFile) {
+      this._cancelScrollAnim();
+      this._bandInstantOnce = true;
+    }
     this._prevLineCount = src.split('\n').length;
     this._issueCursor = -1;
     this._closeSuggestPopover();
@@ -1150,6 +1184,12 @@ export class SourceStudio {
   refreshImports() {
     const src = this.textarea?.value || '';
     this.resolvedImports = this.profile.parseImports(src, this.getWorkspacePathSet());
+    this._gutterStructureDirty = true;
+    this._highlightsNeedRefresh = true;
+    if (!this.isSourceVisible()) {
+      this._wasHiddenWhileRendered = true;
+      return;
+    }
     this._renderSyntaxAndDiagnostics();
     this._renderGutter();
   }
@@ -1250,6 +1290,13 @@ export class SourceStudio {
     const src = this.textarea?.value || '';
     this.lineStarts = precomputedLineStarts || buildLineStartOffsets(src);
     this.resolvedImports = this.profile.parseImports(src, this.getWorkspacePathSet());
+    this._gutterStructureDirty = true;
+    this._outlineListDirty = true;
+    this._highlightsNeedRefresh = true;
+    if (!this.isSourceVisible()) {
+      this._wasHiddenWhileRendered = true;
+      return;
+    }
     this._measureMetrics();
     this._renderSyntaxAndDiagnostics();
     this._renderGutter();
@@ -1260,8 +1307,12 @@ export class SourceStudio {
   }
 
   refreshMetrics() {
+    if (!this.isSourceVisible()) {
+      this._wasHiddenWhileRendered = true;
+      return;
+    }
     this._measureMetrics();
-    this._renderBands();
+    this._renderBands({ instant: true });
     this.syncScroll();
     if (this._isSuggestOpen()) {
       this._closeSuggestPopover();
@@ -1275,16 +1326,30 @@ export class SourceStudio {
     if (this._isSuggestOpen()) {
       this._closeSuggestPopover();
     }
+    if (!this.isSourceVisible()) {
+      this._wasHiddenWhileRendered = true;
+      return;
+    }
     const prevLh = this._cachedLineHeight;
     const prevPt = this._cachedPadTop;
     this._measureMetrics();
 
-    if (SUPPORTS_CUSTOM_HIGHLIGHTS && this.highlightPre && typeof document !== 'undefined') {
-      this._mirrorTextNode = document.createTextNode('');
-      this.highlightPre.replaceChildren(this._mirrorTextNode);
+    if (this._highlightsNeedRefresh || this._wasHiddenWhileRendered) {
+      if (SUPPORTS_CUSTOM_HIGHLIGHTS && this.highlightPre && typeof document !== 'undefined') {
+        this._mirrorTextNode = document.createTextNode('');
+        this.highlightPre.replaceChildren(this._mirrorTextNode);
+      }
+      this._renderSyntaxAndDiagnostics();
+      this._wasHiddenWhileRendered = false;
     }
-    this._renderSyntaxAndDiagnostics();
-    this._renderBands();
+    this._syncGutterFocus();
+    this._renderBands({ instant: true });
+    this._renderOutlineUI();
+    this._renderIssueStepperUI();
+    if (this._deferredFocusScroll) {
+      this._deferredFocusScroll = false;
+      this._scrollSpanOrLineIntoView(this._getActiveSpan(), this.activeSourceLine, { instant: true });
+    }
     this.syncScroll();
 
     if (typeof requestAnimationFrame === 'function') {
@@ -1295,7 +1360,7 @@ export class SourceStudio {
         this._layoutRafId = 0;
         const { lineHeight, padTop } = this._measureMetrics();
         if (lineHeight !== prevLh || padTop !== prevPt) {
-          this._renderBands();
+          this._renderBands({ instant: true });
         }
         this.syncScroll();
         if (this._isRenameOpen() && this._activeRenamePlan) {
@@ -1333,23 +1398,100 @@ export class SourceStudio {
       if (sp) this.focusedTreeId = sp.id;
     }
 
-    this._renderGutter();
+    if (!this.isSourceVisible()) {
+      if (scroll) this._deferredFocusScroll = true;
+      return;
+    }
+
+    this._syncGutterFocus();
     this._renderBands();
     this._renderOutlineUI();
 
     if (scroll && this.textarea) {
+      this._deferredFocusScroll = false;
       this._scrollSpanOrLineIntoView(this._getActiveSpan(), this.activeSourceLine);
     }
   }
 
-  _scrollSpanOrLineIntoView(span, line) {
+  _cancelScrollAnim() {
+    if (this._scrollAnimRafId && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(this._scrollAnimRafId);
+    }
+    this._scrollAnimRafId = 0;
+    this._scrollAnimLastTs = 0;
+  }
+
+  _setScrollTopSync(nextTop) {
+    if (!this.textarea) return;
+    this._applyingProgrammaticScroll = true;
+    this.textarea.scrollTop = nextTop;
+    this._applyingProgrammaticScroll = false;
+    this.syncScroll();
+  }
+
+  _animateScrollTopTo(targetTop, { instant = false } = {}) {
+    if (!this.textarea) return;
+    const curTop = this.textarea.scrollTop;
+    const reduced =
+      instant ||
+      typeof requestAnimationFrame !== 'function' ||
+      (typeof window !== 'undefined' && Boolean(window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches));
+
+    if (reduced || Math.abs(targetTop - curTop) < 2) {
+      this._cancelScrollAnim();
+      this._setScrollTopSync(targetTop);
+      return;
+    }
+
+    // Short-Hop Glide: for multi-screen jumps (e.g. 1,000 lines), warp invisibly to ~1.1x viewport
+    // away from target and glide the final hop in ~120ms so direction is clear with zero waiting!
+    const viewH = this.textarea.clientHeight || 240;
+    const hopCap = Math.max(220, viewH * 1.12);
+    let startPos = this._scrollAnimRafId ? this._scrollAnimPos : curTop;
+    if (Math.abs(targetTop - startPos) > hopCap) {
+      startPos = targetTop - Math.sign(targetTop - startPos) * hopCap;
+    }
+
+    // Advance initial frame immediately (0ms onset latency)
+    const EDITOR_SCROLL_TAU = 0.032;
+    const firstDecay = Math.exp(-(1 / 60) / EDITOR_SCROLL_TAU);
+    this._scrollAnimTarget = targetTop;
+    this._scrollAnimPos = targetTop - (targetTop - startPos) * firstDecay;
+    this._setScrollTopSync(this._scrollAnimPos);
+
+    if (this._scrollAnimRafId) return;
+    this._scrollAnimLastTs = typeof performance !== 'undefined' ? performance.now() : 0;
+
+    const step = (now) => {
+      if (!this.textarea) {
+        this._scrollAnimRafId = 0;
+        return;
+      }
+      const dt = this._scrollAnimLastTs > 0 ? clamp((now - this._scrollAnimLastTs) * 0.001, 0.001, 0.05) : 1 / 60;
+      this._scrollAnimLastTs = now;
+      const diff = this._scrollAnimTarget - this._scrollAnimPos;
+      if (Math.abs(diff) <= 0.6) {
+        this._scrollAnimRafId = 0;
+        this._setScrollTopSync(this._scrollAnimTarget);
+        return;
+      }
+      const decay = Math.exp(-dt / EDITOR_SCROLL_TAU);
+      this._scrollAnimPos = this._scrollAnimTarget - diff * decay;
+      this._setScrollTopSync(this._scrollAnimPos);
+      this._scrollAnimRafId = requestAnimationFrame(step);
+    };
+    this._scrollAnimRafId = requestAnimationFrame(step);
+  }
+
+  _scrollSpanOrLineIntoView(span, line, { instant = false } = {}) {
     if (!this.textarea) return;
     const { lineHeight, padTop } = this._measureMetrics();
     const viewH = this.textarea.clientHeight || 240;
-    const curTop = this.textarea.scrollTop;
+    const curTop = this._scrollAnimRafId ? this._scrollAnimTarget : this.textarea.scrollTop;
 
     const anchorLine = line > 0 ? line : span?.startLine || 1;
     const targetY = (anchorLine - 1) * lineHeight + padTop;
+    let nextTop = null;
 
     if (span) {
       const spanTop = (span.startLine - 1) * lineHeight + padTop;
@@ -1357,16 +1499,18 @@ export class SourceStudio {
       const spanH = spanBottom - spanTop;
       if (spanH + 36 <= viewH) {
         if (spanTop < curTop + 12 || spanBottom > curTop + viewH - 12) {
-          this.textarea.scrollTop = Math.max(0, spanTop - 18);
-          this.syncScroll();
+          nextTop = Math.max(0, spanTop - 18);
+        }
+        if (nextTop !== null) {
+          this._animateScrollTopTo(nextTop, { instant });
         }
         return;
       }
     }
 
     if (targetY < curTop + 24 || targetY > curTop + viewH - 42) {
-      this.textarea.scrollTop = Math.max(0, targetY - viewH * 0.3);
-      this.syncScroll();
+      nextTop = Math.max(0, targetY - viewH * 0.3);
+      this._animateScrollTopTo(nextTop, { instant });
     }
   }
 
@@ -1399,8 +1543,8 @@ export class SourceStudio {
     this.focusedTreeId = nextTreeId;
     this.activeSourceLine = line;
 
-    if (changed) {
-      this._renderGutter();
+    if (changed && this.isSourceVisible()) {
+      this._syncGutterFocus();
       this._renderBands();
       this._renderOutlineUI();
     }
@@ -1606,6 +1750,7 @@ export class SourceStudio {
 
   _renderSyntaxAndDiagnostics() {
     if (!this.highlightPre) return;
+    this._highlightsNeedRefresh = false;
     const src = this.textarea?.value || '';
     const mirrorText = src.endsWith('\n') ? `${src} ` : src;
     const tokens = this._getTokens(src);
@@ -1729,40 +1874,111 @@ export class SourceStudio {
     this.highlightPre.appendChild(frag);
   }
 
-  _renderBands() {
+  _renderBands({ instant = false } = {}) {
     const { lineHeight, padTop } = this._cachedLineHeight
       ? { lineHeight: this._cachedLineHeight, padTop: this._cachedPadTop }
       : this._measureMetrics();
+    const snapNow = instant || this._bandInstantOnce;
+    this._bandInstantOnce = false;
 
     const activeSpan = this._getActiveSpan();
     if (this.thmBandEl) {
       if (activeSpan) {
+        const wasHidden = this.thmBandEl.hidden;
         const top = (activeSpan.startLine - 1) * lineHeight + padTop;
         const height = Math.max(1, activeSpan.endLine - activeSpan.startLine + 1) * lineHeight;
-        this.thmBandEl.style.top = `${top}px`;
+        this.thmBandEl.classList.toggle('is-band-animated', !snapNow && !wasHidden);
+        this.thmBandEl.style.transform = `translate3d(0, ${top}px, 0)`;
         this.thmBandEl.style.height = `${height}px`;
         this.thmBandEl.dataset.tone = activeSpan.tone || 'proven';
         this.thmBandEl.hidden = false;
       } else {
         this.thmBandEl.hidden = true;
+        this.thmBandEl.classList.remove('is-band-animated');
       }
     }
 
     if (this.lineBandEl) {
       const totalLines = this.lineStarts.length;
       if (this.activeSourceLine >= 1 && this.activeSourceLine <= totalLines) {
+        const wasHidden = this.lineBandEl.hidden;
         const top = (this.activeSourceLine - 1) * lineHeight + padTop;
-        this.lineBandEl.style.top = `${top}px`;
+        this.lineBandEl.classList.toggle('is-band-animated', !snapNow && !wasHidden);
+        this.lineBandEl.style.transform = `translate3d(0, ${top}px, 0)`;
         this.lineBandEl.style.height = `${lineHeight}px`;
         this.lineBandEl.hidden = false;
       } else {
         this.lineBandEl.hidden = true;
+        this.lineBandEl.classList.remove('is-band-animated');
       }
+    }
+  }
+
+  _syncGutterFocus() {
+    if (!this.gutterEl || !this.isSourceVisible()) return;
+    const target = this._gutterTrack || this.gutterEl;
+    const totalLines = Math.max(1, this.lineStarts.length);
+    if (
+      this._gutterStructureDirty ||
+      this._renderedGutterLineCount !== totalLines ||
+      target.children.length !== totalLines
+    ) {
+      this._renderGutter();
+      return;
+    }
+
+    const rows = target.children;
+    if (this._renderedGutterActiveLine !== this.activeSourceLine) {
+      if (this._renderedGutterActiveLine >= 1 && this._renderedGutterActiveLine <= totalLines) {
+        rows[this._renderedGutterActiveLine - 1]?.classList.remove('is-active');
+      }
+      if (this.activeSourceLine >= 1 && this.activeSourceLine <= totalLines) {
+        rows[this.activeSourceLine - 1]?.classList.add('is-active');
+      }
+      this._renderedGutterActiveLine = this.activeSourceLine;
+    }
+
+    const activeSpan = this._getActiveSpan();
+    const prevSpan = this._renderedGutterSpanRange;
+    const nextId = activeSpan ? activeSpan.id : '';
+    const prevId = prevSpan ? prevSpan.id : '';
+
+    if (
+      nextId !== prevId ||
+      (activeSpan && prevSpan && (activeSpan.startLine !== prevSpan.startLine || activeSpan.endLine !== prevSpan.endLine))
+    ) {
+      if (prevSpan) {
+        const endPrev = Math.min(totalLines, prevSpan.endLine);
+        for (let ln = Math.max(1, prevSpan.startLine); ln <= endPrev; ln++) {
+          const r = rows[ln - 1];
+          if (r) {
+            r.classList.remove('in-focused-span');
+            r.classList.add('in-idle-span');
+          }
+        }
+      }
+      if (activeSpan) {
+        const endNext = Math.min(totalLines, activeSpan.endLine);
+        for (let ln = Math.max(1, activeSpan.startLine); ln <= endNext; ln++) {
+          const r = rows[ln - 1];
+          if (r) {
+            r.classList.remove('in-idle-span');
+            r.classList.add('in-focused-span');
+          }
+        }
+      }
+      this._renderedGutterSpanRange = activeSpan
+        ? { id: activeSpan.id, startLine: activeSpan.startLine, endLine: activeSpan.endLine }
+        : null;
     }
   }
 
   _renderGutter() {
     if (!this.gutterEl) return;
+    if (!this.isSourceVisible()) {
+      this._gutterStructureDirty = true;
+      return;
+    }
     const totalLines = Math.max(1, this.lineStarts.length);
     const activeSpan = this._getActiveSpan();
 
@@ -1791,6 +2007,7 @@ export class SourceStudio {
       }
     }
 
+    const modKey = detectApplePlatform() ? '⌘' : 'Ctrl';
     const frag = document.createDocumentFragment();
     for (let i = 1; i <= totalLines; i++) {
       const row = document.createElement('div');
@@ -1818,7 +2035,6 @@ export class SourceStudio {
         impBtn.className = 'gutter-import-btn';
         impBtn.dataset.openImport = imp.resolvedPath;
         impBtn.setAttribute('aria-label', `Open imported file ${imp.resolvedPath}`);
-        const modKey = detectApplePlatform() ? '⌘' : 'Ctrl';
         impBtn.title = `Open ${imp.resolvedPath} (${modKey}+Click import)`;
         impBtn.textContent = '↗';
         row.appendChild(impBtn);
@@ -1838,6 +2054,72 @@ export class SourceStudio {
     if (this._gutterTrack) {
       this._gutterTrack.style.transform = `translateY(${-(this.textarea?.scrollTop || 0)}px)`;
     }
+    this._gutterStructureDirty = false;
+    this._renderedGutterLineCount = totalLines;
+    this._renderedGutterActiveLine = this.activeSourceLine;
+    this._renderedGutterSpanRange = activeSpan
+      ? { id: activeSpan.id, startLine: activeSpan.startLine, endLine: activeSpan.endLine }
+      : null;
+  }
+
+  _flushOutlineListDOM() {
+    if (!this.outlineListEl) return;
+    const activeSpan = this._getActiveSpan();
+    const activeId = activeSpan ? activeSpan.id : '';
+
+    if (!this._outlineListDirty) {
+      if (this._renderedOutlineActiveId !== activeId) {
+        const items = this.outlineListEl.children;
+        for (let i = 0; i < items.length; i++) {
+          const btn = items[i];
+          if (btn.dataset.outlineTree === activeId && activeId) {
+            btn.setAttribute('aria-current', 'true');
+          } else {
+            btn.removeAttribute('aria-current');
+          }
+        }
+        this._renderedOutlineActiveId = activeId;
+      }
+      return;
+    }
+
+    const frag = document.createDocumentFragment();
+    for (const sp of this.spans) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'outline-pop-item';
+      btn.dataset.outlineTree = sp.id;
+      btn.dataset.outlineLine = String(sp.startLine);
+      if (activeId && sp.id === activeId) {
+        btn.setAttribute('aria-current', 'true');
+      }
+
+      const left = document.createElement('span');
+      left.className = 'outline-item-main';
+
+      const dot = document.createElement('span');
+      dot.className = 'outline-status-dot';
+      dot.dataset.tone = sp.tone;
+      dot.setAttribute('aria-hidden', 'true');
+
+      const name = document.createElement('span');
+      name.className = 'outline-item-name';
+      name.textContent = sp.name;
+
+      left.append(dot, name);
+
+      const range = document.createElement('span');
+      range.className = 'outline-item-range';
+      range.textContent = sp.startLine === sp.endLine
+        ? `L${sp.startLine}`
+        : `L${sp.startLine}–${sp.endLine}`;
+
+      btn.append(left, range);
+      frag.appendChild(btn);
+    }
+    this.outlineListEl.replaceChildren(frag);
+    this._outlineListDirty = false;
+    this._renderedOutlineActiveId = activeId;
   }
 
   _renderOutlineUI() {
@@ -1859,42 +2141,8 @@ export class SourceStudio {
         : `${count} ${count === 1 ? 'theorem' : 'theorems'}`;
     }
 
-    if (this.outlineListEl) {
-      const frag = document.createDocumentFragment();
-      for (const sp of this.spans) {
-        const btn = document.createElement('button');
-        btn.type = 'button';
-        btn.className = 'outline-pop-item';
-        btn.dataset.outlineTree = sp.id;
-        btn.dataset.outlineLine = String(sp.startLine);
-        if (activeSpan && sp.id === activeSpan.id) {
-          btn.setAttribute('aria-current', 'true');
-        }
-
-        const left = document.createElement('span');
-        left.className = 'outline-item-main';
-
-        const dot = document.createElement('span');
-        dot.className = 'outline-status-dot';
-        dot.dataset.tone = sp.tone;
-        dot.setAttribute('aria-hidden', 'true');
-
-        const name = document.createElement('span');
-        name.className = 'outline-item-name';
-        name.textContent = sp.name;
-
-        left.append(dot, name);
-
-        const range = document.createElement('span');
-        range.className = 'outline-item-range';
-        range.textContent = sp.startLine === sp.endLine
-          ? `L${sp.startLine}`
-          : `L${sp.startLine}–${sp.endLine}`;
-
-        btn.append(left, range);
-        frag.appendChild(btn);
-      }
-      this.outlineListEl.replaceChildren(frag);
+    if (this.outlineListEl && this._isPopoverOpen(this.outlinePopover)) {
+      this._flushOutlineListDOM();
     }
   }
 

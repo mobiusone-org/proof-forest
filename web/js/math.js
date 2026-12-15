@@ -16,10 +16,12 @@ export function setTypographyScale(scale) {
   const clamped = clamp(Number(scale) || 1, 0.75, 2.5);
   if (Math.abs(clamped - typographyScale) > 0.001) {
     typographyScale = clamped;
-    mathWidthCache.clear();
     stubWidthCache.clear();
     ruleWidthCache.clear();
     italicOverhangCache.clear();
+    normalTokenWidthCache.clear();
+    italicTokenWidthCache.clear();
+    sequentRunLayoutCache.clear();
   }
 }
 
@@ -102,7 +104,7 @@ export function buildSequentParts(node, compactGamma = true) {
   return { lhs, rhs, fullText };
 }
 
-function getItalicOverhangStyle(tok) {
+function computeItalicOverhang(tok) {
   const cached = italicOverhangCache.get(tok);
   if (cached !== undefined) return cached;
 
@@ -123,76 +125,266 @@ function getItalicOverhangStyle(tok) {
     }
   }
 
-  const styleStr = ` style="--ink-over-l:${leftEm.toFixed(3)}em;--ink-over-r:${rightEm.toFixed(3)}em"`;
+  const entry = { leftEm, rightEm };
   if (italicOverhangCache.size > 2000) italicOverhangCache.clear();
-  italicOverhangCache.set(tok, styleStr);
-  return styleStr;
+  italicOverhangCache.set(tok, entry);
+  return entry;
 }
 
-export function formatFormulaHTML(expr, highlightedSymbol = '') {
+function classifyMathToken(tok) {
+  if (/^\s+$/.test(tok)) return 'space';
+  if (tok.startsWith('?') && tok.length > 1) return 'meta';
+  if (QUANTIFIERS_SET.has(tok)) return 'quant';
+  if (OPERATORS_SET.has(tok)) return 'op';
+  if (tok === 'ℕ' || tok === 'ℤ' || tok === 'ℚ' || tok === 'ℝ' || tok === 'Γ' || KEYWORDS_SET.has(tok)) return 'kw';
+  if (/^[()⟨⟩⦃⦄⟦⟧\[\],:]$/.test(tok)) return 'delim';
+  if (/^\d+$/.test(tok)) return 'num';
+  if (/^[A-Za-zα-ωΑ-Ω]/.test(tok)) return 'var';
+  return 'other';
+}
+
+export function formatFormulaHTML(expr) {
   if (!expr) return '';
   const tokens = String(expr).match(TOKEN_RE) || [String(expr)];
   let html = '';
 
   for (let i = 0; i < tokens.length; i++) {
     const tok = tokens[i];
-    if (/^\s+$/.test(tok)) {
+    const kind = classifyMathToken(tok);
+    if (kind === 'space') {
       html += tok;
       continue;
     }
     const safe = escapeHTML(tok);
-    if (tok.startsWith('?') && tok.length > 1) {
-      const active = highlightedSymbol === tok ? ' is-linked' : '';
-      html += `<span class="m-meta subexpr${active}" data-subexpr="${safe}" title="Shared Metavariable ${safe}">${safe}</span>`;
-    } else if (QUANTIFIERS_SET.has(tok)) {
-      html += `<span class="m-quant">${safe}</span>`;
-    } else if (OPERATORS_SET.has(tok)) {
-      html += `<span class="m-op">${safe}</span>`;
-    } else if (tok === 'ℕ' || tok === 'ℤ' || tok === 'ℚ' || tok === 'ℝ' || tok === 'Γ' || KEYWORDS_SET.has(tok)) {
-      const active = highlightedSymbol === tok ? ' is-linked' : '';
-      html += `<span class="m-kw subexpr${active}" data-subexpr="${safe}">${safe}</span>`;
-    } else if (/^[()⟨⟩⦃⦄⟦⟧\[\],:]$/.test(tok)) {
-      html += `<span class="m-delim">${safe}</span>`;
-    } else if (/^\d+$/.test(tok)) {
-      html += `<span class="m-num">${safe}</span>`;
-    } else if (/^[A-Za-zα-ωΑ-Ω]/.test(tok)) {
-      const isLinked = highlightedSymbol === tok;
-      const active = isLinked ? ' is-linked' : '';
-      const overStyle = isLinked ? getItalicOverhangStyle(tok) : '';
-      html += `<span class="m-var subexpr${active}" data-subexpr="${safe}"${overStyle}>${safe}</span>`;
-    } else {
-      html += safe;
+    switch (kind) {
+      case 'meta':
+        html += `<span class="m-meta" title="Shared Metavariable ${safe}">${safe}</span>`;
+        break;
+      case 'quant':
+        html += `<span class="m-quant">${safe}</span>`;
+        break;
+      case 'op':
+        html += `<span class="m-op">${safe}</span>`;
+        break;
+      case 'kw':
+        html += `<span class="m-kw">${safe}</span>`;
+        break;
+      case 'delim':
+        html += `<span class="m-delim">${safe}</span>`;
+        break;
+      case 'num':
+        html += `<span class="m-num">${safe}</span>`;
+        break;
+      case 'var':
+        html += `<span class="m-var">${safe}</span>`;
+        break;
+      default:
+        html += safe;
+        break;
     }
   }
   return html;
 }
 
-export function formatSequentHTML(node, compactGamma = true, highlightedSymbol = '') {
-  const { lhs, rhs } = buildSequentParts(node, compactGamma);
-  const lhsHtml = lhs ? `<span class="seq-ctx">${formatFormulaHTML(lhs, highlightedSymbol)}</span> ` : '';
-  return `${lhsHtml}<span class="seq-turnstile">⊢</span> <span class="seq-goal">${formatFormulaHTML(rhs, highlightedSymbol)}</span>`;
-}
-
-const mathWidthCache = new Map();
 const stubWidthCache = new Map();
 const ruleWidthCache = new Map();
+const normalTokenWidthCache = new Map();
+const italicTokenWidthCache = new Map();
+const sequentRunLayoutCache = new Map();
 
-export function measureSequentPx(text) {
-  const cached = mathWidthCache.get(text);
+function measureMathTokenPx(tok, italic, typo) {
+  if (!tok) return 0;
+  const cache = italic ? italicTokenWidthCache : normalTokenWidthCache;
+  const cached = cache.get(tok);
   if (cached !== undefined) return cached;
 
-  const typo = getTypographyMetrics();
   const ctx = getMeasureCtx();
   let w;
   if (ctx) {
-    ctx.font = typo.mathFont;
-    w = Math.ceil(ctx.measureText(text).width);
+    ctx.font = italic ? `italic ${typo.mathFont}` : typo.mathFont;
+    w = ctx.measureText(tok).width;
   } else {
-    w = Math.ceil(String(text).length * 9.2 * typo.scale);
+    w = String(tok).length * (italic ? 9.0 : 9.2) * typo.scale;
   }
-  if (mathWidthCache.size > 6000) mathWidthCache.clear();
-  mathWidthCache.set(text, w);
+  if (cache.size > 4000) cache.clear();
+  cache.set(tok, w);
   return w;
+}
+
+function classifyFormulaTokens(expr, baseTone) {
+  if (!expr) return [];
+  const rawTokens = String(expr).match(TOKEN_RE) || [String(expr)];
+  const out = [];
+  for (let i = 0; i < rawTokens.length; i++) {
+    const tok = rawTokens[i];
+    switch (classifyMathToken(tok)) {
+      case 'space':
+        out.push({ text: ' ', isSpace: true, italic: false, tone: baseTone, subexpr: '', isVar: false });
+        break;
+      case 'meta':
+        out.push({ text: tok, isSpace: false, italic: false, tone: 'meta', subexpr: tok, isVar: false });
+        break;
+      case 'kw':
+        out.push({ text: tok, isSpace: false, italic: false, tone: baseTone, subexpr: tok, isVar: false });
+        break;
+      case 'var':
+        out.push({ text: tok, isSpace: false, italic: true, tone: baseTone, subexpr: tok, isVar: true });
+        break;
+      default:
+        out.push({ text: tok, isSpace: false, italic: false, tone: baseTone, subexpr: '', isVar: false });
+        break;
+    }
+  }
+  return out;
+}
+
+/**
+ * Computes and caches exact base-scale (`z = 1`) tokenized draw runs and subexpression hitboxes
+ * for a sequent (`{ lhs, rhs }`), unifying italic variables, upright operators, metavariable
+ * underlines, and proportional turnstile spacing across all zoom levels.
+ */
+export function layoutSequentRuns(seqParts) {
+  const lhs = seqParts?.lhs || '';
+  const rhs = seqParts?.rhs || '⊤';
+  const cacheKey = `${lhs}\u0000${rhs}`;
+  const cached = sequentRunLayoutCache.get(cacheKey);
+  if (cached !== undefined) return cached;
+
+  const typo = getTypographyMetrics();
+  const turnstileGap = typo.mathPx * 0.25;
+  const pillPadX = typo.mathPx * 0.11;
+
+  const normalRuns = [];
+  const italicRuns = [];
+  const metaUnderlines = [];
+  const subexprBoxes = [];
+
+  let cursorX = 0;
+
+  const pushSegment = (tokObj) => {
+    const w = measureMathTokenPx(tokObj.text, tokObj.italic, typo);
+    const x0 = cursorX;
+    const x1 = cursorX + w;
+    cursorX = x1;
+
+    const targetList = tokObj.italic ? italicRuns : normalRuns;
+    const lastRun = targetList.length > 0 ? targetList[targetList.length - 1] : null;
+    if (
+      lastRun &&
+      lastRun.tone === tokObj.tone &&
+      !lastRun.subexpr &&
+      !tokObj.subexpr &&
+      tokObj.tone !== 'meta' &&
+      Math.abs((lastRun.x + lastRun.w) - x0) < 0.05
+    ) {
+      lastRun.text += tokObj.text;
+      lastRun.w = x1 - lastRun.x;
+    } else {
+      targetList.push({
+        text: tokObj.text,
+        tone: tokObj.tone,
+        subexpr: tokObj.subexpr || '',
+        x: x0,
+        w,
+      });
+    }
+
+    if (tokObj.tone === 'meta') {
+      metaUnderlines.push({ x0, x1 });
+    }
+
+    if (tokObj.subexpr) {
+      let overL = 0;
+      let overR = 0;
+      if (tokObj.isVar) {
+        const ov = computeItalicOverhang(tokObj.subexpr);
+        overL = ov.leftEm * typo.mathPx;
+        overR = ov.rightEm * typo.mathPx;
+      }
+      subexprBoxes.push({
+        sym: tokObj.subexpr,
+        x0,
+        x1,
+        pillX0: x0 - pillPadX - overL,
+        pillX1: x1 + pillPadX + overR,
+        isVar: tokObj.isVar,
+        tone: tokObj.tone,
+      });
+    }
+  };
+
+  if (lhs) {
+    const lhsTokens = classifyFormulaTokens(lhs, 'ctx');
+    for (let i = 0; i < lhsTokens.length; i++) {
+      pushSegment(lhsTokens[i]);
+    }
+    cursorX += turnstileGap;
+  }
+
+  pushSegment({ text: '⊢', isSpace: false, italic: false, tone: 'turnstile', subexpr: '', isVar: false });
+  cursorX += turnstileGap;
+
+  const rhsTokens = classifyFormulaTokens(rhs, 'goal');
+  for (let i = 0; i < rhsTokens.length; i++) {
+    pushSegment(rhsTokens[i]);
+  }
+
+  const totalW = cursorX;
+  const halfW = totalW * 0.5;
+
+  for (let i = 0; i < normalRuns.length; i++) {
+    normalRuns[i].x -= halfW;
+  }
+  for (let i = 0; i < italicRuns.length; i++) {
+    italicRuns[i].x -= halfW;
+  }
+  for (let i = 0; i < metaUnderlines.length; i++) {
+    metaUnderlines[i].x0 -= halfW;
+    metaUnderlines[i].x1 -= halfW;
+  }
+  for (let i = 0; i < subexprBoxes.length; i++) {
+    const b = subexprBoxes[i];
+    b.x0 -= halfW;
+    b.x1 -= halfW;
+    b.pillX0 -= halfW;
+    b.pillX1 -= halfW;
+  }
+
+  const layout = {
+    width: Math.ceil(totalW),
+    normalRuns,
+    italicRuns,
+    metaUnderlines,
+    subexprBoxes,
+  };
+  if (sequentRunLayoutCache.size > 8000) sequentRunLayoutCache.clear();
+  sequentRunLayoutCache.set(cacheKey, layout);
+  return layout;
+}
+
+export function hitTestSequentSubexpr(seqLayout, localX) {
+  const boxes = seqLayout?.subexprBoxes;
+  if (!boxes || boxes.length === 0) return '';
+  // First pass: exact glyph advance bounds `[x0, x1]` via binary search
+  let lo = 0;
+  let hi = boxes.length - 1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    const b = boxes[mid];
+    if (localX < b.x0) {
+      hi = mid - 1;
+    } else if (localX > b.x1) {
+      lo = mid + 1;
+    } else {
+      return b.sym;
+    }
+  }
+  // Second pass: check generous italic-overhang pill bounds around nearest neighbors
+  const candA = hi >= 0 ? boxes[hi] : null;
+  if (candA && localX >= candA.pillX0 && localX <= candA.pillX1) return candA.sym;
+  const candB = lo < boxes.length ? boxes[lo] : null;
+  if (candB && localX >= candB.pillX0 && localX <= candB.pillX1) return candB.sym;
+  return '';
 }
 
 export function measureStubPx(text) {

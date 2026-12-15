@@ -1,24 +1,62 @@
-// Flat Modern `bussproofs.sty` Canvas2D + Virtualized Sequent DOM Renderer
-// Combines crisp typographic proof trees (frameless sequents + 1px fraction bars)
-// with R-Tree viewport culling and 3-tier LOD for locked 60-120 FPS at scale.
+// Flat Modern `bussproofs.sty` Unified Canvas2D + Tree Mip-Tile Cache Renderer
+// Renders rich typographic proof trees (italic variables, upright operators, colored contexts,
+// metavariables, and 1px fraction bars) uniformly in Canvas2D across all zoom levels with
+// R-Tree culling and per-tree ceiling-mip offscreen chunk caching for locked 60-120 FPS at scale.
 
-import { formatSequentHTML, escapeHTML, getTypographyMetrics, clamp, MATH_FAMILY_STR, RULE_FAMILY_STR } from './math.js';
+import {
+  buildSequentParts,
+  layoutSequentRuns,
+  escapeHTML,
+  getTypographyMetrics,
+  clamp,
+  MATH_FAMILY_STR as MATH_FAMILY,
+  RULE_FAMILY_STR as RULE_FAMILY,
+} from './math.js';
 import { computeNoteConnectorEndpoints, isNoteFollowingActiveDrag } from './layout.js';
 import { NOTE_COLOR_OPTIONS, normalizeNoteColor } from './history.js';
 
-const MATH_FAMILY = MATH_FAMILY_STR;
-const RULE_FAMILY = RULE_FAMILY_STR;
-
-const MAX_MOUNTED_DOM_NODES = 72;
-const DOM_LOD_ZOOM_THRESHOLD = 0.50;
 const SILHOUETTE_LOD_THRESHOLD = 0.28;
+const MIN_LEGIBLE_RULE_PX = 5.8;
+const DIRECT_VECTOR_NODE_CAP = 96;
+const SMALL_CHUNK_DEV_PX = 512;
+const CHUNK_DEV_PX = 1024;
+const MIP_STEPS_PER_OCTAVE = 2;
+const ZOOM_TILE_BUDGET_MS = 1.6;
+const SETTLE_TILE_BUDGET_MS = 3.5;
+const ZOOM_MAX_RASTER_NODES_PER_FRAME = 90;
+const SETTLE_MAX_RASTER_NODES_PER_FRAME = 320;
+const ZOOM_MAX_NEW_CHUNKS_PER_FRAME = 1;
+const SETTLE_MAX_NEW_CHUNKS_PER_FRAME = 3;
+const MAX_MIP_TREE_ENTRIES = 220;
+const MAX_CACHED_CHUNK_CANVASES = 256;
+const MAX_POOLED_SMALL_CANVASES = 64;
+const MAX_POOLED_LARGE_CANVASES = 48;
+
+const NEUTRAL_UI_STATE = Object.freeze({
+  selectedNodeId: null,
+  hoveredNodeId: null,
+  hoveredBarNodeId: null,
+  hoveredStubTargetId: null,
+  hoveredCapPortTreeId: null,
+  selectedTreeIds: null,
+  activeConnectDrag: null,
+});
+
+function quantizeZoomCeiling(z) {
+  const safeZ = clamp(z, 0.08, 4.0);
+  const bucket = Math.ceil(Math.log2(safeZ) * MIP_STEPS_PER_OCTAVE);
+  return {
+    bucket,
+    zMip: clamp(Math.pow(2, bucket / MIP_STEPS_PER_OCTAVE), 0.08, 4.0),
+  };
+}
 
 const PALETTES = {
   dark: {
     bg: '#090b0e',
     dot: 'rgba(255, 255, 255, 0.055)',
     ink: '#f3f5f8',
-    inkCtx: '#9ca3af',
+    inkCtx: '#8b949e',
     bar: '#d0d7de',
     barSelected: '#18e299',
     barOpen: '#eab308',
@@ -94,17 +132,75 @@ export class ForestRenderer {
     this.stageVisible = false;
     this.minimapVisible = false;
 
-    this.mountedNodes = new Map(); // nodeId -> HTMLElement
     this.mountedNotes = new Map(); // noteId -> HTMLElement
+
     this.visibleScratch = [];
+    this._noteConnsInViewScratch = [];
+    this._connsInViewScratch = [];
+    this._barsInViewScratch = [];
+    this._stubsInViewScratch = [];
+    this._capsInViewScratch = [];
+    this._nodesInViewScratch = [];
+    this._notesInViewScratch = [];
+    this._highlightVisitedSet = new Set();
+    this._metaArcsInViewScratch = [];
+    this._metaUnderlineScratch = [];
+    this._openBarsScratch = [];
+    this._errBarsScratch = [];
+    this._foldedBarsScratch = [];
+    this._silMiniScratch = [];
+    this._silMintScratch = [];
+    this._silAmberScratch = [];
+    this._silErrorScratch = [];
+    this._openDotsScratch = [];
+    this._errDotsScratch = [];
+    this._chunkNodesScratch = [];
+    this._chunkBarsScratch = [];
+    this._chunkStubsScratch = [];
+    this._chunkConnsScratch = [];
+    this._chunkCapsScratch = [];
+
+    this._dotPatternCache = new Map();
+    this._dotMatrix = typeof DOMMatrix === 'function' ? new DOMMatrix() : null;
+    this._minimapBaseCanvas = null;
+    this._minimapBaseCtx = null;
+    this._minimapBaseKey = '';
+    this._minimapBaseTransform = null;
+
+    // Per-tree ceiling-mip offscreen chunk cache & fixed-size `<canvas>` pools (zero IOSurface resize churn)
+    this._mipTreeCache = new Map();         // cacheKey -> MipTreeEntry (LRU order)
+    this._residentMipsByTreeId = new Map(); // treeId -> Set<MipTreeEntry>
+    this._activeChunkCanvasCount = 0;
+    this._smallCanvasPool = [];
+    this._largeCanvasPool = [];
+    this.hasPendingMipUpgrade = false;
+
     this._connScratch = { x1: 0, y1: 0, x2: 0, y2: 0, orient: 'horizontal' };
+    this._chunkBoxScratch = { minX: 0, minY: 0, maxX: 0, maxY: 0 };
+    this._screenPosScratch = { x: 0, y: 0 };
     this.resizeEpoch = 0;
 
     this.stats = {
-      lodTier: 'LOD-2',
+      lodTier: 'LOD-2 CANVAS',
       culledVisible: 0,
       mountedDom: 0,
     };
+
+    this._warmTypographyFonts();
+  }
+
+  _warmTypographyFonts() {
+    if (!this.ctx) return;
+    try {
+      this.ctx.save();
+      this.ctx.font = `16px ${MATH_FAMILY}`;
+      this.ctx.measureText('⊢P');
+      this.ctx.font = `italic 16px ${MATH_FAMILY}`;
+      this.ctx.measureText('xy');
+      this.ctx.font = `500 11.2px ${RULE_FAMILY}`;
+      this.ctx.measureText('And.intro');
+      this.ctx.restore();
+    } catch {}
   }
 
   resize() {
@@ -199,10 +295,6 @@ export class ForestRenderer {
     this._drawBackground(ctx, camera, pal);
 
     if (!scene) {
-      for (const el of this.mountedNodes.values()) {
-        el.remove();
-      }
-      this.mountedNodes.clear();
       for (const el of this.mountedNotes.values()) {
         if (typeof document !== 'undefined' && el.contains(document.activeElement)) {
           document.activeElement.blur?.();
@@ -210,6 +302,9 @@ export class ForestRenderer {
         el.remove();
       }
       this.mountedNotes.clear();
+      this._clearMipTreeCache();
+      this.hasPendingMipUpgrade = false;
+      this._minimapBaseKey = '';
       this.minimapTransform = null;
       if (uiState.minimapOpen !== false && this.minimapVisible) {
         const mw = this.minimapCanvas.width;
@@ -227,30 +322,159 @@ export class ForestRenderer {
       return;
     }
 
-    // 2. Spatial R-Tree Viewport Culling
+    // 2. Fast Two-Tier Spatial Culling:
+    // Count visible nodes directly from `scene.trees` (O(1) for fully contained trees!) so wide 1,500-node
+    // tiled frames completely bypass the 3,300-item R-Tree search & string-switch loop.
     const viewBox = this.getViewportWorldBox(camera, 100);
-    this.visibleScratch.length = 0;
-    scene.rtree.search(viewBox, this.visibleScratch);
+    const noteConnsInView = this._noteConnsInViewScratch;
+    const connsInView = this._connsInViewScratch;
+    const barsInView = this._barsInViewScratch;
+    const stubsInView = this._stubsInViewScratch;
+    const capsInView = this._capsInViewScratch;
+    const nodesInView = this._nodesInViewScratch;
+    const notesInView = this._notesInViewScratch;
+    noteConnsInView.length = 0;
+    connsInView.length = 0;
+    barsInView.length = 0;
+    stubsInView.length = 0;
+    capsInView.length = 0;
+    nodesInView.length = 0;
+    notesInView.length = 0;
 
-    const noteConnsInView = [];
-    const connsInView = [];
-    const barsInView = [];
-    const stubsInView = [];
-    const capsInView = [];
-    const nodesInView = [];
-    const notesInView = [];
+    const hasSceneTrees = typeof document !== 'undefined' && Array.isArray(scene.trees) && scene.trees.length > 0;
+    let visibleNodeCount = 0;
 
-    for (let i = 0; i < this.visibleScratch.length; i++) {
-      const item = this.visibleScratch[i];
-      switch (item.kind) {
-        case 'noteConnector': noteConnsInView.push(item.ref); break;
-        case 'connector': connsInView.push(item.ref); break;
-        case 'bar': barsInView.push(item.ref); break;
-        case 'stub': stubsInView.push(item.ref); break;
-        case 'caption': capsInView.push(item.ref); break;
-        case 'node': nodesInView.push(item.ref); break;
-        case 'note': notesInView.push(item.ref); break;
+    if (hasSceneTrees) {
+      const trees = scene.trees;
+      for (let tIdx = 0; tIdx < trees.length; tIdx++) {
+        const tree = trees[tIdx];
+        if (
+          tree.rasterMaxX < viewBox.minX ||
+          tree.rasterMinX > viewBox.maxX ||
+          tree.rasterMaxY < viewBox.minY ||
+          tree.rasterMinY > viewBox.maxY
+        ) {
+          continue;
+        }
+        const tNodes = tree.treeNodes || [];
+        if (
+          tree.minX >= viewBox.minX &&
+          tree.maxX <= viewBox.maxX &&
+          tree.minY >= viewBox.minY &&
+          tree.maxY <= viewBox.maxY
+        ) {
+          visibleNodeCount += tNodes.length;
+        } else {
+          for (let i = 0; i < tNodes.length; i++) {
+            const n = tNodes[i];
+            if (n.x + n.w + 4 >= viewBox.minX && n.x - 4 <= viewBox.maxX && n.y + n.h + 3 >= viewBox.minY && n.y - 3 <= viewBox.maxY) {
+              visibleNodeCount++;
+            }
+          }
+        }
       }
+    }
+
+    const isZooming = Boolean(uiState.zoomInteracting);
+    // Keep mip-tile mode active across the entire zoom range while actively zooming so crossing
+    // `DIRECT_VECTOR_NODE_CAP` (96 nodes) mid-zoom never triggers a fractional-font CoreText thrash or cold-cache hitch!
+    const useTileCache = hasSceneTrees && (isZooming || visibleNodeCount > DIRECT_VECTOR_NODE_CAP);
+
+    if (useTileCache) {
+      const needNodesForSubexpr = Boolean(uiState.hoveredSymbol && z >= SILHOUETTE_LOD_THRESHOLD);
+      const needActiveCaps = Boolean(
+        z >= 0.20 &&
+        (uiState.selectedTreeIds?.size > 0 || uiState.hoveredCapPortTreeId || uiState.activeConnectDrag?.fromTreeId),
+      );
+      const needStubsOrConns = Boolean(uiState.selectedNodeId || uiState.hoveredNodeId || uiState.hoveredStubTargetId);
+      const trees = scene.trees;
+
+      if (needNodesForSubexpr || needActiveCaps || needStubsOrConns) {
+        for (let tIdx = 0; tIdx < trees.length; tIdx++) {
+          const tree = trees[tIdx];
+          if (
+            tree.rasterMaxX < viewBox.minX ||
+            tree.rasterMinX > viewBox.maxX ||
+            tree.rasterMaxY < viewBox.minY ||
+            tree.rasterMinY > viewBox.maxY
+          ) {
+            continue;
+          }
+          if (needActiveCaps && tree.treeCaption) {
+            const cap = tree.treeCaption;
+            if (cap.x + cap.w >= viewBox.minX && cap.x <= viewBox.maxX && cap.y + cap.h >= viewBox.minY && cap.y <= viewBox.maxY) {
+              capsInView.push(cap);
+            }
+          }
+          if (needStubsOrConns) {
+            const tStubs = tree.treeStubs || [];
+            for (let i = 0; i < tStubs.length; i++) {
+              const st = tStubs[i];
+              if (st.x + st.w >= viewBox.minX && st.x <= viewBox.maxX && st.y + st.h >= viewBox.minY && st.y <= viewBox.maxY) {
+                stubsInView.push(st);
+              }
+            }
+            const tConns = tree.treeConnectors || [];
+            for (let i = 0; i < tConns.length; i++) {
+              connsInView.push(tConns[i]);
+            }
+          }
+          if (needNodesForSubexpr) {
+            const sym = uiState.hoveredSymbol;
+            const tNodes = tree.treeNodes || [];
+            for (let i = 0; i < tNodes.length; i++) {
+              const n = tNodes[i];
+              if (
+                n.sequentText &&
+                n.sequentText.includes(sym) &&
+                n.x + n.w >= viewBox.minX &&
+                n.x <= viewBox.maxX &&
+                n.y + n.h >= viewBox.minY &&
+                n.y <= viewBox.maxY
+              ) {
+                nodesInView.push(n);
+              }
+            }
+          }
+        }
+      }
+
+      if (scene.notes?.length > 0) {
+        for (let i = 0; i < scene.notes.length; i++) {
+          const nt = scene.notes[i];
+          if (nt.x + nt.w >= viewBox.minX && nt.x <= viewBox.maxX && nt.y + nt.h >= viewBox.minY && nt.y <= viewBox.maxY) {
+            notesInView.push(nt);
+          }
+        }
+      }
+      if (scene.noteConnectors?.length > 0) {
+        for (let i = 0; i < scene.noteConnectors.length; i++) {
+          const nc = scene.noteConnectors[i];
+          const minX = Math.min(nc.x1, nc.x2) - 16;
+          const maxX = Math.max(nc.x1, nc.x2) + 16;
+          const minY = Math.min(nc.y1, nc.y2) - 16;
+          const maxY = Math.max(nc.y1, nc.y2) + 16;
+          if (maxX >= viewBox.minX && minX <= viewBox.maxX && maxY >= viewBox.minY && minY <= viewBox.maxY) {
+            noteConnsInView.push(nc);
+          }
+        }
+      }
+    } else {
+      this.visibleScratch.length = 0;
+      scene.rtree.search(viewBox, this.visibleScratch);
+      for (let i = 0; i < this.visibleScratch.length; i++) {
+        const item = this.visibleScratch[i];
+        switch (item.kind) {
+          case 'noteConnector': noteConnsInView.push(item.ref); break;
+          case 'connector': connsInView.push(item.ref); break;
+          case 'bar': barsInView.push(item.ref); break;
+          case 'stub': stubsInView.push(item.ref); break;
+          case 'caption': capsInView.push(item.ref); break;
+          case 'node': nodesInView.push(item.ref); break;
+          case 'note': notesInView.push(item.ref); break;
+        }
+      }
+      visibleNodeCount = nodesInView.length;
     }
 
     if (uiState.noteSprings?.size > 0 && scene.notesById) {
@@ -280,24 +504,19 @@ export class ForestRenderer {
       }
     }
 
+    let lodLabel = 'LOD-2 CANVAS';
+    if (z < SILHOUETTE_LOD_THRESHOLD) {
+      lodLabel = 'LOD-0 ARCHITECTURAL';
+    } else if (useTileCache) {
+      lodLabel = isZooming ? 'LOD-1 TILED MIP' : 'LOD-2 TILED CANVAS';
+    }
+
+    // 3. Dynamic Underlay in World Space (multi-selection enclosures & O(1) node selection/hover halos underneath ink)
     ctx.save();
     ctx.translate(this.width * 0.5, this.height * 0.5);
     ctx.scale(z, z);
     ctx.translate(-camera.x, -camera.y);
 
-    // 3. Optional Dependency & Metavariable Arcs (only when toggled on or hovering ?m)
-    if (uiState.showLinks) {
-      for (let i = 0; i < scene.lemmaArcs.length; i++) {
-        this._drawLemmaArc(ctx, scene.lemmaArcs[i], z, uiState, pal);
-      }
-    }
-    if (uiState.showLinks || (uiState.hoveredSymbol && uiState.hoveredSymbol.startsWith('?'))) {
-      for (let i = 0; i < scene.metaArcs.length; i++) {
-        this._drawMetaArc(ctx, scene.metaArcs[i], z, uiState, pal);
-      }
-    }
-
-    // 3b. Board Multi-Selection Tree Enclosures (underneath derivation ink so math stays sharp)
     if (uiState.selectedTreeIds?.size > 0 && scene.treesById) {
       for (const tid of uiState.selectedTreeIds) {
         const tree = scene.treesById.get(tid);
@@ -313,56 +532,70 @@ export class ForestRenderer {
       }
     }
 
-    // 4. Detached-Pin & Sequent-Note Leader Lines + Reference Stubs
-    for (let i = 0; i < noteConnsInView.length; i++) {
-      this._drawNoteConnector(ctx, noteConnsInView[i], z, uiState, pal);
-    }
-    for (let i = 0; i < connsInView.length; i++) {
-      this._drawPinConnector(ctx, connsInView[i], uiState, pal);
-    }
-    for (let i = 0; i < stubsInView.length; i++) {
-      this._drawPremiseStub(ctx, stubsInView[i], z, uiState, pal);
-    }
-
-    // 5. `bussproofs.sty` Horizontal Inference Lines & Right Rule Labels
-    for (let i = 0; i < barsInView.length; i++) {
-      this._drawInferenceBar(ctx, barsInView[i], z, uiState, pal);
-    }
-
-    // 6. Theorem Captions Below Root Conclusions (+ Link Output Ports)
-    for (let i = 0; i < capsInView.length; i++) {
-      this._drawCaption(ctx, capsInView[i], z, uiState, pal);
-    }
-
-    // 7. Determine Virtualized DOM Candidate Set
-    const useDomOverlay = z >= DOM_LOD_ZOOM_THRESHOLD;
-    let lodLabel = 'LOD-2 SEQUENT DOM';
-    if (z < SILHOUETTE_LOD_THRESHOLD) lodLabel = 'LOD-0 ARCHITECTURAL';
-    else if (!useDomOverlay) lodLabel = 'LOD-1 VECTOR MATH';
-
-    const domCandidateSet = new Set();
-    if (useDomOverlay && nodesInView.length > 0) {
-      if (nodesInView.length <= MAX_MOUNTED_DOM_NODES) {
-        for (let i = 0; i < nodesInView.length; i++) domCandidateSet.add(nodesInView[i].id);
-      } else {
-        const sorted = nodesInView.slice().sort((a, b) => {
-          const da = (a.cx - camera.x) ** 2 + (a.cy - camera.y) ** 2;
-          const db = (b.cx - camera.x) ** 2 + (b.cy - camera.y) ** 2;
-          return da - db;
-        });
-        for (let i = 0; i < MAX_MOUNTED_DOM_NODES; i++) {
-          domCandidateSet.add(sorted[i].id);
-        }
+    if (z >= SILHOUETTE_LOD_THRESHOLD) {
+      this._drawNodeUnderlayHighlights(ctx, scene, viewBox, z, uiState, pal);
+      if (uiState.hoveredSymbol && nodesInView.length > 0) {
+        this._drawHoveredSubexprUnderlayPills(ctx, nodesInView, z, uiState.hoveredSymbol, uiState.compactGamma !== false, pal);
       }
     }
 
-    // 8. Draw Node Highlights & LOD-0 Silhouettes in World Space
-    const canvasTextQueue = [];
-    for (let i = 0; i < nodesInView.length; i++) {
-      const n = nodesInView[i];
-      const hasDom = domCandidateSet.has(n.id);
-      this._drawSequentNode(ctx, n, z, hasDom, uiState, pal, canvasTextQueue);
+    if (!useTileCache) {
+      this.hasPendingMipUpgrade = false;
+      this._drawStaticWorldInk(ctx, connsInView, stubsInView, barsInView, capsInView, nodesInView, z, pal);
     }
+    ctx.restore();
+
+    // 4. Static Proof Typography / Per-Tree Ceiling-Mip Chunk Blit
+    if (useTileCache) {
+      this._renderTiledForestInk(ctx, scene, viewBox, camera, uiState, pal, isZooming);
+    } else {
+      const toMainCss = (wx, wy) => this.worldToScreen(wx, wy, camera);
+      this._drawStaticTypography(
+        ctx,
+        barsInView,
+        stubsInView,
+        capsInView,
+        z >= SILHOUETTE_LOD_THRESHOLD ? nodesInView : null,
+        z,
+        toMainCss,
+        pal,
+        uiState.hoveredSymbol || '',
+      );
+    }
+
+    // 5. Dynamic Overlays (selected/hovered bar/caption/stub overrides, dependency arcs, note tethers, drag wires)
+    ctx.save();
+    ctx.translate(this.width * 0.5, this.height * 0.5);
+    ctx.scale(z, z);
+    ctx.translate(-camera.x, -camera.y);
+
+    if (uiState.showLinks) {
+      for (let i = 0; i < scene.lemmaArcs.length; i++) {
+        const arc = scene.lemmaArcs[i];
+        if (arc.minX !== undefined && (arc.maxX < viewBox.minX || arc.minX > viewBox.maxX || arc.maxY < viewBox.minY || arc.minY > viewBox.maxY)) {
+          continue;
+        }
+        this._drawLemmaArc(ctx, arc, z, uiState, pal);
+      }
+    }
+    const metaArcsInView = this._metaArcsInViewScratch;
+    metaArcsInView.length = 0;
+    if (uiState.showLinks || (uiState.hoveredSymbol && uiState.hoveredSymbol.startsWith('?'))) {
+      for (let i = 0; i < scene.metaArcs.length; i++) {
+        const ml = scene.metaArcs[i];
+        if (ml.minX !== undefined && (ml.maxX < viewBox.minX || ml.minX > viewBox.maxX || ml.maxY < viewBox.minY || ml.minY > viewBox.maxY)) {
+          continue;
+        }
+        metaArcsInView.push(ml);
+        this._drawMetaArc(ctx, ml, z, uiState, pal);
+      }
+    }
+
+    for (let i = 0; i < noteConnsInView.length; i++) {
+      this._drawNoteConnector(ctx, noteConnsInView[i], z, uiState, pal);
+    }
+
+    this._drawDynamicWorldOverrides(ctx, scene, viewBox, connsInView, stubsInView, capsInView, z, uiState, pal);
 
     if (z < 0.25) {
       for (let i = 0; i < notesInView.length; i++) {
@@ -370,7 +603,6 @@ export class ForestRenderer {
       }
     }
 
-    // Live Drag-to-Connect Lemma Wire or Note Anchor Wire
     if (uiState.activeConnectDrag) {
       this._drawConnectWire(ctx, uiState.activeConnectDrag, z, pal);
     }
@@ -383,21 +615,18 @@ export class ForestRenderer {
         this._noteAccentColor(uiState.activeNoteAnchorDrag.color, pal),
       );
     }
-
     ctx.restore();
 
-    // 8b. Draw Screen-Space Crisp Vector Labels & LOD-1 Sequents (avoids WebKit/Blink scaled-ctx glyph blur)
-    this._drawScreenSpaceTypography(ctx, barsInView, stubsInView, capsInView, canvasTextQueue, scene.metaArcs, camera, uiState, pal);
+    // 6. Dynamic Screen-Space Overlays (hovered rule/caption/stub text, metavariable arc labels, tiled subexpr glyphs, marquee)
+    this._drawDynamicScreenTypography(ctx, scene, viewBox, stubsInView, capsInView, nodesInView, metaArcsInView, camera, uiState, pal, useTileCache);
 
-    // 8c. Crisp 1px Screen-Space Rubber-Band Marquee Selection Box
     if (uiState.activeMarquee) {
       this._drawMarqueeBox(ctx, uiState.activeMarquee, camera, pal);
     }
 
     ctx.restore();
 
-    // 9. Sync Virtualized Frameless Sequent DOM (keep notes interactive down to z >= 0.25,
-    // and never virtualize-unmount an actively focused note while the user is editing it!)
+    // 7. Sync Virtualized Sticky Notes DOM (only `.v-board-note` cards use DOM; sequents are 100% Canvas!)
     const domNotes = z >= 0.25 ? notesInView.slice() : [];
     if (uiState.focusedNoteId && scene.notesById?.has(uiState.focusedNoteId)) {
       const focusedNt = scene.notesById.get(uiState.focusedNoteId);
@@ -405,29 +634,45 @@ export class ForestRenderer {
         domNotes.push(focusedNt);
       }
     }
-    this._syncVirtualizedDOM(
-      nodesInView,
-      domCandidateSet,
-      domNotes,
-      camera,
-      uiState,
-      scene.visibleNodes.length > 0,
-    );
+    this._syncVirtualizedNotes(domNotes, camera, uiState, scene.visibleNodes.length > 0);
 
-    // 10. Render Flat Minimal Minimap (skip work when collapsed or hidden in compact stage!)
+    // 8. Render Flat Minimal Minimap (offscreen base-layer cached)
     if (uiState.minimapOpen !== false && this.minimapVisible) {
       this._renderMinimap(scene, viewBox, uiState, pal);
     }
 
     this.stats.lodTier = lodLabel;
-    this.stats.culledVisible = nodesInView.length;
-    this.stats.mountedDom = this.mountedNodes.size + this.mountedNotes.size;
+    this.stats.culledVisible = visibleNodeCount;
+    this.stats.mountedDom = this.mountedNotes.size;
+  }
+
+  _getDotPattern(ctx, pal, tilePx) {
+    const key = `${pal.bg}|${pal.dot}|${this.dpr}|${tilePx}`;
+    const cached = this._dotPatternCache.get(key);
+    if (cached !== undefined) return cached;
+    if (typeof document === 'undefined') return null;
+
+    const tile = document.createElement('canvas');
+    tile.width = tilePx;
+    tile.height = tilePx;
+    const tctx = tile.getContext('2d', { alpha: false });
+    if (!tctx) return null;
+
+    const dotPx = 1.25 * this.dpr;
+    tctx.fillStyle = pal.bg;
+    tctx.fillRect(0, 0, tilePx, tilePx);
+    tctx.fillStyle = pal.dot;
+    tctx.fillRect(0, 0, dotPx, dotPx);
+
+    const pat = ctx.createPattern(tile, 'repeat');
+    if (this._dotPatternCache.size >= 256) {
+      this._dotPatternCache.clear();
+    }
+    this._dotPatternCache.set(key, pat);
+    return pat;
   }
 
   _drawBackground(ctx, camera, pal) {
-    ctx.fillStyle = pal.bg;
-    ctx.fillRect(0, 0, this.width, this.height);
-
     const z = camera.zoom;
     let step = 28;
     while (step * z < 18) step *= 2;
@@ -437,11 +682,123 @@ export class ForestRenderer {
     const ox = ((this.width * 0.5 - camera.x * z) % spacing + spacing) % spacing;
     const oy = ((this.height * 0.5 - camera.y * z) % spacing + spacing) % spacing;
 
+    const targetDev = spacing * this.dpr;
+    const tilePx = targetDev <= 40 ? 32 : (targetDev <= 56 ? 48 : (targetDev <= 80 ? 64 : 96));
+    const pat = this._dotMatrix ? this._getDotPattern(ctx, pal, tilePx) : null;
+    if (pat && typeof pat.setTransform === 'function') {
+      const s = spacing / tilePx;
+      const m = this._dotMatrix;
+      m.a = s;
+      m.b = 0;
+      m.c = 0;
+      m.d = s;
+      m.e = ox;
+      m.f = oy;
+      pat.setTransform(m);
+      ctx.fillStyle = pat;
+      ctx.fillRect(0, 0, this.width, this.height);
+      return;
+    }
+
+    ctx.fillStyle = pal.bg;
+    ctx.fillRect(0, 0, this.width, this.height);
     ctx.fillStyle = pal.dot;
     for (let x = ox; x < this.width; x += spacing) {
       for (let y = oy; y < this.height; y += spacing) {
         ctx.fillRect(x, y, 1.25, 1.25);
       }
+    }
+  }
+
+  _drawInferenceBarsBatch(ctx, barsInView, z, pal) {
+    if (barsInView.length === 0) return;
+    const zFactor = Math.min(1.15, Math.max(0.45, z));
+    const normalW = Math.max(0.9, 1.15 / zFactor);
+    const foldTopW = 1 / zFactor;
+
+    const openBars = this._openBarsScratch;
+    const errBars = this._errBarsScratch;
+    const foldedBars = this._foldedBarsScratch;
+    openBars.length = 0;
+    errBars.length = 0;
+    foldedBars.length = 0;
+
+    let normalCount = 0;
+    ctx.beginPath();
+    for (let i = 0; i < barsInView.length; i++) {
+      const bar = barsInView[i];
+      if (bar.folded) {
+        foldedBars.push(bar);
+      }
+      if (bar.hasError) {
+        errBars.push(bar);
+      } else if (bar.status === 'open') {
+        openBars.push(bar);
+      } else if (!bar.folded) {
+        ctx.moveTo(bar.x1, bar.y);
+        ctx.lineTo(bar.x2, bar.y);
+        normalCount++;
+      }
+    }
+    if (normalCount > 0) {
+      ctx.strokeStyle = pal.bar;
+      ctx.lineWidth = normalW;
+      ctx.stroke();
+    }
+
+    if (foldedBars.length > 0) {
+      let solidFoldedBottomCount = 0;
+      ctx.beginPath();
+      for (let i = 0; i < foldedBars.length; i++) {
+        const bar = foldedBars[i];
+        if (!bar.hasError && bar.status !== 'open') {
+          ctx.moveTo(bar.x1, bar.y);
+          ctx.lineTo(bar.x2, bar.y);
+          solidFoldedBottomCount++;
+        }
+      }
+      if (solidFoldedBottomCount > 0) {
+        ctx.strokeStyle = pal.barSelected;
+        ctx.lineWidth = normalW;
+        ctx.stroke();
+      }
+
+      ctx.beginPath();
+      for (let i = 0; i < foldedBars.length; i++) {
+        const bar = foldedBars[i];
+        ctx.moveTo(bar.x1, bar.y - 3);
+        ctx.lineTo(bar.x2, bar.y - 3);
+      }
+      ctx.strokeStyle = pal.barSelected;
+      ctx.lineWidth = foldTopW;
+      ctx.stroke();
+    }
+
+    if (errBars.length > 0) {
+      ctx.beginPath();
+      for (let i = 0; i < errBars.length; i++) {
+        const bar = errBars[i];
+        ctx.moveTo(bar.x1, bar.y);
+        ctx.lineTo(bar.x2, bar.y);
+      }
+      ctx.strokeStyle = pal.error;
+      ctx.lineWidth = normalW;
+      ctx.stroke();
+    }
+
+    if (openBars.length > 0) {
+      ctx.save();
+      ctx.setLineDash([4, 3]);
+      ctx.beginPath();
+      for (let i = 0; i < openBars.length; i++) {
+        const bar = openBars[i];
+        ctx.moveTo(bar.x1, bar.y);
+        ctx.lineTo(bar.x2, bar.y);
+      }
+      ctx.strokeStyle = pal.barOpen;
+      ctx.lineWidth = normalW;
+      ctx.stroke();
+      ctx.restore();
     }
   }
 
@@ -482,73 +839,249 @@ export class ForestRenderer {
     ctx.restore();
   }
 
-  _drawSequentNode(ctx, n, z, hasDom, uiState, pal, canvasTextQueue) {
-    const isSelected = uiState.selectedNodeId === n.id;
-    const isHovered = uiState.hoveredNodeId === n.id;
-    const isDropTarget = uiState.connectTargetNodeId === n.id;
-    const isNoteAnchorTarget = uiState.hoveredNoteAnchorNodeId === n.id;
-    const isLineMatch = uiState.activeSourceLine > 0 && uiState.activeSourceLine === n.sourceLine;
-    const isOpen = n.status === 'open';
-    const hasError = Boolean(n.hasError);
+  _drawNodeUnderlayHighlights(ctx, scene, viewBox, z, uiState, pal) {
+    const selNodeId = uiState.selectedNodeId;
+    const hovNodeId = uiState.hoveredNodeId;
+    const dropNodeId = uiState.connectTargetNodeId;
+    const noteAncNodeId = uiState.hoveredNoteAnchorNodeId;
+    const activeLine = uiState.activeSourceLine;
 
-    ctx.save();
-
-    // LOD-0: Clean Flat Architectural Lines (< 0.28x zoom)
-    if (z < SILHOUETTE_LOD_THRESHOLD) {
-      ctx.fillStyle = hasError
-        ? pal.error
-        : isOpen
-          ? pal.amber
-          : (isSelected || n.isRoot)
-            ? pal.mint
-            : pal.miniNode;
-      const barH = Math.max(2.5, 3.5 / Math.max(0.12, z));
-      ctx.fillRect(n.x + 4, n.cy - barH * 0.5, Math.max(8, n.w - 8), barH);
-      ctx.restore();
+    if (!selNodeId && !hovNodeId && !dropNodeId && !noteAncNodeId && !(activeLine > 0)) {
       return;
     }
 
-    // Drop target highlight when dragging a theorem link onto an open `sorry` goal
-    if (isDropTarget) {
+    const nodesMap = scene.nodesById;
+    if (!nodesMap) return;
+
+    const visited = this._highlightVisitedSet;
+    visited.clear();
+
+    const drawForNode = (n) => {
+      if (!n || visited.has(n.id)) return;
+      visited.add(n.id);
+      if (
+        n.x + n.w + 8 < viewBox.minX ||
+        n.x - 8 > viewBox.maxX ||
+        n.y + n.h + 6 < viewBox.minY ||
+        n.y - 6 > viewBox.maxY
+      ) {
+        return;
+      }
+      const nid = n.id;
+      if (dropNodeId === nid) {
+        ctx.beginPath();
+        ctx.roundRect(n.x - 5, n.y - 2, n.w + 10, n.h + 4, 6);
+        ctx.fillStyle = pal.selectFill;
+        ctx.fill();
+        ctx.strokeStyle = pal.mint;
+        ctx.lineWidth = 1.5 / Math.min(1.2, Math.max(0.5, z));
+        ctx.stroke();
+      } else if (!n.hasError && (selNodeId === nid || (activeLine > 0 && activeLine === n.sourceLine) || noteAncNodeId === nid)) {
+        ctx.beginPath();
+        ctx.roundRect(n.x - 3, n.y, n.w + 6, n.h, 5);
+        ctx.fillStyle = pal.selectFill;
+        ctx.fill();
+      } else if (!n.hasError && hovNodeId === nid) {
+        ctx.beginPath();
+        ctx.roundRect(n.x - 3, n.y, n.w + 6, n.h, 5);
+        ctx.fillStyle = pal.hoverFill;
+        ctx.fill();
+      }
+    };
+
+    if (dropNodeId) drawForNode(nodesMap.get(dropNodeId));
+    if (selNodeId) drawForNode(nodesMap.get(selNodeId));
+    if (noteAncNodeId) drawForNode(nodesMap.get(noteAncNodeId));
+    if (activeLine > 0) {
+      const lineNodes = scene.nodesBySourceLine?.get(activeLine);
+      if (lineNodes) {
+        for (let i = 0; i < lineNodes.length; i++) drawForNode(lineNodes[i]);
+      }
+    }
+    if (hovNodeId) drawForNode(nodesMap.get(hovNodeId));
+  }
+
+  _drawStaticWorldInk(ctx, conns, stubs, bars, caps, nodes, z, pal) {
+    for (let i = 0; i < conns.length; i++) {
+      this._drawPinConnector(ctx, conns[i], NEUTRAL_UI_STATE, pal);
+    }
+    for (let i = 0; i < stubs.length; i++) {
+      this._drawPremiseStub(ctx, stubs[i], z, NEUTRAL_UI_STATE, pal);
+    }
+    this._drawInferenceBarsBatch(ctx, bars, z, pal);
+    for (let i = 0; i < caps.length; i++) {
+      this._drawCaption(ctx, caps[i], z, NEUTRAL_UI_STATE, pal);
+    }
+    this._drawSequentNodesStaticBatch(ctx, nodes, z, pal);
+  }
+
+  _drawSequentNodesStaticBatch(ctx, nodes, z, pal) {
+    if (nodes.length === 0) return;
+
+    // LOD-0: Clean Flat Architectural Lines (< 0.28x zoom), batched into at most 4 color fills
+    if (z < SILHOUETTE_LOD_THRESHOLD) {
+      const barH = Math.max(2.5, 3.5 / Math.max(0.12, z));
+      const halfBarH = barH * 0.5;
+      const silMini = this._silMiniScratch;
+      const silMint = this._silMintScratch;
+      const silAmber = this._silAmberScratch;
+      const silError = this._silErrorScratch;
+      silMini.length = 0;
+      silMint.length = 0;
+      silAmber.length = 0;
+      silError.length = 0;
+
+      for (let i = 0; i < nodes.length; i++) {
+        const n = nodes[i];
+        if (n.hasError) silError.push(n);
+        else if (n.status === 'open') silAmber.push(n);
+        else if (n.isRoot) silMint.push(n);
+        else silMini.push(n);
+      }
+
+      const fillBucket = (bucket, color) => {
+        if (bucket.length === 0) return;
+        ctx.fillStyle = color;
+        ctx.beginPath();
+        for (let i = 0; i < bucket.length; i++) {
+          const n = bucket[i];
+          ctx.rect(n.x + 4, n.cy - halfBarH, Math.max(8, n.w - 8), barH);
+        }
+        ctx.fill();
+      };
+
+      fillBucket(silMini, pal.miniNode);
+      fillBucket(silMint, pal.mint);
+      fillBucket(silAmber, pal.amber);
+      fillBucket(silError, pal.error);
+      return;
+    }
+
+    const openDots = this._openDotsScratch;
+    const errDots = this._errDotsScratch;
+    openDots.length = 0;
+    errDots.length = 0;
+
+    for (let i = 0; i < nodes.length; i++) {
+      const n = nodes[i];
+      if (n.hasError) {
+        errDots.push(n);
+      } else if (n.status === 'open') {
+        openDots.push(n);
+      }
+    }
+
+    if (errDots.length > 0) {
       ctx.beginPath();
-      ctx.roundRect(n.x - 5, n.y - 2, n.w + 10, n.h + 4, 6);
-      ctx.fillStyle = pal.selectFill;
-      ctx.fill();
-      ctx.strokeStyle = pal.mint;
-      ctx.lineWidth = 1.5 / Math.min(1.2, Math.max(0.5, z));
-      ctx.stroke();
-    } else if (hasError) {
-      ctx.beginPath();
-      ctx.roundRect(n.x - 3, n.y, n.w + 6, n.h, 5);
+      for (let i = 0; i < errDots.length; i++) {
+        const n = errDots[i];
+        ctx.roundRect(n.x - 3, n.y, n.w + 6, n.h, 5);
+      }
       ctx.fillStyle = pal.errorFill;
       ctx.fill();
-    } else if (isSelected || isLineMatch || isNoteAnchorTarget) {
-      ctx.beginPath();
-      ctx.roundRect(n.x - 3, n.y, n.w + 6, n.h, 5);
-      ctx.fillStyle = pal.selectFill;
-      ctx.fill();
-    } else if (isHovered) {
-      ctx.beginPath();
-      ctx.roundRect(n.x - 3, n.y, n.w + 6, n.h, 5);
-      ctx.fillStyle = pal.hoverFill;
-      ctx.fill();
     }
 
-    // Small open-goal or kernel-error indicator dot to the left of conclusion
-    if (hasError || isOpen) {
+    if (openDots.length > 0 || errDots.length > 0) {
       const dotScale = clamp(getTypographyMetrics().scale / 1.25, 0.85, 1.45);
-      ctx.beginPath();
-      ctx.arc(n.x - 6.5 * dotScale, n.cy, 2.8 * dotScale, 0, Math.PI * 2);
-      ctx.fillStyle = hasError ? pal.error : pal.amber;
-      ctx.fill();
+      const offX = 6.5 * dotScale;
+      const dotR = 2.8 * dotScale;
+      if (openDots.length > 0) {
+        ctx.beginPath();
+        for (let i = 0; i < openDots.length; i++) {
+          const n = openDots[i];
+          const cx = n.x - offX;
+          ctx.moveTo(cx + dotR, n.cy);
+          ctx.arc(cx, n.cy, dotR, 0, Math.PI * 2);
+        }
+        ctx.fillStyle = pal.amber;
+        ctx.fill();
+      }
+      if (errDots.length > 0) {
+        ctx.beginPath();
+        for (let i = 0; i < errDots.length; i++) {
+          const n = errDots[i];
+          const cx = n.x - offX;
+          ctx.moveTo(cx + dotR, n.cy);
+          ctx.arc(cx, n.cy, dotR, 0, Math.PI * 2);
+        }
+        ctx.fillStyle = pal.error;
+        ctx.fill();
+      }
+    }
+  }
+
+  _drawDynamicWorldOverrides(ctx, scene, viewBox, connsInView, stubsInView, capsInView, z, uiState, pal) {
+    const selId = uiState.selectedNodeId;
+    const hovId = uiState.hoveredNodeId;
+    const hovStubId = uiState.hoveredStubTargetId;
+    const hovCapTreeId = uiState.hoveredCapPortTreeId;
+    const dragCapTreeId = uiState.activeConnectDrag?.fromTreeId || null;
+    const selTrees = uiState.selectedTreeIds;
+
+    if (z < SILHOUETTE_LOD_THRESHOLD && selId) {
+      const selNode = scene.nodesById?.get(selId);
+      if (
+        selNode &&
+        !selNode.hasError &&
+        selNode.status !== 'open' &&
+        selNode.x + selNode.w >= viewBox.minX &&
+        selNode.x <= viewBox.maxX &&
+        selNode.y + selNode.h >= viewBox.minY &&
+        selNode.y <= viewBox.maxY
+      ) {
+        const barH = Math.max(2.5, 3.5 / Math.max(0.12, z));
+        ctx.fillStyle = pal.mint;
+        ctx.fillRect(selNode.x + 4, selNode.cy - barH * 0.5, Math.max(8, selNode.w - 8), barH);
+      }
     }
 
-    // Queue LOD-1 text for native screen-space rasterization so glyphs are never bitmap-scaled
-    if (!hasDom) {
-      canvasTextQueue.push(n);
+    if ((selId || hovId || hovStubId) && (connsInView.length > 0 || stubsInView.length > 0)) {
+      for (let i = 0; i < connsInView.length; i++) {
+        const conn = connsInView[i];
+        if (
+          conn.toId === selId ||
+          conn.fromId === selId ||
+          conn.toId === hovId ||
+          conn.toId === hovStubId
+        ) {
+          this._drawPinConnector(ctx, conn, uiState, pal);
+        }
+      }
+      for (let i = 0; i < stubsInView.length; i++) {
+        const st = stubsInView[i];
+        if (st.targetNodeId === selId || st.targetNodeId === hovId || st.targetNodeId === hovStubId) {
+          if (z >= SILHOUETTE_LOD_THRESHOLD) {
+            ctx.save();
+            ctx.beginPath();
+            ctx.roundRect(st.x, st.y + 1.5, st.w, st.h - 3, 5);
+            ctx.fillStyle = pal.bg;
+            ctx.fill();
+            ctx.restore();
+          }
+          this._drawPremiseStub(ctx, st, z, uiState, pal);
+        }
+      }
     }
 
-    ctx.restore();
+    if (selId) {
+      const selBar = scene.barsByNodeId?.get(selId);
+      if (selBar && selBar.x2 + selBar.ruleW + 16 >= viewBox.minX && selBar.x1 <= viewBox.maxX) {
+        this._drawInferenceBar(ctx, selBar, z, uiState, pal);
+      }
+    }
+
+    if (z >= 0.20 && (selTrees?.size > 0 || hovCapTreeId || dragCapTreeId)) {
+      for (let i = 0; i < capsInView.length; i++) {
+        const cap = capsInView[i];
+        if (
+          selTrees?.has(cap.treeId) ||
+          cap.treeId === hovCapTreeId ||
+          cap.treeId === dragCapTreeId
+        ) {
+          this._drawCaption(ctx, cap, z, uiState, pal);
+        }
+      }
+    }
   }
 
   _drawSelectedTreeFrame(ctx, tree, z, pal) {
@@ -812,102 +1345,879 @@ export class ForestRenderer {
     ctx.restore();
   }
 
-  // Renders all Canvas text at exact screen-space pixel sizes (`fontSize * zoom` under `dpr`)
-  // so zooming out and back in never triggers low-res glyph atlas caching in WebKit/Blink.
-  _drawScreenSpaceTypography(ctx, barsInView, stubsInView, capsInView, canvasTextQueue, metaArcs, camera, uiState, pal) {
-    const z = camera.zoom;
-    const toScreen = (wx, wy) => this.worldToScreen(wx, wy, camera);
+  _acquireChunkCanvas(w, h) {
+    const useSmall = w <= SMALL_CHUNK_DEV_PX && h <= SMALL_CHUNK_DEV_PX;
+    const pool = useSmall ? this._smallCanvasPool : this._largeCanvasPool;
+    const bucketPx = useSmall ? SMALL_CHUNK_DEV_PX : CHUNK_DEV_PX;
+    let c;
+    if (pool.length > 0) {
+      c = pool.pop();
+    } else {
+      c = document.createElement('canvas');
+      c.width = bucketPx;
+      c.height = bucketPx;
+      c._bucketPx = bucketPx;
+    }
+    this._activeChunkCanvasCount++;
+    return c;
+  }
 
-    const typo = getTypographyMetrics();
-
-    ctx.save();
-    ctx.textBaseline = 'middle';
-
-    // 1. Right-hand `bussproofs` Inference Rule Names
-    if (z >= 0.32) {
-      const rulePx = (typo.rulePx * z).toFixed(2);
-      ctx.font = `500 ${rulePx}px ${RULE_FAMILY}`;
-      ctx.textAlign = 'left';
-
-      for (let i = 0; i < barsInView.length; i++) {
-        const bar = barsInView[i];
-        if (!bar.ruleName) continue;
-        const isOpen = bar.status === 'open';
-        const isHoveredBar = Boolean(bar.canFold) && uiState.hoveredBarNodeId === bar.nodeId;
-        ctx.fillStyle = bar.hasError
-          ? pal.error
-          : isOpen
-            ? pal.amber
-            : (bar.folded || isHoveredBar)
-              ? pal.ruleFolded
-              : pal.rule;
-        const p = toScreen(bar.ruleX ?? (bar.x2 + 8), bar.y + 0.5);
-        ctx.fillText(bar.ruleName, p.x, p.y);
-      }
-
-      // 2. Theorem Captions
-      for (let i = 0; i < capsInView.length; i++) {
-        const cap = capsInView[i];
-        ctx.fillStyle = uiState.selectedTreeIds?.has(cap.treeId) ? pal.ink : pal.captionText;
-        const p = toScreen(cap.textX ?? (cap.x + 20), cap.cy + 0.5);
-        ctx.fillText(cap.text, p.x, p.y);
-      }
-
-      // 2b. Detached Premise Reference Stubs (`⊢ φ` above inference bar)
-      if (stubsInView.length > 0) {
-        const stubPx = (typo.stubPx * z).toFixed(2);
-        const stubScale = clamp(typo.scale / 1.25, 0.85, 1.45);
-        ctx.font = `${stubPx}px ${MATH_FAMILY}`;
-        ctx.textAlign = 'center';
-        for (let i = 0; i < stubsInView.length; i++) {
-          const st = stubsInView[i];
-          const isHighlighted =
-            uiState.selectedNodeId === st.targetNodeId ||
-            uiState.hoveredNodeId === st.targetNodeId ||
-            uiState.hoveredStubTargetId === st.targetNodeId;
-          ctx.fillStyle = st.status === 'error'
-            ? pal.error
-            : st.status === 'open'
-              ? pal.amber
-              : isHighlighted
-                ? pal.mint
-                : pal.inkCtx;
-          const p = toScreen(st.cx + 4 * stubScale, st.cy + 0.5);
-          ctx.fillText(st.text, p.x, p.y);
-        }
-        ctx.font = `500 ${rulePx}px ${RULE_FAMILY}`;
-      }
-
-      // 3. Coupled Metavariable Labels (when visible)
-      if (z >= 0.45 && (uiState.showLinks || (uiState.hoveredSymbol && uiState.hoveredSymbol.startsWith('?')))) {
-        ctx.textAlign = 'center';
-        ctx.fillStyle = pal.mint;
-        for (let i = 0; i < metaArcs.length; i++) {
-          const ml = metaArcs[i];
-          const midX = ml.labelX ?? ((ml.x1 + ml.x2) * 0.5);
-          const midY = ml.labelY ?? (Math.min(ml.y1, ml.y2) - 24);
-          const p = toScreen(midX, midY);
-          ctx.fillText(ml.metaVar, p.x, p.y);
+  _releaseMipTreeEntry(entry) {
+    if (!entry?.chunks) return;
+    for (const ch of entry.chunks.values()) {
+      if (ch && ch !== 'empty' && ch.canvas) {
+        this._activeChunkCanvasCount = Math.max(0, this._activeChunkCanvasCount - 1);
+        const isSmall = (ch.canvas._bucketPx || ch.canvas.width) <= SMALL_CHUNK_DEV_PX;
+        if (isSmall) {
+          if (this._smallCanvasPool.length < MAX_POOLED_SMALL_CANVASES) {
+            this._smallCanvasPool.push(ch.canvas);
+          }
+        } else if (this._largeCanvasPool.length < MAX_POOLED_LARGE_CANVASES) {
+          this._largeCanvasPool.push(ch.canvas);
         }
       }
     }
+    entry.chunks.clear();
+  }
 
-    // 4. LOD-1 Mathematical Sequents
-    if (canvasTextQueue.length > 0) {
-      const mathPx = (typo.mathPx * z).toFixed(2);
-      ctx.font = `${mathPx}px ${MATH_FAMILY}`;
-      ctx.textAlign = 'center';
-      for (let i = 0; i < canvasTextQueue.length; i++) {
-        const n = canvasTextQueue[i];
-        ctx.fillStyle = (n.hasError || n.status === 'error')
-          ? pal.error
-          : (n.status === 'open' ? pal.amber : pal.ink);
-        const p = toScreen(n.cx, n.cy + 0.5);
-        ctx.fillText(n.sequentText, p.x, p.y);
+  _clearMipTreeCache() {
+    for (const entry of this._mipTreeCache.values()) {
+      this._releaseMipTreeEntry(entry);
+    }
+    this._mipTreeCache.clear();
+    this._residentMipsByTreeId.clear();
+  }
+
+  _evictMipCacheIfNeeded(protectedEntry = null) {
+    while (
+      this._mipTreeCache.size > MAX_MIP_TREE_ENTRIES ||
+      this._activeChunkCanvasCount > MAX_CACHED_CHUNK_CANVASES
+    ) {
+      let victimKey = null;
+      let victimEntry = null;
+      for (const [k, ent] of this._mipTreeCache.entries()) {
+        if (ent !== protectedEntry) {
+          victimKey = k;
+          victimEntry = ent;
+          break;
+        }
+      }
+      if (!victimKey) break;
+      this._mipTreeCache.delete(victimKey);
+      const treeSet = this._residentMipsByTreeId.get(victimEntry.treeId);
+      if (treeSet) {
+        treeSet.delete(victimEntry);
+        if (treeSet.size === 0) this._residentMipsByTreeId.delete(victimEntry.treeId);
+      }
+      this._releaseMipTreeEntry(victimEntry);
+    }
+  }
+
+  _findBestChunkFallback(tree, chunkBox, excludeEntry, themeKey, dpr, zTarget) {
+    const treeSet = this._residentMipsByTreeId.get(tree.id);
+    if (!treeSet || treeSet.size === 0) return null;
+    const wantTextLod = zTarget >= SILHOUETTE_LOD_THRESHOLD;
+    let bestSame = null;
+    let bestSameScore = Infinity;
+    let bestCross = null;
+    let bestCrossDist = Infinity;
+
+    for (const cand of treeSet) {
+      if (
+        cand === excludeEntry ||
+        cand.geomId !== tree.geomId ||
+        cand.themeKey !== themeKey ||
+        cand.dpr !== dpr ||
+        !this._entryCoversView(cand, tree, chunkBox)
+      ) {
+        continue;
+      }
+      const candIsText = cand.zRender >= SILHOUETTE_LOD_THRESHOLD;
+      const dist = Math.abs(Math.log(cand.zRender / zTarget));
+      if (candIsText === wantTextLod) {
+        const score = cand.zRender >= zTarget ? dist : dist + 0.12;
+        if (score < bestSameScore) {
+          bestSameScore = score;
+          bestSame = cand;
+        }
+      } else if (dist < bestCrossDist) {
+        bestCrossDist = dist;
+        bestCross = cand;
+      }
+    }
+    return bestSame || bestCross;
+  }
+
+  _collectTreeNodesAndBarsInBox(tree, cMinX, cMinY, cMaxX, cMaxY, nodesOut, barsOut) {
+    nodesOut.length = 0;
+    barsOut.length = 0;
+    const tNodes = tree.treeNodes || [];
+    for (let i = 0; i < tNodes.length; i++) {
+      const n = tNodes[i];
+      if (n.x + n.w >= cMinX && n.x <= cMaxX && n.y + n.h >= cMinY && n.y <= cMaxY) {
+        nodesOut.push(n);
+      }
+    }
+    const tBars = tree.treeBars || [];
+    for (let i = 0; i < tBars.length; i++) {
+      const b = tBars[i];
+      const bRight = (b.ruleX ?? (b.x2 + 8)) + b.ruleW;
+      if (bRight >= cMinX && b.x1 <= cMaxX && b.y + 10 >= cMinY && b.y - 10 <= cMaxY) {
+        barsOut.push(b);
+      }
+    }
+  }
+
+  _drawInstantChunkVectorFallback(ctx, tree, chunkBox, dstX, dstY, dstW, dstH, camera, pal) {
+    if (dstW <= 0.25 || dstH <= 0.25) return;
+    const nodes = this._chunkNodesScratch;
+    const bars = this._chunkBarsScratch;
+    this._collectTreeNodesAndBarsInBox(
+      tree,
+      chunkBox.minX - 16,
+      chunkBox.minY - 16,
+      chunkBox.maxX + 16,
+      chunkBox.maxY + 16,
+      nodes,
+      bars,
+    );
+    if (nodes.length === 0 && bars.length === 0) return;
+
+    const z = camera.zoom;
+    const scaleDev = z * this.dpr;
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(dstX, dstY, dstW, dstH);
+    ctx.clip();
+    ctx.setTransform(
+      scaleDev,
+      0,
+      0,
+      scaleDev,
+      (this.width * 0.5 - camera.x * z) * this.dpr,
+      (this.height * 0.5 - camera.y * z) * this.dpr,
+    );
+    this._drawInferenceBarsBatch(ctx, bars, z, pal);
+    this._drawSequentNodesStaticBatch(ctx, nodes, 0.20, pal);
+    ctx.restore();
+  }
+
+  _getVisibleChunkRange(entry, tree, viewBox) {
+    const scaleDev = entry.scaleDev;
+    const rMinX = tree.rasterMinX;
+    const rMinY = tree.rasterMinY;
+    const cx0 = clamp(Math.floor(((viewBox.minX - rMinX) * scaleDev) / CHUNK_DEV_PX), 0, entry.cols - 1);
+    const cx1 = clamp(Math.floor(((viewBox.maxX - rMinX) * scaleDev) / CHUNK_DEV_PX), 0, entry.cols - 1);
+    const cy0 = clamp(Math.floor(((viewBox.minY - rMinY) * scaleDev) / CHUNK_DEV_PX), 0, entry.rows - 1);
+    const cy1 = clamp(Math.floor(((viewBox.maxY - rMinY) * scaleDev) / CHUNK_DEV_PX), 0, entry.rows - 1);
+    return { cx0, cx1, cy0, cy1 };
+  }
+
+  _entryCoversView(entry, tree, viewBox) {
+    const { cx0, cx1, cy0, cy1 } = this._getVisibleChunkRange(entry, tree, viewBox);
+    for (let cy = cy0; cy <= cy1; cy++) {
+      for (let cx = cx0; cx <= cx1; cx++) {
+        if (!entry.chunks.has(cy * entry.cols + cx)) {
+          return false;
+        }
+      }
+    }
+    return true;
+  }
+
+  _entryHasChunkAtWorld(entry, tree, wx, wy) {
+    const cx = clamp(Math.floor(((wx - tree.rasterMinX) * entry.scaleDev) / CHUNK_DEV_PX), 0, entry.cols - 1);
+    const cy = clamp(Math.floor(((wy - tree.rasterMinY) * entry.scaleDev) / CHUNK_DEV_PX), 0, entry.rows - 1);
+    const ch = entry.chunks.get(cy * entry.cols + cx);
+    return Boolean(ch && ch !== 'empty');
+  }
+
+  _materializeTreeChunk(entry, tree, cx, cy, pal) {
+    const idx = cy * entry.cols + cx;
+    const devX = cx * CHUNK_DEV_PX;
+    const devY = cy * CHUNK_DEV_PX;
+    const devW = Math.min(CHUNK_DEV_PX, entry.totalDevW - devX);
+    const devH = Math.min(CHUNK_DEV_PX, entry.totalDevH - devY);
+    if (devW <= 0 || devH <= 0) {
+      entry.chunks.set(idx, 'empty');
+      return 0;
+    }
+
+    const scaleDev = entry.scaleDev;
+    const zRender = entry.zRender;
+    const dpr = entry.dpr;
+    const padW = 18 / Math.max(0.15, zRender);
+    const cMinX = tree.rasterMinX + devX / scaleDev - padW;
+    const cMinY = tree.rasterMinY + devY / scaleDev - padW;
+    const cMaxX = tree.rasterMinX + (devX + devW) / scaleDev + padW;
+    const cMaxY = tree.rasterMinY + (devY + devH) / scaleDev + padW;
+
+    const nodes = this._chunkNodesScratch;
+    const bars = this._chunkBarsScratch;
+    const stubs = this._chunkStubsScratch;
+    const conns = this._chunkConnsScratch;
+    const caps = this._chunkCapsScratch;
+    this._collectTreeNodesAndBarsInBox(tree, cMinX, cMinY, cMaxX, cMaxY, nodes, bars);
+    stubs.length = 0;
+    conns.length = 0;
+    caps.length = 0;
+    const tStubs = tree.treeStubs || [];
+    for (let i = 0; i < tStubs.length; i++) {
+      const st = tStubs[i];
+      if (st.x + st.w >= cMinX && st.x <= cMaxX && st.y + st.h >= cMinY && st.y <= cMaxY) {
+        stubs.push(st);
+      }
+    }
+    const tConns = tree.treeConnectors || [];
+    for (let i = 0; i < tConns.length; i++) {
+      const cn = tConns[i];
+      const minX = Math.min(cn.x1, cn.x2);
+      const maxX = Math.max(cn.x1, cn.x2);
+      const minY = Math.min(cn.y1, cn.y2);
+      const maxY = Math.max(cn.y1, cn.y2);
+      if (maxX >= cMinX && minX <= cMaxX && maxY >= cMinY && minY <= cMaxY) {
+        conns.push(cn);
+      }
+    }
+    const cap = tree.treeCaption;
+    if (cap && cap.x + cap.w >= cMinX && cap.x <= cMaxX && cap.y + cap.h >= cMinY && cap.y <= cMaxY) {
+      caps.push(cap);
+    }
+
+    if (nodes.length === 0 && bars.length === 0 && stubs.length === 0 && conns.length === 0 && caps.length === 0) {
+      entry.chunks.set(idx, 'empty');
+      return 0;
+    }
+
+    const chunkCanvas = this._acquireChunkCanvas(devW, devH);
+    const cctx = chunkCanvas.getContext('2d');
+    cctx.setTransform(1, 0, 0, 1, 0, 0);
+    cctx.clearRect(0, 0, Math.min(chunkCanvas.width, devW + 2), Math.min(chunkCanvas.height, devH + 2));
+
+    cctx.save();
+    cctx.beginPath();
+    cctx.rect(0, 0, devW, devH);
+    cctx.clip();
+
+    // 1. World-space static vectors
+    cctx.save();
+    cctx.setTransform(
+      scaleDev,
+      0,
+      0,
+      scaleDev,
+      -(tree.rasterMinX * scaleDev + devX),
+      -(tree.rasterMinY * scaleDev + devY),
+    );
+    this._drawStaticWorldInk(cctx, conns, stubs, bars, caps, nodes, zRender, pal);
+    cctx.restore();
+
+    // 2. Screen-space crisp 2-pass tokenized typography
+    if (zRender >= 0.24) {
+      cctx.save();
+      cctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      const cssOriginX = devX / dpr;
+      const cssOriginY = devY / dpr;
+      const rMinX = tree.rasterMinX;
+      const rMinY = tree.rasterMinY;
+      const posScratch = this._screenPosScratch;
+      const toChunkCss = (wx, wy) => {
+        posScratch.x = (wx - rMinX) * zRender - cssOriginX;
+        posScratch.y = (wy - rMinY) * zRender - cssOriginY;
+        return posScratch;
+      };
+      this._drawStaticTypography(
+        cctx,
+        bars,
+        stubs,
+        caps,
+        zRender >= SILHOUETTE_LOD_THRESHOLD ? nodes : null,
+        zRender,
+        toChunkCss,
+        pal,
+      );
+      cctx.restore();
+    }
+
+    cctx.restore();
+
+    entry.chunks.set(idx, { canvas: chunkCanvas, devX, devY, devW, devH });
+    return Math.max(1, nodes.length);
+  }
+
+  _blitChunk(ctx, ch, treeOriginDevX, treeOriginDevY, ox, oy, ratio, isExact1to1) {
+    if (isExact1to1) {
+      ctx.drawImage(ch.canvas, 0, 0, ch.devW, ch.devH, ox + ch.devX, oy + ch.devY, ch.devW, ch.devH);
+    } else {
+      const dstX = treeOriginDevX + ch.devX * ratio;
+      const dstY = treeOriginDevY + ch.devY * ratio;
+      const dstW = ch.devW * ratio;
+      const dstH = ch.devH * ratio;
+      if (dstW > 0.25 && dstH > 0.25) {
+        ctx.drawImage(ch.canvas, 0, 0, ch.devW, ch.devH, dstX, dstY, dstW, dstH);
+      }
+    }
+  }
+
+  _blitMipTreeEntry(ctx, entry, tree, viewBox, camera) {
+    const z = camera.zoom;
+    const dpr = this.dpr;
+    const ratio = z / entry.zRender;
+    const isExact1to1 = Math.abs(ratio - 1) < 1e-6;
+    const treeOriginDevX = (this.width * 0.5 + (tree.rasterMinX - camera.x) * z) * dpr;
+    const treeOriginDevY = (this.height * 0.5 + (tree.rasterMinY - camera.y) * z) * dpr;
+    const ox = isExact1to1 ? Math.round(treeOriginDevX) : 0;
+    const oy = isExact1to1 ? Math.round(treeOriginDevY) : 0;
+
+    const { cx0, cx1, cy0, cy1 } = this._getVisibleChunkRange(entry, tree, viewBox);
+    for (let cy = cy0; cy <= cy1; cy++) {
+      for (let cx = cx0; cx <= cx1; cx++) {
+        const ch = entry.chunks.get(cy * entry.cols + cx);
+        if (ch && ch !== 'empty') {
+          this._blitChunk(ctx, ch, treeOriginDevX, treeOriginDevY, ox, oy, ratio, isExact1to1);
+        }
+      }
+    }
+  }
+
+  _renderTiledForestInk(ctx, scene, viewBox, camera, uiState, pal, isZooming) {
+    const z = camera.zoom;
+    const dpr = this.dpr;
+    const themeKey = uiState.theme || 'dark';
+
+    let zTarget = z;
+    let zKey = `exact:${z.toFixed(4)}`;
+    if (isZooming) {
+      const { bucket, zMip } = quantizeZoomCeiling(z);
+      zTarget = zMip;
+      zKey = `mip:${bucket}`;
+    }
+
+    const budgetMs = isZooming ? ZOOM_TILE_BUDGET_MS : SETTLE_TILE_BUDGET_MS;
+    const maxNodesBudget = isZooming ? ZOOM_MAX_RASTER_NODES_PER_FRAME : SETTLE_MAX_RASTER_NODES_PER_FRAME;
+    const maxChunksBudget = isZooming ? ZOOM_MAX_NEW_CHUNKS_PER_FRAME : SETTLE_MAX_NEW_CHUNKS_PER_FRAME;
+    let buildElapsedMs = 0;
+    let builtChunksCount = 0;
+    let rasterizedNodesCount = 0;
+    let pendingUpgrade = false;
+
+    ctx.save();
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    // Hardware single-cycle GPU bilinear filtering (avoids expensive 16-tap bicubic shader across 30 Retina chunks)
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = 'low';
+
+    const trees = scene.trees;
+    for (let tIdx = 0; tIdx < trees.length; tIdx++) {
+      const tree = trees[tIdx];
+      if (
+        tree.rasterMaxX < viewBox.minX ||
+        tree.rasterMinX > viewBox.maxX ||
+        tree.rasterMaxY < viewBox.minY ||
+        tree.rasterMinY > viewBox.maxY
+      ) {
+        continue;
+      }
+
+      const cacheKey = `${tree.id}|${tree.geomId}|${themeKey}|${dpr}|${zKey}`;
+      let entry = this._mipTreeCache.get(cacheKey);
+      if (entry) {
+        // Refresh LRU order
+        this._mipTreeCache.delete(cacheKey);
+        this._mipTreeCache.set(cacheKey, entry);
+      } else {
+        let treeSet = this._residentMipsByTreeId.get(tree.id);
+        if (treeSet) {
+          // Immediately recycle any obsolete `geomId` chunks for this tree (e.g. during detached-branch drag
+          // or fold toggle) so stale geometries never evict sibling trees' valid cached chunks!
+          for (const oldEnt of treeSet) {
+            if (oldEnt.geomId !== tree.geomId) {
+              this._mipTreeCache.delete(oldEnt.key);
+              treeSet.delete(oldEnt);
+              this._releaseMipTreeEntry(oldEnt);
+            }
+          }
+        } else {
+          treeSet = new Set();
+          this._residentMipsByTreeId.set(tree.id, treeSet);
+        }
+
+        const scaleDev = zTarget * dpr;
+        const totalDevW = Math.max(1, Math.ceil((tree.rasterRelMaxX - tree.rasterRelMinX) * scaleDev));
+        const totalDevH = Math.max(1, Math.ceil((tree.rasterRelMaxY - tree.rasterRelMinY) * scaleDev));
+        entry = {
+          key: cacheKey,
+          treeId: tree.id,
+          geomId: tree.geomId,
+          themeKey,
+          dpr,
+          zRender: zTarget,
+          scaleDev,
+          totalDevW,
+          totalDevH,
+          cols: Math.max(1, Math.ceil(totalDevW / CHUNK_DEV_PX)),
+          rows: Math.max(1, Math.ceil(totalDevH / CHUNK_DEV_PX)),
+          chunks: new Map(),
+        };
+        this._mipTreeCache.set(cacheKey, entry);
+        treeSet.add(entry);
+      }
+
+      const { cx0, cx1, cy0, cy1 } = this._getVisibleChunkRange(entry, tree, viewBox);
+      let missingChunks = 0;
+      for (let cy = cy0; cy <= cy1; cy++) {
+        for (let cx = cx0; cx <= cx1; cx++) {
+          if (!entry.chunks.has(cy * entry.cols + cx)) {
+            missingChunks++;
+          }
+        }
+      }
+
+      if (missingChunks === 0) {
+        this._blitMipTreeEntry(ctx, entry, tree, viewBox, camera);
+        continue;
+      }
+
+      // Chunk-granular time-slicing & fallback:
+      // Even on 16,000px-wide multi-chunk BDD trees or zoom-out edge exposure, strictly cap rasterization
+      // per VSync frame and seamlessly fill deferred chunks from resident mip levels (or 0.05ms vector preview).
+      const ratio = z / entry.zRender;
+      const isExact1to1 = Math.abs(ratio - 1) < 1e-6;
+      const treeOriginDevX = (this.width * 0.5 + (tree.rasterMinX - camera.x) * z) * dpr;
+      const treeOriginDevY = (this.height * 0.5 + (tree.rasterMinY - camera.y) * z) * dpr;
+      const ox = Math.round(treeOriginDevX);
+      const oy = Math.round(treeOriginDevY);
+      const chunkBox = this._chunkBoxScratch;
+
+      for (let cy = cy0; cy <= cy1; cy++) {
+        for (let cx = cx0; cx <= cx1; cx++) {
+          const idx = cy * entry.cols + cx;
+          let ch = entry.chunks.get(idx);
+
+          if (ch === undefined) {
+            const overBudget =
+              builtChunksCount >= 1 &&
+              (builtChunksCount >= maxChunksBudget ||
+                rasterizedNodesCount >= maxNodesBudget ||
+                buildElapsedMs >= budgetMs);
+
+            if (!overBudget) {
+              const t0 = performance.now();
+              const builtNodes = this._materializeTreeChunk(entry, tree, cx, cy, pal);
+              buildElapsedMs += performance.now() - t0;
+              if (builtNodes > 0) {
+                builtChunksCount++;
+                rasterizedNodesCount += builtNodes;
+              }
+              this._evictMipCacheIfNeeded(entry);
+              ch = entry.chunks.get(idx);
+            } else {
+              const devX = cx * CHUNK_DEV_PX;
+              const devY = cy * CHUNK_DEV_PX;
+              const devW = Math.min(CHUNK_DEV_PX, entry.totalDevW - devX);
+              const devH = Math.min(CHUNK_DEV_PX, entry.totalDevH - devY);
+              if (devW <= 0 || devH <= 0) {
+                entry.chunks.set(idx, 'empty');
+                continue;
+              }
+              chunkBox.minX = Math.max(viewBox.minX, tree.rasterMinX + devX / entry.scaleDev);
+              chunkBox.minY = Math.max(viewBox.minY, tree.rasterMinY + devY / entry.scaleDev);
+              chunkBox.maxX = Math.min(viewBox.maxX, tree.rasterMinX + (devX + devW) / entry.scaleDev);
+              chunkBox.maxY = Math.min(viewBox.maxY, tree.rasterMinY + (devY + devH) / entry.scaleDev);
+              if (chunkBox.maxX > chunkBox.minX && chunkBox.maxY > chunkBox.minY) {
+                const dstX = isExact1to1 ? (ox + devX) : (treeOriginDevX + devX * ratio);
+                const dstY = isExact1to1 ? (oy + devY) : (treeOriginDevY + devY * ratio);
+                const dstW = isExact1to1 ? devW : (devW * ratio);
+                const dstH = isExact1to1 ? devH : (devH * ratio);
+                const fallback = this._findBestChunkFallback(tree, chunkBox, entry, themeKey, dpr, zTarget);
+                if (fallback) {
+                  if (dstW > 0.25 && dstH > 0.25) {
+                    ctx.save();
+                    ctx.beginPath();
+                    ctx.rect(dstX, dstY, dstW, dstH);
+                    ctx.clip();
+                    this._blitMipTreeEntry(ctx, fallback, tree, chunkBox, camera);
+                    ctx.restore();
+                  }
+                } else {
+                  this._drawInstantChunkVectorFallback(ctx, tree, chunkBox, dstX, dstY, dstW, dstH, camera, pal);
+                }
+              }
+              pendingUpgrade = true;
+              continue;
+            }
+          }
+
+          if (ch && ch !== 'empty') {
+            this._blitChunk(ctx, ch, treeOriginDevX, treeOriginDevY, ox, oy, ratio, isExact1to1);
+          }
+        }
       }
     }
 
     ctx.restore();
+
+    this.hasPendingMipUpgrade = pendingUpgrade;
+  }
+
+  // Renders static proof typography (rule names, captions, premise stubs, and rich 2-pass tokenized sequents)
+  // at exact pixel sizes (`fontSize * z` under `dpr`) for both direct rendering and offscreen tree chunks.
+  _drawStaticTypography(ctx, bars, stubs, caps, sequentNodes, z, toCssPos, pal, hoveredSymbol = '') {
+    const typo = getTypographyMetrics();
+    const rulePxNum = typo.rulePx * z;
+    const rulePx = rulePxNum.toFixed(2);
+
+    ctx.save();
+    ctx.textBaseline = 'middle';
+
+    // 1. Right-hand `bussproofs` Inference Rule Names (culled below legible screen pixel height)
+    if (rulePxNum >= MIN_LEGIBLE_RULE_PX && bars.length > 0) {
+      ctx.font = `500 ${rulePx}px ${RULE_FAMILY}`;
+      ctx.textAlign = 'left';
+      let lastFill = '';
+
+      for (let i = 0; i < bars.length; i++) {
+        const bar = bars[i];
+        if (!bar.ruleName) continue;
+        const fill = bar.hasError
+          ? pal.error
+          : bar.status === 'open'
+            ? pal.amber
+            : bar.folded
+              ? pal.ruleFolded
+              : pal.rule;
+        if (fill !== lastFill) {
+          ctx.fillStyle = fill;
+          lastFill = fill;
+        }
+        const p = toCssPos(bar.ruleX ?? (bar.x2 + 8), bar.y + 0.5);
+        ctx.fillText(bar.ruleName, p.x, p.y);
+      }
+    }
+
+    // 2. Theorem Captions
+    if (z >= 0.24 && caps.length > 0) {
+      ctx.font = `500 ${rulePx}px ${RULE_FAMILY}`;
+      ctx.textAlign = 'left';
+      ctx.fillStyle = pal.captionText;
+      for (let i = 0; i < caps.length; i++) {
+        const cap = caps[i];
+        const p = toCssPos(cap.textX ?? (cap.x + 20), cap.cy + 0.5);
+        ctx.fillText(cap.text, p.x, p.y);
+      }
+    }
+
+    // 2b. Detached Premise Reference Stubs (`⊢ φ` above inference bar)
+    if (z >= SILHOUETTE_LOD_THRESHOLD && stubs.length > 0) {
+      const stubPx = (typo.stubPx * z).toFixed(2);
+      const stubScale = clamp(typo.scale / 1.25, 0.85, 1.45);
+      ctx.font = `${stubPx}px ${MATH_FAMILY}`;
+      ctx.textAlign = 'center';
+      let lastFill = '';
+      for (let i = 0; i < stubs.length; i++) {
+        const st = stubs[i];
+        const fill = st.status === 'error'
+          ? pal.error
+          : st.status === 'open'
+            ? pal.amber
+            : pal.inkCtx;
+        if (fill !== lastFill) {
+          ctx.fillStyle = fill;
+          lastFill = fill;
+        }
+        const p = toCssPos(st.cx + 4 * stubScale, st.cy + 0.5);
+        ctx.fillText(st.text, p.x, p.y);
+      }
+    }
+
+    // 3. Rich 2-Pass Tokenized Mathematical Sequents (`normal` pass + `italic` pass -> only 2 `ctx.font` assignments!)
+    if (sequentNodes && sequentNodes.length > 0) {
+      this._drawSequentTypographyBatch(ctx, sequentNodes, z, toCssPos, typo, pal, hoveredSymbol);
+    }
+
+    ctx.restore();
+  }
+
+  _drawSequentTypographyBatch(ctx, nodes, z, toCssPos, typo, pal, hoveredSymbol = '') {
+    const mathPxNum = typo.mathPx * z;
+    const mathPx = mathPxNum.toFixed(2);
+    const metaUnderlines = this._metaUnderlineScratch;
+    metaUnderlines.length = 0;
+
+    ctx.textAlign = 'left';
+
+    // Pass A: Upright normal runs (operators, turnstile `⊢`, numbers, delimiters, keywords, metavariables)
+    ctx.font = `${mathPx}px ${MATH_FAMILY}`;
+    let lastFill = '';
+    for (let i = 0; i < nodes.length; i++) {
+      const n = nodes[i];
+      const seqLayout = n.seqLayout || (n.seqLayout = layoutSequentRuns(buildSequentParts(n, true)));
+      const runs = seqLayout.normalRuns;
+      const p = toCssPos(n.cx, n.cy + 0.5);
+      const cx = p.x;
+      const cy = p.y;
+      const isErr = Boolean(n.hasError || n.status === 'error');
+      const isOpen = !isErr && n.status === 'open';
+
+      for (let r = 0; r < runs.length; r++) {
+        const run = runs[r];
+        const fill = (hoveredSymbol && run.subexpr === hoveredSymbol) || run.tone === 'meta'
+          ? pal.mint
+          : run.tone === 'ctx'
+            ? pal.inkCtx
+            : run.tone === 'turnstile'
+              ? (isErr ? pal.error : pal.ink)
+              : (isErr ? pal.error : (isOpen ? pal.amber : pal.ink));
+        if (fill !== lastFill) {
+          ctx.fillStyle = fill;
+          lastFill = fill;
+        }
+        ctx.fillText(run.text, cx + run.x * z, cy);
+      }
+
+      if (seqLayout.metaUnderlines.length > 0) {
+        const uy = cy + mathPxNum * 0.5;
+        for (let m = 0; m < seqLayout.metaUnderlines.length; m++) {
+          const mu = seqLayout.metaUnderlines[m];
+          metaUnderlines.push(cx + mu.x0 * z, cx + mu.x1 * z, uy);
+        }
+      }
+    }
+
+    // Pass B: Italic variable runs (`.m-var`)
+    ctx.font = `italic ${mathPx}px ${MATH_FAMILY}`;
+    lastFill = '';
+    for (let i = 0; i < nodes.length; i++) {
+      const n = nodes[i];
+      const runs = n.seqLayout.italicRuns;
+      if (runs.length === 0) continue;
+      const p = toCssPos(n.cx, n.cy + 0.5);
+      const cx = p.x;
+      const cy = p.y;
+      const isErr = Boolean(n.hasError || n.status === 'error');
+      const isOpen = !isErr && n.status === 'open';
+
+      for (let r = 0; r < runs.length; r++) {
+        const run = runs[r];
+        const fill = (hoveredSymbol && run.subexpr === hoveredSymbol)
+          ? pal.mint
+          : run.tone === 'ctx'
+            ? pal.inkCtx
+            : (isErr ? pal.error : (isOpen ? pal.amber : pal.ink));
+        if (fill !== lastFill) {
+          ctx.fillStyle = fill;
+          lastFill = fill;
+        }
+        ctx.fillText(run.text, cx + run.x * z, cy);
+      }
+    }
+
+    // Pass C: Dashed mint underlines for shared metavariables (`?m`)
+    if (metaUnderlines.length > 0) {
+      ctx.save();
+      ctx.setLineDash([2.5, 2]);
+      ctx.strokeStyle = pal.mint;
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      for (let i = 0; i < metaUnderlines.length; i += 3) {
+        ctx.moveTo(metaUnderlines[i], metaUnderlines[i + 2]);
+        ctx.lineTo(metaUnderlines[i + 1], metaUnderlines[i + 2]);
+      }
+      ctx.stroke();
+      ctx.restore();
+    }
+  }
+
+  _drawDynamicScreenTypography(ctx, scene, viewBox, stubsInView, capsInView, nodesInView, metaArcs, camera, uiState, pal, useTileCache = false) {
+    const z = camera.zoom;
+    const typo = getTypographyMetrics();
+    const rulePxNum = typo.rulePx * z;
+    const rulePx = rulePxNum.toFixed(2);
+    const hovBarNodeId = uiState.hoveredBarNodeId;
+    const selId = uiState.selectedNodeId;
+    const hovId = uiState.hoveredNodeId;
+    const hovStubId = uiState.hoveredStubTargetId;
+    const hovCapTreeId = uiState.hoveredCapPortTreeId;
+    const dragCapTreeId = uiState.activeConnectDrag?.fromTreeId || null;
+    const selTrees = uiState.selectedTreeIds;
+
+    ctx.save();
+    ctx.textBaseline = 'middle';
+
+    // 1. Hovered foldable bar rule label override (O(1) lookup via scene.barsByNodeId)
+    if (hovBarNodeId && rulePxNum >= MIN_LEGIBLE_RULE_PX) {
+      const hovBar = scene.barsByNodeId?.get(hovBarNodeId);
+      if (
+        hovBar &&
+        hovBar.canFold &&
+        hovBar.ruleName &&
+        !hovBar.hasError &&
+        hovBar.status !== 'open' &&
+        hovBar.x2 + hovBar.ruleW + 16 >= viewBox.minX &&
+        hovBar.x1 <= viewBox.maxX
+      ) {
+        ctx.font = `500 ${rulePx}px ${RULE_FAMILY}`;
+        ctx.textAlign = 'left';
+        ctx.fillStyle = pal.ruleFolded;
+        const p = this.worldToScreen(hovBar.ruleX ?? (hovBar.x2 + 8), hovBar.y + 0.5, camera);
+        ctx.fillText(hovBar.ruleName, p.x, p.y);
+      }
+    }
+
+    // 2. Selected / port-hovered theorem caption text redraw (since caption pill was redrawn opaque on top)
+    if (z >= 0.24 && (selTrees?.size > 0 || hovCapTreeId || dragCapTreeId)) {
+      ctx.font = `500 ${rulePx}px ${RULE_FAMILY}`;
+      ctx.textAlign = 'left';
+      for (let i = 0; i < capsInView.length; i++) {
+        const cap = capsInView[i];
+        const isSel = Boolean(selTrees?.has(cap.treeId));
+        if (isSel || cap.treeId === hovCapTreeId || cap.treeId === dragCapTreeId) {
+          ctx.fillStyle = isSel ? pal.ink : pal.captionText;
+          const p = this.worldToScreen(cap.textX ?? (cap.x + 20), cap.cy + 0.5, camera);
+          ctx.fillText(cap.text, p.x, p.y);
+        }
+      }
+    }
+
+    // 3. Highlighted premise stub text redraw
+    if (z >= SILHOUETTE_LOD_THRESHOLD && (selId || hovId || hovStubId) && stubsInView.length > 0) {
+      const stubPx = (typo.stubPx * z).toFixed(2);
+      const stubScale = clamp(typo.scale / 1.25, 0.85, 1.45);
+      ctx.font = `${stubPx}px ${MATH_FAMILY}`;
+      ctx.textAlign = 'center';
+      for (let i = 0; i < stubsInView.length; i++) {
+        const st = stubsInView[i];
+        if (st.targetNodeId === selId || st.targetNodeId === hovId || st.targetNodeId === hovStubId) {
+          ctx.fillStyle = st.status === 'error'
+            ? pal.error
+            : st.status === 'open'
+              ? pal.amber
+              : pal.mint;
+          const p = this.worldToScreen(st.cx + 4 * stubScale, st.cy + 0.5, camera);
+          ctx.fillText(st.text, p.x, p.y);
+        }
+      }
+    }
+
+    // 4. Coupled Metavariable Arc Labels
+    if (z >= 0.45 && metaArcs.length > 0 && (uiState.showLinks || (uiState.hoveredSymbol && uiState.hoveredSymbol.startsWith('?')))) {
+      ctx.font = `500 ${rulePx}px ${RULE_FAMILY}`;
+      ctx.textAlign = 'center';
+      ctx.fillStyle = pal.mint;
+      for (let i = 0; i < metaArcs.length; i++) {
+        const ml = metaArcs[i];
+        const midX = ml.labelX ?? ((ml.x1 + ml.x2) * 0.5);
+        const midY = ml.labelY ?? (Math.min(ml.y1, ml.y2) - 24);
+        const p = this.worldToScreen(midX, midY, camera);
+        ctx.fillText(ml.metaVar, p.x, p.y);
+      }
+    }
+
+    // 5. Subexpression Hover Linked Glyph Recolor (tiled mode only; direct mode colors `run.subexpr === sym` natively,
+    //    and the translucent mint pill + border sits cleanly in the underlay behind all static proof ink!)
+    if (useTileCache && z >= SILHOUETTE_LOD_THRESHOLD && uiState.hoveredSymbol && nodesInView.length > 0) {
+      this._drawHoveredSubexprTiledGlyphs(ctx, scene, nodesInView, camera, uiState, typo, pal);
+    }
+
+    ctx.restore();
+  }
+
+  _drawHoveredSubexprUnderlayPills(ctx, nodesInView, z, sym, compactGamma, pal) {
+    const typo = getTypographyMetrics();
+    const pillH = Math.max(7 / z, typo.mathPx * 1.12);
+    const halfPillH = pillH * 0.5;
+    const radius = Math.min(5 / z, typo.mathPx * 0.2);
+    const minW = 4 / z;
+    let count = 0;
+
+    ctx.beginPath();
+    for (let i = 0; i < nodesInView.length; i++) {
+      const n = nodesInView[i];
+      if (!n.sequentText || !n.sequentText.includes(sym)) continue;
+      const seqLayout = n.seqLayout || (n.seqLayout = layoutSequentRuns(buildSequentParts(n, compactGamma)));
+      const boxes = seqLayout.subexprBoxes;
+      if (!boxes || boxes.length === 0) continue;
+
+      const py0 = n.cy + 0.5 - halfPillH;
+      for (let b = 0; b < boxes.length; b++) {
+        const box = boxes[b];
+        if (box.sym !== sym) continue;
+        const px0 = n.cx + box.pillX0;
+        const pw = Math.max(minW, box.pillX1 - box.pillX0);
+        ctx.roundRect(px0, py0, pw, pillH, radius);
+        count++;
+      }
+    }
+    if (count === 0) return;
+
+    ctx.fillStyle = pal.selectFill;
+    ctx.fill();
+    ctx.strokeStyle = pal.treeSelectStroke;
+    ctx.lineWidth = 1 / z;
+    ctx.stroke();
+  }
+
+  _drawHoveredSubexprTiledGlyphs(ctx, scene, nodesInView, camera, uiState, typo, pal) {
+    const sym = uiState.hoveredSymbol;
+    if (!sym || sym.startsWith('?')) return; // `?meta` is already `pal.mint` in cached tiles!
+
+    const z = camera.zoom;
+    const dpr = this.dpr;
+    const themeKey = uiState.theme || 'dark';
+    const exactZKey = !uiState.zoomInteracting ? `exact:${z.toFixed(4)}` : '';
+    const mathPx = (typo.mathPx * z).toFixed(2);
+    const normalFont = `${mathPx}px ${MATH_FAMILY}`;
+    const italicFont = `italic ${mathPx}px ${MATH_FAMILY}`;
+
+    const compactGamma = uiState.compactGamma !== false;
+    ctx.textAlign = 'left';
+    let activeFont = '';
+
+    for (let i = 0; i < nodesInView.length; i++) {
+      const n = nodesInView[i];
+      if (!n.sequentText || !n.sequentText.includes(sym)) continue;
+      const seqLayout = n.seqLayout || (n.seqLayout = layoutSequentRuns(buildSequentParts(n, compactGamma)));
+      const boxes = seqLayout.subexprBoxes;
+      if (!boxes || boxes.length === 0) continue;
+
+      let cx = 0;
+      let cy = 0;
+      let hasCenter = false;
+
+      for (let b = 0; b < boxes.length; b++) {
+        const box = boxes[b];
+        if (box.sym !== sym || box.tone === 'meta') continue;
+        if (!hasCenter) {
+          const tree = exactZKey && scene.treesById ? scene.treesById.get(n.treeId) : null;
+          const exactEntry = tree ? this._mipTreeCache.get(`${tree.id}|${tree.geomId}|${themeKey}|${dpr}|${exactZKey}`) : null;
+          if (exactEntry && this._entryHasChunkAtWorld(exactEntry, tree, n.cx, n.cy)) {
+            const ox = Math.round((this.width * 0.5 + (tree.rasterMinX - camera.x) * z) * dpr);
+            const oy = Math.round((this.height * 0.5 + (tree.rasterMinY - camera.y) * z) * dpr);
+            cx = ox / dpr + (n.cx - tree.rasterMinX) * z;
+            cy = oy / dpr + (n.cy + 0.5 - tree.rasterMinY) * z;
+          } else {
+            const p = this.worldToScreen(n.cx, n.cy + 0.5, camera);
+            cx = p.x;
+            cy = p.y;
+          }
+          hasCenter = true;
+        }
+
+        const wantFont = box.isVar ? italicFont : normalFont;
+        if (wantFont !== activeFont) {
+          ctx.font = wantFont;
+          activeFont = wantFont;
+        }
+        const gx = cx + box.x0 * z;
+        // Neutralize underlying white/dark glyph AA strictly through the glyph stencil (zero opaque box!)
+        ctx.globalAlpha = 0.68;
+        ctx.fillStyle = pal.bg;
+        ctx.fillText(box.sym, gx, cy);
+        ctx.globalAlpha = 1;
+        ctx.fillStyle = pal.mint;
+        ctx.fillText(box.sym, gx, cy);
+      }
+    }
   }
 
   _drawPinConnector(ctx, conn, uiState, pal) {
@@ -1048,59 +2358,10 @@ export class ForestRenderer {
     return clean.length > maxChars ? `${clean.slice(0, maxChars - 1)}…` : clean;
   }
 
-  _syncVirtualizedDOM(nodesInView, domCandidateSet, notesInView, camera, uiState, hasSequents = false) {
-    for (const [id, el] of this.mountedNodes.entries()) {
-      if (!domCandidateSet.has(id)) {
-        el.remove();
-        this.mountedNodes.delete(id);
-      }
-    }
-
+  _syncVirtualizedNotes(notesInView, camera, uiState, hasSequents = false) {
     const z = camera.zoom;
     const typo = getTypographyMetrics();
     const zKey = `${z.toFixed(3)}|${typo.scale.toFixed(3)}`;
-    const fontPx = `${(typo.mathPx * z).toFixed(2)}px`;
-    const linePx = `${(typo.nodeH * z).toFixed(2)}px`;
-
-    for (let i = 0; i < nodesInView.length; i++) {
-      const n = nodesInView[i];
-      if (!domCandidateSet.has(n.id)) continue;
-
-      let el = this.mountedNodes.get(n.id);
-      const sig = `${n.sequentText}|${n.status}|${Boolean(n.hasError)}|${uiState.compactGamma}|${uiState.hoveredSymbol}`;
-
-      if (!el) {
-        el = document.createElement('div');
-        el.className = 'v-sequent-row';
-        el.dataset.nodeId = n.id;
-        this.domOverlay.appendChild(el);
-        this.mountedNodes.set(n.id, el);
-      }
-
-      if (el.dataset.sig !== sig) {
-        el.dataset.sig = sig;
-        const stateCls = n.hasError ? ' is-error' : (n.status === 'open' ? ' is-open' : '');
-        el.className = `v-sequent-row${stateCls}`;
-        el.innerHTML = formatSequentHTML(n, uiState.compactGamma, uiState.hoveredSymbol);
-      }
-
-      // Render glyphs at native screen-space font size (no CSS `scale()` bitmap stretching!)
-      const sizeKey = `${n.w}|${n.h}|${zKey}`;
-      if (el.dataset.sizeKey !== sizeKey) {
-        el.dataset.sizeKey = sizeKey;
-        el.style.width = `${(n.w * z).toFixed(2)}px`;
-        el.style.height = `${(n.h * z).toFixed(2)}px`;
-        el.style.fontSize = fontPx;
-        el.style.lineHeight = linePx;
-      }
-
-      const { x: sx, y: sy } = this.worldToScreen(n.x, n.y, camera);
-      const posKey = `${sx.toFixed(2)},${sy.toFixed(2)}`;
-      if (el.dataset.posKey !== posKey) {
-        el.dataset.posKey = posKey;
-        el.style.transform = `translate(${sx.toFixed(2)}px, ${sy.toFixed(2)}px)`;
-      }
-    }
 
     // Sync Flat Modern Whiteboard Notes at native screen-space font scale
     const noteSet = new Set(notesInView.map((nt) => nt.id));
@@ -1244,16 +2505,14 @@ export class ForestRenderer {
     }
   }
 
-  _renderMinimap(scene, viewBox, uiState, pal) {
-    const mctx = this.miniCtx;
-    const mw = this.minimapCanvas.width;
-    const mh = this.minimapCanvas.height;
-    if (mw === 0 || mh === 0) return;
-
-    mctx.save();
-    mctx.clearRect(0, 0, mw, mh);
-    mctx.fillStyle = pal.miniBg;
-    mctx.fillRect(0, 0, mw, mh);
+  _ensureMinimapBaseLayer(scene, mw, mh, uiState, pal) {
+    const selTreesKey = uiState.selectedTreeIds?.size > 0
+      ? [...uiState.selectedTreeIds].sort().join(',')
+      : '';
+    const baseKey = `${scene.layoutId || 0}|${scene.bars.length}|${mw}|${mh}|${this.dpr}|${uiState.theme || 'dark'}|${uiState.selectedNodeId || ''}|${selTreesKey}`;
+    if (this._minimapBaseKey === baseKey && this._minimapBaseCanvas && this._minimapBaseTransform) {
+      return this._minimapBaseTransform;
+    }
 
     const b = scene.bounds;
     const worldW = Math.max(400, b.maxX - b.minX + 200);
@@ -1261,25 +2520,114 @@ export class ForestRenderer {
     const scale = Math.min(mw / worldW, mh / worldH);
     const cx = (b.minX + b.maxX) * 0.5;
     const cy = (b.minY + b.maxY) * 0.5;
+    const transform = { scale, cx, cy, mw, mh };
 
-    const toMiniX = (wx) => (wx - cx) * scale + mw * 0.5;
-    const toMiniY = (wy) => (wy - cy) * scale + mh * 0.5;
-    this.minimapTransform = { scale, cx, cy, mw, mh };
+    if (!this._minimapBaseCanvas && typeof document !== 'undefined') {
+      this._minimapBaseCanvas = document.createElement('canvas');
+      this._minimapBaseCtx = this._minimapBaseCanvas.getContext('2d', { alpha: false });
+    }
+    const bCanvas = this._minimapBaseCanvas;
+    const bctx = this._minimapBaseCtx;
+    if (!bCanvas || !bctx) {
+      return transform;
+    }
 
-    // Draw inference bars in minimap for true `bussproofs` silhouette
+    if (bCanvas.width !== mw || bCanvas.height !== mh) {
+      bCanvas.width = mw;
+      bCanvas.height = mh;
+    }
+
+    bctx.fillStyle = pal.miniBg;
+    bctx.fillRect(0, 0, mw, mh);
+
+    const halfMw = mw * 0.5;
+    const halfMh = mh * 0.5;
+    const barH = Math.max(1.2, this.dpr);
+    const selNodeId = uiState.selectedNodeId;
+    const selTreeIds = uiState.selectedTreeIds;
+    const hasSelTrees = Boolean(selTreeIds && selTreeIds.size > 0);
+
+    // Draw standard bars in one batched path, then overlay open/selected/error bars
+    bctx.fillStyle = pal.miniNode;
+    bctx.beginPath();
+    let hasStandard = false;
+    const openIdxs = [];
+    const mintIdxs = [];
+    const errIdxs = [];
+
     for (let i = 0; i < scene.bars.length; i++) {
       const bar = scene.bars[i];
-      mctx.fillStyle = bar.hasError
-        ? pal.error
-        : bar.status === 'open'
-          ? pal.amber
-          : (bar.nodeId === uiState.selectedNodeId || uiState.selectedTreeIds?.has(bar.treeId))
-            ? pal.mint
-            : pal.miniNode;
-      const x = toMiniX(bar.x1);
-      const y = toMiniY(bar.y);
-      const w = Math.max(2, (bar.x2 - bar.x1) * scale);
-      mctx.fillRect(x, y, w, Math.max(1.2, this.dpr));
+      if (bar.hasError) {
+        errIdxs.push(i);
+      } else if (bar.status === 'open') {
+        openIdxs.push(i);
+      } else if (bar.nodeId === selNodeId || (hasSelTrees && selTreeIds.has(bar.treeId))) {
+        mintIdxs.push(i);
+      } else {
+        const x = (bar.x1 - cx) * scale + halfMw;
+        const y = (bar.y - cy) * scale + halfMh;
+        const w = Math.max(2, (bar.x2 - bar.x1) * scale);
+        bctx.rect(x, y, w, barH);
+        hasStandard = true;
+      }
+    }
+    if (hasStandard) bctx.fill();
+
+    const fillIndexedBars = (idxs, color) => {
+      if (idxs.length === 0) return;
+      bctx.fillStyle = color;
+      bctx.beginPath();
+      for (let k = 0; k < idxs.length; k++) {
+        const bar = scene.bars[idxs[k]];
+        const x = (bar.x1 - cx) * scale + halfMw;
+        const y = (bar.y - cy) * scale + halfMh;
+        const w = Math.max(2, (bar.x2 - bar.x1) * scale);
+        bctx.rect(x, y, w, barH);
+      }
+      bctx.fill();
+    };
+    fillIndexedBars(mintIdxs, pal.mint);
+    fillIndexedBars(openIdxs, pal.amber);
+    fillIndexedBars(errIdxs, pal.error);
+
+    this._minimapBaseKey = baseKey;
+    this._minimapBaseTransform = transform;
+    return transform;
+  }
+
+  _renderMinimap(scene, viewBox, uiState, pal) {
+    const mctx = this.miniCtx;
+    const mw = this.minimapCanvas.width;
+    const mh = this.minimapCanvas.height;
+    if (mw === 0 || mh === 0) return;
+
+    mctx.save();
+    const transform = this._ensureMinimapBaseLayer(scene, mw, mh, uiState, pal);
+    const { scale, cx, cy } = transform;
+    const toMiniX = (wx) => (wx - cx) * scale + mw * 0.5;
+    const toMiniY = (wy) => (wy - cy) * scale + mh * 0.5;
+    this.minimapTransform = transform;
+
+    if (this._minimapBaseCanvas && this._minimapBaseKey) {
+      mctx.drawImage(this._minimapBaseCanvas, 0, 0);
+    } else {
+      mctx.clearRect(0, 0, mw, mh);
+      mctx.fillStyle = pal.miniBg;
+      mctx.fillRect(0, 0, mw, mh);
+      for (let i = 0; i < scene.bars.length; i++) {
+        const bar = scene.bars[i];
+        mctx.fillStyle = bar.hasError
+          ? pal.error
+          : bar.status === 'open'
+            ? pal.amber
+            : (bar.nodeId === uiState.selectedNodeId || uiState.selectedTreeIds?.has(bar.treeId))
+              ? pal.mint
+              : pal.miniNode;
+        const x = toMiniX(bar.x1);
+        const y = toMiniY(bar.y);
+        const w = Math.max(2, (bar.x2 - bar.x1) * scale);
+        mctx.fillRect(x, y, w, Math.max(1.2, this.dpr));
+      }
     }
 
     // Draw whiteboard notes in minimap

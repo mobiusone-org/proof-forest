@@ -5,13 +5,97 @@
 
 import { SpatialRTree } from './rtree.js';
 import { getTreeOffset, setTreeOffset, NOTE_BASE_WIDTH, NOTE_BASE_MIN_HEIGHT } from './history.js';
-import { buildSequentParts, measureSequentPx, measureStubPx, measureRulePx, getTypographyMetrics } from './math.js';
+import { buildSequentParts, layoutSequentRuns, measureStubPx, measureRulePx, getTypographyMetrics } from './math.js';
 
 const RULE_GAP_X = 8;       // Gap between right end of inference bar and rule label
 const BAR_PAD_X = 5;        // Slight overhang of horizontal fraction line past text
 
 const TREE_GAP_X = 140;     // Horizontal breathing room between distinct theorem trees
 const TREE_GAP_Y = 130;     // Vertical breathing room between theorem rows
+
+let nextSceneLayoutId = 0;
+let nextTreeGeomId = 0;
+const forestIndexCache = new WeakMap();
+const treeLocalLayoutCache = new WeakMap();
+
+function populateTreeLocalMap(tree, rawNodesById, localMapsByTree) {
+  const localMap = new Map();
+  const tNodes = tree.nodes || [];
+  for (let j = 0; j < tNodes.length; j++) {
+    const n = tNodes[j];
+    localMap.set(n.id, n);
+    rawNodesById.set(n.id, n);
+  }
+  localMapsByTree.set(tree, localMap);
+  return localMap;
+}
+
+function getOrBuildForestMaps(forest) {
+  const trees = forest.trees || [];
+  const firstTree = trees.length > 0 ? trees[0] : null;
+  const lastTree = trees.length > 0 ? trees[trees.length - 1] : null;
+  const cached = forestIndexCache.get(forest);
+  if (
+    cached &&
+    cached.treeCount === trees.length &&
+    cached.firstTree === firstTree &&
+    cached.lastTree === lastTree
+  ) {
+    return cached;
+  }
+
+  const rawNodesById = new Map();
+  const rawTreesById = new Map();
+  const localMapsByTree = new WeakMap();
+
+  for (let i = 0; i < trees.length; i++) {
+    const tree = trees[i];
+    rawTreesById.set(tree.id, tree);
+    populateTreeLocalMap(tree, rawNodesById, localMapsByTree);
+  }
+
+  const entry = {
+    treeCount: trees.length,
+    firstTree,
+    lastTree,
+    rawNodesById,
+    rawTreesById,
+    localMapsByTree,
+  };
+  forestIndexCache.set(forest, entry);
+  return entry;
+}
+
+function collectTreeMapSliceSig(treeNodes, localMap, keys, sep, formatVal) {
+  if (keys.length === 0) return '';
+  const matched = [];
+  if (keys.length <= treeNodes.length) {
+    for (let i = 0; i < keys.length; i++) {
+      const k = keys[i];
+      if (!localMap.has(k)) continue;
+      const entry = formatVal(k);
+      if (entry) matched.push(entry);
+    }
+    if (matched.length > 1) matched.sort();
+  } else {
+    for (let i = 0; i < treeNodes.length; i++) {
+      const entry = formatVal(treeNodes[i].id);
+      if (entry) matched.push(entry);
+    }
+  }
+  return matched.join(sep);
+}
+
+function computeTreeLocalSig(tree, localMap, orientation, compactGamma, typoScaleKey, foldedNodes, foldedKeys, nodeOffsets, pinKeys, draggingPinnedId) {
+  const treeNodes = tree.nodes || [];
+  const foldPart = collectTreeMapSliceSig(treeNodes, localMap, foldedKeys, ',', (k) => (foldedNodes[k] ? k : ''));
+  const pinPart = collectTreeMapSliceSig(treeNodes, localMap, pinKeys, ';', (k) => {
+    const off = nodeOffsets[k];
+    return off ? `${k}:${off.x},${off.y}` : '';
+  });
+  const dragPart = draggingPinnedId && localMap.has(draggingPinnedId) ? draggingPinnedId : '';
+  return `${orientation}|${compactGamma ? 1 : 0}|${typoScaleKey}|${treeNodes.length}|${tree.verdict || ''}|${tree.declKind || ''}|${tree.name || ''}|${foldPart}|${pinPart}|${dragPart}`;
+}
 
 function formatStubText(goal) {
   const g = String(goal || '⊤').trim();
@@ -37,6 +121,8 @@ export function computeForestLayout(forest, layout = null, options = {}) {
   const barOffsetY = Math.round(6.5 * typo.scale);
 
   const nodesById = new Map();
+  const barsByNodeId = new Map();
+  const nodesBySourceLine = new Map();
   const treesById = new Map();
   const visibleNodes = [];
   const bars = [];
@@ -50,8 +136,12 @@ export function computeForestLayout(forest, layout = null, options = {}) {
 
   if (!forest || !forest.trees) {
     return {
+      layoutId: ++nextSceneLayoutId,
       nodesById,
+      barsByNodeId,
+      nodesBySourceLine,
       treesById,
+      trees: [],
       visibleNodes,
       bars,
       stubs,
@@ -67,22 +157,38 @@ export function computeForestLayout(forest, layout = null, options = {}) {
     };
   }
 
-  // Pass 1: Build local relative `bussproofs` geometry for every tree around local origin (0, 0)
-  const builtTrees = [];
-  const rawNodesById = new Map();
-  const rawTreesById = new Map();
+  // Pass 1: Build or reuse cached local relative `bussproofs` geometry for every tree around local origin (0, 0)
+  const placedTrees = [];
+  const { rawNodesById, rawTreesById, localMapsByTree } = getOrBuildForestMaps(forest);
+  const foldedKeys = Object.keys(foldedNodes);
+  const pinKeys = Object.keys(nodeOffsets);
+  const typoScaleKey = typo.scale.toFixed(4);
+  const capOffset = Math.round(22 * typo.scale);
 
   for (let tIdx = 0; tIdx < forest.trees.length; tIdx++) {
     const tree = forest.trees[tIdx];
-    rawTreesById.set(tree.id, tree);
-    const localMap = new Map();
-    for (const n of tree.nodes) {
-      localMap.set(n.id, n);
-      rawNodesById.set(n.id, n);
-    }
+    const localMap = localMapsByTree.get(tree) || populateTreeLocalMap(tree, rawNodesById, localMapsByTree);
 
-    const rootRaw = localMap.get(tree.rootId) || tree.nodes[0];
+    const rootRaw = localMap.get(tree.rootId) || tree.nodes?.[0];
     if (!rootRaw) continue;
+
+    const sig = computeTreeLocalSig(
+      tree,
+      localMap,
+      orientation,
+      compactGamma,
+      typoScaleKey,
+      foldedNodes,
+      foldedKeys,
+      nodeOffsets,
+      pinKeys,
+      draggingPinnedId,
+    );
+    const cachedTree = treeLocalLayoutCache.get(tree);
+    if (cachedTree && cachedTree.sig === sig) {
+      placedTrees.push({ bt: cachedTree.bt, baseX: 0, baseY: 0 });
+      continue;
+    }
 
     const localNodes = [];
     const localBars = [];
@@ -103,8 +209,10 @@ export function computeForestLayout(forest, layout = null, options = {}) {
       const n = localMap.get(nodeId);
       if (!n) return null;
 
+      const nodeStartIdx = localNodes.length;
       const seqParts = buildSequentParts(n, compactGamma);
-      const textW = measureSequentPx(seqParts.fullText);
+      const seqLayout = layoutSequentRuns(seqParts);
+      const textW = seqLayout.width;
       const cardW = Math.max(44, textW + 12);
       const cardH = NODE_H;
 
@@ -180,6 +288,7 @@ export function computeForestLayout(forest, layout = null, options = {}) {
         treeUsedAxioms: Array.isArray(tree.usedAxioms) ? tree.usedAxioms : [],
         declKind: tree.declKind,
         sequentText: seqParts.fullText,
+        seqLayout,
         localCx: conclCx,
         localCy: localY,
         pinAccumX: ownPinX,
@@ -189,9 +298,9 @@ export function computeForestLayout(forest, layout = null, options = {}) {
         hiddenCount,
         isRoot: nodeId === rootRaw.id,
         isPinned,
-        children: childSubtrees,
       };
       localNodes.push(nodeObj);
+      const nodeEndIdx = localNodes.length;
 
       // Inference bar spans strictly across the conclusion AND all immediate premise slots
       // (both inline sequents and detached-premise `⊢ φ` reference stubs!)
@@ -220,7 +329,6 @@ export function computeForestLayout(forest, layout = null, options = {}) {
         folded: isFolded,
         hiddenCount,
       };
-      nodeObj.barRef = barObj;
       localBars.push(barObj);
 
       // Compute exact subtree horizontal & vertical bounds (including right-hand rule label!)
@@ -256,7 +364,9 @@ export function computeForestLayout(forest, layout = null, options = {}) {
 
       return {
         root: nodeObj,
-        allNodes: collectSubtreeNodes(nodeObj),
+        children: childSubtrees,
+        nodeStartIdx,
+        nodeEndIdx,
         minX,
         maxX,
         minY,
@@ -266,33 +376,24 @@ export function computeForestLayout(forest, layout = null, options = {}) {
 
     function shiftSubtreeX(sub, dx) {
       if (dx === 0) return;
-      for (const nd of sub.allNodes) {
-        nd.localCx += dx;
-        if (nd.barRef) {
-          nd.barRef.localX1 += dx;
-          nd.barRef.localX2 += dx;
-        }
+      for (let k = sub.nodeStartIdx; k < sub.nodeEndIdx; k++) {
+        localNodes[k].localCx += dx;
+        localBars[k].localX1 += dx;
+        localBars[k].localX2 += dx;
       }
       sub.minX += dx;
       sub.maxX += dx;
     }
 
-    function collectSubtreeNodes(rootObj, out = []) {
-      out.push(rootObj);
-      for (const ch of rootObj.children) {
-        collectSubtreeNodes(ch.root, out);
-      }
-      return out;
-    }
-
     // Propagate parent manual pin offsets down to descendants
-    function propagatePins(nodeObj, parentPinX, parentPinY) {
+    function propagatePins(sub, parentPinX, parentPinY) {
+      const nodeObj = sub.root;
       const totalPinX = parentPinX + (nodeObj.pinOffset ? nodeObj.pinOffset.x : 0);
       const totalPinY = parentPinY + (nodeObj.pinOffset ? nodeObj.pinOffset.y : 0);
       nodeObj.pinAccumX = totalPinX;
       nodeObj.pinAccumY = totalPinY;
-      for (const ch of nodeObj.children) {
-        propagatePins(ch.root, totalPinX, totalPinY);
+      for (let i = 0; i < sub.children.length; i++) {
+        propagatePins(sub.children[i], totalPinX, totalPinY);
       }
     }
 
@@ -302,7 +403,7 @@ export function computeForestLayout(forest, layout = null, options = {}) {
     // Re-center so the root conclusion sits cleanly at localCx = 0
     const rootShift = -builtRoot.root.localCx;
     shiftSubtreeX(builtRoot, rootShift);
-    propagatePins(builtRoot.root, 0, 0);
+    propagatePins(builtRoot, 0, 0);
 
     // Ensure caption width below root (+ link port when reusable) is respected in horizontal bounds!
     const captionText = tree.verdict === 'axiomatic'
@@ -315,9 +416,60 @@ export function computeForestLayout(forest, layout = null, options = {}) {
     const finalMinY = orientation === 'gentzen' ? builtRoot.minY : builtRoot.minY - CAPTION_SPACE_Y;
     const finalMaxY = orientation === 'gentzen' ? builtRoot.maxY + CAPTION_SPACE_Y : builtRoot.maxY;
 
-    builtTrees.push({
+    // Precompute full local raster bounds (including detached branch pinAccumX/Y, rule labels, stubs & caption)
+    let rMinX = Infinity, rMinY = Infinity, rMaxX = -Infinity, rMaxY = -Infinity;
+    for (let i = 0; i < localNodes.length; i++) {
+      const nd = localNodes[i];
+      const cx = nd.localCx + nd.pinAccumX;
+      const cy = nd.localCy + nd.pinAccumY;
+      const leftExtra = (nd.status === 'open' || nd.hasError) ? Math.round(12 * typo.scale) : 0;
+      const x0 = cx - nd.w * 0.5 - leftExtra;
+      const x1 = cx + nd.w * 0.5;
+      const y0 = cy - nd.h * 0.5;
+      const y1 = cy + nd.h * 0.5;
+      if (x0 < rMinX) rMinX = x0;
+      if (x1 > rMaxX) rMaxX = x1;
+      if (y0 < rMinY) rMinY = y0;
+      if (y1 > rMaxY) rMaxY = y1;
+    }
+    for (let i = 0; i < localBars.length; i++) {
+      const lb = localBars[i];
+      const px = lb.nodeRef.pinAccumX;
+      const py = lb.nodeRef.pinAccumY;
+      const x0 = lb.localX1 + px;
+      const x1 = lb.localX2 + px + ruleGapX + lb.ruleW;
+      const y0 = lb.localY + py - 10;
+      const y1 = lb.localY + py + 10;
+      if (x0 < rMinX) rMinX = x0;
+      if (x1 > rMaxX) rMaxX = x1;
+      if (y0 < rMinY) rMinY = y0;
+      if (y1 > rMaxY) rMaxY = y1;
+    }
+    for (let i = 0; i < localConns.length; i++) {
+      const lc = localConns[i];
+      if (!lc.childRef.isPinned) continue;
+      const scx = lc.childRef.localCx + lc.parentRef.pinAccumX;
+      const scy = lc.childRef.localCy + lc.parentRef.pinAccumY;
+      if (scx - lc.stubW * 0.5 < rMinX) rMinX = scx - lc.stubW * 0.5;
+      if (scx + lc.stubW * 0.5 > rMaxX) rMaxX = scx + lc.stubW * 0.5;
+      if (scy - NODE_H * 0.5 < rMinY) rMinY = scy - NODE_H * 0.5;
+      if (scy + NODE_H * 0.5 > rMaxY) rMaxY = scy + NODE_H * 0.5;
+    }
+    const rootNd = builtRoot.root;
+    const rootRelCx = rootNd.localCx + rootNd.pinAccumX;
+    const rootRelTop = rootNd.localCy + rootNd.pinAccumY - rootNd.h * 0.5;
+    const capRelCy = orientation === 'gentzen'
+      ? rootRelTop + rootNd.h + capOffset
+      : rootRelTop - capOffset;
+    if (rootRelCx - captionW * 0.5 < rMinX) rMinX = rootRelCx - captionW * 0.5;
+    if (rootRelCx + captionW * 0.5 > rMaxX) rMaxX = rootRelCx + captionW * 0.5;
+    if (capRelCy - CAPTION_H * 0.5 < rMinY) rMinY = capRelCy - CAPTION_H * 0.5;
+    if (capRelCy + CAPTION_H * 0.5 > rMaxY) rMaxY = capRelCy + CAPTION_H * 0.5;
+
+    const bt = {
+      geomId: ++nextTreeGeomId,
       tree,
-      builtRoot,
+      rootId: rootNd.id,
       localNodes,
       localBars,
       localConns,
@@ -328,20 +480,27 @@ export function computeForestLayout(forest, layout = null, options = {}) {
       localMaxX: finalMaxX,
       localMinY: finalMinY,
       localMaxY: finalMaxY,
+      rasterRelMinX: Math.floor(rMinX) - 16,
+      rasterRelMinY: Math.floor(rMinY) - 16,
+      rasterRelMaxX: Math.ceil(rMaxX) + 16,
+      rasterRelMaxY: Math.ceil(rMaxY) + 16,
       width: finalMaxX - finalMinX,
       height: finalMaxY - finalMinY,
-    });
+    };
+    treeLocalLayoutCache.set(tree, { sig, bt });
+    placedTrees.push({ bt, baseX: 0, baseY: 0 });
   }
 
   // Pass 2: Guaranteed Non-Overlapping 2D Shelf Packing for all unpinned trees
   let maxSingleW = 600;
   let totalArea = 0;
-  for (const bt of builtTrees) {
+  for (let i = 0; i < placedTrees.length; i++) {
+    const bt = placedTrees[i].bt;
     if (bt.width > maxSingleW) maxSingleW = bt.width;
     totalArea += (bt.width + TREE_GAP_X) * (bt.height + TREE_GAP_Y);
   }
   // Choose balanced shelf width: single row for small 2-3 theorem presets, clean multi-row grid for larger forests
-  const targetRowWidth = builtTrees.length <= 3
+  const targetRowWidth = placedTrees.length <= 3
     ? Infinity
     : Math.max(maxSingleW + 100, Math.sqrt(totalArea) * 1.45);
 
@@ -349,16 +508,18 @@ export function computeForestLayout(forest, layout = null, options = {}) {
   let curRow = [];
   let curRowW = 0;
 
-  for (const bt of builtTrees) {
+  for (let i = 0; i < placedTrees.length; i++) {
+    const pt = placedTrees[i];
+    const bt = pt.bt;
     const manualOff = getTreeOffset(layout, bt.tree);
     if (manualOff && Number.isFinite(manualOff.x) && Number.isFinite(manualOff.y)) continue; // User-dragged trees keep their explicit world coordinates
     if (curRow.length > 0 && curRowW + TREE_GAP_X + bt.width > targetRowWidth) {
       rows.push(curRow);
-      curRow = [bt];
+      curRow = [pt];
       curRowW = bt.width;
     } else {
       if (curRow.length > 0) curRowW += TREE_GAP_X;
-      curRow.push(bt);
+      curRow.push(pt);
       curRowW += bt.width;
     }
   }
@@ -371,37 +532,46 @@ export function computeForestLayout(forest, layout = null, options = {}) {
     // Aligning all roots in a shelf at `rootY = rowTopY - min(localMinY)` aligns their conclusion baselines!
     let minLocalY = 0;
     let maxLocalBottom = 0;
-    for (const bt of row) {
-      if (bt.localMinY < minLocalY) minLocalY = bt.localMinY;
-      if (bt.localMaxY > maxLocalBottom) maxLocalBottom = bt.localMaxY;
+    for (const pt of row) {
+      if (pt.bt.localMinY < minLocalY) minLocalY = pt.bt.localMinY;
+      if (pt.bt.localMaxY > maxLocalBottom) maxLocalBottom = pt.bt.localMaxY;
     }
     const baselineY = rowTopY - minLocalY;
     let cursorLeftX = 0;
 
-    for (const bt of row) {
-      bt.baseX = Math.round(cursorLeftX - bt.localMinX);
-      bt.baseY = Math.round(baselineY);
-      cursorLeftX += bt.width + TREE_GAP_X;
+    for (const pt of row) {
+      pt.baseX = Math.round(cursorLeftX - pt.bt.localMinX);
+      pt.baseY = Math.round(baselineY);
+      cursorLeftX += pt.bt.width + TREE_GAP_X;
     }
     rowTopY = baselineY + maxLocalBottom + TREE_GAP_Y;
   }
 
   // Apply explicit rootOffset from SidecarLayout for any manually moved trees
-  for (const bt of builtTrees) {
-    const manualOff = getTreeOffset(layout, bt.tree);
+  for (let i = 0; i < placedTrees.length; i++) {
+    const pt = placedTrees[i];
+    const manualOff = getTreeOffset(layout, pt.bt.tree);
     if (manualOff && Number.isFinite(manualOff.x) && Number.isFinite(manualOff.y)) {
-      bt.baseX = manualOff.x;
-      bt.baseY = manualOff.y;
+      pt.baseX = manualOff.x;
+      pt.baseY = manualOff.y;
     }
   }
 
   // Pass 3: Materialize world-space nodes, inference bars, detached-pin connectors, and captions
-  for (const bt of builtTrees) {
+  const sceneTrees = [];
+  for (let pIdx = 0; pIdx < placedTrees.length; pIdx++) {
+    const { bt, baseX, baseY } = placedTrees[pIdx];
     let tMinX = Infinity, tMinY = Infinity, tMaxX = -Infinity, tMaxY = -Infinity;
+    const treeNodes = [];
+    const treeBars = [];
+    const treeStubs = [];
+    const treeConnectors = [];
+    let treeCaption = null;
 
-    for (const nd of bt.localNodes) {
-      const cx = bt.baseX + nd.localCx + nd.pinAccumX;
-      const cy = bt.baseY + nd.localCy + nd.pinAccumY;
+    for (let i = 0; i < bt.localNodes.length; i++) {
+      const nd = bt.localNodes[i];
+      const cx = baseX + nd.localCx + nd.pinAccumX;
+      const cy = baseY + nd.localCy + nd.pinAccumY;
       const x = cx - nd.w * 0.5;
       const y = cy - nd.h * 0.5;
 
@@ -414,6 +584,15 @@ export function computeForestLayout(forest, layout = null, options = {}) {
       };
       nodesById.set(worldNode.id, worldNode);
       visibleNodes.push(worldNode);
+      treeNodes.push(worldNode);
+      if (worldNode.sourceLine > 0) {
+        let bucket = nodesBySourceLine.get(worldNode.sourceLine);
+        if (!bucket) {
+          bucket = [];
+          nodesBySourceLine.set(worldNode.sourceLine, bucket);
+        }
+        bucket.push(worldNode);
+      }
 
       if (x < tMinX) tMinX = x;
       if (y < tMinY) tMinY = y;
@@ -421,14 +600,15 @@ export function computeForestLayout(forest, layout = null, options = {}) {
       if (y + nd.h > tMaxY) tMaxY = y + nd.h;
     }
 
-    for (const lb of bt.localBars) {
+    for (let i = 0; i < bt.localBars.length; i++) {
+      const lb = bt.localBars[i];
       const owner = nodesById.get(lb.nodeRef.id);
       if (!owner) continue;
 
       // Recompute bar span in world space around owner & any unpinned visible premises
-      let x1 = bt.baseX + lb.localX1 + lb.nodeRef.pinAccumX;
-      let x2 = bt.baseX + lb.localX2 + lb.nodeRef.pinAccumX;
-      const y = bt.baseY + lb.localY + lb.nodeRef.pinAccumY;
+      const x1 = baseX + lb.localX1 + lb.nodeRef.pinAccumX;
+      const x2 = baseX + lb.localX2 + lb.nodeRef.pinAccumX;
+      const y = baseY + lb.localY + lb.nodeRef.pinAccumY;
 
       // Only draw an inference bar when the node is justified or folded or explicitly sorry;
       // in `bussproofs`, every tactic step (including `exact`, `rfl`, `omega`, `sorry`) has its rule line!
@@ -450,6 +630,8 @@ export function computeForestLayout(forest, layout = null, options = {}) {
         hiddenCount: lb.hiddenCount,
       };
       bars.push(barWorld);
+      treeBars.push(barWorld);
+      barsByNodeId.set(owner.id, barWorld);
 
       if (x1 < tMinX) tMinX = x1;
       if (x2 + ruleGapX + lb.ruleW > tMaxX) tMaxX = x2 + ruleGapX + lb.ruleW;
@@ -459,14 +641,15 @@ export function computeForestLayout(forest, layout = null, options = {}) {
 
     // Emit Reference Stubs (`⊢ φ`) above the inference bar + Bezier leader connectors
     // whenever a premise branch has been manually detached onto the whiteboard!
-    for (const lc of bt.localConns) {
+    for (let i = 0; i < bt.localConns.length; i++) {
+      const lc = bt.localConns[i];
       const childW = nodesById.get(lc.childRef.id);
       const parentW = nodesById.get(lc.parentRef.id);
       if (!childW || !parentW) continue;
       if (!childW.isPinned) continue;
 
-      const stubCx = bt.baseX + lc.childRef.localCx + lc.parentRef.pinAccumX;
-      const stubCy = bt.baseY + lc.childRef.localCy + lc.parentRef.pinAccumY;
+      const stubCx = baseX + lc.childRef.localCx + lc.parentRef.pinAccumX;
+      const stubCy = baseY + lc.childRef.localCy + lc.parentRef.pinAccumY;
       const stubW = lc.stubW;
       const stubH = NODE_H;
 
@@ -485,6 +668,7 @@ export function computeForestLayout(forest, layout = null, options = {}) {
         h: stubH,
       };
       stubs.push(stubObj);
+      treeStubs.push(stubObj);
       if (stubObj.x < tMinX) tMinX = stubObj.x;
       if (stubObj.x + stubObj.w > tMaxX) tMaxX = stubObj.x + stubObj.w;
       if (stubObj.y < tMinY) tMinY = stubObj.y;
@@ -521,7 +705,7 @@ export function computeForestLayout(forest, layout = null, options = {}) {
         orient = 'horizontal';
       }
 
-      connectors.push({
+      const connObj = {
         id: `pin_conn_${parentW.id}_${childW.id}`,
         fromId: parentW.id,
         toId: childW.id,
@@ -531,12 +715,13 @@ export function computeForestLayout(forest, layout = null, options = {}) {
         y2,
         orient,
         status: childW.status,
-      });
+      };
+      connectors.push(connObj);
+      treeConnectors.push(connObj);
     }
 
-    const rootPlaced = nodesById.get(bt.builtRoot.root.id);
+    const rootPlaced = nodesById.get(bt.rootId);
     if (rootPlaced) {
-      const capOffset = Math.round(22 * typo.scale);
       const capY = orientation === 'gentzen'
         ? rootPlaced.y + rootPlaced.h + capOffset
         : rootPlaced.y - capOffset;
@@ -563,20 +748,39 @@ export function computeForestLayout(forest, layout = null, options = {}) {
       };
       captions.push(capObj);
       captionsByTreeId.set(bt.tree.id, capObj);
+      treeCaption = capObj;
+      tMinX = Math.min(tMinX, capObj.x);
+      tMaxX = Math.max(tMaxX, capObj.x + capObj.w);
       tMinY = Math.min(tMinY, capObj.y);
       tMaxY = Math.max(tMaxY, capObj.y + capObj.h);
     }
 
-    treesById.set(bt.tree.id, {
+    const treeSceneObj = {
       ...bt.tree,
+      geomId: bt.geomId,
       rootPlaced,
-      baseX: bt.baseX,
-      baseY: bt.baseY,
+      baseX,
+      baseY,
       minX: tMinX,
       minY: tMinY,
       maxX: tMaxX,
       maxY: tMaxY,
-    });
+      rasterRelMinX: bt.rasterRelMinX,
+      rasterRelMinY: bt.rasterRelMinY,
+      rasterRelMaxX: bt.rasterRelMaxX,
+      rasterRelMaxY: bt.rasterRelMaxY,
+      rasterMinX: baseX + bt.rasterRelMinX,
+      rasterMinY: baseY + bt.rasterRelMinY,
+      rasterMaxX: baseX + bt.rasterRelMaxX,
+      rasterMaxY: baseY + bt.rasterRelMaxY,
+      treeNodes,
+      treeBars,
+      treeStubs,
+      treeConnectors,
+      treeCaption,
+    };
+    treesById.set(bt.tree.id, treeSceneObj);
+    sceneTrees.push(treeSceneObj);
   }
 
   function resolveSequentAnchor(anchorNodeId) {
@@ -649,6 +853,10 @@ export function computeForestLayout(forest, layout = null, options = {}) {
             cp2y: ep.cp2y,
             x2: ep.x2,
             y2: ep.y2,
+            minX: Math.min(ep.x1, ep.cp1x, ep.cp2x, ep.x2) - 10,
+            minY: Math.min(ep.y1, ep.cp1y, ep.cp2y, ep.y2) - 10,
+            maxX: Math.max(ep.x1, ep.cp1x, ep.cp2x, ep.x2) + 10,
+            maxY: Math.max(ep.y1, ep.cp1y, ep.cp2y, ep.y2) + 10,
           });
         }
       }
@@ -678,6 +886,10 @@ export function computeForestLayout(forest, layout = null, options = {}) {
             y2: ep.y2,
             labelX: ep.labelX,
             labelY: ep.labelY,
+            minX: Math.min(ep.x1, ep.cp1x, ep.cp2x, ep.x2, ep.labelX - 42) - 10,
+            minY: Math.min(ep.y1, ep.cp1y, ep.cp2y, ep.y2, ep.labelY - 14) - 10,
+            maxX: Math.max(ep.x1, ep.cp1x, ep.cp2x, ep.x2, ep.labelX + 42) + 10,
+            maxY: Math.max(ep.y1, ep.cp1y, ep.cp2y, ep.y2, ep.labelY + 14) + 10,
           });
         }
       }
@@ -912,8 +1124,12 @@ export function computeForestLayout(forest, layout = null, options = {}) {
   rtree.load(spatialItems);
 
   return {
+    layoutId: ++nextSceneLayoutId,
     nodesById,
+    barsByNodeId,
+    nodesBySourceLine,
     treesById,
+    trees: sceneTrees,
     visibleNodes,
     bars,
     stubs,
@@ -1290,11 +1506,16 @@ export function snapWheelZoomToTarget(camera, viewWidth, viewHeight, targetZoom 
   wz.active = false;
 }
 
-const WHEEL_ZOOM_TAU = 0.034;
-const WHEEL_ZOOM_LOG_EPS = 0.0007;
+export const WHEEL_ZOOM_TAU_DISCRETE = 0.042;
+export const WHEEL_ZOOM_TAU_PINCH = 0.014;
+export const CAMERA_FLY_TAU = 0.055;
+const WHEEL_ZOOM_LOG_EPS = 0.00045;
+const CAMERA_FLY_SCREEN_EPS_PX = 0.35;
 
 /**
  * Advances cursor-pinned logarithmic wheel-zoom interpolation (`O(1)`, zero allocations).
+ * Supports input-adaptive time constants (`wz.tau`: `14ms` for trackpad pinch/streams to absorb
+ * VSync beat jitter with 1:1 finger feel; `42ms` for discrete notched mouse wheels).
  * Keeps `(wz.anchorWx, wz.anchorWy)` invariant at screen `(wz.anchorSx, wz.anchorSy)`
  * on every intermediate frame, and self-terminates (`wz.active = false`) once converged.
  * Returns `true` iff camera state changed.
@@ -1313,13 +1534,47 @@ export function stepCursorPinnedWheelZoom(camera, wz, viewWidth, viewHeight, dtS
     return true;
   }
 
+  const tau = Math.max(0.004, wz.tau || WHEEL_ZOOM_TAU_DISCRETE);
   const dt = Math.min(0.05, Math.max(0.0005, dtSec));
-  const decay = Math.exp(-dt / WHEEL_ZOOM_TAU);
+  const decay = Math.exp(-dt / tau);
   const nextZ = targetZ * Math.exp(-logDiff * decay);
 
   camera.zoom = nextZ;
   camera.x = wz.anchorWx - ox / nextZ;
   camera.y = wz.anchorWy - oy / nextZ;
+  return true;
+}
+
+/**
+ * Advances `dtSec`-normalized camera flight (`Fit`, theorem focus, Code-view step tracking)
+ * using log-zoom interpolation so optical zoom rate is scale-invariant across 60Hz/120Hz displays.
+ */
+export function stepCameraFlight(camera, dtSec) {
+  if (!camera || !camera.animating) return false;
+
+  const dx = camera.targetX - camera.x;
+  const dy = camera.targetY - camera.y;
+  const curZ = Math.max(0.08, camera.zoom || 1);
+  const targetZ = Math.max(0.08, camera.targetZoom || curZ);
+  const logDiff = Math.log(targetZ / curZ);
+  const errScreenSq = (dx * dx + dy * dy) * targetZ * targetZ;
+
+  if (errScreenSq <= CAMERA_FLY_SCREEN_EPS_PX * CAMERA_FLY_SCREEN_EPS_PX && Math.abs(logDiff) <= WHEEL_ZOOM_LOG_EPS) {
+    camera.x = camera.targetX;
+    camera.y = camera.targetY;
+    camera.zoom = targetZ;
+    camera.animating = false;
+    return true;
+  }
+
+  const dt = Math.min(0.05, Math.max(0.0005, dtSec));
+  const decay = Math.exp(-dt / CAMERA_FLY_TAU);
+
+  camera.x = camera.targetX - dx * decay;
+  camera.y = camera.targetY - dy * decay;
+  camera.zoom = Math.abs(logDiff) <= WHEEL_ZOOM_LOG_EPS
+    ? targetZ
+    : targetZ * Math.exp(-logDiff * decay);
   return true;
 }
 

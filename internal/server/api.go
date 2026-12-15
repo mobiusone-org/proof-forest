@@ -1065,6 +1065,15 @@ func (s *Server) handleForkWorkspace(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusCreated, snap)
 }
 
+func shouldElaborateWorkspaceQuery(r *http.Request) bool {
+	switch strings.ToLower(strings.TrimSpace(r.URL.Query().Get("elaborate"))) {
+	case "false", "0", "no", "off":
+		return false
+	default:
+		return true
+	}
+}
+
 func (s *Server) handleGetWorkspace(w http.ResponseWriter, r *http.Request) {
 	p := principalFromContext(r.Context())
 	wsID := r.PathValue("ws")
@@ -1079,7 +1088,12 @@ func (s *Server) handleGetWorkspace(w http.ResponseWriter, r *http.Request) {
 			snap.ActiveFile = target
 		}
 	}
-	s.elaborateActiveSnapshot(r, snap)
+	if len(snap.Files) > 0 && !containsFilePath(snap.Files, snap.ActiveFile) {
+		snap.ActiveFile = snap.Files[0].Path
+	}
+	if shouldElaborateWorkspaceQuery(r) {
+		s.elaborateActiveSnapshot(r, snap)
+	}
 	if r.Context().Err() != nil {
 		return
 	}

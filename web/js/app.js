@@ -304,6 +304,7 @@ const liveStatus = document.getElementById('live-status');
 
 const inspectorBody = document.getElementById('inspector-body');
 const inspRuleKind = document.getElementById('insp-rule-kind');
+const editorWrap = document.getElementById('editor-wrap');
 const leanEditor = document.getElementById('lean-editor');
 const lineGutter = document.getElementById('line-gutter');
 const editorHighlightLayer = document.getElementById('editor-highlight-layer');
@@ -318,6 +319,12 @@ const sourceOutlinePopover = document.getElementById('source-outline-popover');
 const sourceOutlineList = document.getElementById('source-outline-list');
 const btnSourceNextIssue = document.getElementById('btn-source-next-issue');
 const sourceIssueLabel = document.getElementById('source-issue-label');
+const codeMinimap = document.getElementById('code-minimap');
+const codeMinimapCanvas = document.getElementById('code-minimap-canvas');
+const codeMinimapTip = document.getElementById('code-minimap-tip');
+const codeMinimapTipDot = document.getElementById('code-minimap-tip-dot');
+const codeMinimapTipText = document.getElementById('code-minimap-tip-text');
+const codeMinimapTipLine = document.getElementById('code-minimap-tip-line');
 const editorCaretAnchor = document.getElementById('editor-caret-anchor');
 const editorSuggestPopover = document.getElementById('editor-suggest-popover');
 const editorSuggestList = document.getElementById('editor-suggest-list');
@@ -397,9 +404,13 @@ function syncOrientationButtons(orient) {
 
 function resolveVisibleNodeForSourceLine(line, treeId = null) {
   if (!state.scene) return null;
-  for (const n of state.scene.visibleNodes) {
-    if (n.sourceLine === line && (!treeId || n.treeId === treeId)) {
-      return n;
+  const exactBucket = line > 0 ? state.scene.nodesBySourceLine?.get(line) : null;
+  if (exactBucket) {
+    for (let i = 0; i < exactBucket.length; i++) {
+      const n = exactBucket[i];
+      if (!treeId || n.treeId === treeId) {
+        return n;
+      }
     }
   }
   const elab = findBestElaboratedNodeForLine(state.forest, treeId ? { treeId } : null, line);
@@ -409,7 +420,9 @@ function resolveVisibleNodeForSourceLine(line, treeId = null) {
   if (treeId) {
     let bestLine = -1;
     let bestVisible = null;
-    for (const n of state.scene.visibleNodes) {
+    const treeNodes = state.scene.treesById?.get(treeId)?.nodes || state.scene.visibleNodes;
+    for (let i = 0; i < treeNodes.length; i++) {
+      const n = treeNodes[i];
       if (n.treeId !== treeId) continue;
       if (n.sourceLine > 0 && n.sourceLine <= line && n.sourceLine >= bestLine) {
         bestLine = n.sourceLine;
@@ -679,6 +692,12 @@ const sourceStudio = new SourceStudio({
   renameWsCheckEl: editorRenameWsCheck,
   renameWsLabelEl: editorRenameWsLabel,
   renameFeedbackEl: editorRenameFeedback,
+  minimapEl: codeMinimap,
+  minimapCanvasEl: codeMinimapCanvas,
+  minimapTipEl: codeMinimapTip,
+  minimapTipDotEl: codeMinimapTipDot,
+  minimapTipTextEl: codeMinimapTipText,
+  minimapTipLineEl: codeMinimapTipLine,
   getWorkspacePathSet: () => new Set(ws.current.files.keys()),
   getWorkspaceFiles: () => ws.current.files,
   getForest: () => state.forest,
@@ -763,11 +782,14 @@ async function init() {
   if (typeof ResizeObserver === 'function' && canvasStage) {
     const stageObserver = new ResizeObserver(() => {
       syncCanvasViewport();
+      sourceStudio.handleViewportResize();
       syncStageBannerInsets();
     });
     stageObserver.observe(canvasStage);
     if (minimapCanvas) stageObserver.observe(minimapCanvas);
     if (leanEditor) stageObserver.observe(leanEditor);
+    if (editorWrap) stageObserver.observe(editorWrap);
+    if (codeMinimap) stageObserver.observe(codeMinimap);
     if (stageTopLeft) stageObserver.observe(stageTopLeft);
   }
   const reducedMotionMql = window.matchMedia('(prefers-reduced-motion: reduce)');
@@ -1033,6 +1055,7 @@ function applyFontScale(pct, persist = true) {
   state.ui.fontScalePct = clamped;
   const uiMultiplier = clamped / 100;
   document.documentElement.style.setProperty('--ui-scale', uiMultiplier.toFixed(3));
+  sourceStudio.setUiScale(uiMultiplier);
 
   const rootRemPx = parseFloat(getComputedStyle(document.documentElement).fontSize) || 16;
   lastRootRemPx = rootRemPx;
@@ -1087,6 +1110,8 @@ function applyFontScale(pct, persist = true) {
   fontScaleMeasureRaf = requestAnimationFrame(() => {
     fontScaleMeasureRaf = 0;
     syncCanvasViewport();
+    sourceStudio.handleViewportResize();
+    syncStageBannerInsets();
     if (
       state.forest &&
       renderer.stageVisible &&
@@ -1153,6 +1178,7 @@ function applyTheme(next, persist = true) {
   if (state.scene && renderer.stageVisible) {
     renderSceneNow();
   }
+  sourceStudio.setTheme(scheme);
   requestAnimationFrame(() => {
     root.classList.remove('theme-switching');
   });
@@ -2729,6 +2755,7 @@ function syncPaneLayoutControls() {
 }
 
 let lastEditorScrollbarW = -1;
+let lastEditorMinimapW = -1;
 let lastBoardTopLeftClear = -1;
 
 function syncStageBannerInsets() {
@@ -2737,6 +2764,11 @@ function syncStageBannerInsets() {
   if (sbw !== lastEditorScrollbarW) {
     lastEditorScrollbarW = sbw;
     workspaceLayout.style.setProperty('--editor-scrollbar-w', `${sbw}px`);
+  }
+  const miniW = sourceStudio ? sourceStudio.getMinimapRenderedWidth() : 0;
+  if (miniW !== lastEditorMinimapW) {
+    lastEditorMinimapW = miniW;
+    workspaceLayout.style.setProperty('--editor-minimap-w', `${miniW}px`);
   }
   const isCode = state.ui.layoutMode === 'code';
   const leftClear = !isCode && stageTopLeft && stageTopLeft.offsetWidth > 0
@@ -3922,7 +3954,10 @@ function resetUnrenderedBoardState({
   state.ui.boardStale = boardStale;
   setStageEmptyStatus(stageMode, stageLabel);
 
-  sourceStudio.setForest({ filename, source, trees: [], diagnostics: [] }, { filename });
+  sourceStudio.setForest(
+    { filename, source, trees: [], diagnostics: [] },
+    { filename, verifying: stageMode === 'loading' },
+  );
   renderDiagnostics([]);
   syncToolbarState();
 

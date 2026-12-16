@@ -27,6 +27,7 @@ import {
   computeSmartEnterEdit,
 } from './ide.js';
 import { clamp } from './math.js';
+import { CodeMinimap } from './code-minimap.js';
 
 const SYNTAX_KINDS = [
   'comment',
@@ -54,6 +55,23 @@ const SUPPORTS_CUSTOM_HIGHLIGHTS =
   typeof CSS !== 'undefined' &&
   Boolean(CSS.highlights) &&
   typeof Highlight === 'function';
+
+const VIRTUAL_OVERSCAN_LINES = 32;
+const VIRTUAL_MARGIN_LINES = 10;
+
+function lowerBoundTokenEnd(tokens, targetOffset) {
+  let lo = 0;
+  let hi = tokens.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (tokens[mid].end <= targetOffset) {
+      lo = mid + 1;
+    } else {
+      hi = mid;
+    }
+  }
+  return lo;
+}
 
 function lineColToOffset(lineStarts, textLen, line1, col1) {
   const lineIdx = clamp((line1 || 1) - 1, 0, lineStarts.length - 1);
@@ -568,6 +586,12 @@ export class SourceStudio {
     renameWsCheckEl,
     renameWsLabelEl,
     renameFeedbackEl,
+    minimapEl,
+    minimapCanvasEl,
+    minimapTipEl,
+    minimapTipDotEl,
+    minimapTipTextEl,
+    minimapTipLineEl,
     getWorkspacePathSet,
     getWorkspaceFiles,
     getForest,
@@ -647,8 +671,27 @@ export class SourceStudio {
     this._issueCursor = -1;
     this._cachedLineHeight = 0;
     this._cachedPadTop = 12;
+    this._cachedPadBottom = 12;
     this._cachedPadLeft = 14;
     this._cachedCharWidth = 9.6;
+    this._cachedClientH = 240;
+    this._cachedScrollH = 240;
+    this._hasRenderedSourceOnce = false;
+
+    this._winStartLine = 1;
+    this._winEndLine = 1;
+    this._winTotalLines = 0;
+    this._winStartOffset = 0;
+    this._winEndOffset = 0;
+    this._cachedDiagRanges = [];
+    this._diagRangesDirty = true;
+
+    this._gutterPool = [];
+    this._mountedGutterCount = 0;
+    this._gutterDiagSev = new Map();
+    this._gutterImports = new Map();
+    this._gutterSpanByLine = [];
+    this._gutterWinStart = 0;
 
     this._suggestState = null;
     this._suggestIndex = 0;
@@ -658,13 +701,19 @@ export class SourceStudio {
     this._renameOriginCaret = 0;
     this._renameSubmitting = false;
     this._lastFallbackOccSig = '';
+    this._activeOccKind = 'occurrence';
+    this._activeOccLines = [];
+    this._lastOccLinesSig = '';
+    this._cachedOccSrc = null;
+    this._cachedOccFile = '';
+    this._cachedOccSelStart = -1;
+    this._cachedOccSelEnd = -1;
+    this._cachedOccRanges = [];
     this._lastTokenizedSrc = null;
     this._lastTokenizedProfileId = '';
     this._lastTokens = [];
     this._gutterStructureDirty = true;
     this._renderedGutterLineCount = 0;
-    this._renderedGutterActiveLine = 0;
-    this._renderedGutterSpanRange = null;
     this._outlineListDirty = true;
     this._renderedOutlineActiveId = '';
     this._deferredFocusScroll = false;
@@ -675,10 +724,104 @@ export class SourceStudio {
     this._scrollAnimPos = 0;
     this._scrollAnimTarget = 0;
     this._scrollAnimLastTs = 0;
-    this._applyingProgrammaticScroll = false;
+    this._pendingProgrammaticScroll = false;
+    this._lastProgrammaticScrollTop = 0;
+    this._lastSyncedScrollLeft = 0;
+
+    this.minimap = minimapCanvasEl
+      ? new CodeMinimap({
+          containerEl: minimapEl,
+          canvasEl: minimapCanvasEl,
+          tipEl: minimapTipEl,
+          tipDotEl: minimapTipDotEl,
+          tipTextEl: minimapTipTextEl,
+          tipLineEl: minimapTipLineEl,
+          textarea: this.textarea,
+          getSourceData: () => {
+            const src = this.textarea?.value || '';
+            return {
+              src,
+              lineStarts: this.lineStarts,
+              tokens: this._getTokens(src),
+              profileId: this.profile.id,
+              spans: this.spans,
+              diagnostics: this.diagnostics,
+              activeSpan: this._getActiveSpan(),
+              activeSourceLine: this.activeSourceLine,
+              occKind: this._activeOccKind,
+              occLines: this._activeOccLines,
+            };
+          },
+          getEditorMetrics: () => {
+            if (!this._cachedLineHeight) {
+              this._measureMetrics();
+            }
+            return {
+              lineHeight: this._cachedLineHeight || 24,
+              padTop: this._cachedPadTop || 12,
+              clientHeight: this._cachedClientH || 240,
+              scrollHeight: this._cachedScrollH || 240,
+              scrollTop: this.textarea?.scrollTop || 0,
+            };
+          },
+          onRequestScrollTop: (targetTop, { animate = false } = {}) => {
+            if (animate) {
+              this._animateScrollTopTo(targetTop);
+            } else {
+              this._cancelScrollAnim();
+              this._setScrollTopSync(targetTop);
+            }
+          },
+          onFocusLine: (line1) => {
+            const prevTreeId = this.focusedTreeId;
+            this.focusLineColumn(line1, 1, { scroll: false, focusTextarea: true });
+            this._renderOccurrenceHighlights();
+            this.onCursorNavigate({
+              line: line1,
+              treeId: this.focusedTreeId,
+              treeChanged: Boolean(this.focusedTreeId && this.focusedTreeId !== prevTreeId),
+              reason: 'click',
+              panCanvas: false,
+            });
+          },
+        })
+      : null;
+    if (this.minimap && typeof document !== 'undefined') {
+      this.minimap.theme = document.documentElement?.dataset?.theme === 'light' ? 'light' : 'dark';
+    }
 
     this._initDOM();
     this._bindEvents();
+  }
+
+  setTheme(theme) {
+    this.minimap?.setTheme(theme);
+  }
+
+  setUiScale(uiScale) {
+    this.minimap?.setUiScale(uiScale);
+  }
+
+  getMinimapRenderedWidth() {
+    return this.minimap ? this.minimap.getRenderedWidth() : 0;
+  }
+
+  handleViewportResize() {
+    if (!this.isSourceVisible()) return;
+    const prevClientH = this._cachedClientH;
+    const prevScrollH = this._cachedScrollH;
+    this._measureMetrics();
+    if (this._ensureVirtualWindow(this.textarea?.scrollTop || 0, { force: false })) {
+      this._renderSyntaxAndDiagnostics();
+      this._paintGutterWindow();
+    }
+    this._syncBandsViewport({ instant: true });
+    if (this.minimap) {
+      const sizeChanged = this.minimap.syncViewportSize();
+      if (sizeChanged || this._cachedClientH !== prevClientH || this._cachedScrollH !== prevScrollH) {
+        this.minimap.render();
+      }
+    }
   }
 
   _initDOM() {
@@ -711,25 +854,101 @@ export class SourceStudio {
       return { lineHeight: 24, padTop: 12, padLeft: 14, charWidth: 9.6 };
     }
     const cs = getComputedStyle(this.textarea);
-    const lh = parseFloat(cs.lineHeight) || 24;
+    const cssLh = parseFloat(cs.lineHeight) || 24;
     const pt = parseFloat(cs.paddingTop) || 12;
+    const pb = parseFloat(cs.paddingBottom) || pt;
     const pl = parseFloat(cs.paddingLeft) || 14;
     const fs = parseFloat(cs.fontSize) || 16;
+    const totalLines = Math.max(1, this.lineStarts.length);
+    const clientH = this.textarea.clientHeight || 240;
+    const rawScrollH = this.textarea.scrollHeight || 0;
+
+    // Calibrate true subpixel line stride against native `<textarea>` scrollHeight on multi-line files
+    // so fractional font scales (e.g. 90%, 115%) never accumulate vertical drift at line 2,500+
+    let lh = cssLh;
+    if (totalLines >= 20 && rawScrollH > clientH + 8) {
+      const measuredStride = (rawScrollH - pt - pb) / totalLines;
+      if (Math.abs(measuredStride - cssLh) < 1.5) {
+        lh = measuredStride;
+      }
+    }
+
+    const estScrollH = Math.round(totalLines * lh + pt + pb);
+    const scrollH = Math.max(clientH, rawScrollH || estScrollH);
     this._cachedLineHeight = lh;
     this._cachedPadTop = pt;
+    this._cachedPadBottom = pb;
     this._cachedPadLeft = pl;
     this._cachedCharWidth = fs * 0.6;
+    this._cachedClientH = clientH;
+    this._cachedScrollH = scrollH;
     return { lineHeight: lh, padTop: pt, padLeft: pl, charWidth: this._cachedCharWidth };
+  }
+
+  _computeWindowBounds(scrollTop = this.textarea?.scrollTop || 0) {
+    const totalLines = Math.max(1, this.lineStarts.length);
+    const lh = this._cachedLineHeight || 24;
+    const pt = this._cachedPadTop || 12;
+    const viewH = this._cachedClientH || 480;
+    const firstVis = clamp(Math.floor(Math.max(0, scrollTop - pt) / lh) + 1, 1, totalLines);
+    const visSpan = Math.max(16, Math.ceil(viewH / lh) + 2);
+    const lastVis = clamp(firstVis + visSpan, 1, totalLines);
+    return {
+      totalLines,
+      firstVis,
+      lastVis,
+      winStart: Math.max(1, firstVis - VIRTUAL_OVERSCAN_LINES),
+      winEnd: Math.min(totalLines, lastVis + VIRTUAL_OVERSCAN_LINES),
+    };
+  }
+
+  _ensureVirtualWindow(scrollTop = this.textarea?.scrollTop || 0, { force = false } = {}) {
+    const { totalLines, firstVis, lastVis, winStart, winEnd } = this._computeWindowBounds(scrollTop);
+    const needsShift =
+      force ||
+      this._winTotalLines !== totalLines ||
+      this._winStartLine < 1 ||
+      this._winEndLine < this._winStartLine ||
+      (firstVis < this._winStartLine + VIRTUAL_MARGIN_LINES && this._winStartLine > 1) ||
+      (lastVis > this._winEndLine - VIRTUAL_MARGIN_LINES && this._winEndLine < totalLines);
+
+    if (!needsShift) return false;
+
+    const src = this.textarea?.value || '';
+    const srcLen = src.length;
+    this._winTotalLines = totalLines;
+    this._winStartLine = winStart;
+    this._winEndLine = winEnd;
+    this._winStartOffset = this.lineStarts[winStart - 1] ?? 0;
+    let endOff = winEnd < totalLines
+      ? Math.max(this._winStartOffset, (this.lineStarts[winEnd] ?? srcLen) - 1)
+      : srcLen;
+    if (endOff > this._winStartOffset && src.charCodeAt(endOff - 1) === 13) {
+      endOff -= 1;
+    }
+    this._winEndOffset = endOff;
+    return true;
   }
 
   _bindEvents() {
     if (!this.textarea) return;
 
     this.textarea.addEventListener('scroll', () => {
-      if (!this._applyingProgrammaticScroll && this._scrollAnimRafId) {
-        this._cancelScrollAnim();
+      const st = this.textarea.scrollTop;
+      const sl = this.textarea.scrollLeft;
+      const isProgrammaticEcho =
+        this._pendingProgrammaticScroll &&
+        Math.abs(st - this._lastProgrammaticScrollTop) < 1;
+      this._pendingProgrammaticScroll = false;
+
+      if (!isProgrammaticEcho) {
+        if (this._scrollAnimRafId) {
+          this._cancelScrollAnim();
+        }
+        this.syncScroll();
+      } else if (sl !== this._lastSyncedScrollLeft) {
+        this.syncScroll();
       }
-      this.syncScroll();
       if (this._isSuggestOpen()) {
         this._closeSuggestPopover();
       }
@@ -750,6 +969,9 @@ export class SourceStudio {
     this.textarea.addEventListener('blur', () => {
       if (this._isSuggestOpen()) {
         this._closeSuggestPopover();
+      }
+      if (!this._activeRenamePlan && this._activeOccLines.length > 0) {
+        this._renderOccurrenceHighlights();
       }
     });
 
@@ -1103,7 +1325,7 @@ export class SourceStudio {
     replaceControlRangeUndoable(this.textarea, lineStart, lineEnd, insertText, nextStart, nextEnd);
   }
 
-  setForest(forest, { filename = '' } = {}) {
+  setForest(forest, { filename = '', verifying = false } = {}) {
     const prevFile = this.filename;
     const nextFile = filename || forest?.filename || this.filename || 'Main.lean';
     this.filename = nextFile;
@@ -1128,8 +1350,11 @@ export class SourceStudio {
     }
     this.diagnostics = Array.isArray(forest?.diagnostics) ? forest.diagnostics : [];
     this.externalTheorems = Array.isArray(forest?.externalTheorems) ? forest.externalTheorems : [];
+    this._diagRangesDirty = true;
 
-    // Build canonical theorem spans from elaborated DerivationTrees (or shared IDE declaration scanner)
+    // Build canonical theorem spans from elaborated DerivationTrees (or shared IDE declaration scanner).
+    // Skip full-file fallback declaration scanning during transient Stage-1 `verifying` hydration when
+    // real kernel DerivationTrees are already in-flight!
     if (Array.isArray(forest?.trees) && forest.trees.length > 0) {
       this.spans = forest.trees.map((t) => {
         const startLine = Math.max(1, t.startLine || 1);
@@ -1152,6 +1377,8 @@ export class SourceStudio {
                 : 'proven',
         };
       });
+    } else if (verifying) {
+      this.spans = [];
     } else {
       const fallbackDecls = scanProofDeclarations(src, {
         filePath: this.filename,
@@ -1175,10 +1402,38 @@ export class SourceStudio {
       this._cancelScrollAnim();
       this._bandInstantOnce = true;
     }
-    this._prevLineCount = src.split('\n').length;
     this._issueCursor = -1;
     this._closeSuggestPopover();
-    this.refreshAll();
+
+    // Fast path for Stage-2 elaboration completion when file & source text are already hydrated
+    if (!sourceChanged && nextFile === prevFile && this._hasRenderedSourceOnce && this.lineStarts.length > 0) {
+      this._prevLineCount = this.lineStarts.length;
+      this._gutterStructureDirty = true;
+      this._outlineListDirty = true;
+      this._highlightsNeedRefresh = true;
+      this.minimap?.markDecorationsDirty();
+      if (!this.isSourceVisible()) {
+        this._wasHiddenWhileRendered = true;
+        return;
+      }
+      if (!this._cachedLineHeight || this._wasHiddenWhileRendered) {
+        this._measureMetrics();
+        this._wasHiddenWhileRendered = false;
+      }
+      this._ensureVirtualWindow(this.textarea?.scrollTop || 0, { force: true });
+      this._renderSyntaxAndDiagnostics();
+      this._renderGutter();
+      this._renderBands();
+      this._renderOutlineUI();
+      this._renderIssueStepperUI();
+      this.minimap?.syncViewportSize();
+      this.syncScroll();
+      return;
+    }
+
+    const nextLineStarts = buildLineStartOffsets(src);
+    this._prevLineCount = nextLineStarts.length;
+    this.refreshAll(nextLineStarts);
   }
 
   refreshImports() {
@@ -1186,12 +1441,14 @@ export class SourceStudio {
     this.resolvedImports = this.profile.parseImports(src, this.getWorkspacePathSet());
     this._gutterStructureDirty = true;
     this._highlightsNeedRefresh = true;
+    this.minimap?.markDecorationsDirty();
     if (!this.isSourceVisible()) {
       this._wasHiddenWhileRendered = true;
       return;
     }
     this._renderSyntaxAndDiagnostics();
     this._renderGutter();
+    this.minimap?.render();
   }
 
   _handleLiveInput(e = null) {
@@ -1199,50 +1456,73 @@ export class SourceStudio {
     const newLineStarts = buildLineStartOffsets(src);
     const newCount = newLineStarts.length;
     const delta = newCount - this._prevLineCount;
+    let spansModified = delta !== 0;
+    let importLineTouched = false;
 
-    if (this.spans.length > 0) {
-      const scanned = scanProofDeclarations(src, {
-        filePath: this.filename,
-        profile: this.profile,
-        symbolIndex: this.symbolIndex,
-        allDeclarations: true,
-      });
-      const usedIndices = new Set();
-
+    if (this.spans.length > 0 || this._gutterImports.size > 0 || src.length > 0) {
       const caret = this.textarea?.selectionStart ?? 0;
-      const editLine = offsetToLineCol(newLineStarts, caret).line - Math.max(0, delta);
-      for (const sp of this.spans) {
-        const expectedStart = editLine < sp.startLine
-          ? Math.max(1, sp.startLine + delta)
-          : sp.startLine;
-        const spShort = shortIdentName(sp.name);
-        const spQual = sp.qualifiedName || sp.name;
+      const curLine1 = offsetToLineCol(newLineStarts, caret).line;
+      const editLine = curLine1 - Math.max(0, delta);
+      const lineIdx = clamp(curLine1 - 1, 0, newCount - 1);
+      const ls = newLineStarts[lineIdx];
+      const le = lineIdx + 1 < newCount ? newLineStarts[lineIdx + 1] - 1 : src.length;
+      const editedLineText = src.slice(ls, Math.min(le, ls + 160));
+      const bulkEdit = /^(?:history|insertFromPaste|insertFromDrop|deleteByCut)/.test(
+        String(e?.inputType || ''),
+      );
+      importLineTouched =
+        bulkEdit ||
+        /^\s*(?:import|Require|From)\b/.test(editedLineText) ||
+        this._gutterImports.has(curLine1);
+      const needsDeclRescan =
+        this.spans.length > 0 &&
+        (delta !== 0 ||
+          bulkEdit ||
+          /\b(?:theorem|lemma|example|def|abbrev|inductive|structure|class|axiom|Proposition|Theorem|Lemma|Corollary|Definition|Fixpoint|Inductive)\b/.test(editedLineText));
 
-        let bestIdx = -1;
-        let bestDist = Infinity;
-        for (let i = 0; i < scanned.length; i++) {
-          if (usedIndices.has(i)) continue;
-          const d = scanned[i];
-          const exactQual = spQual && d.qualifiedName === spQual;
-          const sameShort = !spQual.includes('.') && (d.name === spShort || d.qualifiedName === sp.name);
-          if (!exactQual && !sameShort) continue;
-          const dist = Math.abs(d.startLine - expectedStart) + (exactQual ? 0 : 1000);
-          if (dist < bestDist) {
-            bestDist = dist;
-            bestIdx = i;
+      if (needsDeclRescan) {
+        spansModified = true;
+        const scanned = scanProofDeclarations(src, {
+          filePath: this.filename,
+          profile: this.profile,
+          symbolIndex: this.symbolIndex,
+          allDeclarations: true,
+        });
+        const usedIndices = new Set();
+
+        for (const sp of this.spans) {
+          const expectedStart = editLine < sp.startLine
+            ? Math.max(1, sp.startLine + delta)
+            : sp.startLine;
+          const spShort = shortIdentName(sp.name);
+          const spQual = sp.qualifiedName || sp.name;
+
+          let bestIdx = -1;
+          let bestDist = Infinity;
+          for (let i = 0; i < scanned.length; i++) {
+            if (usedIndices.has(i)) continue;
+            const d = scanned[i];
+            const exactQual = spQual && d.qualifiedName === spQual;
+            const sameShort = !spQual.includes('.') && (d.name === spShort || d.qualifiedName === sp.name);
+            if (!exactQual && !sameShort) continue;
+            const dist = Math.abs(d.startLine - expectedStart) + (exactQual ? 0 : 1000);
+            if (dist < bestDist) {
+              bestDist = dist;
+              bestIdx = i;
+            }
           }
-        }
 
-        if (bestIdx >= 0) {
-          usedIndices.add(bestIdx);
-          sp.startLine = scanned[bestIdx].startLine;
-          sp.endLine = scanned[bestIdx].endLine;
-        } else if (delta !== 0) {
-          if (editLine < sp.startLine) {
-            sp.startLine = Math.max(1, sp.startLine + delta);
-            sp.endLine = Math.max(sp.startLine, sp.endLine + delta);
-          } else if (editLine >= sp.startLine && editLine <= sp.endLine + 1) {
-            sp.endLine = Math.max(sp.startLine, sp.endLine + delta);
+          if (bestIdx >= 0) {
+            usedIndices.add(bestIdx);
+            sp.startLine = scanned[bestIdx].startLine;
+            sp.endLine = scanned[bestIdx].endLine;
+          } else if (delta !== 0) {
+            if (editLine < sp.startLine) {
+              sp.startLine = Math.max(1, sp.startLine + delta);
+              sp.endLine = Math.max(sp.startLine, sp.endLine + delta);
+            } else if (editLine >= sp.startLine && editLine <= sp.endLine + 1) {
+              sp.endLine = Math.max(sp.startLine, sp.endLine + delta);
+            }
           }
         }
       }
@@ -1252,7 +1532,10 @@ export class SourceStudio {
     if (this._activeRenamePlan) {
       this._closeRenamePopover({ restoreFocus: false });
     }
-    this.refreshAll(newLineStarts);
+    this.refreshAll(newLineStarts, {
+      measureLayout: !this._cachedLineHeight,
+      gutterDirty: spansModified || importLineTouched,
+    });
     this._syncFromCaret({ reason: 'input', panCanvas: false });
 
     const suppressSuggest = this._suppressNextAutoSuggest;
@@ -1286,22 +1569,46 @@ export class SourceStudio {
     return tokens;
   }
 
-  refreshAll(precomputedLineStarts = null) {
+  refreshAll(precomputedLineStarts = null, { measureLayout = true, gutterDirty = true } = {}) {
     const src = this.textarea?.value || '';
     this.lineStarts = precomputedLineStarts || buildLineStartOffsets(src);
     this.resolvedImports = this.profile.parseImports(src, this.getWorkspacePathSet());
-    this._gutterStructureDirty = true;
-    this._outlineListDirty = true;
+    this._diagRangesDirty = true;
+    if (gutterDirty) {
+      this._gutterStructureDirty = true;
+      this._outlineListDirty = true;
+    }
     this._highlightsNeedRefresh = true;
+    this.minimap?.markDocumentDirty();
     if (!this.isSourceVisible()) {
       this._wasHiddenWhileRendered = true;
       return;
     }
-    this._measureMetrics();
+    this._hasRenderedSourceOnce = true;
+    this._wasHiddenWhileRendered = false;
+    if (measureLayout || !this._cachedLineHeight) {
+      this._measureMetrics();
+      this.minimap?.syncViewportSize();
+    } else {
+      const lh = this._cachedLineHeight || 24;
+      const pt = this._cachedPadTop || 12;
+      const pb = this._cachedPadBottom || pt;
+      this._cachedScrollH = Math.max(
+        this._cachedClientH || 240,
+        Math.round(Math.max(1, this.lineStarts.length) * lh + pt + pb),
+      );
+    }
+    this._ensureVirtualWindow(this.textarea?.scrollTop || 0, { force: true });
     this._renderSyntaxAndDiagnostics();
-    this._renderGutter();
+    if (this._gutterStructureDirty) {
+      this._renderGutter();
+    } else {
+      this._paintGutterWindow();
+    }
     this._renderBands();
-    this._renderOutlineUI();
+    if (gutterDirty) {
+      this._renderOutlineUI();
+    }
     this._renderIssueStepperUI();
     this.syncScroll();
   }
@@ -1312,7 +1619,12 @@ export class SourceStudio {
       return;
     }
     this._measureMetrics();
+    if (this._ensureVirtualWindow(this.textarea?.scrollTop || 0, { force: true })) {
+      this._renderSyntaxAndDiagnostics();
+      this._paintGutterWindow();
+    }
     this._renderBands({ instant: true });
+    this.minimap?.syncViewportSize();
     this.syncScroll();
     if (this._isSuggestOpen()) {
       this._closeSuggestPopover();
@@ -1333,16 +1645,25 @@ export class SourceStudio {
     const prevLh = this._cachedLineHeight;
     const prevPt = this._cachedPadTop;
     this._measureMetrics();
+    const winShifted = this._ensureVirtualWindow(this.textarea?.scrollTop || 0, {
+      force: this._highlightsNeedRefresh || this._wasHiddenWhileRendered,
+    });
 
-    if (this._highlightsNeedRefresh || this._wasHiddenWhileRendered) {
-      if (SUPPORTS_CUSTOM_HIGHLIGHTS && this.highlightPre && typeof document !== 'undefined') {
+    if (winShifted || this._highlightsNeedRefresh || this._wasHiddenWhileRendered) {
+      if (SUPPORTS_CUSTOM_HIGHLIGHTS && this.highlightPre && typeof document !== 'undefined' && !this._mirrorTextNode) {
         this._mirrorTextNode = document.createTextNode('');
         this.highlightPre.replaceChildren(this._mirrorTextNode);
       }
       this._renderSyntaxAndDiagnostics();
       this._wasHiddenWhileRendered = false;
     }
-    this._syncGutterFocus();
+    if (this._gutterStructureDirty) {
+      this._renderGutter();
+    } else if (winShifted) {
+      this._paintGutterWindow();
+    } else {
+      this._syncGutterFocus();
+    }
     this._renderBands({ instant: true });
     this._renderOutlineUI();
     this._renderIssueStepperUI();
@@ -1350,7 +1671,8 @@ export class SourceStudio {
       this._deferredFocusScroll = false;
       this._scrollSpanOrLineIntoView(this._getActiveSpan(), this.activeSourceLine, { instant: true });
     }
-    this.syncScroll();
+    this.minimap?.syncViewportSize();
+    this.syncScroll({ immediateMinimap: true });
 
     if (typeof requestAnimationFrame === 'function') {
       if (this._layoutRafId && typeof cancelAnimationFrame === 'function') {
@@ -1359,9 +1681,14 @@ export class SourceStudio {
       this._layoutRafId = requestAnimationFrame(() => {
         this._layoutRafId = 0;
         const { lineHeight, padTop } = this._measureMetrics();
+        if (this._ensureVirtualWindow(this.textarea?.scrollTop || 0, { force: false })) {
+          this._renderSyntaxAndDiagnostics();
+          this._paintGutterWindow();
+        }
         if (lineHeight !== prevLh || padTop !== prevPt) {
           this._renderBands({ instant: true });
         }
+        this.minimap?.syncViewportSize();
         this.syncScroll();
         if (this._isRenameOpen() && this._activeRenamePlan) {
           this._positionIdePopoverAtOffset(this.renamePopover, this._activeRenamePlan.activeTokenRange.start);
@@ -1370,18 +1697,31 @@ export class SourceStudio {
     }
   }
 
-  syncScroll() {
+  syncScroll({ immediateMinimap = false } = {}) {
     if (!this.textarea) return;
     const st = this.textarea.scrollTop;
     const sl = this.textarea.scrollLeft;
+    this._lastSyncedScrollLeft = sl;
+    const lh = this._cachedLineHeight || 24;
+
+    if (this._ensureVirtualWindow(st, { force: false })) {
+      this._renderSyntaxAndDiagnostics();
+      this._paintGutterWindow();
+    }
+
+    const winTopPx = (Math.max(1, this._winStartLine) - 1) * lh;
     if (this._gutterTrack) {
-      this._gutterTrack.style.transform = `translateY(${-st}px)`;
+      const gutterTopPx = (Math.max(1, this._gutterWinStart || this._winStartLine) - 1) * lh;
+      this._gutterTrack.style.transform = `translate3d(0, ${gutterTopPx - st}px, 0)`;
     }
     if (this.highlightPre) {
-      this.highlightPre.style.transform = `translate(${-sl}px, ${-st}px)`;
+      this.highlightPre.style.transform = `translate3d(${-sl}px, ${winTopPx - st}px, 0)`;
     }
-    if (this.bandLayer) {
-      this.bandLayer.style.transform = `translateY(${-st}px)`;
+    this._syncBandsViewport({ instant: true, scrollTop: st });
+    if (immediateMinimap) {
+      this.minimap?.renderImmediate();
+    } else {
+      this.minimap?.render();
     }
   }
 
@@ -1408,8 +1748,14 @@ export class SourceStudio {
     this._renderOutlineUI();
 
     if (scroll && this.textarea) {
+      const prevTop = this.textarea.scrollTop;
       this._deferredFocusScroll = false;
       this._scrollSpanOrLineIntoView(this._getActiveSpan(), this.activeSourceLine);
+      if (!this._scrollAnimRafId && this.textarea.scrollTop === prevTop) {
+        this.minimap?.render();
+      }
+    } else {
+      this.minimap?.render();
     }
   }
 
@@ -1423,9 +1769,13 @@ export class SourceStudio {
 
   _setScrollTopSync(nextTop) {
     if (!this.textarea) return;
-    this._applyingProgrammaticScroll = true;
+    const prevTop = this.textarea.scrollTop;
     this.textarea.scrollTop = nextTop;
-    this._applyingProgrammaticScroll = false;
+    const appliedTop = this.textarea.scrollTop;
+    if (appliedTop !== prevTop) {
+      this._lastProgrammaticScrollTop = appliedTop;
+      this._pendingProgrammaticScroll = true;
+    }
     this.syncScroll();
   }
 
@@ -1547,6 +1897,7 @@ export class SourceStudio {
       this._syncGutterFocus();
       this._renderBands();
       this._renderOutlineUI();
+      this.minimap?.render();
     }
 
     if (reason !== 'input') {
@@ -1680,9 +2031,9 @@ export class SourceStudio {
     return null;
   }
 
-  _collectExternalSymbolRanges(src, tokens) {
+  _collectExternalSymbolRangesInWindow(sliceText, winStartOffset, tokens, firstTokIdx) {
     const out = [];
-    if (!this.externalTheorems?.length || !src.length) return out;
+    if (!this.externalTheorems?.length || !sliceText.length) return out;
 
     const names = new Set();
     for (const ext of this.externalTheorems) {
@@ -1691,31 +2042,43 @@ export class SourceStudio {
     }
     if (!names.size) return out;
 
-    // Mask comments & strings so we only underline real code references
-    const skipIntervals = tokens.filter((t) => t.kind === 'comment' || t.kind === 'string' || t.kind === 'decl-name');
+    const winEndOffset = winStartOffset + sliceText.length;
+    const skipIntervals = [];
+    for (let i = firstTokIdx; i < tokens.length; i++) {
+      const t = tokens[i];
+      if (t.start >= winEndOffset) break;
+      if (t.kind === 'comment' || t.kind === 'string' || t.kind === 'decl-name') {
+        skipIntervals.push(t);
+      }
+    }
     let skipIdx = 0;
 
     const re = /[A-Za-z_α-ωΑ-Ω][A-Za-z0-9_'.?₀-₉α-ωΑ-Ω]*/g;
     let m;
-    while ((m = re.exec(src)) !== null) {
-      const start = m.index;
-      const end = start + m[0].length;
-      while (skipIdx < skipIntervals.length && skipIntervals[skipIdx].end <= start) {
+    while ((m = re.exec(sliceText)) !== null) {
+      const absStart = winStartOffset + m.index;
+      const absEnd = absStart + m[0].length;
+      while (skipIdx < skipIntervals.length && skipIntervals[skipIdx].end <= absStart) {
         skipIdx++;
       }
-      if (skipIdx < skipIntervals.length && skipIntervals[skipIdx].start < end) {
+      if (skipIdx < skipIntervals.length && skipIntervals[skipIdx].start < absEnd) {
         continue;
       }
       if (names.has(m[0])) {
-        out.push({ start, end });
+        out.push({ start: absStart, end: absEnd });
       }
     }
     return out;
   }
 
-  _computeDiagByteRanges(src) {
+  _getDiagByteRanges(src) {
+    if (!this._diagRangesDirty) return this._cachedDiagRanges;
+    this._diagRangesDirty = false;
     const ranges = [];
-    if (!this.diagnostics?.length || !src.length) return ranges;
+    if (!this.diagnostics?.length || !src.length) {
+      this._cachedDiagRanges = ranges;
+      return ranges;
+    }
 
     for (const d of this.diagnostics) {
       if (d.severity !== 'error' && d.severity !== 'warning') continue;
@@ -1745,6 +2108,7 @@ export class SourceStudio {
         ranges.push({ start, end, severity: d.severity });
       }
     }
+    this._cachedDiagRanges = ranges;
     return ranges;
   }
 
@@ -1752,25 +2116,41 @@ export class SourceStudio {
     if (!this.highlightPre) return;
     this._highlightsNeedRefresh = false;
     const src = this.textarea?.value || '';
-    const mirrorText = src.endsWith('\n') ? `${src} ` : src;
+    if (this._winTotalLines !== this.lineStarts.length || this._winEndLine < this._winStartLine) {
+      this._ensureVirtualWindow(this.textarea?.scrollTop || 0, { force: true });
+    }
+
+    const winStartOffset = clamp(this._winStartOffset, 0, src.length);
+    const winEndOffset = clamp(Math.max(winStartOffset, this._winEndOffset), 0, src.length);
+    const rawSlice = src.slice(winStartOffset, winEndOffset);
+    const mirrorText = rawSlice.endsWith('\n') ? `${rawSlice} ` : rawSlice;
+    const textLen = mirrorText.length;
+
     const tokens = this._getTokens(src);
-    const diagRanges = this._computeDiagByteRanges(src);
-    const importLinks = this.resolvedImports.filter((imp) => Boolean(imp.resolvedPath));
+    const firstTokIdx = lowerBoundTokenEnd(tokens, winStartOffset);
+    const diagRanges = this._getDiagByteRanges(src);
+    const importLinks = this.resolvedImports.filter(
+      (imp) => Boolean(imp.resolvedPath) && imp.endOffset > winStartOffset && imp.startOffset < winEndOffset,
+    );
+    const extRanges = this._collectExternalSymbolRangesInWindow(rawSlice, winStartOffset, tokens, firstTokIdx);
 
     if (SUPPORTS_CUSTOM_HIGHLIGHTS && this._mirrorTextNode) {
       this._mirrorTextNode.nodeValue = mirrorText;
-      const textLen = mirrorText.length;
 
       for (const name of HIGHLIGHT_NAMES) {
         CSS.highlights.delete(name);
       }
 
-      if (!textLen) return;
+      if (!textLen) {
+        this._renderOccurrenceHighlights(src);
+        return;
+      }
 
       const buckets = new Map();
-      const pushRange = (bucketKey, s, e) => {
-        const clampedStart = Math.max(0, Math.min(textLen, s));
-        const clampedEnd = Math.max(clampedStart, Math.min(textLen, e));
+      const pushRange = (bucketKey, absStart, absEnd) => {
+        if (absEnd <= winStartOffset || absStart >= winEndOffset) return;
+        const clampedStart = Math.max(0, Math.min(textLen, absStart - winStartOffset));
+        const clampedEnd = Math.max(clampedStart, Math.min(textLen, absEnd - winStartOffset));
         if (clampedEnd <= clampedStart) return;
         const r = new Range();
         r.setStart(this._mirrorTextNode, clampedStart);
@@ -1783,13 +2163,15 @@ export class SourceStudio {
         arr.push(r);
       };
 
-      for (const tok of tokens) {
+      for (let i = firstTokIdx; i < tokens.length; i++) {
+        const tok = tokens[i];
+        if (tok.start >= winEndOffset) break;
         pushRange(`pf-syn-${tok.kind}`, tok.start, tok.end);
       }
       for (const imp of importLinks) {
         pushRange('pf-syn-import-link', imp.startOffset, imp.endOffset);
       }
-      for (const extRange of this._collectExternalSymbolRanges(src, tokens)) {
+      for (const extRange of extRanges) {
         pushRange('pf-syn-import-link', extRange.start, extRange.end);
       }
       for (const dr of diagRanges) {
@@ -1809,44 +2191,60 @@ export class SourceStudio {
       return;
     }
 
-    // Fallback for browsers without CSS.highlights: build safe DOM spans/marks using textContent
+    // Fallback for browsers without CSS.highlights: build safe DOM spans/marks for the visible window slice only
     this.highlightPre.textContent = '';
-    if (!mirrorText.length) return;
+    if (!textLen) {
+      this._lastFallbackOccSig = '';
+      if (this._syncActiveOccurrenceLines('occurrence', []) && this.isSourceVisible()) {
+        this.minimap?.render();
+      }
+      return;
+    }
 
-    const extRanges = this._collectExternalSymbolRanges(src, tokens);
     const { occRanges, occKind } = this._computeActiveOccurrenceRanges(src);
+    this._syncActiveOccurrenceLines(occKind, occRanges);
     this._lastFallbackOccSig = `${occKind}:${occRanges.map((r) => `${r.start}-${r.end}`).join(',')}`;
-    const boundaries = new Set([0, mirrorText.length]);
-    const addSpan = (s, e) => {
-      boundaries.add(clamp(s, 0, mirrorText.length));
-      boundaries.add(clamp(e, 0, mirrorText.length));
+
+    const winOccs = occRanges.filter((o) => o.end > winStartOffset && o.start < winEndOffset);
+    const winDiags = diagRanges.filter((d) => d.end > winStartOffset && d.start < winEndOffset);
+    const boundaries = new Set([0, textLen]);
+    const addSpan = (absS, absE) => {
+      if (absE <= winStartOffset || absS >= winEndOffset) return;
+      boundaries.add(clamp(absS - winStartOffset, 0, textLen));
+      boundaries.add(clamp(absE - winStartOffset, 0, textLen));
     };
-    for (const tok of tokens) addSpan(tok.start, tok.end);
+    for (let i = firstTokIdx; i < tokens.length; i++) {
+      const tok = tokens[i];
+      if (tok.start >= winEndOffset) break;
+      addSpan(tok.start, tok.end);
+    }
     for (const imp of importLinks) addSpan(imp.startOffset, imp.endOffset);
     for (const ext of extRanges) addSpan(ext.start, ext.end);
-    for (const occ of occRanges) addSpan(occ.start, occ.end);
-    for (const dr of diagRanges) addSpan(dr.start, dr.end);
+    for (const occ of winOccs) addSpan(occ.start, occ.end);
+    for (const dr of winDiags) addSpan(dr.start, dr.end);
 
     const sortedBounds = [...boundaries].sort((a, b) => a - b);
     const frag = document.createDocumentFragment();
-    let tokIdx = 0;
+    let tokIdx = firstTokIdx;
 
     for (let b = 0; b < sortedBounds.length - 1; b++) {
       const segStart = sortedBounds[b];
       const segEnd = sortedBounds[b + 1];
       if (segEnd <= segStart) continue;
+      const absSegStart = winStartOffset + segStart;
+      const absSegEnd = winStartOffset + segEnd;
 
-      while (tokIdx < tokens.length && tokens[tokIdx].end <= segStart) tokIdx++;
-      const tok = tokIdx < tokens.length && tokens[tokIdx].start < segEnd && tokens[tokIdx].end > segStart
+      while (tokIdx < tokens.length && tokens[tokIdx].end <= absSegStart) tokIdx++;
+      const tok = tokIdx < tokens.length && tokens[tokIdx].start < absSegEnd && tokens[tokIdx].end > absSegStart
         ? tokens[tokIdx]
         : null;
       const isLink =
-        importLinks.some((imp) => imp.startOffset < segEnd && imp.endOffset > segStart) ||
-        extRanges.some((ext) => ext.start < segEnd && ext.end > segStart);
-      const isOcc = occRanges.some((occ) => occ.start < segEnd && occ.end > segStart);
+        importLinks.some((imp) => imp.startOffset < absSegEnd && imp.endOffset > absSegStart) ||
+        extRanges.some((ext) => ext.start < absSegEnd && ext.end > absSegStart);
+      const isOcc = winOccs.some((occ) => occ.start < absSegEnd && occ.end > absSegStart);
       let diagSev = '';
-      for (const dr of diagRanges) {
-        if (dr.start < segEnd && dr.end > segStart) {
+      for (const dr of winDiags) {
+        if (dr.start < absSegEnd && dr.end > absSegStart) {
           if (dr.severity === 'error') {
             diagSev = 'error';
             break;
@@ -1875,23 +2273,36 @@ export class SourceStudio {
   }
 
   _renderBands({ instant = false } = {}) {
+    const snapNow = instant || this._bandInstantOnce;
+    this._bandInstantOnce = false;
+    this._syncBandsViewport({ instant: snapNow, scrollTop: this.textarea?.scrollTop || 0 });
+  }
+
+  _syncBandsViewport({ instant = true, scrollTop = this.textarea?.scrollTop || 0 } = {}) {
     const { lineHeight, padTop } = this._cachedLineHeight
       ? { lineHeight: this._cachedLineHeight, padTop: this._cachedPadTop }
       : this._measureMetrics();
-    const snapNow = instant || this._bandInstantOnce;
-    this._bandInstantOnce = false;
+    const viewH = this._cachedClientH || 480;
 
     const activeSpan = this._getActiveSpan();
     if (this.thmBandEl) {
       if (activeSpan) {
-        const wasHidden = this.thmBandEl.hidden;
-        const top = (activeSpan.startLine - 1) * lineHeight + padTop;
-        const height = Math.max(1, activeSpan.endLine - activeSpan.startLine + 1) * lineHeight;
-        this.thmBandEl.classList.toggle('is-band-animated', !snapNow && !wasHidden);
-        this.thmBandEl.style.transform = `translate3d(0, ${top}px, 0)`;
-        this.thmBandEl.style.height = `${height}px`;
-        this.thmBandEl.dataset.tone = activeSpan.tone || 'proven';
-        this.thmBandEl.hidden = false;
+        const rawTop = (activeSpan.startLine - 1) * lineHeight + padTop - scrollTop;
+        const rawBot = activeSpan.endLine * lineHeight + padTop - scrollTop;
+        if (rawBot <= -12 || rawTop >= viewH + 12) {
+          this.thmBandEl.hidden = true;
+          this.thmBandEl.classList.remove('is-band-animated');
+        } else {
+          const wasHidden = this.thmBandEl.hidden;
+          const clampedTop = Math.max(-6, rawTop);
+          const clampedBot = Math.min(viewH + 6, rawBot);
+          const height = Math.max(1, clampedBot - clampedTop);
+          this.thmBandEl.classList.toggle('is-band-animated', !instant && !wasHidden);
+          this.thmBandEl.style.transform = `translate3d(0, ${clampedTop}px, 0)`;
+          this.thmBandEl.style.height = `${height}px`;
+          this.thmBandEl.dataset.tone = activeSpan.tone || 'proven';
+          this.thmBandEl.hidden = false;
+        }
       } else {
         this.thmBandEl.hidden = true;
         this.thmBandEl.classList.remove('is-band-animated');
@@ -1901,12 +2312,17 @@ export class SourceStudio {
     if (this.lineBandEl) {
       const totalLines = this.lineStarts.length;
       if (this.activeSourceLine >= 1 && this.activeSourceLine <= totalLines) {
-        const wasHidden = this.lineBandEl.hidden;
-        const top = (this.activeSourceLine - 1) * lineHeight + padTop;
-        this.lineBandEl.classList.toggle('is-band-animated', !snapNow && !wasHidden);
-        this.lineBandEl.style.transform = `translate3d(0, ${top}px, 0)`;
-        this.lineBandEl.style.height = `${lineHeight}px`;
-        this.lineBandEl.hidden = false;
+        const rawTop = (this.activeSourceLine - 1) * lineHeight + padTop - scrollTop;
+        if (rawTop + lineHeight <= -8 || rawTop >= viewH + 8) {
+          this.lineBandEl.hidden = true;
+          this.lineBandEl.classList.remove('is-band-animated');
+        } else {
+          const wasHidden = this.lineBandEl.hidden;
+          this.lineBandEl.classList.toggle('is-band-animated', !instant && !wasHidden);
+          this.lineBandEl.style.transform = `translate3d(0, ${rawTop}px, 0)`;
+          this.lineBandEl.style.height = `${lineHeight}px`;
+          this.lineBandEl.hidden = false;
+        }
       } else {
         this.lineBandEl.hidden = true;
         this.lineBandEl.classList.remove('is-band-animated');
@@ -1916,61 +2332,12 @@ export class SourceStudio {
 
   _syncGutterFocus() {
     if (!this.gutterEl || !this.isSourceVisible()) return;
-    const target = this._gutterTrack || this.gutterEl;
     const totalLines = Math.max(1, this.lineStarts.length);
-    if (
-      this._gutterStructureDirty ||
-      this._renderedGutterLineCount !== totalLines ||
-      target.children.length !== totalLines
-    ) {
+    if (this._gutterStructureDirty || this._renderedGutterLineCount !== totalLines) {
       this._renderGutter();
       return;
     }
-
-    const rows = target.children;
-    if (this._renderedGutterActiveLine !== this.activeSourceLine) {
-      if (this._renderedGutterActiveLine >= 1 && this._renderedGutterActiveLine <= totalLines) {
-        rows[this._renderedGutterActiveLine - 1]?.classList.remove('is-active');
-      }
-      if (this.activeSourceLine >= 1 && this.activeSourceLine <= totalLines) {
-        rows[this.activeSourceLine - 1]?.classList.add('is-active');
-      }
-      this._renderedGutterActiveLine = this.activeSourceLine;
-    }
-
-    const activeSpan = this._getActiveSpan();
-    const prevSpan = this._renderedGutterSpanRange;
-    const nextId = activeSpan ? activeSpan.id : '';
-    const prevId = prevSpan ? prevSpan.id : '';
-
-    if (
-      nextId !== prevId ||
-      (activeSpan && prevSpan && (activeSpan.startLine !== prevSpan.startLine || activeSpan.endLine !== prevSpan.endLine))
-    ) {
-      if (prevSpan) {
-        const endPrev = Math.min(totalLines, prevSpan.endLine);
-        for (let ln = Math.max(1, prevSpan.startLine); ln <= endPrev; ln++) {
-          const r = rows[ln - 1];
-          if (r) {
-            r.classList.remove('in-focused-span');
-            r.classList.add('in-idle-span');
-          }
-        }
-      }
-      if (activeSpan) {
-        const endNext = Math.min(totalLines, activeSpan.endLine);
-        for (let ln = Math.max(1, activeSpan.startLine); ln <= endNext; ln++) {
-          const r = rows[ln - 1];
-          if (r) {
-            r.classList.remove('in-idle-span');
-            r.classList.add('in-focused-span');
-          }
-        }
-      }
-      this._renderedGutterSpanRange = activeSpan
-        ? { id: activeSpan.id, startLine: activeSpan.startLine, endLine: activeSpan.endLine }
-        : null;
-    }
+    this._paintGutterWindow();
   }
 
   _renderGutter() {
@@ -1980,86 +2347,134 @@ export class SourceStudio {
       return;
     }
     const totalLines = Math.max(1, this.lineStarts.length);
-    const activeSpan = this._getActiveSpan();
 
-    const diagSevByLine = new Map();
+    this._gutterDiagSev.clear();
     for (const d of this.diagnostics) {
       if (!d.line) continue;
       if (d.severity === 'error') {
-        diagSevByLine.set(d.line, 'error');
-      } else if (d.severity === 'warning' && diagSevByLine.get(d.line) !== 'error') {
-        diagSevByLine.set(d.line, 'warning');
+        this._gutterDiagSev.set(d.line, 'error');
+      } else if (d.severity === 'warning' && this._gutterDiagSev.get(d.line) !== 'error') {
+        this._gutterDiagSev.set(d.line, 'warning');
       }
     }
 
-    const importByLine = new Map();
+    this._gutterImports.clear();
     for (const imp of this.resolvedImports) {
-      if (imp.resolvedPath && !importByLine.has(imp.line)) {
-        importByLine.set(imp.line, imp);
+      if (imp.resolvedPath && !this._gutterImports.has(imp.line)) {
+        this._gutterImports.set(imp.line, imp);
       }
     }
 
     // Map unselected theorem spans subtly as well so all theorem boundaries are legible in the gutter
-    const spanByLine = new Array(totalLines + 1);
+    this._gutterSpanByLine = new Array(totalLines + 1);
     for (const sp of this.spans) {
       for (let ln = sp.startLine; ln <= Math.min(totalLines, sp.endLine); ln++) {
-        spanByLine[ln] = sp;
+        this._gutterSpanByLine[ln] = sp;
       }
     }
 
+    // Lock deterministic column width by digit count so virtualized gutter never jitters on scroll
+    const digits = Math.max(2, String(totalLines).length);
+    const hasImports = this._gutterImports.size > 0;
+    this.gutterEl.style.minInlineSize = `calc(${digits}ch + ${hasImports ? '2.45rem' : '1.4rem'})`;
+
+    this._gutterStructureDirty = false;
+    this._renderedGutterLineCount = totalLines;
+    this._paintGutterWindow();
+  }
+
+  _paintGutterWindow() {
+    if (!this.gutterEl || !this.isSourceVisible()) return;
+    const target = this._gutterTrack || this.gutterEl;
+    const totalLines = Math.max(1, this.lineStarts.length);
+    if (this._winTotalLines !== totalLines || this._winEndLine < this._winStartLine) {
+      this._ensureVirtualWindow(this.textarea?.scrollTop || 0, { force: true });
+    }
+
+    const startLn = clamp(this._winStartLine, 1, totalLines);
+    const endLn = clamp(Math.max(startLn, this._winEndLine), 1, totalLines);
+    const needed = endLn - startLn + 1;
+    const activeSpan = this._getActiveSpan();
     const modKey = detectApplePlatform() ? '⌘' : 'Ctrl';
-    const frag = document.createDocumentFragment();
-    for (let i = 1; i <= totalLines; i++) {
-      const row = document.createElement('div');
+
+    while (this._gutterPool.length < needed && typeof document !== 'undefined') {
+      const root = document.createElement('div');
+      root.className = 'gutter-line';
+      const numEl = document.createElement('span');
+      numEl.className = 'gutter-num';
+      numEl.setAttribute('aria-hidden', 'true');
+      root.appendChild(numEl);
+      this._gutterPool.push({ root, numEl, impBtn: null });
+    }
+
+    if (this._mountedGutterCount !== needed) {
+      const frag = typeof document !== 'undefined' ? document.createDocumentFragment() : null;
+      if (frag) {
+        for (let idx = 0; idx < needed; idx++) {
+          frag.appendChild(this._gutterPool[idx].root);
+        }
+        target.replaceChildren(frag);
+      }
+      this._mountedGutterCount = needed;
+    }
+
+    for (let idx = 0; idx < needed; idx++) {
+      const line1 = startLn + idx;
+      const slot = this._gutterPool[idx];
+      const row = slot.root;
+
       let cls = 'gutter-line';
-      const sp = spanByLine[i];
+      const sp = this._gutterSpanByLine[line1];
       if (sp) {
         const isFocused = activeSpan && sp.id === activeSpan.id;
         cls += isFocused ? ' in-focused-span' : ' in-idle-span';
-        if (i === sp.startLine) cls += ' is-span-start';
-        if (i === sp.endLine) cls += ' is-span-end';
-        row.dataset.spanTone = sp.tone;
+        if (line1 === sp.startLine) cls += ' is-span-start';
+        if (line1 === sp.endLine) cls += ' is-span-end';
+        if (row.dataset.spanTone !== sp.tone) row.dataset.spanTone = sp.tone;
+      } else if (row.dataset.spanTone) {
+        delete row.dataset.spanTone;
       }
-      if (i === this.activeSourceLine) cls += ' is-active';
-      const sev = diagSevByLine.get(i);
+
+      if (line1 === this.activeSourceLine) cls += ' is-active';
+      const sev = this._gutterDiagSev.get(line1);
       if (sev === 'error') cls += ' has-error';
       else if (sev === 'warning') cls += ' has-warning';
 
-      row.className = cls;
-      row.dataset.line = String(i);
-
-      const imp = importByLine.get(i);
-      if (imp) {
-        const impBtn = document.createElement('button');
-        impBtn.type = 'button';
-        impBtn.className = 'gutter-import-btn';
-        impBtn.dataset.openImport = imp.resolvedPath;
-        impBtn.setAttribute('aria-label', `Open imported file ${imp.resolvedPath}`);
-        impBtn.title = `Open ${imp.resolvedPath} (${modKey}+Click import)`;
-        impBtn.textContent = '↗';
-        row.appendChild(impBtn);
+      if (row.className !== cls) row.className = cls;
+      const lineStr = String(line1);
+      if (row.dataset.line !== lineStr) {
+        row.dataset.line = lineStr;
+        slot.numEl.textContent = lineStr;
       }
 
-      const numSpan = document.createElement('span');
-      numSpan.className = 'gutter-num';
-      numSpan.setAttribute('aria-hidden', 'true');
-      numSpan.textContent = String(i);
-      row.appendChild(numSpan);
-
-      frag.appendChild(row);
+      const imp = this._gutterImports.get(line1);
+      if (imp) {
+        if (!slot.impBtn && typeof document !== 'undefined') {
+          const btn = document.createElement('button');
+          btn.type = 'button';
+          btn.className = 'gutter-import-btn';
+          btn.textContent = '↗';
+          row.insertBefore(btn, slot.numEl);
+          slot.impBtn = btn;
+        }
+        if (slot.impBtn) {
+          slot.impBtn.hidden = false;
+          slot.impBtn.dataset.openImport = imp.resolvedPath;
+          slot.impBtn.setAttribute('aria-label', `Open imported file ${imp.resolvedPath}`);
+          slot.impBtn.title = `Open ${imp.resolvedPath} (${modKey}+Click import)`;
+        }
+      } else if (slot.impBtn && !slot.impBtn.hidden) {
+        slot.impBtn.hidden = true;
+      }
     }
 
-    const target = this._gutterTrack || this.gutterEl;
-    target.replaceChildren(frag);
+    this._gutterWinStart = startLn;
+
     if (this._gutterTrack) {
-      this._gutterTrack.style.transform = `translateY(${-(this.textarea?.scrollTop || 0)}px)`;
+      const lh = this._cachedLineHeight || 24;
+      const st = this.textarea?.scrollTop || 0;
+      this._gutterTrack.style.transform = `translate3d(0, ${(startLn - 1) * lh - st}px, 0)`;
     }
-    this._gutterStructureDirty = false;
-    this._renderedGutterLineCount = totalLines;
-    this._renderedGutterActiveLine = this.activeSourceLine;
-    this._renderedGutterSpanRange = activeSpan
-      ? { id: activeSpan.id, startLine: activeSpan.startLine, endLine: activeSpan.endLine }
-      : null;
   }
 
   _flushOutlineListDOM() {
@@ -2226,10 +2641,20 @@ export class SourceStudio {
       };
     }
     if (!this.textarea || typeof document === 'undefined' || document.activeElement !== this.textarea) {
+      this._cachedOccSrc = null;
+      this._cachedOccRanges = [];
       return { occKind: 'occurrence', occRanges: [] };
     }
     const selStart = this.textarea.selectionStart ?? 0;
     const selEnd = this.textarea.selectionEnd ?? selStart;
+    if (
+      this._cachedOccSrc === src &&
+      this._cachedOccFile === this.filename &&
+      this._cachedOccSelStart === selStart &&
+      this._cachedOccSelEnd === selEnd
+    ) {
+      return { occKind: 'occurrence', occRanges: this._cachedOccRanges };
+    }
     const occRanges = collectCaretOccurrences({
       source: src,
       caretOffset: selStart,
@@ -2240,39 +2665,82 @@ export class SourceStudio {
       workspaceFiles: this.getWorkspaceFiles(),
       symbolIndex: this.symbolIndex,
     });
+    this._cachedOccSrc = src;
+    this._cachedOccFile = this.filename;
+    this._cachedOccSelStart = selStart;
+    this._cachedOccSelEnd = selEnd;
+    this._cachedOccRanges = occRanges;
     return { occKind: 'occurrence', occRanges };
+  }
+
+  _syncActiveOccurrenceLines(occKind, occRanges) {
+    this._activeOccKind = occKind;
+    if (!occRanges.length) {
+      const changed = this._lastOccLinesSig !== '';
+      this._activeOccLines = [];
+      this._lastOccLinesSig = '';
+      return changed;
+    }
+    const lines = [];
+    let lastLn = -1;
+    for (let i = 0; i < occRanges.length; i++) {
+      const ln = offsetToLine(this.lineStarts, occRanges[i].start);
+      if (ln !== lastLn) {
+        lines.push(ln);
+        lastLn = ln;
+      }
+    }
+    const sig = `${occKind}:${lines.join(',')}`;
+    const changed = sig !== this._lastOccLinesSig;
+    this._activeOccLines = lines;
+    this._lastOccLinesSig = sig;
+    return changed;
   }
 
   _renderOccurrenceHighlights(src = this.textarea?.value || '') {
     if (SUPPORTS_CUSTOM_HIGHLIGHTS && this._mirrorTextNode) {
       CSS.highlights.delete('pf-syn-occurrence');
       CSS.highlights.delete('pf-syn-rename-target');
-      const textLen = this._mirrorTextNode.length;
-      if (!textLen) return;
       const { occKind, occRanges } = this._computeActiveOccurrenceRanges(src);
-      if (!occRanges.length) return;
+      const occLinesChanged = this._syncActiveOccurrenceLines(occKind, occRanges);
+      const textLen = this._mirrorTextNode.length;
+      if (!textLen || !occRanges.length) {
+        if (occLinesChanged && this.isSourceVisible()) this.minimap?.render();
+        return;
+      }
+      const winStart = this._winStartOffset;
+      const winEnd = this._winEndOffset;
       const domRanges = [];
       for (const r of occRanges) {
-        const s = Math.max(0, Math.min(textLen, r.start));
-        const e = Math.max(s, Math.min(textLen, r.end));
+        if (r.end <= winStart || r.start >= winEnd) continue;
+        const s = Math.max(0, Math.min(textLen, r.start - winStart));
+        const e = Math.max(s, Math.min(textLen, r.end - winStart));
         if (e <= s) continue;
         const rng = new Range();
         rng.setStart(this._mirrorTextNode, s);
         rng.setEnd(this._mirrorTextNode, e);
         domRanges.push(rng);
       }
-      if (!domRanges.length) return;
-      const hl = new Highlight(...domRanges);
-      hl.priority = occKind === 'rename' ? 2 : 1;
-      CSS.highlights.set(occKind === 'rename' ? 'pf-syn-rename-target' : 'pf-syn-occurrence', hl);
+      if (domRanges.length) {
+        const hl = new Highlight(...domRanges);
+        hl.priority = occKind === 'rename' ? 2 : 1;
+        CSS.highlights.set(occKind === 'rename' ? 'pf-syn-rename-target' : 'pf-syn-occurrence', hl);
+      }
+      if (occLinesChanged && this.isSourceVisible()) {
+        this.minimap?.render();
+      }
       return;
     }
 
     if (!SUPPORTS_CUSTOM_HIGHLIGHTS && this.highlightPre) {
       const { occKind, occRanges } = this._computeActiveOccurrenceRanges(src);
+      const occLinesChanged = this._syncActiveOccurrenceLines(occKind, occRanges);
       const nextSig = `${occKind}:${occRanges.map((r) => `${r.start}-${r.end}`).join(',')}`;
       if (nextSig !== this._lastFallbackOccSig) {
         this._renderSyntaxAndDiagnostics();
+      }
+      if (occLinesChanged && this.isSourceVisible()) {
+        this.minimap?.render();
       }
     }
   }
@@ -2365,10 +2833,16 @@ export class SourceStudio {
     let y = 0;
     let measuredViaRange = false;
 
-    if (this._mirrorTextNode && this._mirrorTextNode.length > 0 && typeof Range === 'function') {
+    if (
+      this._mirrorTextNode &&
+      this._mirrorTextNode.length > 0 &&
+      typeof Range === 'function' &&
+      offset >= this._winStartOffset &&
+      offset <= this._winEndOffset
+    ) {
       try {
         const textLen = this._mirrorTextNode.length;
-        const clamped = clamp(offset, 0, textLen);
+        const clamped = clamp(offset - this._winStartOffset, 0, textLen);
         const rng = new Range();
         rng.setStart(this._mirrorTextNode, clamped);
         rng.setEnd(this._mirrorTextNode, clamped);

@@ -16,7 +16,7 @@ An interactive proof environment for **Lean 4** that visualizes and builds forma
   - Create new theorems on the canvas, extract open subgoals into standalone lemmas, and drag a proven theorem's `○` port onto an open `sorry` goal to apply it (automatically reordering declarations when needed).
 - **Two-Way Sync with Lean 4 (`Board` & `Code` Views)**
   - Toggle between a whiteboard-first view (`Board`) and an editor-first view (`Code`); selecting a sequent highlights the corresponding proof line, while editing `.lean` code re-verifies with Lean 4 and preserves custom whiteboard positions.
-  - Includes syntax highlighting, inline kernel diagnostics, sequent-aware completion, backslash math input (`\to` → `→`), scoped and cross-file symbol rename, theorem outline navigation, and go-to-definition.
+  - Includes syntax highlighting, inline kernel diagnostics, sequent-aware completion, backslash math input (`\to` → `→`), scoped and cross-file symbol rename, theorem outline navigation, go-to-definition, and a 1-click code minimap with theorem status and diagnostic/occurrence markers.
 - **Multi-File Workspaces, Git & Sharing**
   - Resolves intra-workspace `import` dependencies across multi-file Lean 4 projects while keeping `.lean` files pure by storing whiteboard positions and notes in `.proof-forest.json` sidecars (or optionally embedded as a `/-! @proof-forest -/` comment on single-file export).
   - Import or export `.lean` files, folders, and `.zip` archives; initialize or clone **Git** repositories (branches, commits, pull/push/sync, SSH deploy keys, and tokens) from the `Files` pane; and share read-only links or fork workspaces in shared deployments.
@@ -26,7 +26,7 @@ An interactive proof environment for **Lean 4** that visualizes and builds forma
 
 | Paper Light · Multi-File & Git | Code-First View (`Code` Mode) |
 | :---: | :---: |
-| ![Multi-file workspace and Git controls in Paper Light theme](docs/images/multifile-light.png) | ![Code-first view with center Lean 4 editor and live derivation map](docs/images/code-view.png) |
+| ![Multi-file workspace and Git controls in Paper Light theme](docs/images/multifile-light.png) | ![Code-first view with center Lean 4 editor, code minimap, and live derivation map](docs/images/code-view.png) |
 
 ## Getting Started
 
@@ -65,7 +65,7 @@ Open `http://127.0.0.1:8420` in your browser.
 | **Right-click sequent** | Apply inference rules, extract a standalone theorem, fold premises, or reset to `sorry` |
 | **Right-click empty canvas · `T` / `N`** | Create a new theorem (`T`) or note (`N`; `⇧N` attaches to the selected sequent) |
 | **`Board` / `Code` (`⌘\`) · Fullscreen (`\`)** | Switch whiteboard-first / code-first view · Toggle fullscreen whiteboard (`E` / `B` toggle side panes) |
-| **`\to` + `Space` / `Tab`** | Expand Lean 4 math abbreviations in `Source`, `Inspector`, and dialogs (`?` opens full reference) |
+| **`\to` + `Space` / `Tab`** | Expand Lean 4 math abbreviations in `Source`, `Inspector`, and dialogs (`?` opens full reference & Quick Tour) |
 | **`Ctrl + Space` · `F2` · `F12` / `⌘ + Click` in `Source`** | Context-aware completion · Scoped or cross-file rename · Jump to definition or imported file |
 | **`⌘/` · `Alt + ↑/↓` · `⌘↵` · `⌘S` in `Source`** | Toggle comment · Previous / next open goal or diagnostic · Elaborate · Save & elaborate |
 | **`⌘Z` / `⌘⇧Z`** | Undo / Redo proof steps and layout edits |
@@ -76,7 +76,7 @@ Open `http://127.0.0.1:8420` in your browser.
 
 - **Zero-dependency runtime**: Go standard library server (`CGO_ENABLED=0`) serving embedded vanilla ES modules.
 - **Sandboxed Lean 4 verification**: Runs in **`proof-only` mode** by default inside a network-isolated, read-only `lean-worker` container (disallowing `#eval`, IO, and metaprogramming while tracking user `axiom` dependencies). For local single-user use requiring full Lean 4 metaprogramming, start with `LEAN_WORKER_TARGET=worker-full PROOF_FOREST_LEAN_MODE=full docker compose up -d --build` (or `-lean-mode full` on the binary).
-- **High-framerate canvas**: 2D R-Tree spatial culling and 3-tier level-of-detail sustain 60–120 FPS on thousand-node forests (inspectable under bottom-left `METRICS`).
+- **High-framerate rendering**: 2D R-Tree spatial culling, multi-resolution Canvas2D mip-tile caching, and virtualized source/minimap rendering sustain 60–120 FPS across thousand-node forests and multi-thousand-line files (inspectable under bottom-left `METRICS`).
 
 ### Shared & Reverse-Proxy Deployments (`AUTH_MODE=public` / `proxy`)
 

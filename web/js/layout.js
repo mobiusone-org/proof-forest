@@ -1509,7 +1509,7 @@ export function snapWheelZoomToTarget(camera, viewWidth, viewHeight, targetZoom 
 export const WHEEL_ZOOM_TAU_DISCRETE = 0.042;
 export const WHEEL_ZOOM_TAU_PINCH = 0.014;
 export const CAMERA_FLY_TAU = 0.055;
-const WHEEL_ZOOM_LOG_EPS = 0.00045;
+export const WHEEL_ZOOM_LOG_EPS = 0.00045;
 const CAMERA_FLY_SCREEN_EPS_PX = 0.35;
 
 /**

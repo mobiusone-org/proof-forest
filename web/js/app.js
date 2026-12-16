@@ -37,6 +37,7 @@ import {
   stepCameraFlight,
   WHEEL_ZOOM_TAU_DISCRETE,
   WHEEL_ZOOM_TAU_PINCH,
+  WHEEL_ZOOM_LOG_EPS,
   PAN_DRAG_TAU,
   PAN_GLIDE_TAU,
   createPanVelocityBuffer,
@@ -45,7 +46,7 @@ import {
   computePanReleaseScreenVelocity,
   stepExponentialPan,
 } from './layout.js';
-import { ForestRenderer } from './renderer.js';
+import { ForestRenderer, DIRECT_VECTOR_NODE_CAP, PURE_VECTOR_LOD_MAX_Z } from './renderer.js';
 import {
   formatFormulaHTML,
   hitTestSequentSubexpr,
@@ -2487,9 +2488,13 @@ function setLayoutMode(mode, { persist = true } = {}) {
     }
     lastRenderSig = '';
     if (renderer.stageVisible) {
-      // Reuse ceiling-mip chunks during View Transition snapshot capture so large forests transition with <2ms startup
-      if (isUiVtActive() && state.scene.visibleNodes.length > 96) {
-        markActiveZoomHold(performance.now(), 110);
+      // Reuse ceiling-mip chunks during View Transition snapshot capture only when exact tiles are not already warm
+      if (
+        isUiVtActive() &&
+        state.scene.visibleNodes.length > DIRECT_VECTOR_NODE_CAP &&
+        !renderer.hasExactMipCoverage(state.scene, state.camera, state.ui)
+      ) {
+        markActiveZoomHold(performance.now(), 72);
       }
       renderSceneNow();
     }
@@ -2601,8 +2606,12 @@ function setPaneVisibility({ filesOpen, inspectorOpen, persist = true, animate =
     hidePopoverSafe(nodeContextMenu);
     const resized = syncCanvasViewport();
     if (resized && state.scene && renderer?.stageVisible) {
-      if (isUiVtActive() && state.scene.visibleNodes.length > 96) {
-        markActiveZoomHold(performance.now(), 95);
+      if (
+        isUiVtActive() &&
+        state.scene.visibleNodes.length > DIRECT_VECTOR_NODE_CAP &&
+        !renderer.hasExactMipCoverage(state.scene, state.camera, state.ui)
+      ) {
+        markActiveZoomHold(performance.now(), 64);
       }
       renderSceneNow();
     }
@@ -4401,9 +4410,10 @@ function rebuildScene({ geometryOnly = false } = {}) {
   syncToolbarState({ geometryOnly });
 }
 
-const ZOOM_SETTLE_HOLD_MS = 200;
+const ZOOM_INTERACT_HOLD_MS = 96;
+const ZOOM_HOLD_REDUCED_MOTION_MS = 110;
 
-function markActiveZoomHold(now = performance.now(), holdMs = ZOOM_SETTLE_HOLD_MS) {
+function markActiveZoomHold(now = performance.now(), holdMs = ZOOM_INTERACT_HOLD_MS) {
   state.zoomHoldUntil = Math.max(state.zoomHoldUntil, now + holdMs);
   state.ui.zoomInteracting = true;
 }
@@ -4411,8 +4421,13 @@ function markActiveZoomHold(now = performance.now(), holdMs = ZOOM_SETTLE_HOLD_M
 function computeIsZoomInteracting(now) {
   if (now < state.zoomHoldUntil) return true;
   if (state.camera.wheelZoom.active) return true;
-  if (state.drag?.kind === 'pinch') return true;
-  if (state.camera.animating && Math.abs(state.camera.targetZoom - state.camera.zoom) > 0.001) return true;
+  if (
+    state.camera.animating &&
+    Math.abs(Math.log(Math.max(0.08, state.camera.targetZoom || 1) / Math.max(0.08, state.camera.zoom || 1))) >
+      WHEEL_ZOOM_LOG_EPS
+  ) {
+    return true;
+  }
   return false;
 }
 
@@ -4431,9 +4446,7 @@ function setCameraTarget(wx, wy, zoom, { instant = false } = {}) {
     state.camera.targetY = wy;
     state.camera.targetZoom = zoom;
     state.camera.animating = true;
-    if (Math.abs(zoom - state.camera.zoom) > 0.001) {
-      markActiveZoomHold();
-    }
+    state.ui.zoomInteracting = computeIsZoomInteracting(performance.now());
   }
 }
 
@@ -4615,7 +4628,7 @@ function wireCanvasInteractions() {
       const worldBefore = renderer.screenToWorld(sx, sy, state.camera);
       const nextZoom = clamp(state.camera.zoom * factor, 0.08, 4.00);
       if (Math.abs(nextZoom - state.camera.zoom) > 1e-6) {
-        markActiveZoomHold(now);
+        markActiveZoomHold(now, usePinchTau ? ZOOM_INTERACT_HOLD_MS : ZOOM_HOLD_REDUCED_MOTION_MS);
       }
       state.camera.zoom = nextZoom;
       state.camera.x = worldBefore.x - (sx - renderer.width * 0.5) / nextZoom;
@@ -4634,9 +4647,9 @@ function wireCanvasInteractions() {
     wz.anchorSy = sy;
     wz.targetZoom = nextTargetZoom;
     wz.tau = usePinchTau ? WHEEL_ZOOM_TAU_PINCH : WHEEL_ZOOM_TAU_DISCRETE;
-    wz.active = Math.abs(Math.log(nextTargetZoom / state.camera.zoom)) > 0.00045;
+    wz.active = Math.abs(Math.log(nextTargetZoom / state.camera.zoom)) > WHEEL_ZOOM_LOG_EPS;
     if (Math.abs(nextTargetZoom - state.camera.zoom) > 1e-6) {
-      markActiveZoomHold(now);
+      markActiveZoomHold(now, ZOOM_INTERACT_HOLD_MS);
     }
     if (!wz.active) {
       snapWheelZoomToTarget(state.camera, renderer.width, renderer.height, nextTargetZoom);
@@ -4978,7 +4991,7 @@ function wireCanvasInteractions() {
       anchorWy: anchorWorld.y,
       moved: true,
     };
-    state.ui.zoomInteracting = true;
+    markActiveZoomHold(performance.now(), ZOOM_INTERACT_HOLD_MS);
     canvasStage.classList.remove('is-marquee');
     canvasStage.classList.add('is-dragging');
     clearCanvasHoverState();
@@ -5444,7 +5457,11 @@ function wireCanvasInteractions() {
       const dist = Math.max(12, Math.hypot(pB.sx - pA.sx, pB.sy - pA.sy));
       const rawZoom = state.drag.startZoom * (dist / state.drag.startDist);
       const nextZoom = clamp(rawZoom, 0.08, 4.00);
+      const prevZoom = state.camera.zoom;
       state.camera.zoom = nextZoom;
+      if (Math.abs(nextZoom - prevZoom) > 1e-6) {
+        markActiveZoomHold(performance.now(), ZOOM_INTERACT_HOLD_MS);
+      }
       state.camera.x = state.drag.anchorWx - (midSx - renderer.width * 0.5) / nextZoom;
       state.camera.y = state.drag.anchorWy - (midSy - renderer.height * 0.5) / nextZoom;
 
@@ -9436,17 +9453,24 @@ function computeRenderSignature() {
   const mqKey = mq ? `${mq.minX.toFixed(1)},${mq.minY.toFixed(1)},${mq.maxX.toFixed(1)},${mq.maxY.toFixed(1)}` : '';
   const passiveDragCount = u.passiveMoveTreeIds ? u.passiveMoveTreeIds.size : 0;
   const hasScene = state.scene ? 1 : 0;
-  const zoomFlag = u.zoomInteracting ? 1 : 0;
+  const usesTiledMip = Boolean(
+    state.scene &&
+      c.zoom >= PURE_VECTOR_LOD_MAX_Z &&
+      state.scene.visibleNodes.length > DIRECT_VECTOR_NODE_CAP,
+  );
+  const zoomFlag = usesTiledMip && u.zoomInteracting ? 1 : 0;
   return `${hasScene}|${sceneEpoch}|${noteSpringEpoch}|${boardSelectionEpoch}|${renderer.resizeEpoch}|${c.x.toFixed(3)}|${c.y.toFixed(3)}|${c.zoom.toFixed(4)}|${zoomFlag}|${u.theme}|${u.fontScalePct}|${u.compactGamma}|${u.showLinks}|${u.minimapOpen}|${u.selectedNodeId}|${u.hoveredNodeId}|${u.hoveredBarNodeId}|${u.hoveredStubTargetId}|${u.hoveredCapPortTreeId}|${u.connectTargetNodeId}|${wireKey}|${nWireKey}|${mqKey}|${passiveDragCount}|${u.passiveMoveBranchId}|${u.hoveredNoteId}|${u.focusedNoteId}|${u.hoveredNoteAnchorNodeId}|${u.hoveredSymbol}|${u.activeSourceLine}`;
 }
 
-function renderSceneNow(now = performance.now()) {
-  flushPendingSceneRebuild();
-  state.ui.zoomInteracting = computeIsZoomInteracting(now);
+function renderSceneNow(now = performance.now(), precomputedSig = '') {
+  const rebuilt = flushPendingSceneRebuild();
+  if (!precomputedSig || rebuilt) {
+    state.ui.zoomInteracting = computeIsZoomInteracting(now);
+  }
   const t0 = performance.now();
   renderer.render(state.scene, state.camera, state.ui);
   const elapsed = performance.now() - t0;
-  lastRenderSig = computeRenderSignature();
+  lastRenderSig = !rebuilt && precomputedSig ? precomputedSig : computeRenderSignature();
   const zoomText = `${Math.round(state.camera.zoom * 100)}%`;
   if (zoomText !== lastZoomText) {
     lastZoomText = zoomText;
@@ -9554,11 +9578,12 @@ function startRenderLoop() {
 
     // Demand-driven rendering: skip full 6-megapixel Canvas + DOM reconciliation when stationary
     // so UI overlays (context menus, dialogs, inspector) run with zero main-thread/GPU contention!
-    if (renderer.hasPendingMipUpgrade || computeRenderSignature() !== lastRenderSig) {
+    const nextSig = computeRenderSignature();
+    if (renderer.hasPendingMipUpgrade || nextSig !== lastRenderSig) {
       if (now - lastRenderTimestamp > 320) {
         recentFrameDts.length = 0;
       }
-      const elapsed = renderSceneNow(now);
+      const elapsed = renderSceneNow(now, nextSig);
       smoothedRenderMs = smoothedRenderMs === 0 ? elapsed : (smoothedRenderMs * 0.7 + elapsed * 0.3);
       lastRenderTimestamp = now;
       wasActivePrevTick = true;

@@ -872,7 +872,7 @@
             </button>
           </div>
         </div>
-        <div class="editor-wrap">
+        <div class="editor-wrap" id="editor-wrap">
           <div id="line-gutter" class="line-gutter"></div>
           <div class="editor-code-stack">
             <div id="editor-band-layer" class="editor-band-layer" aria-hidden="true">
@@ -882,6 +882,14 @@
             <pre id="editor-highlight-layer" class="editor-highlight-layer" aria-hidden="true"></pre>
             <textarea id="lean-editor" class="lean-editor" wrap="off" spellcheck="false" autocapitalize="none" autocorrect="off" aria-label="Proof source code editor"></textarea>
             <div id="editor-abbrev-hint" class="editor-abbrev-hint" hidden aria-hidden="true"></div>
+          </div>
+          <div id="code-minimap" class="code-minimap" aria-hidden="true">
+            <canvas id="code-minimap-canvas" class="code-minimap-canvas"></canvas>
+            <div id="code-minimap-tip" class="code-minimap-tip" hidden>
+              <span id="code-minimap-tip-dot" class="outline-status-dot" hidden></span>
+              <span id="code-minimap-tip-text" class="code-minimap-tip-text"></span>
+              <span id="code-minimap-tip-line" class="code-minimap-tip-line"></span>
+            </div>
           </div>
         </div>
         <div id="diag-drawer" class="diag-drawer" role="region" hidden aria-label="Proof kernel diagnostics"></div>

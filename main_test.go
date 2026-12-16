@@ -86,7 +86,7 @@ func TestEmbeddedAssetsAndSeededWorkspaces(t *testing.T) {
 	scriptTagRe := regexp.MustCompile(`(?i)<script\b[^>]*>`)
 	for _, path := range []string{
 		"/", "/styles.css", "/js/theme-init.js", "/js/app.js", "/js/api.js", "/js/history.js",
-		"/js/editor.js", "/js/ide.js", "/js/workspace.js", "/js/git.js", "/js/tutorial.js", "/js/math.js",
+		"/js/editor.js", "/js/code-minimap.js", "/js/ide.js", "/js/workspace.js", "/js/git.js", "/js/tutorial.js", "/js/math.js",
 		"/js/rtree.js", "/js/layout.js", "/js/renderer.js",
 	} {
 		rec := httptest.NewRecorder()
@@ -397,7 +397,7 @@ func TestEmbeddedWebAssetsCSPAndProxyAuthURLs(t *testing.T) {
 
 	scriptTagRe := regexp.MustCompile(`(?i)<script\b[^>]*>`)
 	onHandlerRe := regexp.MustCompile(`(?i)\son[a-z]+\s*=`)
-	for _, assetPath := range []string{"/", "/styles.css", "/js/app.js", "/js/workspace.js", "/js/api.js", "/js/git.js", "/js/tutorial.js"} {
+	for _, assetPath := range []string{"/", "/styles.css", "/js/app.js", "/js/editor.js", "/js/code-minimap.js", "/js/workspace.js", "/js/api.js", "/js/git.js", "/js/tutorial.js"} {
 		rec := httptest.NewRecorder()
 		mux.ServeHTTP(rec, newAppJSONReq(t, http.MethodGet, assetPath, "proof.example.edu", "", nil))
 		if rec.Code != http.StatusOK || rec.Body.Len() == 0 {
@@ -632,5 +632,105 @@ func TestHybridZoomSettleAndMipRendererContracts(t *testing.T) {
 	}
 	if strings.Contains(aStr, "ZOOM_SETTLE_HOLD_MS = 200") {
 		t.Fatalf("expected fixed 200ms ZOOM_SETTLE_HOLD_MS to be replaced by input-adaptive zoom holds")
+	}
+}
+
+func TestCodeMinimapFrontendContracts(t *testing.T) {
+	indexHTML, err := fs.ReadFile(embeddedAssets, "web/index.html")
+	if err != nil {
+		t.Fatalf("read embedded index.html: %v", err)
+	}
+	htmlStr := string(indexHTML)
+	for _, snippet := range []string{
+		`id="editor-wrap"`,
+		`id="code-minimap"`,
+		`id="code-minimap-canvas"`,
+		`id="code-minimap-tip"`,
+	} {
+		if !strings.Contains(htmlStr, snippet) {
+			t.Fatalf("expected web/index.html to contain %s", snippet)
+		}
+	}
+	if strings.Contains(htmlStr, `id="btn-source-minimap"`) {
+		t.Fatalf("expected manual minimap toggle button to be removed from web/index.html")
+	}
+
+	stylesCSS, err := fs.ReadFile(embeddedAssets, "web/styles.css")
+	if err != nil {
+		t.Fatalf("read embedded styles.css: %v", err)
+	}
+	cssStr := string(stylesCSS)
+	for _, snippet := range []string{
+		`container-name: editor-wrap;`,
+		`scrollbar-width: none;`,
+		`.code-minimap {`,
+		`@container editor-wrap (max-width: 23.5rem)`,
+		`var(--editor-minimap-w, 0px)`,
+	} {
+		if !strings.Contains(cssStr, snippet) {
+			t.Fatalf("expected web/styles.css to contain %s", snippet)
+		}
+	}
+	if strings.Contains(cssStr, `data-minimap=`) || strings.Contains(cssStr, `data-minimap-narrow`) || strings.Contains(cssStr, `.source-minimap-btn`) {
+		t.Fatalf("expected manual minimap toggle selectors to be removed from web/styles.css")
+	}
+
+	minimapJS, err := fs.ReadFile(embeddedAssets, "web/js/code-minimap.js")
+	if err != nil {
+		t.Fatalf("read embedded code-minimap.js: %v", err)
+	}
+	mStr := string(minimapJS)
+	for _, token := range []string{
+		"export function buildMinimapLineRuns(",
+		"export function computeMinimapViewportMetrics(",
+		"export class CodeMinimap",
+		"renderImmediate()",
+		"{ alpha: false }",
+		"setPointerCapture",
+	} {
+		if !strings.Contains(mStr, token) {
+			t.Fatalf("expected web/js/code-minimap.js to contain %s", token)
+		}
+	}
+
+	editorJS, err := fs.ReadFile(embeddedAssets, "web/js/editor.js")
+	if err != nil {
+		t.Fatalf("read embedded editor.js: %v", err)
+	}
+	eStr := string(editorJS)
+	for _, token := range []string{
+		"import { CodeMinimap } from './code-minimap.js';",
+		"new CodeMinimap(",
+		"VIRTUAL_OVERSCAN_LINES",
+		"_ensureVirtualWindow(",
+		"_paintGutterWindow(",
+		"getMinimapRenderedWidth(",
+		"handleViewportResize(",
+	} {
+		if !strings.Contains(eStr, token) {
+			t.Fatalf("expected web/js/editor.js to contain %s", token)
+		}
+	}
+	if strings.Contains(eStr, "setMinimapOpen(") {
+		t.Fatalf("expected setMinimapOpen to be removed from web/js/editor.js")
+	}
+
+	appJS, err := fs.ReadFile(embeddedAssets, "web/js/app.js")
+	if err != nil {
+		t.Fatalf("read embedded app.js: %v", err)
+	}
+	aStr := string(appJS)
+	for _, token := range []string{
+		"--editor-minimap-w",
+		"sourceStudio.setTheme(scheme);",
+		"sourceStudio.setUiScale(uiMultiplier);",
+		"sourceStudio.handleViewportResize();",
+	} {
+		if !strings.Contains(aStr, token) {
+			t.Fatalf("expected web/js/app.js to contain %s", token)
+		}
+	}
+	if strings.Contains(aStr, "codeMinimapOpen") {
+		t.Fatalf("expected codeMinimapOpen state/storage to be removed from web/js/app.js")
 	}
 }

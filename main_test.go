@@ -579,3 +579,58 @@ func TestTwoStageHydrationAndStageLoadingFrontendContracts(t *testing.T) {
 		}
 	}
 }
+
+func TestHybridZoomSettleAndMipRendererContracts(t *testing.T) {
+	rendererJS, err := fs.ReadFile(embeddedAssets, "web/js/renderer.js")
+	if err != nil {
+		t.Fatalf("read embedded renderer.js: %v", err)
+	}
+	rStr := string(rendererJS)
+	for _, token := range []string{
+		"export const DIRECT_VECTOR_NODE_CAP = 160;",
+		"export const PURE_VECTOR_LOD_MAX_Z = 0.24;",
+		"const MIP_STEPS_PER_OCTAVE = 4;",
+		"const isLargeScene = hasSceneTrees && totalSceneNodes > DIRECT_VECTOR_NODE_CAP;",
+		"const useTileCache = isLargeScene && z >= PURE_VECTOR_LOD_MAX_Z;",
+		"hasExactMipCoverage(",
+		"_settlingFromZoom",
+		"holdUniformFallback",
+		"ctx.imageSmoothingQuality = 'medium';",
+		"ctx.textRendering = 'geometricPrecision';",
+	} {
+		if !strings.Contains(rStr, token) {
+			t.Fatalf("expected web/js/renderer.js to contain %s", token)
+		}
+	}
+	if strings.Contains(rStr, "_drawSequentNodesStaticBatch(ctx, nodes, 0.20, pal)") {
+		t.Fatalf("expected _drawInstantChunkVectorFallback not to draw hardcoded z=0.20 LOD-0 silhouette blocks")
+	}
+
+	layoutJS, err := fs.ReadFile(embeddedAssets, "web/js/layout.js")
+	if err != nil {
+		t.Fatalf("read embedded layout.js: %v", err)
+	}
+	if !strings.Contains(string(layoutJS), "export const WHEEL_ZOOM_LOG_EPS = 0.00045;") {
+		t.Fatalf("expected web/js/layout.js to export smooth WHEEL_ZOOM_LOG_EPS")
+	}
+
+	appJS, err := fs.ReadFile(embeddedAssets, "web/js/app.js")
+	if err != nil {
+		t.Fatalf("read embedded app.js: %v", err)
+	}
+	aStr := string(appJS)
+	for _, token := range []string{
+		"DIRECT_VECTOR_NODE_CAP",
+		"WHEEL_ZOOM_LOG_EPS",
+		"ZOOM_INTERACT_HOLD_MS",
+		"hasExactMipCoverage",
+		"usesTiledMip",
+	} {
+		if !strings.Contains(aStr, token) {
+			t.Fatalf("expected web/js/app.js to contain %s", token)
+		}
+	}
+	if strings.Contains(aStr, "ZOOM_SETTLE_HOLD_MS = 200") {
+		t.Fatalf("expected fixed 200ms ZOOM_SETTLE_HOLD_MS to be replaced by input-adaptive zoom holds")
+	}
+}

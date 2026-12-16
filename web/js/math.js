@@ -62,6 +62,9 @@ function getMeasureCtx() {
   if (!measureCtx && typeof document !== 'undefined') {
     const c = document.createElement('canvas');
     measureCtx = c.getContext('2d');
+    if (measureCtx && 'textRendering' in measureCtx) {
+      measureCtx.textRendering = 'geometricPrecision';
+    }
   }
   return measureCtx;
 }

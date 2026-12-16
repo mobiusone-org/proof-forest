@@ -1299,7 +1299,7 @@ summary:focus-visible,
   --code-banner-gap: 0.75rem;
   inset:
     calc(var(--source-bar-h) + var(--code-banner-gap))
-    calc(var(--code-banner-gap) + var(--editor-scrollbar-w, 0px))
+    calc(var(--code-banner-gap) + var(--editor-scrollbar-w, 0px) + var(--editor-minimap-w, 0px))
     auto
     var(--code-banner-gap);
 }
@@ -3260,11 +3260,13 @@ hr.popover-sep {
 
 .editor-wrap {
   display: grid;
-  grid-template-columns: minmax(3rem, auto) 1fr;
+  grid-template-columns: minmax(3rem, auto) 1fr auto;
   flex: 1;
   min-height: 0;
   overflow: hidden;
   background: var(--bg-code);
+  container-type: inline-size;
+  container-name: editor-wrap;
 }
 
 .line-gutter {
@@ -3281,7 +3283,7 @@ hr.popover-sep {
 
 .line-gutter-track {
   padding: 12px 0;
-  will-change: transform;
+  contain: layout style;
 }
 
 .gutter-line {
@@ -3405,14 +3407,14 @@ hr.popover-sep {
   position: absolute;
   inset: 0;
   pointer-events: none;
-  will-change: transform;
+  overflow: hidden;
+  contain: strict;
 }
 
 .editor-thm-band {
   position: absolute;
   top: 0;
   inset-inline: 0;
-  will-change: transform;
   background: color-mix(in oklab, var(--mint-tint) 48%, transparent);
   border-block: 1px solid color-mix(in oklab, var(--mint) 18%, transparent);
 }
@@ -3444,7 +3446,6 @@ hr.popover-sep {
   position: absolute;
   top: 0;
   inset-inline: 0;
-  will-change: transform;
   background: var(--band-line-active);
 }
 
@@ -3479,7 +3480,7 @@ hr.popover-sep {
   pointer-events: none;
   user-select: none;
   color: var(--text-primary);
-  will-change: transform;
+  contain: layout style;
 }
 
 .lean-editor {
@@ -3493,6 +3494,11 @@ hr.popover-sep {
   caret-color: var(--text-primary);
   resize: none;
   overflow: auto;
+  scrollbar-width: none;
+
+  &::-webkit-scrollbar {
+    display: none;
+  }
 
   &:focus,
   &:focus-visible {
@@ -3631,6 +3637,108 @@ hr.popover-sep {
   font-family: var(--font-mono);
   font-size: var(--fs-2xs);
   box-shadow: var(--shadow-float);
+}
+
+/* Direct-Window High-DPI Source Code Minimap (Syntax Micro-Blocks + Theorem Verdict Strip + Overview Rail) */
+.code-minimap {
+  position: relative;
+  z-index: 5;
+  inline-size: clamp(58px, calc(4.25rem * var(--ui-scale)), 88px);
+  block-size: 100%;
+  min-block-size: 0;
+  border-inline-start: 1px solid var(--border-subtle);
+  background: var(--bg-code);
+  user-select: none;
+  touch-action: none;
+  cursor: pointer;
+
+  &.is-dragging {
+    cursor: grabbing;
+  }
+}
+
+.workspace-layout.is-code-first .code-minimap {
+  inline-size: clamp(68px, calc(5rem * var(--ui-scale)), 108px);
+}
+
+/* Auto-collapse Code Minimap and restore native thin scrollbar in narrow editor panes */
+@container editor-wrap (max-width: 23.5rem) {
+  .code-minimap {
+    display: none;
+  }
+
+  .lean-editor {
+    scrollbar-width: thin;
+
+    &::-webkit-scrollbar {
+      display: initial;
+    }
+  }
+}
+
+.code-minimap-canvas {
+  display: block;
+  inline-size: 100%;
+  block-size: 100%;
+}
+
+.code-minimap-tip {
+  position: absolute;
+  top: 0;
+  inset-inline-end: calc(100% + 8px);
+  z-index: 6;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-inline-size: min(calc(19rem * var(--ui-scale)), calc(100cqi - 6.5rem));
+  padding: 3px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--border-mid);
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  font-family: var(--font-mono);
+  font-size: var(--fs-2xs);
+  line-height: 1.35;
+  white-space: nowrap;
+  box-shadow: var(--shadow-float);
+  pointer-events: none;
+  transform: translate3d(0, var(--mini-tip-y, 8px), 0);
+
+  &[hidden] {
+    display: none;
+  }
+}
+
+.code-minimap-tip[data-tone="error"] {
+  border-color: var(--danger-border);
+}
+
+.code-minimap-tip[data-tone="open"] {
+  border-color: color-mix(in oklab, var(--amber) 38%, var(--border-mid));
+}
+
+.code-minimap-tip-text {
+  min-inline-size: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.code-minimap-tip-line {
+  flex: none;
+  color: var(--text-muted);
+}
+
+@media (forced-colors: active) {
+  .code-minimap {
+    border-inline-start: 1px solid ButtonText;
+    background: Canvas;
+  }
+  .code-minimap-tip {
+    border: 1px solid ButtonText;
+    background: Canvas;
+    color: CanvasText;
+  }
 }
 
 /* Caret-Tethered Lightweight Source IDE Popovers (Completion & Symbol Rename) */

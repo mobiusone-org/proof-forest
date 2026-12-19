@@ -68,18 +68,22 @@ services:
     restart: unless-stopped
 
   lean-worker:
-    image: proof-forest-lean-worker:worker-slim
+    image: proof-forest-lean-worker:${LEAN_WORKER_TARGET:-worker-slim}
     build:
       context: ../..
       dockerfile: Dockerfile.lean
-      target: worker-slim
+      target: ${LEAN_WORKER_TARGET:-worker-slim}
       args:
-        LEAN_VERSION: "4.36.0"
+        LEAN_VERSION: "${LEAN_VERSION:-4.37.1}"
     environment:
-      - PROOF_FOREST_LEAN_MODE=proof-only
-      - PROOF_FOREST_ENV_ID=${PROOF_FOREST_ENV_ID:-}
-      - PROOF_FOREST_ENV_LABEL=${PROOF_FOREST_ENV_LABEL:-}
-      - LEAN_WORKER_PROCS=${LEAN_WORKER_PROCS:-2}
+      - PROOF_FOREST_LEAN_MODE=${PROOF_FOREST_LEAN_MODE:-proof-only}
+      - PROOF_FOREST_ENV_ID
+      - PROOF_FOREST_ENV_LABEL
+      - LEAN_WORKER_PROCS
+      - LEAN_WORKER_TIMEOUT
+      - LEAN_SUBPROCESS_MAX_RSS_MB
+      - LEAN_SUBPROCESS_RECYCLE_RSS_MB
+      - LEAN_SUBPROCESS_MAX_REQS
     read_only: true
     tmpfs:
       - /tmp:size=512m,mode=1777
@@ -89,7 +93,7 @@ services:
     cpus: "2.0"
     security_opt:
       - no-new-privileges:true
-    mem_limit: 4g
+    mem_limit: ${LEAN_WORKER_MEM_LIMIT:-4g}
     healthcheck:
       test: ["CMD", "/usr/local/bin/lean-worker", "-healthcheck"]
       interval: 5s

@@ -1,5 +1,5 @@
 {
-  "leanVersion": "4.36.0",
+  "leanVersion": "4.37.1",
   "commands": [
     "Lean.Grind.grindLintCheck",
     "Lean.Grind.grindLintInspect",
@@ -169,6 +169,7 @@
     "Lean.Parser.Tactic.dsimp",
     "Lean.Parser.Tactic.dsimpAutoUnfold",
     "Lean.Parser.Tactic.dsimpTrace",
+    "Lean.Parser.Tactic.epr",
     "Lean.Parser.Tactic.eqRefl",
     "Lean.Parser.Tactic.exact",
     "Lean.Parser.Tactic.exact?",
@@ -612,6 +613,8 @@
     "univ_out_params",
     "unused_variables_ignore_fn",
     "vcgenDischarge_parser",
+    "vcgen_rintro",
+    "vcgen_simp",
     "weak_specialize",
     "wf_preprocess",
     "widget_module"

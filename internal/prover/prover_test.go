@@ -202,4 +202,12 @@ func TestLayoutCommentCodecsAndModulePrefixDetection(t *testing.T) {
 	if !SourceReferencesRootModule("CoqPkg/A.v", "(* hdr *)\nFrom CoqPkg Require Import Base.\n", "CoqPkg") {
 		t.Fatalf("expected Rocq `From CoqPkg Require` to detect root module prefix")
 	}
+
+	wrapped := wrapSentinelOnce(ErrWorkerMemoryLimit, "prover worker exceeded subprocess memory limit (3092 MiB > 3072 MiB); worker restarted")
+	if !errors.Is(wrapped, ErrWorkerMemoryLimit) {
+		t.Fatalf("expected wrapped error to match ErrWorkerMemoryLimit")
+	}
+	if strings.Count(wrapped.Error(), ErrWorkerMemoryLimit.Error()) != 1 {
+		t.Fatalf("expected single sentinel prefix without duplication, got %q", wrapped.Error())
+	}
 }

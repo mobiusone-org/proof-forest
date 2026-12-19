@@ -102,6 +102,22 @@ func isNonHeaderCommandToken(tok string) bool {
 	return strings.ContainsAny(tok, ":()[]{}=;")
 }
 
+// HasLeanModuleHeader reports whether `cleanSource` begins with Lean 4's top-level `module` header
+// modifier (ignoring leading whitespace, `--` line comments, and nested `/- ... -/` block comments).
+func HasLeanModuleHeader(cleanSource string) bool {
+	lines := strings.Split(cleanSource, "\n")
+	blockDepth := 0
+	for _, rawLine := range lines {
+		trimmed := strings.TrimSpace(stripLineComments(rawLine, &blockDepth))
+		if trimmed == "" {
+			continue
+		}
+		fields := strings.Fields(trimmed)
+		return len(fields) > 0 && fields[0] == "module"
+	}
+	return false
+}
+
 // ParseLeanImportHeader extracts top-level `import` declarations from the Lean file header,
 // accurately skipping `--` line comments and nested `/- ... -/` block comments and stopping
 // at subsequent `import` clauses or the first non-header command (even on the same line).

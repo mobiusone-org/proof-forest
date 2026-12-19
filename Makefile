@@ -11,7 +11,7 @@ PROXY_MULTI_COMPOSE := deploy/proxy-auth/compose.multi.yaml
 help:
 	@echo "Proof Forest local verification targets:"
 	@echo "  make verify-up        Build & start BOTH local stacks (http://127.0.0.1:8080 + https://127.0.0.1:8443)"
-	@echo "  make verify-up-multi  Build & start BOTH stacks with multi-version & proof-only/full workers (4.36.0 + 4.37.1 + 4.36.0-full)"
+	@echo "  make verify-up-multi  Build & start BOTH stacks with multi-version, full & Mathlib workers (4.37.1 + 4.36.0 + 4.37.1-full + Mathlib)"
 	@echo "  make verify-status    Show container status & /api/status health for 8080 and 8443"
 	@echo "  make verify-down      Stop both 8080 (no-auth) and 8443 (proxy-auth) stacks"
 	@echo "  make up               Build & start no-auth HTTP stack only (http://127.0.0.1:8080)"
@@ -24,7 +24,7 @@ help:
 
 verify-up:
 	docker compose up -d --build --remove-orphans
-	docker compose -f $(PROXY_COMPOSE) up -d --build --remove-orphans
+	docker compose -f $(PROXY_COMPOSE) up -d --force-recreate --remove-orphans
 	@echo ""
 	@echo "Ready:"
 	@echo "  [No-Auth HTTP ] http://127.0.0.1:8080"
@@ -32,9 +32,9 @@ verify-up:
 
 verify-up-multi:
 	docker compose -f compose.yaml -f $(MULTI_COMPOSE) up -d --build --remove-orphans
-	docker compose -f $(PROXY_COMPOSE) -f $(PROXY_MULTI_COMPOSE) up -d --build --remove-orphans
+	docker compose -f $(PROXY_COMPOSE) -f $(PROXY_MULTI_COMPOSE) up -d --force-recreate --remove-orphans
 	@echo ""
-	@echo "Ready (Multi-Worker: Lean 4.36.0 Proof-Only + Lean 4.37.1 Proof-Only + Lean 4.36.0 Full):"
+	@echo "Ready (Multi-Worker: Lean 4.37.1 Proof-Only + Lean 4.36.0 Proof-Only + Lean 4.37.1 Full + Lean 4.37.1 Mathlib):"
 	@echo "  [No-Auth HTTP ] http://127.0.0.1:8080"
 	@echo "  [Auth    HTTPS] https://127.0.0.1:8443  (users: prof / alice / bob, password: proof-forest-lab)"
 

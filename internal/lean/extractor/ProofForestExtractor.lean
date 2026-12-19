@@ -279,7 +279,7 @@ def classifyTactic (kind : Name) (raw : String) : String × String × Bool :=
   let head := (trimmed.splitOn " ").headD trimmed
   if kStr.endsWith "tacticSorry" || head == "sorry" || head == "admit" then
     ("sorry", "open", true)
-  else if head == "intro" || head == "intros" then
+  else if head == "intro" || head == "intros" || head == "rintro" then
     ("→I", "intro", false)
   else if head == "have" then
     let parts := trimmed.splitOn " "
@@ -287,14 +287,24 @@ def classifyTactic (kind : Name) (raw : String) : String × String × Bool :=
     (s!"Have ({hName})", "structural", false)
   else if head == "suffices" then
     ("Suffices", "structural", false)
-  else if head == "induction" then
+  else if head == "induction" || head == "induction'" then
     let parts := trimmed.splitOn " "
     let v := if parts.length > 1 then parts[1]! else ""
     (if v.isEmpty then "Ind" else s!"Ind ({v})", "structural", false)
-  else if head == "cases" || head == "rcases" then
+  else if head == "cases" || head == "rcases" || head == "cases'" then
     let parts := trimmed.splitOn " "
     let v := if parts.length > 1 then parts[1]! else ""
     (if v.isEmpty then "Cases" else s!"Cases ({v})", "structural", false)
+  else if head == "obtain" then
+    ("Obtain", "structural", false)
+  else if head == "by_cases" then
+    ("Cases", "structural", false)
+  else if head == "by_contra" || head == "by_contra!" || head == "contrapose" || head == "contrapose!" then
+    (head, "structural", false)
+  else if head == "use" || head == "exists" then
+    ("∃I", "structural", false)
+  else if head == "ext" || head == "funext" || head == "congr" || head == "gcongr" then
+    (head, "structural", false)
   else if head == "constructor" then
     ("∧I", "structural", false)
   else if head == "left" then
@@ -306,6 +316,10 @@ def classifyTactic (kind : Name) (raw : String) : String × String × Bool :=
   else if head == "apply" then
     let arg := truncateChars ((trimmed.drop 6).trimAscii.toString) 20
     (s!"App ({arg})", "apply", false)
+  else if head == "refine" || head == "refine'" then
+    let dropLen := if head == "refine'" then 7 else 6
+    let arg := truncateChars ((trimmed.drop dropLen).trimAscii.toString) 20
+    (if arg.isEmpty then head else s!"{head} ({arg})", "apply", false)
   else if head == "exact" then
     let arg := truncateChars ((trimmed.drop 6).trimAscii.toString) 18
     (s!"exact {arg}", "axiom", false)
@@ -313,11 +327,18 @@ def classifyTactic (kind : Name) (raw : String) : String × String × Bool :=
     ("rfl", "axiom", false)
   else if head == "assumption" || head == "trivial" || head == "contradiction" then
     (head, "axiom", false)
-  else if head == "rw" || head == "rewrite" then
+  else if head == "rw" || head == "rewrite" || head == "erw" || head == "rwa" then
     (truncateChars trimmed 24, "rewrite", false)
-  else if head == "unfold" || head == "dsimp" || head == "change" then
+  else if head == "unfold" || head == "dsimp" || head == "change" ||
+          head == "push_neg" || head == "push_cast" || head == "norm_cast" ||
+          head == "ring_nf" || head == "field_simp" || head == "zify" || head == "qify" || head == "rify" then
     (truncateChars trimmed 22, "rewrite", false)
-  else if head == "simp" || head == "simp_all" || head == "omega" || head == "decide" || head == "linarith" || head == "ring" || head == "aesop" || head == "tauto" then
+  else if head == "simp" || head == "simp_all" || head == "simpa" || head == "omega" || head == "lia" ||
+          head == "decide" || head == "linarith" || head == "nlinarith" || head == "ring" ||
+          head == "abel" || head == "group" || head == "noncomm_ring" || head == "norm_num" ||
+          head == "positivity" || head == "polyrith" || head == "aesop" || head == "tauto" ||
+          head == "itauto" || head == "grind" || head == "continuity" || head == "measurability" ||
+          head == "fun_prop" || head == "fin_cases" || head == "interval_cases" then
     (head, "macro", false)
   else
     (truncateChars head 20, "apply", false)
@@ -662,19 +683,53 @@ structure CacheEntry where
   importedTheorems : List TreeOut := []
 
 structure EnvCache where
-  initEnv : Option Environment := none
-  entries : List CacheEntry := []
+  initEnv         : Option Environment := none
+  totalPinnedMods : Nat := 0
+  entries         : List CacheEntry := []
+
+def altHeaderCacheKey (key : String) : Option String :=
+  if key.startsWith "full:std:" then
+    some ("full:hdr:" ++ (key.drop 9).toString)
+  else if key.startsWith "full:hdr:" then
+    some ("full:std:" ++ (key.drop 9).toString)
+  else if key.startsWith "proof-only:std:" then
+    some ("proof-only:hdr:" ++ (key.drop 15).toString)
+  else if key.startsWith "proof-only:hdr:" then
+    some ("proof-only:std:" ++ (key.drop 15).toString)
+  else
+    none
 
 def lookupEnvCache (cacheRef : IO.Ref EnvCache) (key : String) : IO (Option (Environment × NameSet × List TreeOut)) := do
   let cur ← cacheRef.get
   if key.isEmpty then
     return cur.initEnv.map (fun e => (e, {}, []))
   match cur.entries.find? (fun e => e.key == key) with
-  | none => return none
   | some hit =>
     let rest := cur.entries.filter (fun e => e.key != key)
     cacheRef.set { cur with entries := hit :: rest }
     return some (hit.env, hit.userNotKinds, hit.importedTheorems)
+  | none =>
+    match altHeaderCacheKey key with
+    | none => return none
+    | some altKey =>
+      match cur.entries.find? (fun e => e.key == altKey) with
+      | none => return none
+      | some hit =>
+        let rest := cur.entries.filter (fun e => e.key != altKey)
+        cacheRef.set { cur with entries := hit :: rest }
+        return some (hit.env, hit.userNotKinds, hit.importedTheorems)
+
+def prepareForUncachedHeaderLoad (cacheRef : IO.Ref EnvCache) : IO Unit := do
+  let cur ← cacheRef.get
+  -- `processHeader` permanently pins compacted `.olean` regions at fixed virtual addresses until OS
+  -- process exit; loading another large import graph in the same process collides with those addresses
+  -- and relocates into anonymous heap. Exit cleanly on a cache miss once >= 800 modules are pinned so
+  -- `bridge.go` transparently respawns a fresh worker.
+  if cur.totalPinnedMods >= 800 then
+    IO.Process.exit 0
+
+def recordHeaderLoad (cacheRef : IO.Ref EnvCache) (env : Environment) : IO Unit := do
+  cacheRef.modify fun cur => { cur with totalPinnedMods := cur.totalPinnedMods + env.header.moduleNames.size }
 
 def insertEnvCache
     (cacheRef : IO.Ref EnvCache)
@@ -1383,9 +1438,15 @@ structure CmdBundle where
   addedConsts : List Name
   envAfter    : Environment
 
+def isLemmaCommandKind (k : Name) : Bool :=
+  match k with
+  | .str _ "lemma" => true
+  | _ => false
+
 partial def isMovableTopCommand (cmd : Syntax) : Bool :=
   let k := cmd.getKind
   k == `Lean.Parser.Command.declaration ||
+  isLemmaCommandKind k ||
   k == `Lean.Parser.Command.mutual ||
   isNotationOrMixfixCmd cmd ||
   (k == `Lean.Parser.Command.in && cmd.getNumArgs >= 3 && isMovableTopCommand cmd[2])
@@ -1430,8 +1491,16 @@ partial def collectTheoremDeclStx (stx : Syntax) : List (Syntax × String) :=
   let k := stx.getKind
   if k == `Lean.Parser.Command.declaration then
     let decl := stx[1]
-    if decl.getKind == `Lean.Parser.Command.theorem then
+    if decl.getKind == `Lean.Parser.Command.theorem || isLemmaCommandKind decl.getKind then
       let declId := decl[1]
+      let idNode := if declId.getKind == `Lean.Parser.Command.declId then declId[0] else declId
+      let nm := idNode.getId.eraseMacroScopes.toString
+      if nm.isEmpty || nm == "[anonymous]" then [] else [(stx, nm)]
+    else []
+  else if isLemmaCommandKind k then
+    if stx.getNumArgs >= 2 then
+      let grp := stx[1]
+      let declId := if grp.getNumArgs >= 2 then grp[1] else grp
       let idNode := if declId.getKind == `Lean.Parser.Command.declId then declId[0] else declId
       let nm := idNode.getId.eraseMacroScopes.toString
       if nm.isEmpty || nm == "[anonymous]" then [] else [(stx, nm)]
@@ -1464,7 +1533,7 @@ def extractImportedTheoremsFromBundles
         (let cs := c.eraseMacroScopes.toString
          cs == rawThmId || cs.endsWith ("." ++ rawThmId))
       for c in matching do
-        match bundle.envAfter.find? c with
+        match (bundle.envAfter.setExporting false).find? c with
         | some (.thmInfo tval) =>
           let qualName := c.eraseMacroScopes.toString
           let rng := syntaxRangeOf fileMap thmStx false
@@ -1563,12 +1632,16 @@ def runModuleCommandsStepwise
     (initParserState : Parser.ModuleParserState)
     (baseEnv : Environment)
     (initUserNotKinds : NameSet := {})
+    (defaultPublicScope : Bool := false)
     : IO (Environment × NameSet × List CmdBundle × List DiagnosticOut) := do
   let baseOpts : Options := match mode with
     | .proofOnly => proofOnlyBaseOptions
     | .full      => fullModeBaseOptions
+  let initSt := Command.mkState baseEnv {} baseOpts
+  let initScopes := if defaultPublicScope then initSt.scopes.map (fun sc => { sc with isPublic := true }) else initSt.scopes
   let mut cmdState : Command.State := {
-    Command.mkState baseEnv {} baseOpts with
+    initSt with
+    scopes    := initScopes
     infoState := { enabled := true }
   }
   let mut pstate := initParserState
@@ -1770,6 +1843,7 @@ unsafe def elaborateToJson
       pure we
 
   let modePfx := mode.modeStr
+  let isFullModule := mode == .full && !header.raw[0].isNone
 
   if req.deps.isEmpty then
     -- Single-file path: process the file's own header directly
@@ -1780,9 +1854,11 @@ unsafe def elaborateToJson
       curEnv := cachedEnv
       curUserNotKinds := cachedNotKinds
     | none =>
+      prepareForUncachedHeaderLoad cacheRef
       enableInitializersExecution
       let (e, m) ← processHeader header {} hdrParseMsgs inputCtx
       curEnv := e
+      recordHeaderLoad cacheRef e
       for msg in m.toList do
         preDiags := preDiags ++ [← messageToDiagnostic inputCtx.fileMap msg]
       let hasHdrErr := m.toList.any (fun msg => msg.severity == .error)
@@ -1808,12 +1884,15 @@ unsafe def elaborateToJson
       if !preDiags.isEmpty then
         return ← mkEarlyErrorResponse mode t0 req preDiags
 
-    let mut chainKey := s!"{modePfx}:init"
+    let mut chainKey := if isFullModule then s!"{modePfx}:init:mod" else s!"{modePfx}:init"
     if !req.stdlibImports.isEmpty then
-      let stdHeaderSrc := req.stdlibImports.foldl (fun acc si =>
-        let line := s!"import {si.module.trimAscii.toString}"
-        if acc.isEmpty then line else acc ++ "\n" ++ line
-      ) ""
+      let stdHeaderSrc :=
+        let body := req.stdlibImports.foldl (fun acc si =>
+          let kw := if isFullModule then "public import" else "import"
+          let line := s!"{kw} {si.module.trimAscii.toString}"
+          if acc.isEmpty then line else acc ++ "\n" ++ line
+        ) ""
+        if isFullModule then "module\n" ++ body else body
       let stdCacheKey := s!"{modePfx}:std:{stdHeaderSrc}"
       chainKey := stdCacheKey
       match (← lookupEnvCache cacheRef stdCacheKey) with
@@ -1821,6 +1900,7 @@ unsafe def elaborateToJson
         curEnv := cachedStdEnv
         curUserNotKinds := cachedStdNotKinds
       | none =>
+        prepareForUncachedHeaderLoad cacheRef
         enableInitializersExecution
         let stdCtx := Parser.mkInputContext (stdHeaderSrc ++ "\n") req.filename
         let (stdHdr, stdAfterHdr, stdParseMsgs) ← Parser.parseHeader stdCtx
@@ -1833,6 +1913,7 @@ unsafe def elaborateToJson
             }] else stdPolicyErrs)
         let (stdEnv, stdMsgs) ← processHeader stdHdr {} stdParseMsgs stdCtx
         curEnv := stdEnv
+        recordHeaderLoad cacheRef stdEnv
         let hasStdErr := stdMsgs.toList.any (fun msg => msg.severity == .error)
         if hasStdErr then
           for msg in stdMsgs.toList do
@@ -1890,9 +1971,11 @@ unsafe def elaborateToJson
                 message  := s!"In imported {dep.filename}:{pd.line}: {pd.message}"
               }]
           else
-            let depEnvIn := curEnv.setMainModule (strToLeanName dep.module)
+            let depLegacyPublic := isFullModule && depHdr.raw[0].isNone
+            let depBaseEnv := if isFullModule then curEnv.setExporting false else curEnv
+            let depEnvIn := depBaseEnv.setMainModule (strToLeanName dep.module)
             let (depEnvOut, depNotKindsOut, depBundles, depExtraDiags) ←
-              runModuleCommandsStepwise mode depCtx depParserState depEnvIn curUserNotKinds
+              runModuleCommandsStepwise mode depCtx depParserState depEnvIn curUserNotKinds depLegacyPublic
             curEnv := depEnvOut
             curUserNotKinds := depNotKindsOut
             let mut depErrTexts : List (Nat × String) := []
@@ -1923,7 +2006,8 @@ unsafe def elaborateToJson
     if chainHasErr then
       return ← mkEarlyErrorResponse mode t0 req preDiags
 
-  let mainEnv := curEnv.setMainModule (strToLeanName req.module)
+  let mainBaseEnv := if isFullModule then curEnv.setExporting false else curEnv
+  let mainEnv := mainBaseEnv.setMainModule (strToLeanName req.module)
   let (_, _, cmdBundles, bodyExtraDiags) ←
     runModuleCommandsStepwise mode inputCtx parserState mainEnv curUserNotKinds
 

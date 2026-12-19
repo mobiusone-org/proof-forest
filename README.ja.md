@@ -75,7 +75,7 @@ go build -o proof-forest .
 ### アーキテクチャ概要
 
 - **外部依存ゼロの単一バイナリ**: Go 標準ライブラリ（`CGO_ENABLED=0`）のサーバとバニラ ES モジュールのフロントエンドのみで動作します。
-- **サンドボックス化された Lean 4 検証**: 既定では外部通信遮断・読み取り専用ルート FS の `lean-worker` コンテナ上で **`proof-only` モード**として動作し、`#eval`・任意 IO・メタ拡張を遮断しつつユーザ定義 `axiom` への依存を検出します。ローカル単一ユーザ環境でフルメタプログラミング機能を使う場合は `LEAN_WORKER_TARGET=worker-full PROOF_FOREST_LEAN_MODE=full docker compose up -d --build`（単一バイナリ時は `-lean-mode full`）を指定してください。
+- **サンドボックス化された Lean 4 検証**: 既定では外部通信遮断・読み取り専用ルート FS の `lean-worker` コンテナ上で **`proof-only` モード**として動作し、`#eval`・任意 IO・メタ拡張を遮断しつつユーザ定義 `axiom` への依存を検出します。ローカル単一ユーザ環境でフルメタプログラミング機能や Mathlib を使う場合は `LEAN_WORKER_TARGET=worker-full PROOF_FOREST_LEAN_MODE=full docker compose up -d --build` または `LEAN_WORKER_TARGET=worker-mathlib PROOF_FOREST_LEAN_MODE=full docker compose up -d --build`（単一バイナリ時は `-lean-mode full`）を指定してください。Mathlib 利用時は `import Mathlib.Tactic` 等の個別指定や 1 行目に `module` を置く `module` + `import Mathlib` が省メモリ・高速で推奨されます。非 `meta` 定義の `#eval` 等を含む従来互換の `import Mathlib` も利用でき、メモリに余裕がある環境では `LEAN_WORKER_MEM_LIMIT=8g`（`compose.multi.yaml` 利用時は `LEAN_MATHLIB_MEM_LIMIT=8g`）の指定でキャッシュ常駐性を高められます。
 - **高速描画**: 2D R-Tree 空間インデックス・マルチ解像度 Canvas2D ミップタイルキャッシュ・仮想化されたソース／コードミニマップ描画により、1,000 ノード超の導出木群や数千行規模のファイルでも 60〜120 FPS を維持します（左下 `METRICS` で確認可能）。
 
 ### 共有環境・リバースプロキシ配下での公開（`AUTH_MODE=public` / `proxy`）
@@ -87,7 +87,7 @@ go build -o proof-forest .
 1. **ポート `8420` へはリバースプロキシ経由でのみ到達可能にすること。** 同一ホスト上のプロキシからは `PROOF_FOREST_BIND_ADDR=127.0.0.1` を維持し、コンテナ間接続では `8420` を外部公開せず内部ネットワークで接続してください（`0.0.0.0:8420` を公開したまま Docker ブリッジサブネットを `TRUSTED_PROXY_CIDRS` に含めないでください）。
 2. **プロキシ側で外部からの認証・転送ヘッダを破棄・上書きすること。** クライアントが送信した `X-Forwarded-User`（または `PROOF_FOREST_PROXY_USER_HEADER`）・`X-Forwarded-For`・`X-Forwarded-Proto` を未認証リクエストを含め必ず除去／上書きしてください。
 
-手元で `AUTH_MODE=proxy`（`Caddy` 内部 TLS + `Authelia` SSO、検証用アカウント `prof` / `alice` / `bob`・パスワード共通 `proof-forest-lab` ※実運用時はシークレット等を差し替え）を試す場合は、[`deploy/proxy-auth/`](deploy/proxy-auth/compose.yaml) の最小サンプルを起動して `https://127.0.0.1:8443` を開いてください（認証なしの `http://127.0.0.1:8080` と同時に常時起動でき、`make verify-up` / `make verify-up-multi` / `make verify-status` / `make verify-down` で両環境を一括操作できます。`verify-up-multi` は [`compose.multi.yaml`](compose.multi.yaml) を重ねて複数バージョンおよび `proof-only` / `full` ワーカーを同時公開します）。
+手元で `AUTH_MODE=proxy`（`Caddy` 内部 TLS + `Authelia` SSO、検証用アカウント `prof` / `alice` / `bob`・パスワード共通 `proof-forest-lab` ※実運用時はシークレット等を差し替え）を試す場合は、[`deploy/proxy-auth/`](deploy/proxy-auth/compose.yaml) の最小サンプルを起動して `https://127.0.0.1:8443` を開いてください（認証なしの `http://127.0.0.1:8080` と同時に常時起動でき、`make verify-up` / `make verify-up-multi` / `make verify-status` / `make verify-down` で両環境を一括操作できます。`verify-up-multi` は [`compose.multi.yaml`](compose.multi.yaml) を重ねて複数バージョン・`proof-only` / `full`・`Mathlib` ワーカーを同時公開します）。
 
 ```bash
 docker compose -f deploy/proxy-auth/compose.yaml up -d --build
@@ -114,7 +114,7 @@ docker compose -f deploy/proxy-auth/compose.yaml up -d --build
 | `PROOF_FOREST_ALLOW_UNRESTRICTED_WORKERS` | `false` | セルフホスト `AUTH_MODE=proxy` またはループバック `none` 時に、隔離された任意評価ワーカー（Mathlib・Rocq 等）の利用を許可 |
 | `PROOF_FOREST_ENV_ID` / `PROOF_FOREST_ENV_LABEL` | `lean4-<mode>` / *(自動)* | ワーカーコンテナが `/v1/info` で申告する環境 ID と表示名 |
 | `LEAN_WORKER_URL` / `LEAN_WORKER_PROCS` / `LEAN_WORKER_TIMEOUT` | *(ローカル)* / `2`（`compose`） / `10s`（`full` 時 `25s`） | `lean-worker` URL（複数カンマ区切り可）、常駐プロセス数（`1..16`）、1 検証あたりタイムアウト |
-| `LEAN_SUBPROCESS_MAX_RSS_MB` / `LEAN_SUBPROCESS_RECYCLE_RSS_MB` / `LEAN_SUBPROCESS_MAX_REQS` | `1536` / `1024` / `250` | サブプロセス強制終了 RSS 上限、リクエスト後再起動 RSS 閾値、リクエスト回数上限 |
+| `LEAN_SUBPROCESS_MAX_RSS_MB` / `LEAN_SUBPROCESS_RECYCLE_RSS_MB` / `LEAN_SUBPROCESS_MAX_REQS` | `1536`（`worker-mathlib` は `2560`） / `1024`（`1792`） / `250` | サブプロセス強制終了 RSS 上限、リクエスト後再起動 RSS 閾値、リクエスト回数上限 |
 | `PROOF_FOREST_MAX_CONCURRENT_ELAB` / `PROOF_FOREST_MAX_QUEUE_DEPTH` | ワーカー総容量 / `32` | 全体同時検証数と待機キュー上限 |
 | `PROOF_FOREST_MAX_PER_ACTOR_INFLIGHT` / `PROOF_FOREST_MAX_PER_ACTOR_QUEUED` | `1`（4スロット以上は `2`） / `6` | ユーザ／IP ごとの同時実行数・待機数上限 |
 | `PROOF_FOREST_TIMEOUT_STRIKES` / `PROOF_FOREST_TIMEOUT_WINDOW` / `PROOF_FOREST_TIMEOUT_COOLDOWN` | `2` / `60s` / `15s` | 連続タイムアウト検知回数、集計ウィンドウ、クールダウン期間 |

@@ -33,7 +33,7 @@ func TestGitWorkspaceAPISmokeAndAuthBoundary(t *testing.T) {
 		t.TempDir(),
 		WithAuthenticator(proxyAuth),
 		WithStoreConfig(StoreConfig{SharedMode: true}),
-		WithWorkerDispatcher(defaultMockDispatcher()),
+		WithProverAdapter(defaultMockAdapter()),
 		WithVCSConfig(VCSConfig{
 			AllowFileProtocol: true,
 			MasterKeyRaw:      "test-master-key",
@@ -116,7 +116,7 @@ func TestGitRestrictHostsEnforcedOnServerAndCredentialsAPI(t *testing.T) {
 		t.TempDir(),
 		WithAuthenticator(proxyAuth),
 		WithStoreConfig(StoreConfig{SharedMode: true}),
-		WithWorkerDispatcher(defaultMockDispatcher()),
+		WithProverAdapter(defaultMockAdapter()),
 		WithVCSConfig(VCSConfig{
 			RestrictGitHostsCSV: "*",
 			MasterKeyRaw:        "test-master-key",
@@ -130,7 +130,7 @@ func TestGitRestrictHostsEnforcedOnServerAndCredentialsAPI(t *testing.T) {
 		t.TempDir(),
 		WithAuthenticator(proxyAuth),
 		WithStoreConfig(StoreConfig{SharedMode: true}),
-		WithWorkerDispatcher(defaultMockDispatcher()),
+		WithProverAdapter(defaultMockAdapter()),
 		WithVCSConfig(VCSConfig{
 			RestrictGitHostsCSV: "github.com,gitlab.lab.ac.jp",
 			MasterKeyRaw:        "test-master-key",
@@ -193,7 +193,7 @@ func TestGuestPlaygroundStatusExposesGitDetectedWithoutAmbientLeak(t *testing.T)
 		t.TempDir(),
 		WithAuthenticator(openProxyAuth),
 		WithStoreConfig(StoreConfig{SharedMode: true}),
-		WithWorkerDispatcher(defaultMockDispatcher()),
+		WithProverAdapter(defaultMockAdapter()),
 		WithVCSConfig(VCSConfig{MasterKeyRaw: "test-master-key"}),
 	)
 	if err != nil {

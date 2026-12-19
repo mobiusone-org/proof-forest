@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"io/fs"
 	"net/http"
@@ -13,21 +14,115 @@ import (
 	"testing"
 	"testing/fstest"
 
-	"proof-forest/internal/lean"
+	"proof-forest/internal/prover"
 )
 
 var randomWsIDRe = regexp.MustCompile(`^ws_[0-9a-f]{32}$`)
 
-type funcDispatcher func(ctx context.Context, meta lean.DispatchContext, filename, cleanSource string, res lean.WorkspaceResolution) (*lean.ProofForest, error)
+type funcAdapter func(ctx context.Context, meta prover.DispatchContext, in prover.ElaborateInput) (*prover.ProofForest, error)
 
-func (f funcDispatcher) Dispatch(ctx context.Context, meta lean.DispatchContext, filename, cleanSource string, res lean.WorkspaceResolution) (*lean.ProofForest, error) {
-	return f(ctx, meta, filename, cleanSource, res)
+func (f funcAdapter) Info(_ context.Context) prover.WorkerInfoResponse {
+	return prover.WorkerInfoResponse{
+		OK:              true,
+		ProtocolVersion: prover.ProtocolVersion,
+		WorkerActive:    true,
+		WorkerSlots:     2,
+		EngineMode:      "lean4-proof-only",
+		LeanMode:        prover.PolicyProofOnly,
+		LeanVersion:     "Lean 4.36.0",
+		Environment: prover.EnvironmentInfo{
+			ID:              "lean4-proof-only",
+			Language:        "lean4",
+			DisplayName:     "Lean 4.36.0 (Proof-Only)",
+			EngineVersion:   "Lean 4.36.0",
+			EngineMode:      "lean4-proof-only",
+			Extensions:      []string{".lean"},
+			ExecutionPolicy: prover.PolicyProofOnly,
+			Capabilities: prover.Capabilities{
+				Diagnostics: true,
+				Forest:      true,
+				Mutate:      true,
+			},
+			Available: true,
+		},
+	}
 }
 
-type alwaysBusyDispatcher struct{}
+func (f funcAdapter) Elaborate(ctx context.Context, meta prover.DispatchContext, in prover.ElaborateInput) (*prover.ProofForest, error) {
+	return f(ctx, meta, in)
+}
 
-func (alwaysBusyDispatcher) Dispatch(_ context.Context, _ lean.DispatchContext, _, _ string, _ lean.WorkspaceResolution) (*lean.ProofForest, error) {
-	return nil, lean.ErrWorkerBusy
+func (f funcAdapter) Mutate(ctx context.Context, meta prover.DispatchContext, in prover.MutateInput) (*prover.MutateResponse, error) {
+	req := in.Request
+	clean := prover.StripEmbeddedLayout(req.Filename, req.Source)
+	if strings.TrimSpace(req.SourceHash) != "" && req.SourceHash != prover.ComputeSourceHash(clean) {
+		return nil, prover.ErrStaleSourceHash
+	}
+	// First check baseline source
+	if _, err := f(ctx, meta, prover.ElaborateInput{
+		AffinityKey: in.AffinityKey,
+		Filename:    req.Filename,
+		Source:      clean,
+		Files:       in.Files,
+	}); err != nil {
+		return nil, err
+	}
+
+	var nextSrc string
+	switch req.Operation {
+	case "add_theorem":
+		kind := strings.TrimSpace(req.DeclKind)
+		if kind == "" {
+			kind = "theorem"
+		}
+		name := strings.TrimSpace(req.DeclName)
+		if name == "" {
+			name = "added_thm"
+		}
+		goal := strings.TrimSpace(req.Goal)
+		if goal == "" {
+			goal = "True"
+		}
+		nextSrc = strings.TrimRight(clean, "\n") + fmt.Sprintf("\n\n%s %s : %s := by\n  sorry\n", kind, name, goal)
+	case "apply_tactic":
+		tac := strings.TrimSpace(req.Tactic)
+		if tac == "" {
+			tac = "trivial"
+		}
+		nextSrc = strings.Replace(clean, "sorry", tac, 1)
+	default:
+		nextSrc = clean
+	}
+
+	nextForest, err := f(ctx, meta, prover.ElaborateInput{
+		AffinityKey: in.AffinityKey,
+		Filename:    req.Filename,
+		Source:      nextSrc,
+		Files:       in.Files,
+	})
+	if err != nil {
+		return nil, err
+	}
+	nextForest.Source = nextSrc
+	nextForest.SourceHash = prover.ComputeSourceHash(nextSrc)
+	return &prover.MutateResponse{
+		Forest:  nextForest,
+		Summary: "applied " + req.Operation,
+	}, nil
+}
+
+type alwaysBusyAdapter struct{}
+
+func (alwaysBusyAdapter) Info(_ context.Context) prover.WorkerInfoResponse {
+	return funcAdapter(nil).Info(context.Background())
+}
+
+func (alwaysBusyAdapter) Elaborate(_ context.Context, _ prover.DispatchContext, _ prover.ElaborateInput) (*prover.ProofForest, error) {
+	return nil, prover.ErrWorkerBusy
+}
+
+func (alwaysBusyAdapter) Mutate(_ context.Context, _ prover.DispatchContext, _ prover.MutateInput) (*prover.MutateResponse, error) {
+	return nil, prover.ErrWorkerBusy
 }
 
 type headerAuthenticator struct{}
@@ -67,18 +162,20 @@ func fixtureAssetsFS(t *testing.T) (fs.FS, fs.FS) {
 	return memFS, webSub
 }
 
-func syntheticForest(filename, cleanSource string) *lean.ProofForest {
-	return &lean.ProofForest{
+func syntheticForest(filename, cleanSource string) *prover.ProofForest {
+	return &prover.ProofForest{
 		EngineMode: "lean4-proof-only",
+		Filename:   filename,
 		Source:     cleanSource,
-		Trees: []lean.DerivationTree{{
+		SourceHash: prover.ComputeSourceHash(cleanSource),
+		Trees: []prover.DerivationTree{{
 			ID:        "tree_ok",
 			Name:      "ok",
 			DeclKind:  "theorem",
 			Statement: "True",
 			Verdict:   "verified",
 			RootID:    "tree_ok_r",
-			Nodes: []*lean.DerivationNode{{
+			Nodes: []*prover.DerivationNode{{
 				ID:       "tree_ok_r",
 				TreeID:   "tree_ok",
 				Goal:     "True",
@@ -88,20 +185,20 @@ func syntheticForest(filename, cleanSource string) *lean.ProofForest {
 				Status:   "closed",
 			}},
 		}},
-		Stats: lean.ForestStats{TotalTrees: 1, TotalNodes: 1},
+		Stats: prover.ForestStats{TotalTrees: 1, TotalNodes: 1},
 	}
 }
 
-func defaultMockDispatcher() lean.WorkerDispatcher {
-	return funcDispatcher(func(_ context.Context, _ lean.DispatchContext, filename, cleanSource string, _ lean.WorkspaceResolution) (*lean.ProofForest, error) {
-		return syntheticForest(filename, cleanSource), nil
+func defaultMockAdapter() prover.Adapter {
+	return funcAdapter(func(_ context.Context, _ prover.DispatchContext, in prover.ElaborateInput) (*prover.ProofForest, error) {
+		return syntheticForest(in.Filename, in.Source), nil
 	})
 }
 
 func newTestServer(t *testing.T, wsDir string, opts ...ServerOption) (*Server, *http.ServeMux) {
 	t.Helper()
 	rootFS, webSub := fixtureAssetsFS(t)
-	allOpts := append([]ServerOption{WithWorkerDispatcher(defaultMockDispatcher())}, opts...)
+	allOpts := append([]ServerOption{WithProverAdapter(defaultMockAdapter())}, opts...)
 	srv, err := NewWithWorkspaces(rootFS, wsDir, allOpts...)
 	if err != nil {
 		t.Fatalf("NewWithWorkspaces failed: %v", err)
@@ -111,21 +208,21 @@ func newTestServer(t *testing.T, wsDir string, opts ...ServerOption) (*Server, *
 	return srv, mux
 }
 
-func buildAuthTestStack(t *testing.T, wsDir string, authCfg AuthConfig, storeCfg StoreConfig, disp lean.WorkerDispatcher) (*Server, *http.ServeMux) {
+func buildAuthTestStack(t *testing.T, wsDir string, authCfg AuthConfig, storeCfg StoreConfig, ad prover.Adapter) (*Server, *http.ServeMux) {
 	t.Helper()
 	auth, err := NewAuthenticator(authCfg)
 	if err != nil {
 		t.Fatalf("NewAuthenticator(%+v): %v", authCfg, err)
 	}
-	if disp == nil {
-		disp = defaultMockDispatcher()
+	if ad == nil {
+		ad = defaultMockAdapter()
 	}
 	srv, mux := newTestServer(
 		t,
 		wsDir,
 		WithAuthenticator(auth),
 		WithStoreConfig(storeCfg),
-		WithWorkerDispatcher(disp),
+		WithProverAdapter(ad),
 	)
 	srv.AddAllowedHosts("127.0.0.1:8420,proof.example.edu")
 	return srv, mux

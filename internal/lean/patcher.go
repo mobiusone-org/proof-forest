@@ -6,11 +6,13 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+
+	"proof-forest/internal/prover"
 )
 
 // ErrStaleSourceHash indicates the client attempted to mutate an outdated ProofForest
 // whose source no longer matches the un-elaborated editor text.
-var ErrStaleSourceHash = errors.New("proof board is out of sync with un-elaborated source edits; press Elaborate (⌘↵) first")
+var ErrStaleSourceHash = prover.ErrStaleSourceHash
 
 type elaborateSourceFunc func(cleanSource string) (*ProofForest, error)
 

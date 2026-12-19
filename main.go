@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"embed"
 	"flag"
 	"fmt"
@@ -10,10 +11,12 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 
 	"proof-forest/internal/lean"
+	"proof-forest/internal/prover"
 	"proof-forest/internal/server"
 	"proof-forest/internal/vcs"
 )
@@ -25,7 +28,7 @@ func firstNonEmpty(flagVal, envName string) string {
 	if v := strings.TrimSpace(flagVal); v != "" {
 		return v
 	}
-	return lean.EnvString(envName)
+	return prover.EnvString(envName)
 }
 
 func parseOptionalBool(raw string) (*bool, error) {
@@ -50,17 +53,24 @@ func checkRemovedEnvVars() error {
 		{"PROOF_FOREST_AUTH_MODE", "AUTH_MODE"},
 		{"PROOF_FOREST_TRUSTED_PROXY_CIDRS", "TRUSTED_PROXY_CIDRS"},
 	} {
-		if lean.EnvString(removed[0]) != "" {
+		if prover.EnvString(removed[0]) != "" {
 			return fmt.Errorf("environment variable %s has been removed; use %s instead", removed[0], removed[1])
 		}
 	}
 	return nil
 }
 
+func resolveConfiguredWorkerURLs(workersCSV, legacyLeanWorkerCSV string) string {
+	if urls := prover.ParseWorkerURLList(workersCSV); len(urls) > 0 {
+		return strings.Join(urls, ",")
+	}
+	return strings.Join(prover.ParseWorkerURLList(legacyLeanWorkerCSV), ",")
+}
+
 func main() {
 	addr := flag.String("addr", "127.0.0.1:8420", "HTTP listen address")
 	bindAddrFlag := flag.String("bind-addr", "", "External/host bind address when running inside a container (or set PROOF_FOREST_BIND_ADDR)")
-	leanModeFlag := flag.String("lean-mode", "", "Lean backend mode: proof-only (default) | full (single-user loopback only)")
+	leanModeFlag := flag.String("lean-mode", "", "Local Lean backend mode: proof-only (default) | full (single-user loopback only)")
 	authModeFlag := flag.String("auth-mode", "", "Authentication mode: none (default on loopback) | public (stateless playground) | proxy (or set AUTH_MODE)")
 	trustedProxyCIDRs := flag.String("trusted-proxy-cidrs", "", "Comma-separated trusted reverse proxy CIDRs for proxy auth / X-Forwarded-* (or set TRUSTED_PROXY_CIDRS)")
 	proxyUserHeader := flag.String("proxy-user-header", "", "Authenticated user header trusted in proxy mode (default X-Forwarded-User, or set PROOF_FOREST_PROXY_USER_HEADER)")
@@ -68,10 +78,13 @@ func main() {
 	authLogoutURLFlag := flag.String("auth-logout-url", "", "Optional sign-out navigation URL in proxy mode (e.g. /oauth2/sign_out, or set PROOF_FOREST_AUTH_LOGOUT_URL)")
 	allowPublicPlayground := flag.Bool("allow-public-playground", false, "Allow unauthenticated stateless playground access in proxy mode (or set PROOF_FOREST_ALLOW_PUBLIC_PLAYGROUND=1)")
 	allowPublicListingFlag := flag.String("allow-public-listing", "", "Allow server-wide public workspace listing in shared auth modes (true|false, default true, or set PROOF_FOREST_ALLOW_PUBLIC_LISTING)")
+	allowUnrestrictedWorkers := flag.Bool("allow-unrestricted-workers", false, "Allow isolated unrestricted prover workers (e.g. Mathlib, Rocq) in self-hosted proxy or local mode (or set PROOF_FOREST_ALLOW_UNRESTRICTED_WORKERS=1)")
 	allowInsecureNone := flag.Bool("allow-insecure-none", false, "Explicitly permit AUTH_MODE=none on non-loopback hosts (or set PROOF_FOREST_ALLOW_INSECURE_NONE=1)")
 	allowInsecureHTTP := flag.Bool("allow-insecure-http", false, "Explicitly permit plain HTTP on non-loopback proxy requests (or set PROOF_FOREST_ALLOW_INSECURE_HTTP=1)")
 	allowedHosts := flag.String("allowed-hosts", "", "Comma-separated allowed Host headers or .domain suffixes (or set PROOF_FOREST_ALLOWED_HOSTS)")
+	workersFlag := flag.String("workers", "", "Comma-separated prover worker URLs (or set PROOF_FOREST_WORKERS)")
 	workerURL := flag.String("lean-worker", "", "Optional URL of isolated lean-worker container (or set LEAN_WORKER_URL)")
+	defaultEnvFlag := flag.String("default-env", "", "Optional default prover environment ID (or set PROOF_FOREST_DEFAULT_ENV)")
 	extractorBin := flag.String("extractor-bin", "", "Optional path to precompiled proof-forest-extractor binary (or set PROOF_FOREST_EXTRACTOR_BIN)")
 	workspacesFlag := flag.String("workspaces", "", "Persistent server workspaces root directory (or set PROOF_FOREST_WORKSPACES_DIR)")
 	secretsDirFlag := flag.String("secrets-dir", "", "Encrypted VCS credentials vault directory (or set PROOF_FOREST_SECRETS_DIR)")
@@ -80,8 +93,14 @@ func main() {
 	gitSharedCfgFlag := flag.String("git-shared-config", "", "Path to server-shared Git credentials JSON file (or set PROOF_FOREST_GIT_SHARED_CONFIG)")
 	flag.Parse()
 
-	rawWorkerURL := firstNonEmpty(*workerURL, "LEAN_WORKER_URL")
-	lean.SetRemoteWorkerURL(rawWorkerURL)
+	if err := checkRemovedEnvVars(); err != nil {
+		log.Fatal(err)
+	}
+
+	rawWorkerURLs := resolveConfiguredWorkerURLs(
+		firstNonEmpty(*workersFlag, "PROOF_FOREST_WORKERS"),
+		firstNonEmpty(*workerURL, "LEAN_WORKER_URL"),
+	)
 	lean.ConfigureWorkerFromEnv(*extractorBin, 0)
 
 	rawMode := firstNonEmpty(*leanModeFlag, "PROOF_FOREST_LEAN_MODE")
@@ -91,19 +110,16 @@ func main() {
 		effectiveBindAddr = *addr
 	}
 
-	if err := checkRemovedEnvVars(); err != nil {
-		log.Fatal(err)
-	}
-
 	authCfg := server.AuthConfig{
-		Mode:                  firstNonEmpty(*authModeFlag, "AUTH_MODE"),
-		TrustedProxyCIDRs:     firstNonEmpty(*trustedProxyCIDRs, "TRUSTED_PROXY_CIDRS"),
-		ProxyUserHeader:       firstNonEmpty(*proxyUserHeader, "PROOF_FOREST_PROXY_USER_HEADER"),
-		LoginURL:              firstNonEmpty(*authLoginURLFlag, "PROOF_FOREST_AUTH_LOGIN_URL"),
-		LogoutURL:             firstNonEmpty(*authLogoutURLFlag, "PROOF_FOREST_AUTH_LOGOUT_URL"),
-		AllowPublicPlayground: *allowPublicPlayground || lean.EnvBool("PROOF_FOREST_ALLOW_PUBLIC_PLAYGROUND"),
-		AllowInsecureNone:     *allowInsecureNone || lean.EnvBool("PROOF_FOREST_ALLOW_INSECURE_NONE"),
-		AllowInsecureHTTP:     *allowInsecureHTTP || lean.EnvBool("PROOF_FOREST_ALLOW_INSECURE_HTTP"),
+		Mode:                     firstNonEmpty(*authModeFlag, "AUTH_MODE"),
+		TrustedProxyCIDRs:        firstNonEmpty(*trustedProxyCIDRs, "TRUSTED_PROXY_CIDRS"),
+		ProxyUserHeader:          firstNonEmpty(*proxyUserHeader, "PROOF_FOREST_PROXY_USER_HEADER"),
+		LoginURL:                 firstNonEmpty(*authLoginURLFlag, "PROOF_FOREST_AUTH_LOGIN_URL"),
+		LogoutURL:                firstNonEmpty(*authLogoutURLFlag, "PROOF_FOREST_AUTH_LOGOUT_URL"),
+		AllowPublicPlayground:    *allowPublicPlayground || prover.EnvBool("PROOF_FOREST_ALLOW_PUBLIC_PLAYGROUND"),
+		AllowUnrestrictedWorkers: *allowUnrestrictedWorkers || prover.EnvBool("PROOF_FOREST_ALLOW_UNRESTRICTED_WORKERS"),
+		AllowInsecureNone:        *allowInsecureNone || prover.EnvBool("PROOF_FOREST_ALLOW_INSECURE_NONE"),
+		AllowInsecureHTTP:        *allowInsecureHTTP || prover.EnvBool("PROOF_FOREST_ALLOW_INSECURE_HTTP"),
 	}
 
 	validatedMode, validatedAuthCfg, mErr := server.ValidateStartupConfig(rawMode, effectiveBindAddr, rawAllowedHosts, authCfg)
@@ -118,6 +134,32 @@ func main() {
 		log.Fatalf("failed to configure Lean mode: %v", err)
 	}
 
+	reg := prover.NewRegistry()
+	allowUnres := validatedAuthCfg.AllowUnrestrictedWorkers || validatedMode == lean.LeanModeFull
+	reg.SetAllowUnrestricted(allowUnres)
+	reg.SetDefaultEnvironmentID(firstNonEmpty(*defaultEnvFlag, "PROOF_FOREST_DEFAULT_ENV"))
+	reg.SetRemoteHTTPTimeoutFunc(func() time.Duration {
+		if wt := lean.GetWorkerRequestTimeout(); wt+10*time.Second > 65*time.Second {
+			return wt + 10*time.Second
+		}
+		return 65 * time.Second
+	})
+
+	if rawWorkerURLs != "" {
+		reg.SetRemoteWorkerURLs(rawWorkerURLs)
+		// Fail fast if a remote worker reports `unrestricted` while server policy disallows unrestricted workers.
+		if !allowUnres {
+			for _, u := range reg.RemoteWorkerURLs() {
+				if info, ok := prover.ProbeWorkerInfo(u); ok && info.Environment.ExecutionPolicy == prover.PolicyUnrestricted {
+					log.Fatalf("remote worker %s is running in unrestricted mode (%s), which is disallowed unless PROOF_FOREST_ALLOW_UNRESTRICTED_WORKERS=true (in AUTH_MODE=proxy) or local --lean-mode=full", u, info.Environment.ID)
+				}
+			}
+		}
+	} else {
+		reg.RegisterLocalAdapter(lean.NewLocalAdapter())
+		lean.WarmupWorker()
+	}
+
 	wsRoot := firstNonEmpty(*workspacesFlag, "PROOF_FOREST_WORKSPACES_DIR")
 	if wsRoot == "" && validatedAuthCfg.Mode != server.AuthModePublic {
 		if workDir, err := os.Getwd(); err == nil && workDir != "" {
@@ -130,18 +172,12 @@ func main() {
 		log.Fatalf("failed to mount embedded web assets: %v", err)
 	}
 
-	st := lean.DetectLeanToolchain()
-	if rawWorkerURL != "" && st.LeanDetected && st.LeanMode != "" && st.LeanMode != validatedMode {
-		log.Fatalf("remote lean-worker mode %q does not match server mode %q", st.LeanMode, validatedMode)
-	}
-	lean.WarmupWorker()
-
 	storeCfg := server.DefaultStoreConfig(validatedAuthCfg.Mode)
-	storeCfg.LegacyOwner = lean.EnvString("PROOF_FOREST_LEGACY_OWNER")
-	if maxWS := lean.EnvPositiveInt("PROOF_FOREST_MAX_WORKSPACES_PER_USER"); maxWS > 0 {
+	storeCfg.LegacyOwner = prover.EnvString("PROOF_FOREST_LEGACY_OWNER")
+	if maxWS := prover.EnvPositiveInt("PROOF_FOREST_MAX_WORKSPACES_PER_USER"); maxWS > 0 {
 		storeCfg.MaxWorkspacesPerOwner = maxWS
 	}
-	if maxPub := lean.EnvPositiveInt("PROOF_FOREST_MAX_PUBLIC_LISTED"); maxPub > 0 {
+	if maxPub := prover.EnvPositiveInt("PROOF_FOREST_MAX_PUBLIC_LISTED"); maxPub > 0 {
 		storeCfg.MaxPublicListed = maxPub
 	}
 	if allowPub, pubErr := parseOptionalBool(firstNonEmpty(*allowPublicListingFlag, "PROOF_FOREST_ALLOW_PUBLIC_LISTING")); pubErr != nil {
@@ -151,13 +187,13 @@ func main() {
 	}
 
 	queueCfg := server.QueueConfig{
-		MaxConcurrency:      lean.EnvPositiveInt("PROOF_FOREST_MAX_CONCURRENT_ELAB"),
-		MaxQueueDepth:       lean.EnvPositiveInt("PROOF_FOREST_MAX_QUEUE_DEPTH"),
-		MaxPerActorInFlight: lean.EnvPositiveInt("PROOF_FOREST_MAX_PER_ACTOR_INFLIGHT"),
-		MaxPerActorQueued:   lean.EnvPositiveInt("PROOF_FOREST_MAX_PER_ACTOR_QUEUED"),
-		CooldownStrikes:     lean.EnvPositiveInt("PROOF_FOREST_TIMEOUT_STRIKES"),
-		CooldownWindow:      lean.EnvPositiveDuration("PROOF_FOREST_TIMEOUT_WINDOW"),
-		CooldownDuration:    lean.EnvPositiveDuration("PROOF_FOREST_TIMEOUT_COOLDOWN"),
+		MaxConcurrency:      prover.EnvPositiveInt("PROOF_FOREST_MAX_CONCURRENT_ELAB"),
+		MaxQueueDepth:       prover.EnvPositiveInt("PROOF_FOREST_MAX_QUEUE_DEPTH"),
+		MaxPerActorInFlight: prover.EnvPositiveInt("PROOF_FOREST_MAX_PER_ACTOR_INFLIGHT"),
+		MaxPerActorQueued:   prover.EnvPositiveInt("PROOF_FOREST_MAX_PER_ACTOR_QUEUED"),
+		CooldownStrikes:     prover.EnvPositiveInt("PROOF_FOREST_TIMEOUT_STRIKES"),
+		CooldownWindow:      prover.EnvPositiveDuration("PROOF_FOREST_TIMEOUT_WINDOW"),
+		CooldownDuration:    prover.EnvPositiveDuration("PROOF_FOREST_TIMEOUT_COOLDOWN"),
 	}
 
 	sharedGitRules, gErr := vcs.LoadSharedRulesFromJSON(firstNonEmpty(*gitSharedCfgFlag, "PROOF_FOREST_GIT_SHARED_CONFIG"))
@@ -166,16 +202,16 @@ func main() {
 	}
 	vcsCfg := server.VCSConfig{
 		SecretsDir:          firstNonEmpty(*secretsDirFlag, "PROOF_FOREST_SECRETS_DIR"),
-		MasterKeyRaw:        lean.EnvString("PROOF_FOREST_SECRET_KEY"),
+		MasterKeyRaw:        prover.EnvString("PROOF_FOREST_SECRET_KEY"),
 		AllowedGitHostsCSV:  firstNonEmpty(*gitAllowedHostsFlag, "PROOF_FOREST_GIT_ALLOWED_HOSTS"),
 		RestrictGitHostsCSV: firstNonEmpty(*gitRestrictHostsFlag, "PROOF_FOREST_GIT_RESTRICT_HOSTS"),
 		SharedRules:         sharedGitRules,
 	}
-	if maxGitMB := lean.EnvPositiveInt("PROOF_FOREST_MAX_GIT_WORKSPACE_MB"); maxGitMB > 0 {
+	if maxGitMB := prover.EnvPositiveInt("PROOF_FOREST_MAX_GIT_WORKSPACE_MB"); maxGitMB > 0 {
 		vcsCfg.MaxGitWorkspaceBytes = int64(maxGitMB) << 20
 	}
-	if rawAmb := lean.EnvString("PROOF_FOREST_GIT_AMBIENT"); rawAmb != "" {
-		ambVal := lean.EnvBool("PROOF_FOREST_GIT_AMBIENT")
+	if rawAmb := prover.EnvString("PROOF_FOREST_GIT_AMBIENT"); rawAmb != "" {
+		ambVal := prover.EnvBool("PROOF_FOREST_GIT_AMBIENT")
 		vcsCfg.AllowAmbient = &ambVal
 	}
 
@@ -184,6 +220,7 @@ func main() {
 		wsRoot,
 		server.WithAuthenticator(authenticator),
 		server.WithStoreConfig(storeCfg),
+		server.WithProverRegistry(reg),
 		server.WithQueueConfig(queueCfg),
 		server.WithVCSConfig(vcsCfg),
 	)
@@ -200,12 +237,19 @@ func main() {
 		log.Fatalf("failed to listen on %s: %v", *addr, err)
 	}
 
+	snap := reg.Snapshot(context.Background())
+	goArch := runtime.GOOS + "/" + runtime.GOARCH
+	backendSummary := snap.PrimaryMode
+	if len(snap.Environments) > 1 {
+		backendSummary = fmt.Sprintf("%s (+%d envs)", snap.PrimaryMode, len(snap.Environments)-1)
+	}
+
 	fmt.Printf("╭──────────────────────────────────────────────────────────╮\n")
 	fmt.Printf("│  Proof Forest // Interactive Derivation Engine           │\n")
 	fmt.Printf("├──────────────────────────────────────────────────────────┤\n")
 	fmt.Printf("│  URL      : http://%-37s │\n", ln.Addr().String())
-	fmt.Printf("│  Platform : %-44s │\n", st.GoArch)
-	fmt.Printf("│  Backend  : %-44s │\n", st.EngineMode)
+	fmt.Printf("│  Platform : %-44s │\n", goArch)
+	fmt.Printf("│  Backend  : %-44s │\n", backendSummary)
 	fmt.Printf("│  Auth     : %-44s │\n", validatedAuthCfg.Mode)
 	fmt.Printf("╰──────────────────────────────────────────────────────────╯\n")
 

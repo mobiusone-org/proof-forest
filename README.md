@@ -87,7 +87,7 @@ When running `AUTH_MODE=proxy`, **both** conditions below must hold so clients c
 1. **Port `8420` is reachable only through the reverse proxy.** Keep `PROOF_FOREST_BIND_ADDR=127.0.0.1` for a same-host proxy, or use an internal Docker network without publishing `8420` externally. Never add a Docker bridge subnet to `TRUSTED_PROXY_CIDRS` while `0.0.0.0:8420` is published.
 2. **The proxy strips and overwrites incoming identity headers.** Discard client-supplied `X-Forwarded-User` (or `PROOF_FOREST_PROXY_USER_HEADER`), `X-Forwarded-For`, and `X-Forwarded-Proto` headers on every request, including unauthenticated requests.
 
-To test `AUTH_MODE=proxy` locally with TLS and forward-auth SSO (`Caddy` + `Authelia`, demo users `prof` / `alice` / `bob` with password `proof-forest-lab` — replace secrets before real use), run the example in [`deploy/proxy-auth/`](deploy/proxy-auth/compose.yaml) and open `https://127.0.0.1:8443` (can stay running alongside no-auth `http://127.0.0.1:8080`; `make verify-up` / `make verify-status` / `make verify-down` manage both together):
+To test `AUTH_MODE=proxy` locally with TLS and forward-auth SSO (`Caddy` + `Authelia`, demo users `prof` / `alice` / `bob` with password `proof-forest-lab` — replace secrets before real use), run the example in [`deploy/proxy-auth/`](deploy/proxy-auth/compose.yaml) and open `https://127.0.0.1:8443` (can stay running alongside no-auth `http://127.0.0.1:8080`; `make verify-up` / `make verify-up-multi` / `make verify-status` / `make verify-down` manage both together, where `verify-up-multi` layers [`compose.multi.yaml`](compose.multi.yaml) to expose multiple Lean versions and `proof-only` / `full` workers side-by-side):
 
 ```bash
 docker compose -f deploy/proxy-auth/compose.yaml up -d --build
@@ -110,6 +110,9 @@ docker compose -f deploy/proxy-auth/compose.yaml up -d --build
 | `PROOF_FOREST_WORKSPACES_DIR` | `./workspaces` | Persistent workspace directory (`250` files / `32 MiB` max per standard workspace) |
 | `PROOF_FOREST_MAX_WORKSPACES_PER_USER` / `PROOF_FOREST_LEGACY_OWNER` | `64` / *(empty)* | Per-user workspace cap in shared modes / User ID to claim pre-existing unowned workspaces on startup |
 | `PROOF_FOREST_LEAN_MODE` | `proof-only` | `proof-only` (disables `#eval`/IO/metaprogramming) or `full` (local single-user loopback only) |
+| `PROOF_FOREST_WORKERS` / `PROOF_FOREST_DEFAULT_ENV` | *(uses `LEAN_WORKER_URL` or local)* / *(first env)* | Comma-separated Worker API v1 URLs (auto-grouped by `environment.id` into selectable environments or replica pools) and default environment ID |
+| `PROOF_FOREST_ALLOW_UNRESTRICTED_WORKERS` | `false` | Allow isolated `unrestricted` prover workers (e.g., Mathlib, Rocq) in self-hosted `AUTH_MODE=proxy` or loopback `none` |
+| `PROOF_FOREST_ENV_ID` / `PROOF_FOREST_ENV_LABEL` | `lean4-<mode>` / *(auto)* | Custom environment ID and display label advertised by a worker container in `/v1/info` |
 | `LEAN_WORKER_URL` / `LEAN_WORKER_PROCS` / `LEAN_WORKER_TIMEOUT` | *(local)* / `2` (`compose`) / `10s` (`25s` full) | Comma-separated `lean-worker` URLs, persistent Lean slots per worker (`1..16`), and per-elaboration timeout |
 | `LEAN_SUBPROCESS_MAX_RSS_MB` / `LEAN_SUBPROCESS_RECYCLE_RSS_MB` / `LEAN_SUBPROCESS_MAX_REQS` | `1536` / `1024` / `250` | Per-subprocess hard RSS limit, post-request soft RSS recycle threshold, and request recycle count |
 | `PROOF_FOREST_MAX_CONCURRENT_ELAB` / `PROOF_FOREST_MAX_QUEUE_DEPTH` | worker capacity / `32` | Global concurrent elaborations and bounded fair-queue depth |

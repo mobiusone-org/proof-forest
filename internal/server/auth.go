@@ -9,7 +9,7 @@ import (
 	"strconv"
 	"strings"
 
-	"proof-forest/internal/lean"
+	"proof-forest/internal/prover"
 )
 
 const (
@@ -61,16 +61,17 @@ type AuthEndpointProvider interface {
 	LogoutURL() string
 }
 
-// AuthConfig configures server authentication and proxy trust boundaries.
+// AuthConfig configures server authentication, proxy trust boundaries, and unrestricted worker policy.
 type AuthConfig struct {
-	Mode                  string
-	AllowInsecureNone     bool
-	AllowInsecureHTTP     bool
-	AllowPublicPlayground bool
-	TrustedProxyCIDRs     string
-	ProxyUserHeader       string
-	LoginURL              string
-	LogoutURL             string
+	Mode                     string
+	AllowInsecureNone        bool
+	AllowInsecureHTTP        bool
+	AllowPublicPlayground    bool
+	AllowUnrestrictedWorkers bool
+	TrustedProxyCIDRs        string
+	ProxyUserHeader          string
+	LoginURL                 string
+	LogoutURL                string
 }
 
 // NormalizeAuthMode normalizes and validates an `AUTH_MODE` value.
@@ -217,12 +218,27 @@ func normalizeAndValidateAuthConfig(cfg AuthConfig) (AuthConfig, []*net.IPNet, e
 	return cfg, nets, nil
 }
 
-// ValidateStartupConfig validates the joint Lean backend mode, network exposure, and `AuthConfig` invariants:
-//  1. `--lean-mode=full` is strictly single-user local (`AUTH_MODE=none` + loopback only).
-//  2. `AUTH_MODE=none` refuses non-loopback `effectiveBindAddr` or `allowedHostsCSV` unless `AllowInsecureNone` is explicitly enabled.
-//  3. `TrustedProxyCIDRs` and `ProxyUserHeader` are validated upfront.
-func ValidateStartupConfig(rawLeanMode, effectiveBindAddr, allowedHostsCSV string, authCfg AuthConfig) (string, AuthConfig, error) {
-	leanMode, err := validateServerModeConfig(rawLeanMode, effectiveBindAddr, allowedHostsCSV)
+func normalizeExecutionMode(raw string) (string, error) {
+	trimmed := strings.ToLower(strings.TrimSpace(raw))
+	switch trimmed {
+	case "", prover.PolicyProofOnly:
+		return prover.PolicyProofOnly, nil
+	case "full":
+		return "full", nil
+	default:
+		return "", fmt.Errorf("invalid execution mode %q (expected %q or \"full\")", raw, prover.PolicyProofOnly)
+	}
+}
+
+// ValidateStartupConfig validates the joint execution mode, network exposure, and `AuthConfig` invariants:
+//  1. `--lean-mode=full` (in-process/local unrestricted mode) is strictly single-user local (`AUTH_MODE=none` + loopback only).
+//  2. `AllowUnrestrictedWorkers` (isolated container workers with `executionPolicy: "unrestricted"`, e.g. Mathlib / Rocq)
+//     is permitted only on single-user loopback (`AUTH_MODE=none`) or authenticated self-hosted `AUTH_MODE=proxy`
+//     (never on unauthenticated `AUTH_MODE=public` or non-loopback `AUTH_MODE=none`).
+//  3. `AUTH_MODE=none` refuses non-loopback `effectiveBindAddr` or `allowedHostsCSV` unless `AllowInsecureNone` is explicitly enabled.
+//  4. `TrustedProxyCIDRs` and `ProxyUserHeader` are validated upfront.
+func ValidateStartupConfig(rawExecMode, effectiveBindAddr, allowedHostsCSV string, authCfg AuthConfig) (string, AuthConfig, error) {
+	execMode, err := validateServerModeConfig(rawExecMode, effectiveBindAddr, allowedHostsCSV)
 	if err != nil {
 		return "", AuthConfig{}, err
 	}
@@ -231,8 +247,8 @@ func ValidateStartupConfig(rawLeanMode, effectiveBindAddr, allowedHostsCSV strin
 		return "", AuthConfig{}, err
 	}
 
-	if leanMode == lean.LeanModeFull && normCfg.Mode != AuthModeNone {
-		return "", AuthConfig{}, fmt.Errorf("full Lean mode is single-user local only and cannot be combined with AUTH_MODE=%q", normCfg.Mode)
+	if execMode == "full" && normCfg.Mode != AuthModeNone {
+		return "", AuthConfig{}, fmt.Errorf("full mode is single-user local only and cannot be combined with AUTH_MODE=%q", normCfg.Mode)
 	}
 
 	if normCfg.Mode == AuthModeNone && !normCfg.AllowInsecureNone {
@@ -241,7 +257,18 @@ func ValidateStartupConfig(rawLeanMode, effectiveBindAddr, allowedHostsCSV strin
 		}
 	}
 
-	return leanMode, normCfg, nil
+	if normCfg.AllowUnrestrictedWorkers {
+		switch normCfg.Mode {
+		case AuthModePublic:
+			return "", AuthConfig{}, errors.New("PROOF_FOREST_ALLOW_UNRESTRICTED_WORKERS cannot be enabled with unauthenticated AUTH_MODE=public; use AUTH_MODE=proxy")
+		case AuthModeNone:
+			if badHost, nonLoopbackAddr := inspectNonLoopbackExposure(effectiveBindAddr, allowedHostsCSV); badHost != "" || nonLoopbackAddr {
+				return "", AuthConfig{}, errors.New("PROOF_FOREST_ALLOW_UNRESTRICTED_WORKERS requires AUTH_MODE=proxy on non-loopback hosts")
+			}
+		}
+	}
+
+	return execMode, normCfg, nil
 }
 
 // NewAuthenticator builds an `Authenticator` for the given `AuthConfig`.

@@ -14,17 +14,44 @@ import (
 	"testing"
 
 	"proof-forest/internal/lean"
+	"proof-forest/internal/prover"
 	"proof-forest/internal/server"
 )
 
-type stubDispatcher struct{}
+type stubAdapter struct{}
 
-func (stubDispatcher) Dispatch(_ context.Context, _ lean.DispatchContext, filename, cleanSource string, _ lean.WorkspaceResolution) (*lean.ProofForest, error) {
-	return &lean.ProofForest{
+func (stubAdapter) Info(_ context.Context) prover.WorkerInfoResponse {
+	return prover.WorkerInfoResponse{
+		OK:              true,
+		ProtocolVersion: prover.ProtocolVersion,
+		WorkerActive:    true,
+		WorkerSlots:     1,
+		EngineMode:      "lean4-proof-only",
+		LeanMode:        "proof-only",
+		Environment: prover.EnvironmentInfo{
+			ID:              "lean4-proof-only",
+			Language:        "lean4",
+			DisplayName:     "Lean 4 (Proof-Only)",
+			EngineMode:      "lean4-proof-only",
+			Extensions:      []string{".lean"},
+			ExecutionPolicy: prover.PolicyProofOnly,
+			Capabilities:    prover.Capabilities{Diagnostics: true, Forest: true, Mutate: true},
+			Available:       true,
+		},
+	}
+}
+
+func (stubAdapter) Elaborate(_ context.Context, _ prover.DispatchContext, in prover.ElaborateInput) (*prover.ProofForest, error) {
+	return &prover.ProofForest{
 		EngineMode: "lean4-proof-only",
-		Filename:   filename,
-		Source:     cleanSource,
+		Filename:   in.Filename,
+		Source:     in.Source,
+		SourceHash: prover.ComputeSourceHash(in.Source),
 	}, nil
+}
+
+func (stubAdapter) Mutate(_ context.Context, _ prover.DispatchContext, _ prover.MutateInput) (*prover.MutateResponse, error) {
+	return nil, prover.ErrMutateUnsupported
 }
 
 func mountEmbeddedServer(t *testing.T, wsDir string, opts ...server.ServerOption) (*server.Server, *http.ServeMux) {
@@ -33,7 +60,10 @@ func mountEmbeddedServer(t *testing.T, wsDir string, opts ...server.ServerOption
 	if err != nil {
 		t.Fatalf("failed to sub web fs: %v", err)
 	}
-	srv, err := server.NewWithWorkspaces(embeddedAssets, wsDir, opts...)
+	reg := prover.NewRegistry()
+	reg.RegisterLocalAdapter(lean.NewLocalAdapter())
+	allOpts := append([]server.ServerOption{server.WithProverRegistry(reg)}, opts...)
+	srv, err := server.NewWithWorkspaces(embeddedAssets, wsDir, allOpts...)
 	if err != nil {
 		t.Fatalf("NewWithWorkspaces failed: %v", err)
 	}
@@ -391,7 +421,7 @@ func TestEmbeddedWebAssetsCSPAndProxyAuthURLs(t *testing.T) {
 		t.TempDir(),
 		server.WithAuthenticator(auth),
 		server.WithStoreConfig(server.StoreConfig{SharedMode: true}),
-		server.WithWorkerDispatcher(stubDispatcher{}),
+		server.WithProverAdapter(stubAdapter{}),
 	)
 	srv.AddAllowedHosts("proof.example.edu")
 
@@ -732,5 +762,68 @@ func TestCodeMinimapFrontendContracts(t *testing.T) {
 	}
 	if strings.Contains(aStr, "codeMinimapOpen") {
 		t.Fatalf("expected codeMinimapOpen state/storage to be removed from web/js/app.js")
+	}
+}
+
+func TestMultiEnvironmentPickerAndCapabilityFrontendContracts(t *testing.T) {
+	if got := resolveConfiguredWorkerURLs("http://rocq-worker:8421/", "http://lean-worker:8421/"); got != "http://rocq-worker:8421" {
+		t.Fatalf("expected PROOF_FOREST_WORKERS to take precedence over LEAN_WORKER_URL, got %q", got)
+	}
+	if got := resolveConfiguredWorkerURLs("", "http://lean-worker:8421/"); got != "http://lean-worker:8421" {
+		t.Fatalf("expected fallback to LEAN_WORKER_URL when PROOF_FOREST_WORKERS is empty, got %q", got)
+	}
+
+	indexHTML, err := fs.ReadFile(embeddedAssets, "web/index.html")
+	if err != nil {
+		t.Fatalf("read embedded index.html: %v", err)
+	}
+	htmlStr := string(indexHTML)
+	for _, snippet := range []string{
+		`id="prover-status-static"`,
+		`id="btn-prover-menu"`,
+		`class="flat-btn compact prover-status-btn"`,
+		`popovertarget="prover-popover"`,
+		`id="prover-popover"`,
+		`id="prover-env-list"`,
+		`id="prover-picker-caret"`,
+	} {
+		if !strings.Contains(htmlStr, snippet) {
+			t.Fatalf("expected web/index.html to contain %s", snippet)
+		}
+	}
+	if strings.Contains(htmlStr, `id="ws-env-box"`) || strings.Contains(htmlStr, `id="prover-pop-caps"`) {
+		t.Fatalf("expected legacy workspace env box and redundant capabilities note to be absent from web/index.html")
+	}
+
+	wsJS, err := fs.ReadFile(embeddedAssets, "web/js/workspace.js")
+	if err != nil {
+		t.Fatalf("read embedded workspace.js: %v", err)
+	}
+	for _, token := range []string{
+		"setEnvironment(",
+		"resolveAutoEnvironment(",
+		"resolveEffectiveEnvironment(",
+		"getEnvironmentById(",
+		"environmentId",
+	} {
+		if !strings.Contains(string(wsJS), token) {
+			t.Fatalf("expected web/js/workspace.js to contain %s", token)
+		}
+	}
+
+	appJS, err := fs.ReadFile(embeddedAssets, "web/js/app.js")
+	if err != nil {
+		t.Fatalf("read embedded app.js: %v", err)
+	}
+	for _, token := range []string{
+		"canMutateCurrentEnvironment",
+		"syncBoardMutationControls",
+		"describeEnvironmentPolicyBadge",
+		"syncProverPopoverUI",
+		"proverEnvList",
+	} {
+		if !strings.Contains(string(appJS), token) {
+			t.Fatalf("expected web/js/app.js to contain %s", token)
+		}
 	}
 }

@@ -3,11 +3,11 @@ package lean
 import (
 	"crypto/sha256"
 	"encoding/hex"
-	"errors"
 	"fmt"
-	"path"
 	"sort"
 	"strings"
+
+	"proof-forest/internal/prover"
 )
 
 // WorkspaceResolution holds the resolved dependency graph, stdlib header imports,
@@ -21,58 +21,13 @@ type WorkspaceResolution struct {
 
 // NormalizeWorkspacePath validates and normalizes a workspace-relative POSIX file path.
 func NormalizeWorkspacePath(raw string) (string, error) {
-	s := strings.TrimSpace(strings.ReplaceAll(raw, "\\", "/"))
-	s = strings.TrimLeft(s, "/")
-	if s == "" {
-		return "", errors.New("empty file path")
-	}
-	if strings.ContainsRune(s, 0) || strings.Contains(s, ":") {
-		return "", errors.New("invalid characters in file path")
-	}
-	parts := strings.Split(s, "/")
-	cleanParts := make([]string, 0, len(parts))
-	for _, p := range parts {
-		p = strings.TrimSpace(p)
-		if p == "" || p == "." {
-			continue
-		}
-		if p == ".." {
-			return "", errors.New("path traversal '..' is not allowed")
-		}
-		if strings.HasPrefix(p, ".") {
-			return "", fmt.Errorf("hidden path segment %q is not allowed", p)
-		}
-		lower := strings.ToLower(p)
-		if lower == "build" || lower == "node_modules" || lower == "__macosx" {
-			return "", fmt.Errorf("reserved build directory %q is ignored", p)
-		}
-		cleanParts = append(cleanParts, p)
-	}
-	if len(cleanParts) == 0 {
-		return "", errors.New("empty normalized file path")
-	}
-	joined := path.Clean(strings.Join(cleanParts, "/"))
-	if joined == "." || joined == "/" || strings.HasPrefix(joined, "../") {
-		return "", errors.New("invalid normalized file path")
-	}
-	baseLower := strings.ToLower(path.Base(joined))
-	if baseLower == "lakefile.lean" || baseLower == "_coqproject" || baseLower == "_rocqproject" {
-		return "", fmt.Errorf("%s is excluded from proof forest workspace", path.Base(joined))
-	}
-	return joined, nil
+	return prover.NormalizeWorkspacePath(raw)
 }
 
 // NormalizeSourceWorkspacePath validates a workspace-relative source file path across all
-// registered ProverDrivers (e.g. `.lean`, `.v`), defaulting to `.lean` only when no extension is given.
+// registered languages (e.g. `.lean`, `.v`, `.thy`), defaulting to `.lean` only when no extension is given.
 func NormalizeSourceWorkspacePath(raw string) (string, error) {
-	norm, err := NormalizeWorkspacePath(raw)
-	if err != nil {
-		return "", err
-	}
-	if !HasSupportedExtension(norm) {
-		norm += ".lean"
-	}
-	return norm, nil
+	return prover.NormalizeSourceWorkspacePath(raw)
 }
 
 // NormalizeLeanWorkspacePath validates a workspace-relative `.lean` source file path.

@@ -3,6 +3,7 @@ package server
 import (
 	"archive/zip"
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -14,7 +15,7 @@ import (
 	"sync"
 	"testing"
 
-	"proof-forest/internal/lean"
+	"proof-forest/internal/prover"
 )
 
 func TestWorkspaceStoreMultiKernelPathsTraversalAndBatchAtomicity(t *testing.T) {
@@ -107,9 +108,9 @@ func TestWorkspaceStoreMultiKernelPathsTraversalAndBatchAtomicity(t *testing.T) 
 		"files": []map[string]any{{
 			"path":   "TypeSafety/Syntax.lean",
 			"source": "theorem skk_type : True := trivial\n",
-			"layout": &lean.SidecarLayout{
+			"layout": &prover.SidecarLayout{
 				Version:     1,
-				TreeOffsets: map[string]lean.Vec2{"skk_type": {X: 120, Y: -60}},
+				TreeOffsets: map[string]prover.Vec2{"skk_type": {X: 120, Y: -60}},
 			},
 			"updateLayout": true,
 		}},
@@ -140,9 +141,9 @@ func TestWorkspaceStoreMultiKernelPathsTraversalAndBatchAtomicity(t *testing.T) 
 				"path":         "TypeSafety/Progress.lean",
 				"source":       "import TypeSafety.Syntax\ntheorem progress_verified : True := trivial\n",
 				"updateLayout": true,
-				"layout": &lean.SidecarLayout{
+				"layout": &prover.SidecarLayout{
 					Version:     1,
-					TreeOffsets: map[string]lean.Vec2{"progress_verified": {X: 260, Y: -140}},
+					TreeOffsets: map[string]prover.Vec2{"progress_verified": {X: 260, Y: -140}},
 				},
 			},
 			{
@@ -177,29 +178,29 @@ func TestWorkspaceCycleDiagnosticsAndZipRoundTrip(t *testing.T) {
 	_ = json.Unmarshal(recFork.Body.Bytes(), &forked)
 	tsID := forked.ID
 
-	// 1. Circular workspace imports on disk emit a clean cycle diagnostic without calling the kernel
-	mux.ServeHTTP(httptest.NewRecorder(), newJSONReq(t, http.MethodPut, "/api/workspaces/"+tsID+"/files", map[string]any{
+	// 1. Saved multi-file workspace sources on disk are forwarded intact in `ElaborateInput.Files` to the adapter
+	var capturedFiles map[string]string
+	fileCheckSrv, fileCheckMux := newTestServer(t, wsDir, WithProverAdapter(funcAdapter(func(_ context.Context, _ prover.DispatchContext, in prover.ElaborateInput) (*prover.ProofForest, error) {
+		capturedFiles = in.Files
+		return syntheticForest(in.Filename, in.Source), nil
+	})))
+	_ = fileCheckSrv
+	fileCheckMux.ServeHTTP(httptest.NewRecorder(), newJSONReq(t, http.MethodPut, "/api/workspaces/"+tsID+"/files", map[string]any{
 		"files": []map[string]any{
 			{"path": "Cycle/B.lean", "source": "import Cycle.A\ntheorem tb (P : Prop) (hp : P) : P := by exact hp\n"},
 			{"path": "Cycle/A.lean", "source": "import Cycle.B\ntheorem ta (P : Prop) (hp : P) : P := by exact hp\n"},
 		},
 	}))
 	recCycle := httptest.NewRecorder()
-	mux.ServeHTTP(recCycle, newJSONReq(t, http.MethodPost, "/api/elaborate", map[string]any{
+	fileCheckMux.ServeHTTP(recCycle, newJSONReq(t, http.MethodPost, "/api/elaborate", map[string]any{
 		"workspaceId": tsID,
 		"filename":    "Cycle/A.lean",
 		"source":      "import Cycle.B\ntheorem ta (P : Prop) (hp : P) : P := by exact hp\n",
 	}))
-	var cycleForest lean.ProofForest
+	var cycleForest prover.ProofForest
 	_ = json.Unmarshal(recCycle.Body.Bytes(), &cycleForest)
-	hasCycle := false
-	for _, d := range cycleForest.Diagnostics {
-		if d.Severity == "error" && strings.Contains(d.Message, "circular workspace import") {
-			hasCycle = true
-		}
-	}
-	if !hasCycle {
-		t.Fatalf("expected circular workspace import diagnostic, got %+v", cycleForest.Diagnostics)
+	if !strings.Contains(capturedFiles["Cycle/B.lean"], "import Cycle.A") || !strings.Contains(capturedFiles["Cycle/A.lean"], "import Cycle.B") {
+		t.Fatalf("expected on-disk workspace files forwarded to prover adapter, got %+v", capturedFiles)
 	}
 
 	// 2. ZIP Export & Import round-trip (`sidecar` and `embedded`) + Zip-Slip rejection
@@ -208,10 +209,10 @@ func TestWorkspaceCycleDiagnosticsAndZipRoundTrip(t *testing.T) {
 		"files": []map[string]any{{
 			"path":   "TypeSafety/Preservation.lean",
 			"source": "theorem preservation : True := trivial\n",
-			"layout": &lean.SidecarLayout{
+			"layout": &prover.SidecarLayout{
 				Version:     1,
-				TreeOffsets: map[string]lean.Vec2{"preservation": {X: 410, Y: -220}},
-				Notes: []lean.BoardNote{{
+				TreeOffsets: map[string]prover.Vec2{"preservation": {X: 410, Y: -220}},
+				Notes: []prover.BoardNote{{
 					ID:           "note_zip_1",
 					Body:         "Preserved across ZIP round-trip",
 					Color:        "amber",
@@ -563,15 +564,15 @@ func TestStoreSymlinkDefenseCollisionAtomicityZip413AndMultiLanguageSidecars(t *
 	}
 
 	// 4. `.lean` and `.v` sharing the same stem (`Dual/Shared.lean` + `Dual/Shared.v`) keep independent sidecar layouts
-	leanLayout := &lean.SidecarLayout{
+	leanLayout := &prover.SidecarLayout{
 		Version: 1,
 		Title:   "Lean Layout",
-		Notes:   []lean.BoardNote{{ID: "nl", Body: "Lean note", Color: "mint"}},
+		Notes:   []prover.BoardNote{{ID: "nl", Body: "Lean note", Color: "mint"}},
 	}
-	rocqLayout := &lean.SidecarLayout{
+	rocqLayout := &prover.SidecarLayout{
 		Version: 1,
 		Title:   "Rocq Layout",
-		Notes:   []lean.BoardNote{{ID: "nr", Body: "Rocq note", Color: "sky"}},
+		Notes:   []prover.BoardNote{{ID: "nr", Body: "Rocq note", Color: "sky"}},
 	}
 
 	// Save `Dual/Shared.lean` first (creates canonical `Shared.proof-forest.json`), then add `Dual/Shared.v`

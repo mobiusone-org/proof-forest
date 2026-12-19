@@ -1,8 +1,7 @@
 package main
 
 import (
-	"encoding/json"
-	"errors"
+	"context"
 	"flag"
 	"fmt"
 	"log"
@@ -13,6 +12,7 @@ import (
 	"time"
 
 	"proof-forest/internal/lean"
+	"proof-forest/internal/prover"
 )
 
 func runHealthcheckProbe(listenAddr string) int {
@@ -20,22 +20,25 @@ func runHealthcheckProbe(listenAddr string) int {
 	if err != nil || port == "" {
 		port = "8421"
 	}
-	if _, ok := lean.ProbeWorkerHealth("http://127.0.0.1:" + port); !ok {
+	if _, ok := prover.ProbeWorkerInfo("http://127.0.0.1:" + port); !ok {
 		return 1
 	}
 	return 0
 }
 
-// lean-worker is the isolated Lean 4 InfoTree elaboration microservice daemon.
-// It runs inside the sandboxed `lean-worker` container with no external network access,
-// keeping a configurable pool of `proof-forest-extractor` subprocesses warm in memory
-// and returning HTTP 503 immediately when all slots are busy so queueing stays centralized in the API server.
+// lean-worker is the isolated Lean 4 Worker API v1 daemon.
+// It runs inside a sandboxed container with no external network access, keeping a configurable
+// pool of `proof-forest-extractor` subprocesses warm in memory, resolving workspace imports and
+// proof mutations locally, and returning HTTP 503 immediately when all slots are busy so
+// fair queueing remains centralized in the API server.
 func main() {
 	addr := flag.String("addr", "0.0.0.0:8421", "HTTP listen address inside worker container")
 	leanModeFlag := flag.String("lean-mode", "", "Worker mode: proof-only (default) | full")
+	envIDFlag := flag.String("env-id", "", "Optional environment ID advertised in /v1/info (or set PROOF_FOREST_ENV_ID)")
+	envLabelFlag := flag.String("env-label", "", "Optional environment display label advertised in /v1/info (or set PROOF_FOREST_ENV_LABEL)")
 	extractorBin := flag.String("extractor-bin", "", "Optional precompiled proof-forest-extractor binary path")
 	procsFlag := flag.Int("procs", 0, "Number of persistent Lean extractor subprocesses (or set LEAN_WORKER_PROCS)")
-	healthcheck := flag.Bool("healthcheck", false, "Probe local /healthz and exit 0 if healthy")
+	healthcheck := flag.Bool("healthcheck", false, "Probe local /v1/info and exit 0 if healthy")
 	flag.Parse()
 
 	if *healthcheck {
@@ -43,6 +46,17 @@ func main() {
 	}
 
 	lean.ConfigureWorkerFromEnv(*extractorBin, *procsFlag)
+	if strings.TrimSpace(*envIDFlag) != "" || strings.TrimSpace(*envLabelFlag) != "" {
+		id := strings.TrimSpace(*envIDFlag)
+		if id == "" {
+			id = prover.EnvString("PROOF_FOREST_ENV_ID")
+		}
+		lbl := strings.TrimSpace(*envLabelFlag)
+		if lbl == "" {
+			lbl = prover.EnvString("PROOF_FOREST_ENV_LABEL")
+		}
+		lean.SetEnvironmentIdentity(id, lbl)
+	}
 
 	rawMode := strings.TrimSpace(*leanModeFlag)
 	if rawMode == "" {
@@ -65,91 +79,26 @@ func main() {
 	}
 
 	procs := lean.GetWorkerProcs()
-	log.Printf("warming up %d persistent Lean 4 InfoTree worker slot(s) [%s] using %s (%s)...", procs, mode, st.LeanPath, st.LeanVersion)
+	log.Printf("warming up %d persistent Lean 4 worker slot(s) [%s] using %s (%s)...", procs, mode, st.LeanPath, st.LeanVersion)
 	if err := lean.WarmupLocalWorkerSync(); err != nil {
 		log.Fatalf("lean-worker warmup failed: %v", err)
 	}
-	st = lean.DetectLocalLeanToolchain()
-	log.Printf("Lean 4 InfoTree worker pool ready: %d slot(s) [%s] (%s)", st.WorkerSlots, st.EngineMode, st.LeanVersion)
 
-	mux := http.NewServeMux()
+	adapter := lean.NewDaemonAdapter()
+	info := adapter.Info(context.Background())
+	log.Printf("Lean 4 Worker API v%s ready: env=%s (%s) %d slot(s) [%s]",
+		info.ProtocolVersion, info.Environment.ID, info.Environment.DisplayName, info.WorkerSlots, info.Environment.ExecutionPolicy)
 
-	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
-		resp := lean.NewWorkerHealthResponse(lean.DetectLocalLeanToolchain())
-		w.Header().Set("Content-Type", "application/json; charset=utf-8")
-		if !resp.OK {
-			w.WriteHeader(http.StatusServiceUnavailable)
-		}
-		_ = json.NewEncoder(w).Encode(resp)
-	})
-
-	mux.HandleFunc("POST /elaborate", func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json; charset=utf-8")
-		r.Body = http.MaxBytesReader(w, r.Body, lean.MaxWorkerRequestBytes)
-		var req lean.WorkerElaborateRequest
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-			var maxErr *http.MaxBytesError
-			if errors.As(err, &maxErr) {
-				w.WriteHeader(http.StatusRequestEntityTooLarge)
-				_ = json.NewEncoder(w).Encode(lean.WorkerElaborateResponse{Error: "elaboration request exceeds 40 MiB limit"})
-				return
-			}
-			w.WriteHeader(http.StatusBadRequest)
-			_ = json.NewEncoder(w).Encode(lean.WorkerElaborateResponse{Error: "invalid JSON request"})
-			return
-		}
-		if strings.TrimSpace(req.Filename) == "" {
-			req.Filename = lean.DefaultLeanFilename
-		}
-
-		clean := lean.StripEmbeddedLayout(req.Source)
-		res := lean.WorkspaceResolution{
-			MainModule:    req.Module,
-			StdlibImports: req.StdlibImports,
-			Deps:          lean.RecomputeWorkspaceDepHashes(req.Deps),
-		}
-		if res.MainModule == "" {
-			res.MainModule = lean.PathToModuleName(req.Filename)
-		}
-
-		forest, err := lean.TryElaborateLocal(req.AffinityKey, req.Filename, clean, res)
-		if err != nil {
-			switch {
-			case errors.Is(err, lean.ErrWorkerBusy):
-				w.Header().Set("Retry-After", "1")
-				w.WriteHeader(http.StatusServiceUnavailable)
-				_ = json.NewEncoder(w).Encode(lean.WorkerElaborateResponse{
-					Error: err.Error(),
-					Busy:  true,
-				})
-			case errors.Is(err, lean.ErrWorkerTimeout):
-				w.WriteHeader(http.StatusGatewayTimeout)
-				_ = json.NewEncoder(w).Encode(lean.WorkerElaborateResponse{
-					Error:    err.Error(),
-					TimedOut: true,
-				})
-			case errors.Is(err, lean.ErrWorkerMemoryLimit):
-				w.WriteHeader(http.StatusInternalServerError)
-				_ = json.NewEncoder(w).Encode(lean.WorkerElaborateResponse{
-					Error:       err.Error(),
-					MemoryLimit: true,
-				})
-			default:
-				w.WriteHeader(http.StatusInternalServerError)
-				_ = json.NewEncoder(w).Encode(lean.WorkerElaborateResponse{Error: err.Error()})
-			}
-			return
-		}
-		_ = json.NewEncoder(w).Encode(lean.WorkerElaborateResponse{Forest: forest})
-	})
+	handler := prover.NewWorkerHTTPHandler(adapter)
 
 	ln, err := net.Listen("tcp", *addr)
 	if err != nil {
 		log.Fatalf("failed to listen on %s: %v", *addr, err)
 	}
-	fmt.Printf("lean-worker listening on http://%s (%d slots) [%s] (%s)\n", ln.Addr().String(), st.WorkerSlots, st.EngineMode, st.LeanVersion)
+	fmt.Printf("lean-worker listening on http://%s (env=%s, %d slots) [%s] (%s)\n",
+		ln.Addr().String(), info.Environment.ID, info.WorkerSlots, info.EngineMode, info.LeanVersion)
 	httpSrv := &http.Server{
-		Handler:           mux,
+		Handler:           handler,
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       30 * time.Second,
 		WriteTimeout:      lean.RecommendedHTTPWriteTimeout(),

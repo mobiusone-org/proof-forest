@@ -10,9 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"hash/fnv"
 	"io"
-	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -22,6 +20,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"proof-forest/internal/prover"
 )
 
 //go:embed extractor/ProofForestExtractor.lean
@@ -39,59 +39,17 @@ const (
 )
 
 var (
-	// ErrWorkerTimeout indicates a single Lean elaboration exceeded the active worker timeout
-	// and the persistent subprocess was terminated so the next call starts clean.
-	ErrWorkerTimeout = errors.New("Lean 4 elaboration timed out")
-
-	// ErrWorkerMemoryLimit indicates an extractor subprocess exceeded the configured per-process
-	// RSS limit and was terminated to protect sibling worker slots and the host/container.
-	ErrWorkerMemoryLimit = errors.New("Lean 4 elaboration exceeded subprocess memory limit")
-
-	// ErrWorkerBusy indicates all persistent worker slots on a `lean-worker` instance are occupied.
-	// `lean-worker` returns HTTP 503 immediately so queueing remains centralized in the API server.
-	ErrWorkerBusy = errors.New("all Lean 4 worker slots are busy")
-
-	// ErrLeanToolchainNotFound indicates local execution was requested without a local Lean 4 installation.
-	ErrLeanToolchainNotFound = errors.New("Lean 4 toolchain not found; install Lean 4 or configure -lean-worker to elaborate proofs.")
-
-	// ErrWorkerUnavailable indicates the Lean 4 worker process or remote endpoint failed unexpectedly.
-	ErrWorkerUnavailable = errors.New("Lean 4 worker unavailable")
+	ErrWorkerTimeout         = prover.ErrWorkerTimeout
+	ErrWorkerMemoryLimit     = prover.ErrWorkerMemoryLimit
+	ErrWorkerBusy            = prover.ErrWorkerBusy
+	ErrLeanToolchainNotFound = prover.ErrToolchainNotFound
+	ErrWorkerUnavailable     = prover.ErrWorkerUnavailable
 )
 
-// EnvString returns the trimmed value of environment variable `name`.
-func EnvString(name string) string {
-	return strings.TrimSpace(os.Getenv(name))
-}
-
-// EnvBool parses a boolean environment variable ("1", "true", "yes", "on").
-func EnvBool(name string) bool {
-	switch strings.ToLower(EnvString(name)) {
-	case "1", "true", "yes", "on":
-		return true
-	default:
-		return false
-	}
-}
-
-// EnvPositiveInt parses a strictly positive integer environment variable, returning 0 if unset or invalid.
-func EnvPositiveInt(name string) int {
-	if raw := EnvString(name); raw != "" {
-		if v, err := strconv.Atoi(raw); err == nil && v > 0 {
-			return v
-		}
-	}
-	return 0
-}
-
-// EnvPositiveDuration parses a strictly positive time.Duration environment variable, returning 0 if unset or invalid.
-func EnvPositiveDuration(name string) time.Duration {
-	if raw := EnvString(name); raw != "" {
-		if d, err := time.ParseDuration(raw); err == nil && d > 0 {
-			return d
-		}
-	}
-	return 0
-}
+func EnvString(name string) string                  { return prover.EnvString(name) }
+func EnvBool(name string) bool                      { return prover.EnvBool(name) }
+func EnvPositiveInt(name string) int                { return prover.EnvPositiveInt(name) }
+func EnvPositiveDuration(name string) time.Duration { return prover.EnvPositiveDuration(name) }
 
 type RuntimeStatus struct {
 	EngineMode   string `json:"engineMode"`
@@ -106,12 +64,7 @@ type RuntimeStatus struct {
 	GoArch       string `json:"goArch"`
 }
 
-// DispatchContext carries request-scoped scheduling metadata from the HTTP layer to the worker pool
-// without coupling `internal/lean` to `internal/server`.
-type DispatchContext struct {
-	ActorKey    string
-	WorkspaceID string
-}
+type DispatchContext = prover.DispatchContext
 
 // WorkerDispatcher schedules and executes kernel elaborations with optional queueing, fairness,
 // context cancellation while waiting, and workspace soft affinity.
@@ -119,21 +72,10 @@ type WorkerDispatcher interface {
 	Dispatch(ctx context.Context, meta DispatchContext, filename, cleanSource string, res WorkspaceResolution) (*ProofForest, error)
 }
 
-// DispatchRejection marks queue-admission or rate-limit errors that must propagate out of
-// `Elaborate` / `Mutate` as HTTP status errors rather than in-band kernel diagnostics.
-type DispatchRejection interface {
-	error
-	IsDispatchRejection() bool
-}
+type DispatchRejection = prover.DispatchRejection
 
-// IsDispatchRejection reports whether `err` represents a queue-admission, rate-limit, or worker-busy
-// rejection caused by load rather than an in-band kernel diagnostic.
 func IsDispatchRejection(err error) bool {
-	if err == nil {
-		return false
-	}
-	var rej DispatchRejection
-	return errors.As(err, &rej) || errors.Is(err, ErrWorkerBusy)
+	return prover.IsDispatchRejection(err)
 }
 
 type subprocessLimits struct {
@@ -151,6 +93,8 @@ var (
 	configuredLeanMode      string
 	configuredExtractorBin  string
 	configuredLeanVersion   string
+	configuredEnvID         string
+	configuredEnvLabel      string
 	configuredWorkerProcs   int
 	configuredWorkerTimeout time.Duration
 	configuredSubprocLim    subprocessLimits
@@ -168,13 +112,6 @@ var (
 	globalWorkerPool = newWorkerPool()
 
 	processRSSReader = defaultReadProcessRSSBytes
-
-	httpClient = &http.Client{
-		Timeout: 65 * time.Second,
-	}
-	healthClient = &http.Client{
-		Timeout: 2 * time.Second,
-	}
 )
 
 func invalidateRemoteStatusCache() {
@@ -184,23 +121,10 @@ func invalidateRemoteStatusCache() {
 	statusCacheMu.Unlock()
 }
 
-func parseRemoteURLList(raw string) []string {
-	var out []string
-	seen := map[string]bool{}
-	for _, part := range strings.Split(raw, ",") {
-		u := strings.TrimRight(strings.TrimSpace(part), "/")
-		if u != "" && !seen[u] {
-			seen[u] = true
-			out = append(out, u)
-		}
-	}
-	return out
-}
-
 // SetRemoteWorkerURL configures Proof Forest to delegate Lean 4 elaboration to one or more
 // `lean-worker` endpoints over HTTP (comma-separated, e.g. "http://lean-worker:8421").
 func SetRemoteWorkerURL(rawURL string) {
-	urls := parseRemoteURLList(rawURL)
+	urls := prover.ParseWorkerURLList(rawURL)
 	configMu.Lock()
 	configuredWorkURLs = urls
 	configMu.Unlock()
@@ -269,7 +193,6 @@ func SetLeanMode(rawMode string) error {
 	}
 	configMu.Lock()
 	configuredLeanMode = norm
-	syncHTTPClientTimeoutLocked()
 	configMu.Unlock()
 	invalidateRemoteStatusCache()
 	return nil
@@ -327,10 +250,6 @@ func effectiveRemoteHTTPTimeoutLocked() time.Duration {
 	return minClientTimeout
 }
 
-func syncHTTPClientTimeoutLocked() {
-	httpClient.Timeout = effectiveRemoteHTTPTimeoutLocked()
-}
-
 func effectiveRemoteHTTPTimeout() time.Duration {
 	configMu.RLock()
 	d := effectiveRemoteHTTPTimeoutLocked()
@@ -352,7 +271,6 @@ func RecommendedHTTPWriteTimeout() time.Duration {
 func SetWorkerRequestTimeout(d time.Duration) {
 	configMu.Lock()
 	configuredWorkerTimeout = d
-	syncHTTPClientTimeoutLocked()
 	configMu.Unlock()
 }
 
@@ -375,9 +293,27 @@ func SetSubprocessLimits(maxRSSBytes, recycleRSSBytes int64, maxReqs int) {
 	configMu.Unlock()
 }
 
+// SetEnvironmentIdentity configures an optional explicit catalog environment ID and display label
+// (or via `PROOF_FOREST_ENV_ID` / `PROOF_FOREST_ENV_LABEL`) so multiple Lean versions or library
+// variants (e.g. Std vs Mathlib) can run side-by-side as distinct selectable environments.
+func SetEnvironmentIdentity(envID, displayLabel string) {
+	configMu.Lock()
+	configuredEnvID = strings.TrimSpace(envID)
+	configuredEnvLabel = strings.TrimSpace(displayLabel)
+	configMu.Unlock()
+	invalidateRemoteStatusCache()
+}
+
+func getEnvironmentIdentity() (string, string) {
+	configMu.RLock()
+	defer configMu.RUnlock()
+	return configuredEnvID, configuredEnvLabel
+}
+
 // ConfigureWorkerFromEnv applies shared Lean worker runtime settings from environment variables
-// (`PROOF_FOREST_EXTRACTOR_BIN`, `LEAN_VERSION`, `LEAN_WORKER_PROCS`, `LEAN_WORKER_TIMEOUT`,
-// `LEAN_SUBPROCESS_MAX_RSS_MB`, `LEAN_SUBPROCESS_RECYCLE_RSS_MB`, `LEAN_SUBPROCESS_MAX_REQS`),
+// (`PROOF_FOREST_EXTRACTOR_BIN`, `LEAN_VERSION`, `PROOF_FOREST_ENV_ID`, `PROOF_FOREST_ENV_LABEL`,
+// `LEAN_WORKER_PROCS`, `LEAN_WORKER_TIMEOUT`, `LEAN_SUBPROCESS_MAX_RSS_MB`,
+// `LEAN_SUBPROCESS_RECYCLE_RSS_MB`, `LEAN_SUBPROCESS_MAX_REQS`),
 // allowing explicit CLI flag overrides for `extractorBin` and `procs`.
 func ConfigureWorkerFromEnv(extractorBinOverride string, procsOverride int) {
 	extBin := strings.TrimSpace(extractorBinOverride)
@@ -386,6 +322,7 @@ func ConfigureWorkerFromEnv(extractorBinOverride string, procsOverride int) {
 	}
 	SetExtractorBinaryPath(extBin)
 	SetLeanVersionFallback(EnvString("LEAN_VERSION"))
+	SetEnvironmentIdentity(EnvString("PROOF_FOREST_ENV_ID"), EnvString("PROOF_FOREST_ENV_LABEL"))
 
 	procs := procsOverride
 	if procs <= 0 {
@@ -442,9 +379,46 @@ func getSubprocessLimits() subprocessLimits {
 	return lim
 }
 
+func init() {
+	ConfigureWorkerFromEnv("", 0)
+}
+
+func parseProcStatusRssAnonBytes(content string) (int64, bool) {
+	var vmRSS int64
+	hasVmRSS := false
+	for _, rawLine := range strings.Split(content, "\n") {
+		line := strings.TrimSpace(rawLine)
+		if strings.HasPrefix(line, "RssAnon:") {
+			fields := strings.Fields(strings.TrimPrefix(line, "RssAnon:"))
+			if len(fields) >= 1 {
+				if kb, err := strconv.ParseInt(fields[0], 10, 64); err == nil && kb >= 0 {
+					return kb * 1024, true
+				}
+			}
+		} else if strings.HasPrefix(line, "VmRSS:") {
+			fields := strings.Fields(strings.TrimPrefix(line, "VmRSS:"))
+			if len(fields) >= 1 {
+				if kb, err := strconv.ParseInt(fields[0], 10, 64); err == nil && kb > 0 {
+					vmRSS = kb * 1024
+					hasVmRSS = true
+				}
+			}
+		}
+	}
+	if hasVmRSS {
+		return vmRSS, true
+	}
+	return 0, false
+}
+
 func defaultReadProcessRSSBytes(pid int) (int64, bool) {
 	if pid <= 0 || runtime.GOOS != "linux" {
 		return 0, false
+	}
+	if statusData, err := os.ReadFile(fmt.Sprintf("/proc/%d/status", pid)); err == nil {
+		if anonBytes, ok := parseProcStatusRssAnonBytes(string(statusData)); ok {
+			return anonBytes, true
+		}
 	}
 	data, err := os.ReadFile(fmt.Sprintf("/proc/%d/statm", pid))
 	if err != nil {
@@ -461,47 +435,66 @@ func defaultReadProcessRSSBytes(pid int) (int64, bool) {
 	return residentPages * int64(os.Getpagesize()), true
 }
 
-// NewWorkerHealthResponse projects a local `RuntimeStatus` into the wire `WorkerHealthResponse` served on `/healthz`.
+// NewWorkerHealthResponse projects a local `RuntimeStatus` into the Worker API v1 `WorkerInfoResponse`
+// served on `GET /v1/info` and `GET /healthz`.
 func NewWorkerHealthResponse(st RuntimeStatus) WorkerHealthResponse {
+	mode := st.LeanMode
+	if mode == "" {
+		mode = GetLeanMode()
+	}
+	engMode := st.EngineMode
+	if engMode == "" {
+		if st.LeanDetected {
+			engMode = EngineModeForLeanMode(mode)
+		} else {
+			engMode = "no-kernel"
+		}
+	}
+	customID, customLabel := getEnvironmentIdentity()
+	envID := customID
+	if envID == "" {
+		envID = "lean4-" + mode
+	}
+	dispName := customLabel
+	if dispName == "" {
+		dispName = prover.FormatShortLeanDisplayName(st.LeanVersion)
+	}
 	return WorkerHealthResponse{
-		OK:           st.LeanDetected,
+		OK:              st.LeanDetected,
+		ProtocolVersion: prover.ProtocolVersion,
+		Environment: prover.EnvironmentInfo{
+			ID:              envID,
+			Language:        "lean4",
+			DisplayName:     dispName,
+			EngineVersion:   st.LeanVersion,
+			EngineMode:      engMode,
+			Extensions:      []string{".lean"},
+			ExecutionPolicy: ExecutionPolicyForLeanMode(mode),
+			Capabilities: prover.Capabilities{
+				Diagnostics: true,
+				Forest:      true,
+				Mutate:      true,
+			},
+			Available: st.LeanDetected,
+		},
 		WorkerActive: st.WorkerActive,
 		WorkerSlots:  st.WorkerSlots,
 		BusySlots:    st.BusySlots,
 		LeanVersion:  st.LeanVersion,
-		LeanMode:     st.LeanMode,
-		EngineMode:   st.EngineMode,
+		LeanMode:     mode,
+		EngineMode:   engMode,
 		GoArch:       st.GoArch,
 	}
 }
 
-// ProbeWorkerHealth queries `<baseURL>/healthz` and returns `(resp, true)` when the worker responds `HTTP 200` with `ok: true`.
+// ProbeWorkerHealth queries `<baseURL>/healthz` (falling back to `/v1/info`) and returns `(resp, true)` when healthy.
 func ProbeWorkerHealth(baseURL string) (WorkerHealthResponse, bool) {
-	u := strings.TrimRight(strings.TrimSpace(baseURL), "/")
-	if u == "" {
-		return WorkerHealthResponse{}, false
-	}
-	resp, err := healthClient.Get(u + "/healthz")
-	if err != nil {
-		return WorkerHealthResponse{}, false
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return WorkerHealthResponse{}, false
-	}
-	var body WorkerHealthResponse
-	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil || !body.OK {
-		return WorkerHealthResponse{}, false
-	}
-	return body, true
+	return prover.ProbeWorkerEndpoints(baseURL, "/healthz", "/v1/info")
 }
 
 // DetectLeanToolchain returns the active backend status, prioritizing configured
 // remote `lean-worker` endpoints before checking host-local Lean binaries.
 func DetectLeanToolchain() RuntimeStatus {
-	configMu.Lock()
-	syncHTTPClientTimeoutLocked()
-	configMu.Unlock()
 	goArch := runtime.GOOS + "/" + runtime.GOARCH
 
 	if workerURLs := GetRemoteWorkerURLs(); len(workerURLs) > 0 {
@@ -655,6 +648,9 @@ func DetectLocalLeanToolchain() RuntimeStatus {
 		}
 
 		candidates := []string{}
+		if envLean := EnvString("LEAN_BIN"); envLean != "" {
+			candidates = append(candidates, envLean)
+		}
 		if p, err := exec.LookPath("lean"); err == nil {
 			candidates = append(candidates, p)
 		}
@@ -754,127 +750,32 @@ func (defaultBackendDispatcher) Dispatch(ctx context.Context, meta DispatchConte
 	return globalWorkerPool.elaborateWaitContext(ctx, rt.LeanPath, meta.WorkspaceID, filename, cleanSource, res)
 }
 
-func hashAffinityIndex(key string, count int) int {
-	if count <= 1 || key == "" {
-		return 0
-	}
-	h := fnv.New32a()
-	_, _ = h.Write([]byte(key))
-	return int(h.Sum32() % uint32(count))
-}
-
 func elaborateViaRemotePool(ctx context.Context, workerURLs []string, affinityKey, filename, cleanSource string, res WorkspaceResolution) (*ProofForest, error) {
-	bodyBytes, err := json.Marshal(WorkerElaborateRequest{
-		AffinityKey:   affinityKey,
-		Module:        res.MainModule,
-		Filename:      filename,
-		Source:        cleanSource,
-		StdlibImports: res.StdlibImports,
-		Deps:          res.Deps,
+	mode := GetLeanMode()
+	expectedEnv := prover.EnvironmentInfo{
+		Language:        "lean4",
+		EngineMode:      EngineModeForLeanMode(mode),
+		Extensions:      []string{".lean"},
+		ExecutionPolicy: ExecutionPolicyForLeanMode(mode),
+	}
+	var files map[string]string
+	if len(res.Deps) > 0 {
+		files = make(map[string]string, len(res.Deps))
+		for _, dep := range res.Deps {
+			if dep.Filename != "" {
+				files[dep.Filename] = dep.Source
+			}
+		}
+	}
+	pool := prover.NewRemotePoolAdapter(workerURLs, expectedEnv, effectiveRemoteHTTPTimeout)
+	forest, err := pool.Elaborate(ctx, DispatchContext{WorkspaceID: affinityKey}, prover.ElaborateInput{
+		AffinityKey: affinityKey,
+		Filename:    filename,
+		Source:      cleanSource,
+		Files:       files,
 	})
-	if err != nil {
-		return nil, err
-	}
-
-	startIdx := hashAffinityIndex(affinityKey, len(workerURLs))
-	deadline := time.Now().Add(GetWorkerRequestTimeout() + 5*time.Second)
-
-	for {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		var lastErr error
-		allBusy := true
-		for k := 0; k < len(workerURLs); k++ {
-			targetURL := workerURLs[(startIdx+k)%len(workerURLs)]
-			forest, callErr := callSingleRemoteWorker(ctx, targetURL, bodyBytes)
-			if callErr == nil {
-				return forest, nil
-			}
-			lastErr = callErr
-			if !errors.Is(callErr, ErrWorkerBusy) {
-				allBusy = false
-				return nil, callErr
-			}
-		}
-		if !allBusy || time.Now().After(deadline) {
-			return nil, lastErr
-		}
-		// All remote slots reported HTTP 503 Busy without starting elaboration; wait briefly
-		// while still honoring caller cancellation before any worker slot begins executing.
-		timer := time.NewTimer(20 * time.Millisecond)
-		select {
-		case <-ctx.Done():
-			timer.Stop()
-			return nil, ctx.Err()
-		case <-timer.C:
-		}
-	}
-}
-
-func callSingleRemoteWorker(ctx context.Context, workerURL string, bodyBytes []byte) (*ProofForest, error) {
-	// Detach request context once dispatched so client HTTP disconnects do not abort an in-flight
-	// worker HTTP connection (preserving warm `EnvCache` inside `lean-worker`, bounded by `httpClient.Timeout`).
-	reqCtx := context.WithoutCancel(ctx)
-	httpReq, err := http.NewRequestWithContext(reqCtx, http.MethodPost, workerURL+"/elaborate", bytes.NewReader(bodyBytes))
-	if err != nil {
-		return nil, err
-	}
-	httpReq.Header.Set("Content-Type", "application/json")
-
-	client := &http.Client{
-		Transport: httpClient.Transport,
-		Timeout:   effectiveRemoteHTTPTimeout(),
-	}
-	resp, err := client.Do(httpReq)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusServiceUnavailable {
-		totalWorkerElaborations.Add(1)
-	}
-
-	var env WorkerElaborateResponse
-	decodeErr := json.NewDecoder(resp.Body).Decode(&env)
-
-	if resp.StatusCode == http.StatusServiceUnavailable || env.Busy {
-		if env.Error != "" {
-			return nil, fmt.Errorf("%w: %s", ErrWorkerBusy, env.Error)
-		}
-		return nil, ErrWorkerBusy
-	}
-	if resp.StatusCode == http.StatusGatewayTimeout || env.TimedOut {
-		if env.Error != "" {
-			return nil, fmt.Errorf("%w: %s", ErrWorkerTimeout, env.Error)
-		}
-		return nil, ErrWorkerTimeout
-	}
-	if env.MemoryLimit {
-		if env.Error != "" {
-			return nil, fmt.Errorf("%w: %s", ErrWorkerMemoryLimit, env.Error)
-		}
-		return nil, ErrWorkerMemoryLimit
-	}
-	if env.Error != "" {
-		return nil, errors.New(env.Error)
-	}
-	if resp.StatusCode >= http.StatusBadRequest {
-		return nil, fmt.Errorf("remote lean-worker returned HTTP %d", resp.StatusCode)
-	}
-	if decodeErr != nil {
-		return nil, decodeErr
-	}
-	if env.Forest == nil {
-		return nil, errors.New("empty forest from remote lean-worker")
-	}
-	expectedEngine := EngineModeForLeanMode(GetLeanMode())
-	if env.Forest.EngineMode == "" {
-		env.Forest.EngineMode = expectedEngine
-	} else if env.Forest.EngineMode != expectedEngine {
-		return nil, fmt.Errorf("remote lean-worker engineMode %q does not match configured mode %q", env.Forest.EngineMode, expectedEngine)
-	}
-	return env.Forest, nil
+	totalWorkerElaborations.Add(pool.Calls())
+	return forest, err
 }
 
 // workerElaborationCount returns the cumulative number of kernel elaborations executed by
@@ -1108,7 +1009,7 @@ func (p *workerPool) tryAcquireSlot(affinityKey string) (*leanWorkerSlot, bool) 
 		}
 	}
 
-	startIdx := hashAffinityIndex(affinityKey, n)
+	startIdx := prover.HashAffinityIndex(affinityKey, n)
 	for k := 0; k < n; k++ {
 		cand := slots[(startIdx+k)%n]
 		if tryLockSlot(cand) {
@@ -1171,6 +1072,7 @@ type leanWorkerSlot struct {
 	mu         sync.Mutex
 	cmd        *exec.Cmd
 	stdin      io.WriteCloser
+	stdoutPipe io.Closer
 	stdout     *bufio.Reader
 	stderrTail *ringTailBuffer
 	reqSeq     int
@@ -1238,15 +1140,33 @@ func (w *leanWorkerSlot) ensureStartedLocked(leanBin string) error {
 	}
 
 	stderrTail := &ringTailBuffer{maxBytes: 4096}
+	useDedicatedFD := runtime.GOOS != "windows"
+	ipcOutArg := ""
+	if useDedicatedFD {
+		if runtime.GOOS == "linux" {
+			ipcOutArg = "--ipc-out=/proc/self/fd/3"
+		} else {
+			ipcOutArg = "--ipc-out=/dev/fd/3"
+		}
+	}
+
 	var cmd *exec.Cmd
 	if extBin != "" {
-		cmd = exec.Command(extBin, "--mode="+targetMode)
+		args := []string{"--mode=" + targetMode}
+		if ipcOutArg != "" {
+			args = append(args, ipcOutArg)
+		}
+		cmd = exec.Command(extBin, args...)
 	} else {
 		scriptPath, sErr := ensureVerifiedExtractorScript()
 		if sErr != nil {
 			return sErr
 		}
-		cmd = exec.Command(leanBin, "--run", scriptPath, "--mode="+targetMode)
+		args := []string{"--run", scriptPath, "--mode=" + targetMode}
+		if ipcOutArg != "" {
+			args = append(args, ipcOutArg)
+		}
+		cmd = exec.Command(leanBin, args...)
 	}
 	cmd.Env = append(os.Environ(), "PROOF_FOREST_LEAN_MODE="+targetMode)
 
@@ -1254,14 +1174,36 @@ func (w *leanWorkerSlot) ensureStartedLocked(leanBin string) error {
 	if err != nil {
 		return err
 	}
-	stdoutPipe, err := cmd.StdoutPipe()
-	if err != nil {
-		return err
+
+	var stdoutPipe io.ReadCloser
+	var ipcWrite *os.File
+	if useDedicatedFD {
+		rPipe, wPipe, pErr := os.Pipe()
+		if pErr != nil {
+			return pErr
+		}
+		stdoutPipe = rPipe
+		ipcWrite = wPipe
+		cmd.ExtraFiles = []*os.File{ipcWrite}
+		cmd.Stdout = stderrTail
+	} else {
+		sPipe, sErr := cmd.StdoutPipe()
+		if sErr != nil {
+			return sErr
+		}
+		stdoutPipe = sPipe
 	}
 	cmd.Stderr = stderrTail
 
 	if err := cmd.Start(); err != nil {
+		if ipcWrite != nil {
+			_ = ipcWrite.Close()
+			_ = stdoutPipe.Close()
+		}
 		return err
+	}
+	if ipcWrite != nil {
+		_ = ipcWrite.Close()
 	}
 
 	reader := bufio.NewReaderSize(stdoutPipe, 8*1024*1024)
@@ -1296,6 +1238,7 @@ func (w *leanWorkerSlot) ensureStartedLocked(leanBin string) error {
 	select {
 	case res := <-readyCh:
 		if res.err != nil {
+			_ = stdoutPipe.Close()
 			_ = cmd.Process.Kill()
 			_ = cmd.Wait()
 			return w.wrapWithStderr(res.err, stderrTail)
@@ -1304,6 +1247,7 @@ func (w *leanWorkerSlot) ensureStartedLocked(leanBin string) error {
 			w.handshakeV.Store(res.leanVersion)
 		}
 	case <-time.After(25 * time.Second):
+		_ = stdoutPipe.Close()
 		_ = cmd.Process.Kill()
 		_ = cmd.Wait()
 		return w.wrapWithStderr(errors.New("lean worker startup timed out"), stderrTail)
@@ -1311,6 +1255,7 @@ func (w *leanWorkerSlot) ensureStartedLocked(leanBin string) error {
 
 	w.cmd = cmd
 	w.stdin = stdinPipe
+	w.stdoutPipe = stdoutPipe
 	w.stdout = reader
 	w.stderrTail = stderrTail
 	w.servedReqs = 0
@@ -1494,12 +1439,16 @@ func (w *leanWorkerSlot) shutdownLocked() {
 	if w.stdin != nil {
 		_ = w.stdin.Close()
 	}
+	if w.stdoutPipe != nil {
+		_ = w.stdoutPipe.Close()
+	}
 	if w.cmd != nil && w.cmd.Process != nil {
 		_ = w.cmd.Process.Kill()
 		_ = w.cmd.Wait()
 	}
 	w.cmd = nil
 	w.stdin = nil
+	w.stdoutPipe = nil
 	w.stdout = nil
 	w.stderrTail = nil
 	w.servedReqs = 0

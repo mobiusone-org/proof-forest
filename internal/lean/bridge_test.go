@@ -12,6 +12,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"proof-forest/internal/prover"
 )
 
 func stubWorkerForest() *ProofForest {
@@ -300,16 +302,16 @@ func TestSinglePassMutationElaborationsAndForestLRU(t *testing.T) {
 	// 2. Bounded `forestCache` retains entries within capacity and evicts oldest entries past capacity
 	cache := newForestCache(defaultForestCacheMaxEntries, defaultForestCacheMaxBytes)
 	for i := 0; i < 48; i++ {
-		cache.put(fmt.Sprintf("k-%d", i), stubWorkerForest())
+		cache.Put(fmt.Sprintf("k-%d", i), stubWorkerForest())
 	}
-	if cache.get("k-0") == nil {
+	if cache.Get("k-0") == nil {
 		t.Fatalf("expected k-0 to remain warm in 256-entry forestCache after 48 inserts")
 	}
 	smallCache := newForestCache(4, defaultForestCacheMaxBytes)
 	for i := 0; i < 6; i++ {
-		smallCache.put(fmt.Sprintf("s-%d", i), stubWorkerForest())
+		smallCache.Put(fmt.Sprintf("s-%d", i), stubWorkerForest())
 	}
-	if smallCache.get("s-0") != nil || smallCache.get("s-5") == nil {
+	if smallCache.Get("s-0") != nil || smallCache.Get("s-5") == nil {
 		t.Fatalf("expected oldest entry s-0 evicted and s-5 retained in 4-entry forestCache")
 	}
 }
@@ -402,4 +404,134 @@ func TestRocqStubProverDriverDiagnostics(t *testing.T) {
 	if _, mErr := drv.Mutate(context.Background(), DispatchContext{}, MutateRequest{}, nil); mErr == nil || strings.Contains(mErr.Error(), "not configured") {
 		t.Fatalf("expected roadmap mutation error without 'not configured', got %v", mErr)
 	}
+}
+
+func TestProcStatusRssAnonUTF16ColumnsDiagnosticOrderAndStdoutIsolation(t *testing.T) {
+	// 1. `/proc/<pid>/status` RssAnon parsing ignores huge mmap `.olean` RssFile pages
+	statusSample := `Name:	lean
+VmPeak:	 2410000 kB
+VmRSS:	 1920000 kB
+RssAnon:	   48000 kB
+RssFile:	 1872000 kB
+RssShmem:	       0 kB
+`
+	anonBytes, ok := parseProcStatusRssAnonBytes(statusSample)
+	if !ok || anonBytes != 48000*1024 {
+		t.Fatalf("expected RssAnon=48000 KiB, got bytes=%d ok=%v", anonBytes, ok)
+	}
+	fallbackSample := "Name:\tlean\nVmRSS:\t  512000 kB\n"
+	fbBytes, fbOK := parseProcStatusRssAnonBytes(fallbackSample)
+	if !fbOK || fbBytes != 512000*1024 {
+		t.Fatalf("expected VmRSS fallback=512000 KiB, got bytes=%d ok=%v", fbBytes, fbOK)
+	}
+
+	// 2. Non-BMP math characters (`𝕜` = U+1D55C, 2 UTF-16 code units) produce exact 1-based UTF-16 columns,
+	//    and diagnostics across skipped proof-only commands and type errors appear in document line order.
+	nonBMPSrc := "theorem bad_early : 1 = 2 := rfl\n#eval 1 + 1\nexample (𝕜 : Nat) : 𝕜 = 𝕜 + 1 := rfl\n"
+	f := mustElaborateLean(t, "NonBMP.lean", nonBMPSrc, nil)
+	if len(f.Diagnostics) < 3 {
+		t.Fatalf("expected >=3 diagnostics, got %+v", f.Diagnostics)
+	}
+	for i := 1; i < len(f.Diagnostics); i++ {
+		if f.Diagnostics[i].Line < f.Diagnostics[i-1].Line {
+			t.Fatalf("expected diagnostics sorted in document order, got %+v", f.Diagnostics)
+		}
+	}
+	var line3Diag *Diagnostic
+	for i := range f.Diagnostics {
+		if f.Diagnostics[i].Line == 3 && f.Diagnostics[i].Severity == "error" {
+			line3Diag = &f.Diagnostics[i]
+			break
+		}
+	}
+	if line3Diag == nil {
+		t.Fatalf("expected error diagnostic on line 3, got %+v", f.Diagnostics)
+	}
+	// Line 3: `example (𝕜 : Nat) : 𝕜 = 𝕜 + 1 := rfl`
+	// Preceding `rfl` has 33 runes including three `𝕜` (each 2 UTF-16 units) -> 36 UTF-16 units -> 1-based col 37..40.
+	if line3Diag.Column != 37 || line3Diag.EndColumn != 40 {
+		t.Fatalf("expected UTF-16 1-based column 37..40 on line 3 `rfl`, got col=%d endCol=%d (%+v)",
+			line3Diag.Column, line3Diag.EndColumn, *line3Diag)
+	}
+
+	// 3. Dedicated IPC pipe isolates JSON protocol from direct stdout writes (`IO.println` & `/dev/stdout`) in full mode.
+	t.Cleanup(func() { _ = SetLeanMode(LeanModeProofOnly) })
+	if err := SetLeanMode(LeanModeFull); err != nil {
+		t.Fatalf("SetLeanMode(full): %v", err)
+	}
+	noisyFullSrc := `import Lean
+
+elab "noisy_stdout_tac" : tactic => do
+  IO.println "{\"id\":99999,\"error\":\"injected fake worker json on stdout\"}"
+  let h ← IO.FS.Handle.mk "/dev/stdout" .append
+  h.putStrLn "RAW_FD1_NOISE"
+  h.flush
+
+#eval 20 + 22
+
+theorem survives_stdout_noise : True := by
+  noisy_stdout_tac
+  trivial
+`
+	fullForest := mustElaborateLean(t, "NoisyFull.lean", noisyFullSrc, nil)
+	if len(fullForest.Trees) != 1 || fullForest.Trees[0].Verdict != "verified" {
+		t.Fatalf("expected verified tree in full mode despite direct stdout writes, got trees=%+v diags=%+v",
+			fullForest.Trees, fullForest.Diagnostics)
+	}
+	sawEval42 := false
+	for _, d := range fullForest.Diagnostics {
+		if d.Severity == "info" && strings.TrimSpace(d.Message) == "42" {
+			sawEval42 = true
+		}
+	}
+	if !sawEval42 {
+		t.Fatalf("expected #eval info diagnostic '42' to remain intact, got %+v", fullForest.Diagnostics)
+	}
+}
+
+func TestLeanAdapterConformanceProofOnlyFullAndOverHTTP(t *testing.T) {
+	t.Cleanup(func() {
+		_ = SetLeanMode(LeanModeProofOnly)
+		SetEnvironmentIdentity("", "")
+	})
+
+	fx := prover.ConformanceFixture{
+		ValidFilename: "Conform.lean",
+		ValidSource:   "theorem conf_id (P : Prop) (hp : P) : P := by\n  exact hp\n",
+		InvalidSource: "theorem conf_bad : 1 = 2 := by\n  rfl\n",
+		ImportFiles: map[string]string{
+			"Pkg/Base.lean": "theorem pkg_base_true : True := by\n  trivial\n",
+			"Pkg/Main.lean": "import Pkg.Base\n\ntheorem pkg_use : True := by\n  exact pkg_base_true\n",
+		},
+		ImportMainFile:  "Pkg/Main.lean",
+		ImportMainSrc:   "import Pkg.Base\n\ntheorem pkg_use : True := by\n  exact pkg_base_true\n",
+		MutateOpenSrc:   "theorem conf_open (P : Prop) : P → P := by\n  sorry\n",
+		MutateOperation: "apply_tactic",
+		MutateTactic:    "intro hp",
+	}
+
+	// 1. In-process `proof-only` mode
+	if err := SetLeanMode(LeanModeProofOnly); err != nil {
+		t.Fatal(err)
+	}
+	localAdapter := NewLocalAdapter()
+	prover.RunAdapterConformanceSuite(t, localAdapter, fx)
+
+	// 2. Remote HTTP Worker API v1 (`NewDaemonAdapter` + `prover.NewWorkerHTTPHandler` + `prover.RemotePoolAdapter`)
+	daemon := NewDaemonAdapter()
+	httpSrv := httptest.NewServer(prover.NewWorkerHTTPHandler(daemon))
+	defer httpSrv.Close()
+
+	probedInfo, ok := prover.ProbeWorkerInfo(httpSrv.URL)
+	if !ok {
+		t.Fatalf("expected HTTP daemon /v1/info probe to succeed")
+	}
+	remotePool := prover.NewRemotePoolAdapter([]string{httpSrv.URL}, probedInfo.Environment, nil)
+	prover.RunAdapterConformanceSuite(t, remotePool, fx)
+
+	// 3. In-process `full` mode
+	if err := SetLeanMode(LeanModeFull); err != nil {
+		t.Fatal(err)
+	}
+	prover.RunAdapterConformanceSuite(t, localAdapter, fx)
 }

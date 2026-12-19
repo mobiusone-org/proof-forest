@@ -131,12 +131,15 @@ export class WorkspaceController {
       gitAmbientEnabled: false,
       authLoginUrl: '',
       authLogoutUrl: '',
+      defaultEnvironmentId: '',
+      environments: [],
     };
     this.current = {
       id: '',
       title: 'Proof Forest',
       description: '',
       templateId: '',
+      environmentId: '',
       ownerId: '',
       ownerLabel: '',
       visibility: 'private',
@@ -176,7 +179,54 @@ export class WorkspaceController {
       gitAmbientEnabled: Boolean(status.gitAmbientEnabled),
       authLoginUrl: status.authLoginUrl || '',
       authLogoutUrl: status.authLogoutUrl || '',
+      defaultEnvironmentId: status.defaultEnvironmentId || '',
+      environments: Array.isArray(status.environments) ? status.environments : [],
     };
+  }
+
+  getEnvironmentById(envId) {
+    const id = String(envId || '').trim();
+    if (!id) return null;
+    return this.session.environments.find((e) => e.id === id) || null;
+  }
+
+  resolveAutoEnvironment(filename = this.current.activePath) {
+    const envs = this.session.environments || [];
+    const lower = String(filename || '').trim().toLowerCase();
+    const dotIdx = lower.lastIndexOf('.');
+    const ext = dotIdx >= 0 ? lower.slice(dotIdx) : '.lean';
+    if (this.session.defaultEnvironmentId) {
+      const def = this.getEnvironmentById(this.session.defaultEnvironmentId);
+      if (def && def.available !== false && Array.isArray(def.extensions) && def.extensions.some((x) => String(x).toLowerCase() === ext)) {
+        return def;
+      }
+    }
+    return (
+      envs.find((e) => e.available !== false && Array.isArray(e.extensions) && e.extensions.some((x) => String(x).toLowerCase() === ext)) ||
+      envs.find((e) => Array.isArray(e.extensions) && e.extensions.some((x) => String(x).toLowerCase() === ext)) ||
+      null
+    );
+  }
+
+  resolveEffectiveEnvironment(filename = this.current.activePath) {
+    if (this.current.environmentId) {
+      return this.getEnvironmentById(this.current.environmentId);
+    }
+    return this.resolveAutoEnvironment(filename);
+  }
+
+  get preferredFileExtension() {
+    const env = this.resolveEffectiveEnvironment();
+    if (env && Array.isArray(env.extensions) && env.extensions.length > 0) {
+      return env.extensions[0];
+    }
+    const active = String(this.current.activePath || '');
+    const dotIdx = active.lastIndexOf('.');
+    if (dotIdx >= 0) {
+      const ext = active.slice(dotIdx);
+      if (isSupportedSourcePath(`x${ext}`)) return ext;
+    }
+    return '.lean';
   }
 
   get isDraftPersistedInStorage() {
@@ -292,6 +342,7 @@ export class WorkspaceController {
       savedAt: Date.now(),
       actorUserId: this.session.authenticated ? (this.session.userId || '') : '',
       baseWorkspaceId: forceEmergency ? '' : (this.current.id || ''),
+      environmentId: this.current.environmentId || '',
       title: this.current.title || 'Scratch Playground',
       activePath: this.current.activePath || files[0]?.path || '',
       files,
@@ -353,6 +404,7 @@ export class WorkspaceController {
         authMode: typeof parsed.authMode === 'string' ? parsed.authMode.trim() : '',
         actorUserId: typeof parsed.actorUserId === 'string' ? parsed.actorUserId.trim() : '',
         baseWorkspaceId: typeof parsed.baseWorkspaceId === 'string' ? parsed.baseWorkspaceId.trim() : '',
+        environmentId: typeof parsed.environmentId === 'string' ? parsed.environmentId.trim() : '',
         title: typeof parsed.title === 'string' && parsed.title.trim() ? parsed.title.trim() : 'Recovered Draft',
         activePath: typeof parsed.activePath === 'string' ? parsed.activePath.trim() : cleanFiles[0].path,
         files: cleanFiles,
@@ -691,6 +743,7 @@ export class WorkspaceController {
       title: snap.title || snap.id || 'Scratch Playground',
       description: snap.description || '',
       templateId: snap.templateId || '',
+      environmentId: snap.environmentId || '',
       ownerId: snap.ownerId || '',
       ownerLabel: snap.ownerLabel || '',
       visibility: snap.visibility || 'private',
@@ -800,10 +853,10 @@ export class WorkspaceController {
     await this._applySnapshot(snap, { fitAfter: true, clearFiles: true, refreshList });
   }
 
-  async createWorkspace({ title = '' } = {}) {
+  async createWorkspace({ title = '', environmentId = '' } = {}) {
     this._abortPendingElaboration();
     await this.flushPendingSave();
-    const snap = await api.createWorkspace({ title });
+    const snap = await api.createWorkspace({ title, environmentId });
     this.clearBrowserDraft();
     return this._applySnapshot(snap, { fitAfter: true, clearFiles: true, refreshList: true });
   }
@@ -843,6 +896,15 @@ export class WorkspaceController {
       activeFile: this.current.activePath || undefined,
       files,
     });
+    if (this.current.environmentId && snap?.id && snap.environmentId !== this.current.environmentId) {
+      const updated = await api.updateWorkspace(snap.id, {
+        environmentId: this.current.environmentId,
+        elaborate: false,
+      }).catch(() => null);
+      if (updated) {
+        snap.environmentId = updated.environmentId || this.current.environmentId;
+      }
+    }
     this.clearBrowserDraft();
     return this._applySnapshot(snap, { fitAfter: false, clearFiles: true, refreshList: true });
   }
@@ -875,6 +937,15 @@ export class WorkspaceController {
       preservePaths: true,
       files: rawUploads,
     });
+    if (this.current.environmentId && snap?.id && snap.environmentId !== this.current.environmentId) {
+      const updated = await api.updateWorkspace(snap.id, {
+        environmentId: this.current.environmentId,
+        elaborate: false,
+      }).catch(() => null);
+      if (updated) {
+        snap.environmentId = updated.environmentId || this.current.environmentId;
+      }
+    }
     this.clearBrowserDraft();
     return this._applySnapshot(snap, { fitAfter: false, clearFiles: true, refreshList: true });
   }
@@ -902,6 +973,47 @@ export class WorkspaceController {
     this.flushBrowserDraftSync({ captureLive: false, forceEmergency: true });
     await this.refreshWorkspaceList().catch(() => {});
     this.cb.onTreeChanged?.();
+  }
+
+  async setEnvironment(nextEnvironmentId) {
+    const cleanEnvId = String(nextEnvironmentId || '').trim();
+    if (cleanEnvId === (this.current.environmentId || '')) {
+      return null;
+    }
+    this._abortPendingElaboration();
+    if (this.canWriteCurrent && this.current.id) {
+      await this.flushPendingSave();
+      const targetId = this.current.id;
+      try {
+        const snap = await api.updateWorkspace(targetId, {
+          environmentId: cleanEnvId,
+          elaborate: false,
+        });
+        if (targetId === this.current.id) {
+          this.current.environmentId = snap.environmentId || '';
+        }
+        await this.refreshWorkspaceList().catch(() => {});
+      } catch (err) {
+        this._notifyIfWorkspaceMissing(targetId, err);
+        throw err;
+      }
+    } else {
+      this.current.environmentId = cleanEnvId;
+    }
+
+    this.current.sourceRev++;
+    for (const rec of this.current.files.values()) {
+      rec.forest = null;
+      rec.elaboratedSource = null;
+      rec.elaboratedAtRev = 0;
+    }
+    this.cb.onTreeChanged?.();
+    const active = this.activeFile;
+    if (active) {
+      this.cb.onActivateFile(active, { fitAfter: false, verifying: true });
+      await this._elaborateAndActivate(active, { fitAfter: false, stage2: true });
+    }
+    return this.current.environmentId;
   }
 
   async setVisibility(nextVisibility) {
@@ -1118,6 +1230,7 @@ export class WorkspaceController {
           const sendingSource = activeRec.source;
           forest = await api.elaborate({
             workspaceId: this.current.id || undefined,
+            environmentId: this.current.environmentId || undefined,
             workspaceFiles: this.getPlaygroundOverlayFiles(activePath),
             filename: activePath,
             source: sendingSource,
@@ -1339,6 +1452,7 @@ export class WorkspaceController {
       const forest = await api.elaborate(
         {
           workspaceId: targetWsId,
+          environmentId: this.current.environmentId || undefined,
           workspaceFiles: this.getPlaygroundOverlayFiles(rec.path),
           filename: rec.path,
           source: sendingSource,
@@ -1378,7 +1492,7 @@ export class WorkspaceController {
   }
 
   async createFile(rawRelPath) {
-    const normPath = normalizeClientSourcePath(rawRelPath);
+    const normPath = normalizeClientSourcePath(rawRelPath, this.preferredFileExtension);
     if (this.current.files.has(normPath)) {
       throw new Error(`File "${normPath}" already exists in this workspace.`);
     }

@@ -197,6 +197,13 @@ def truncateChars (s : String) (maxLen : Nat) : String :=
   if cs.length <= maxLen then s
   else String.ofList (cs.take (maxLen - 1)) ++ "…"
 
+def utf16Col1At (fileMap : FileMap) (line : Nat) (bytePos : String.Pos.Raw) : Nat :=
+  let lineStart := fileMap.ofPosition { line := line, column := 0 }
+  if bytePos.byteIdx <= lineStart.byteIdx then 1
+  else
+    let slice := String.Pos.Raw.extract fileMap.source lineStart bytePos
+    slice.toList.foldl (fun acc c => acc + (if c.toNat >= 0x10000 then 2 else 1)) 1
+
 def syntaxRangeOf (fileMap : FileMap) (stx : Syntax) (canonicalOnly : Bool := true) : Option SyntaxRangeOut := do
   let sp ← stx.getPos? canonicalOnly
   let ep ← stx.getTailPos? canonicalOnly
@@ -206,9 +213,9 @@ def syntaxRangeOf (fileMap : FileMap) (stx : Syntax) (canonicalOnly : Bool := tr
     startByte := sp.byteIdx
     endByte   := ep.byteIdx
     startLine := spos.line
-    startCol  := spos.column + 1
+    startCol  := utf16Col1At fileMap spos.line sp
     endLine   := epos.line
-    endCol    := epos.column + 1
+    endCol    := utf16Col1At fileMap epos.line ep
   }
 
 -- Semantic Classification Criterion:
@@ -243,19 +250,23 @@ def messageToDiagnostic (fileMap : FileMap) (msg : Message) : IO DiagnosticOut :
       | .warning => "warning"
       | .information => "info"
   let txt ← msg.data.toString
-  let sByte := (fileMap.ofPosition msg.pos).byteIdx
+  let sp := fileMap.ofPosition msg.pos
+  let sByte := sp.byteIdx
+  let sCol := utf16Col1At fileMap msg.pos.line sp
   -- Block-level `Tactic.unsolvedGoals` spans the entire `by ...` block; anchor its range to the
   -- block opener so valid child tactics and `sorry` obligations inside the block are not underlined.
   let (eLine, eCol, eByte) :=
     if isUnsolvedBlock then (0, 0, sByte)
     else match msg.endPos with
-      | some ep => (ep.line, ep.column + 1, (fileMap.ofPosition ep).byteIdx)
+      | some ep =>
+        let epRaw := fileMap.ofPosition ep
+        (ep.line, utf16Col1At fileMap ep.line epRaw, epRaw.byteIdx)
       | none    => (0, 0, sByte)
   return {
     startByte := sByte
     endByte   := eByte
     line      := msg.pos.line
-    column    := msg.pos.column + 1
+    column    := sCol
     endLine   := eLine
     endColumn := eCol
     severity  := sev
@@ -1604,7 +1615,8 @@ def runModuleCommandsStepwise
       snap?     := none
       cancelTk? := none
     }
-    match (← EIO.toIO' <| (Command.elabCommandTopLevel cmdToElab cmdCtx).run savedState) with
+    let elabStderr ← IO.getStderr
+    match (← IO.withStdout elabStderr <| EIO.toIO' <| (Command.elabCommandTopLevel cmdToElab cmdCtx).run savedState) with
     | .error e =>
       let txt ← e.toMessageData.toString
       extraDiags := extraDiags ++ [mkDiagnosticAtSyntax inputCtx.fileMap cmd "error" txt.trimAscii.toString]
@@ -2249,14 +2261,19 @@ unsafe def dumpSyntaxRegistryJson : IO Unit := do
   stdout.putStrLn out.compress
   stdout.flush
 
-def resolveWorkerMode (args : List String) : IO (Bool × WorkerMode) := do
+def resolveWorkerMode (args : List String) : IO (Bool × WorkerMode × Option String) := do
   let mut dumpReg := false
   let mut rawModeOpt : Option String := none
+  let mut ipcOutOpt : Option String := none
   for a in args do
     if a == "--dump-syntax-registry" then
       dumpReg := true
     else if a.startsWith "--mode=" then
       rawModeOpt := some ((a.drop 7).trimAscii.toString)
+    else if a.startsWith "--ipc-out=" then
+      let p := (a.drop 10).trimAscii.toString
+      if !p.isEmpty then
+        ipcOutOpt := some p
   if rawModeOpt.isNone then
     if let some envMode ← IO.getEnv "PROOF_FOREST_LEAN_MODE" then
       let trimmed := envMode.trimAscii.toString
@@ -2269,10 +2286,10 @@ def resolveWorkerMode (args : List String) : IO (Bool × WorkerMode) := do
   if mode == .full then
     if (← IO.getEnv "PROOF_FOREST_WORKER_SLIM") == some "1" then
       throw <| IO.userError "slim proof-only worker binary cannot be started in '--mode=full'"
-  return (dumpReg, mode)
+  return (dumpReg, mode, ipcOutOpt)
 
 unsafe def workerLoop (args : List String) : IO Unit := do
-  let (dumpReg, mode) ← resolveWorkerMode args
+  let (dumpReg, mode, ipcOutOpt) ← resolveWorkerMode args
   if dumpReg then
     dumpSyntaxRegistryJson
     return
@@ -2281,14 +2298,19 @@ unsafe def workerLoop (args : List String) : IO Unit := do
   initSearchPath (← findSysroot)
   let cacheRef ← IO.mkRef ({} : EnvCache)
   let stdin ← IO.getStdin
-  let stdout ← IO.getStdout
+  let ipcOut ← match ipcOutOpt with
+    | some p =>
+      let h ← IO.FS.Handle.mk p .append
+      pure (IO.FS.Stream.ofHandle h)
+    | none =>
+      IO.getStdout
 
   -- Warm up base `Init` environment immediately on worker boot so the first user click is instant!
   let env ← initWarmEnv
   cacheRef.set { initEnv := some env, entries := [] }
 
-  stdout.putStrLn s!"\{\"ready\":true,\"mode\":\"{mode.modeStr}\",\"leanVersion\":\"Lean {Lean.versionString}\"}"
-  stdout.flush
+  ipcOut.putStrLn s!"\{\"ready\":true,\"mode\":\"{mode.modeStr}\",\"leanVersion\":\"Lean {Lean.versionString}\"}"
+  ipcOut.flush
 
   repeat do
     let line ← stdin.getLine
@@ -2306,8 +2328,8 @@ unsafe def workerLoop (args : List String) : IO Unit := do
             ]
         | .error err =>
           pure <| Json.mkObj [("error", Json.str err)]
-      stdout.putStrLn respJson.compress
-      stdout.flush
+      ipcOut.putStrLn respJson.compress
+      ipcOut.flush
 
 end ProofForest
 

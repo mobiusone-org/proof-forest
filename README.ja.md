@@ -87,7 +87,7 @@ go build -o proof-forest .
 1. **ポート `8420` へはリバースプロキシ経由でのみ到達可能にすること。** 同一ホスト上のプロキシからは `PROOF_FOREST_BIND_ADDR=127.0.0.1` を維持し、コンテナ間接続では `8420` を外部公開せず内部ネットワークで接続してください（`0.0.0.0:8420` を公開したまま Docker ブリッジサブネットを `TRUSTED_PROXY_CIDRS` に含めないでください）。
 2. **プロキシ側で外部からの認証・転送ヘッダを破棄・上書きすること。** クライアントが送信した `X-Forwarded-User`（または `PROOF_FOREST_PROXY_USER_HEADER`）・`X-Forwarded-For`・`X-Forwarded-Proto` を未認証リクエストを含め必ず除去／上書きしてください。
 
-手元で `AUTH_MODE=proxy`（`Caddy` 内部 TLS + `Authelia` SSO、検証用アカウント `prof` / `alice` / `bob`・パスワード共通 `proof-forest-lab` ※実運用時はシークレット等を差し替え）を試す場合は、[`deploy/proxy-auth/`](deploy/proxy-auth/compose.yaml) の最小サンプルを起動して `https://127.0.0.1:8443` を開いてください（認証なしの `http://127.0.0.1:8080` と同時に常時起動でき、`make verify-up` / `make verify-status` / `make verify-down` で両環境を一括操作できます）。
+手元で `AUTH_MODE=proxy`（`Caddy` 内部 TLS + `Authelia` SSO、検証用アカウント `prof` / `alice` / `bob`・パスワード共通 `proof-forest-lab` ※実運用時はシークレット等を差し替え）を試す場合は、[`deploy/proxy-auth/`](deploy/proxy-auth/compose.yaml) の最小サンプルを起動して `https://127.0.0.1:8443` を開いてください（認証なしの `http://127.0.0.1:8080` と同時に常時起動でき、`make verify-up` / `make verify-up-multi` / `make verify-status` / `make verify-down` で両環境を一括操作できます。`verify-up-multi` は [`compose.multi.yaml`](compose.multi.yaml) を重ねて複数バージョンおよび `proof-only` / `full` ワーカーを同時公開します）。
 
 ```bash
 docker compose -f deploy/proxy-auth/compose.yaml up -d --build
@@ -110,6 +110,9 @@ docker compose -f deploy/proxy-auth/compose.yaml up -d --build
 | `PROOF_FOREST_WORKSPACES_DIR` | `./workspaces` | ワークスペース永続化ディレクトリ（通常ワークスペースあたり最大 `250` ファイル／`32 MiB`） |
 | `PROOF_FOREST_MAX_WORKSPACES_PER_USER` / `PROOF_FOREST_LEGACY_OWNER` | `64` / *(空)* | 共有モードでのユーザ別最大ワークスペース数 ／ 既存の所有者未設定ワークスペースを引き継ぐユーザ ID |
 | `PROOF_FOREST_LEAN_MODE` | `proof-only` | `proof-only`（`#eval`・IO・メタ拡張遮断）または `full`（ローカル単一ユーザ専用） |
+| `PROOF_FOREST_WORKERS` / `PROOF_FOREST_DEFAULT_ENV` | *(`LEAN_WORKER_URL` またはローカル)* / *(先頭環境)* | Worker API v1 エンドポイントのカンマ区切りリスト（`environment.id` ごとに環境カタログ／レプリカプールを自動構成）と既定環境 ID |
+| `PROOF_FOREST_ALLOW_UNRESTRICTED_WORKERS` | `false` | セルフホスト `AUTH_MODE=proxy` またはループバック `none` 時に、隔離された任意評価ワーカー（Mathlib・Rocq 等）の利用を許可 |
+| `PROOF_FOREST_ENV_ID` / `PROOF_FOREST_ENV_LABEL` | `lean4-<mode>` / *(自動)* | ワーカーコンテナが `/v1/info` で申告する環境 ID と表示名 |
 | `LEAN_WORKER_URL` / `LEAN_WORKER_PROCS` / `LEAN_WORKER_TIMEOUT` | *(ローカル)* / `2`（`compose`） / `10s`（`full` 時 `25s`） | `lean-worker` URL（複数カンマ区切り可）、常駐プロセス数（`1..16`）、1 検証あたりタイムアウト |
 | `LEAN_SUBPROCESS_MAX_RSS_MB` / `LEAN_SUBPROCESS_RECYCLE_RSS_MB` / `LEAN_SUBPROCESS_MAX_REQS` | `1536` / `1024` / `250` | サブプロセス強制終了 RSS 上限、リクエスト後再起動 RSS 閾値、リクエスト回数上限 |
 | `PROOF_FOREST_MAX_CONCURRENT_ELAB` / `PROOF_FOREST_MAX_QUEUE_DEPTH` | ワーカー総容量 / `32` | 全体同時検証数と待機キュー上限 |

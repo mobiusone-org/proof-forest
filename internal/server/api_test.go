@@ -4,30 +4,25 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"go/parser"
+	"go/token"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
-	"proof-forest/internal/lean"
+	"proof-forest/internal/prover"
 )
 
 func TestSecurityGuardStaticHeadersHostAllowlistAndWorkerIsolation(t *testing.T) {
-	t.Cleanup(func() {
-		lean.SetRemoteWorkerURL("")
-		_ = lean.SetLeanMode(lean.LeanModeProofOnly)
-	})
-	if err := lean.SetLeanMode(lean.LeanModeProofOnly); err != nil {
-		t.Fatalf("SetLeanMode(proof-only): %v", err)
-	}
-
 	rootFS, webSub := fixtureAssetsFS(t)
-	_, mux := newTestServer(t, t.TempDir())
+	srv, mux := newTestServer(t, t.TempDir())
 
 	// 1. Static assets serve ETag + 304 Not Modified + Cache-Control: no-cache + strict CSP + X-Frame-Options: DENY
 	for _, webPath := range []string{"/", "/styles.css", "/js/theme-init.js", "/js/app.js"} {
@@ -107,19 +102,21 @@ func TestSecurityGuardStaticHeadersHostAllowlistAndWorkerIsolation(t *testing.T)
 		t.Fatalf("expected NewWithWorkspaces to return error when workspacesDir cannot be created")
 	}
 
-	// 6. Lateral HTTP access from remote `lean-worker` sandbox IP to `/api/*` is blocked with 403
-	lean.SetRemoteWorkerURL("http://198.51.100.42:8421")
-	lateralReq := newLoopbackReq(http.MethodGet, "/api/workspaces", nil, "")
-	lateralReq.RemoteAddr = "198.51.100.42:54321"
-	recLateral := httptest.NewRecorder()
-	mux.ServeHTTP(recLateral, lateralReq)
-	lean.SetRemoteWorkerURL("")
-	if recLateral.Code != http.StatusForbidden || !strings.Contains(recLateral.Body.String(), "worker sandbox") {
-		t.Fatalf("expected 403 Forbidden for lateral request from worker IP, got %d (%s)", recLateral.Code, recLateral.Body.String())
+	// 6. Lateral HTTP access from any registered remote worker sandbox IP to `/api/*` is blocked with 403
+	srv.Registry().SetRemoteWorkerURLs("http://198.51.100.42:8421,http://198.51.100.99:8421")
+	for _, workerPeer := range []string{"198.51.100.42:54321", "198.51.100.99:54322"} {
+		lateralReq := newLoopbackReq(http.MethodGet, "/api/workspaces", nil, "")
+		lateralReq.RemoteAddr = workerPeer
+		recLateral := httptest.NewRecorder()
+		mux.ServeHTTP(recLateral, lateralReq)
+		if recLateral.Code != http.StatusForbidden || !strings.Contains(recLateral.Body.String(), "worker sandbox") {
+			t.Fatalf("expected 403 Forbidden for lateral request from worker IP %s, got %d (%s)", workerPeer, recLateral.Code, recLateral.Body.String())
+		}
 	}
+	srv.Registry().SetRemoteWorkerURLs("")
 
 	// 7. Local LAN / reverse-proxy Host allowlist, default-port Origin normalization, and Sec-Fetch-Site guard
-	lanSrv, err := NewWithWorkspaces(rootFS, t.TempDir(), WithWorkerDispatcher(defaultMockDispatcher()))
+	lanSrv, err := NewWithWorkspaces(rootFS, t.TempDir(), WithProverAdapter(defaultMockAdapter()))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -198,15 +195,20 @@ func TestStatusCachingCoalescingAndFieldRedaction(t *testing.T) {
 	}))
 	defer workerSrv.Close()
 
-	lean.SetRemoteWorkerURL(workerSrv.URL)
-	t.Cleanup(func() { lean.SetRemoteWorkerURL("") })
+	reg := prover.NewRegistry()
+	reg.SetRemoteWorkerURLs(workerSrv.URL)
 
 	// 1. Unauthenticated visitor on a closed `proxy` server (`canExecute: false`):
-	//    triggers 0 worker `/healthz` calls and leaks no URLs, paths, arch, or version strings.
-	_, closedMux := buildAuthTestStack(t, t.TempDir(), AuthConfig{
+	//    triggers 0 worker `/v1/info` or `/healthz` calls and leaks no URLs, paths, arch, or version strings.
+	authClosed, err := NewAuthenticator(AuthConfig{
 		Mode:                  AuthModeProxy,
 		AllowPublicPlayground: false,
-	}, StoreConfig{SharedMode: true}, nil)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	closedSrv, closedMux := newTestServer(t, t.TempDir(), WithAuthenticator(authClosed), WithStoreConfig(StoreConfig{SharedMode: true}), WithProverRegistry(reg))
+	closedSrv.AddAllowedHosts("127.0.0.1:8420,proof.example.edu")
 
 	recClosed := httptest.NewRecorder()
 	closedMux.ServeHTTP(recClosed, newProxyReq(t, http.MethodGet, "/api/status", "", nil))
@@ -220,7 +222,7 @@ func TestStatusCachingCoalescingAndFieldRedaction(t *testing.T) {
 	if err := json.Unmarshal(recClosed.Body.Bytes(), &closedFields); err != nil {
 		t.Fatalf("decode closed status: %v", err)
 	}
-	for _, forbidden := range []string{"workerUrl", "leanPath", "goArch", "workerSlots", "busySlots", "workerActive", "leanVersion"} {
+	for _, forbidden := range []string{"workerUrl", "leanPath", "goArch", "workerSlots", "busySlots", "workerActive", "leanVersion", "environments", "defaultEnvironmentId"} {
 		if _, exists := closedFields[forbidden]; exists {
 			t.Fatalf("closed proxy /api/status leaked %q: %s", forbidden, recClosed.Body.String())
 		}
@@ -228,10 +230,15 @@ func TestStatusCachingCoalescingAndFieldRedaction(t *testing.T) {
 
 	// 2. Consecutive `/api/status` calls with `canExecute: true` hit worker `/healthz` once within TTL
 	//    and omit `workerUrl`, `leanPath`, `goArch`, `workerSlots`, `busySlots`, and `workerActive`.
-	_, openMux := buildAuthTestStack(t, t.TempDir(), AuthConfig{
+	authOpen, err := NewAuthenticator(AuthConfig{
 		Mode:                  AuthModeProxy,
 		AllowPublicPlayground: true,
-	}, StoreConfig{SharedMode: true}, nil)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	openSrv, openMux := newTestServer(t, t.TempDir(), WithAuthenticator(authOpen), WithStoreConfig(StoreConfig{SharedMode: true}), WithProverRegistry(reg))
+	openSrv.AddAllowedHosts("127.0.0.1:8420,proof.example.edu")
 
 	for i := 0; i < 6; i++ {
 		rec := httptest.NewRecorder()
@@ -270,7 +277,7 @@ func TestStatusCachingCoalescingAndFieldRedaction(t *testing.T) {
 	}))
 	defer slowWorkerSrv.Close()
 
-	lean.SetRemoteWorkerURL(slowWorkerSrv.URL)
+	reg.SetRemoteWorkerURLs(slowWorkerSrv.URL)
 	var wg sync.WaitGroup
 	const burst = 20
 	errCh := make(chan error, burst)
@@ -301,7 +308,7 @@ func TestMutateAPIStaleConflictPersistenceAndContextCancel(t *testing.T) {
 
 	// 1. Stale `sourceHash` on POST /api/mutate is rejected with HTTP 409 Conflict
 	staleRec := httptest.NewRecorder()
-	mux.ServeHTTP(staleRec, newJSONReq(t, http.MethodPost, "/api/mutate", lean.MutateRequest{
+	mux.ServeHTTP(staleRec, newJSONReq(t, http.MethodPost, "/api/mutate", prover.MutateRequest{
 		Filename:   "Inline.lean",
 		Source:     "theorem t : True := by sorry\n",
 		SourceHash: "00000000000000000000000000000000",
@@ -330,9 +337,9 @@ func TestMutateAPIStaleConflictPersistenceAndContextCancel(t *testing.T) {
 		"files": []map[string]any{{
 			"path":   "Check.lean",
 			"source": origSrc,
-			"layout": &lean.SidecarLayout{
+			"layout": &prover.SidecarLayout{
 				Version:     1,
-				TreeOffsets: map[string]lean.Vec2{"keep_open": {X: 180, Y: -90}},
+				TreeOffsets: map[string]prover.Vec2{"keep_open": {X: 180, Y: -90}},
 			},
 			"updateLayout": true,
 		}},
@@ -345,11 +352,11 @@ func TestMutateAPIStaleConflictPersistenceAndContextCancel(t *testing.T) {
 	}
 
 	recMut := httptest.NewRecorder()
-	mux.ServeHTTP(recMut, newJSONReq(t, http.MethodPost, "/api/mutate", lean.MutateRequest{
+	mux.ServeHTTP(recMut, newJSONReq(t, http.MethodPost, "/api/mutate", prover.MutateRequest{
 		WorkspaceID: wsID,
 		Filename:    "Check.lean",
 		Source:      origSrc,
-		SourceHash:  lean.ComputeSourceHash(origSrc),
+		SourceHash:  prover.ComputeSourceHash(origSrc),
 		Operation:   "add_theorem",
 		DeclKind:    "theorem",
 		DeclName:    "added_after",
@@ -358,7 +365,7 @@ func TestMutateAPIStaleConflictPersistenceAndContextCancel(t *testing.T) {
 	if recMut.Code != http.StatusOK {
 		t.Fatalf("POST /api/mutate failed: %d %s", recMut.Code, recMut.Body.String())
 	}
-	var mutOut lean.MutateResponse
+	var mutOut prover.MutateResponse
 	if err := json.Unmarshal(recMut.Body.Bytes(), &mutOut); err != nil || !mutOut.Persisted {
 		t.Fatalf("expected persisted=true on owner mutate, got %+v err=%v", mutOut, err)
 	}
@@ -373,11 +380,11 @@ func TestMutateAPIStaleConflictPersistenceAndContextCancel(t *testing.T) {
 	// 3. Canceled request context on POST /api/mutate never persists mutated source onto disk
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	mutReq := newJSONReq(t, http.MethodPost, "/api/mutate", lean.MutateRequest{
+	mutReq := newJSONReq(t, http.MethodPost, "/api/mutate", prover.MutateRequest{
 		WorkspaceID: wsID,
 		Filename:    "Check.lean",
 		Source:      string(diskAfterMut),
-		SourceHash:  lean.ComputeSourceHash(string(diskAfterMut)),
+		SourceHash:  prover.ComputeSourceHash(string(diskAfterMut)),
 		Operation:   "add_theorem",
 		DeclKind:    "theorem",
 		DeclName:    "should_not_persist",
@@ -399,45 +406,46 @@ func TestMutateWorkerFailuresNeverOverwriteDiskFile(t *testing.T) {
 	origSrc := "theorem precious_proof : True := by\n  sorry\n"
 
 	var callSeq atomic.Int32
-	var nextErr atomic.Value // stores error
+	var nextErr atomic.Pointer[error]
 
-	disp := funcDispatcher(func(_ context.Context, _ lean.DispatchContext, filename, cleanSource string, _ lean.WorkspaceResolution) (*lean.ProofForest, error) {
+	disp := funcAdapter(func(_ context.Context, _ prover.DispatchContext, in prover.ElaborateInput) (*prover.ProofForest, error) {
 		n := callSeq.Add(1)
 		// Fail on the 2nd elaboration (the patched candidate source) so we verify mid-mutation failure safety!
 		if n >= 2 {
-			if e, ok := nextErr.Load().(error); ok && e != nil {
-				return nil, e
+			if ep := nextErr.Load(); ep != nil && *ep != nil {
+				return nil, *ep
 			}
 		}
+		cleanSource := in.Source
 		sorryPos := strings.Index(cleanSource, "sorry")
 		holeEnd := sorryPos + 5
 		if sorryPos < 0 {
 			sorryPos = 0
 			holeEnd = 0
 		}
-		return &lean.ProofForest{
+		return &prover.ProofForest{
 			EngineMode: "lean4-proof-only",
 			Source:     cleanSource,
-			Trees: []lean.DerivationTree{{
+			Trees: []prover.DerivationTree{{
 				ID:        "tree_precious_proof",
 				Name:      "precious_proof",
 				DeclKind:  "theorem",
 				Statement: "True",
 				Verdict:   "incomplete",
 				RootID:    "tree_precious_proof_r",
-				Nodes: []*lean.DerivationNode{{
+				Nodes: []*prover.DerivationNode{{
 					ID:       "tree_precious_proof_r",
 					TreeID:   "tree_precious_proof",
 					Goal:     "True",
 					GoalHead: "True",
 					Status:   "open",
-					Hole:     &lean.GoalHole{Kind: "sorry", StartByte: sorryPos, EndByte: holeEnd, Indent: 2},
+					Hole:     &prover.GoalHole{Kind: "sorry", StartByte: sorryPos, EndByte: holeEnd, Indent: 2},
 				}},
 			}},
 		}, nil
 	})
 
-	_, mux := newTestServer(t, wsDir, WithWorkerDispatcher(disp))
+	_, mux := newTestServer(t, wsDir, WithProverAdapter(disp), WithQueueConfig(QueueConfig{CooldownStrikes: 10}))
 
 	recCreate := httptest.NewRecorder()
 	mux.ServeHTTP(recCreate, newJSONReq(t, http.MethodPost, "/api/workspaces", map[string]string{"title": "Precious Lab"}))
@@ -454,9 +462,9 @@ func TestMutateWorkerFailuresNeverOverwriteDiskFile(t *testing.T) {
 		"files": []map[string]any{{
 			"path":   "Precious.lean",
 			"source": origSrc,
-			"layout": &lean.SidecarLayout{
+			"layout": &prover.SidecarLayout{
 				Version:     1,
-				TreeOffsets: map[string]lean.Vec2{"precious_proof": {X: 250, Y: -120}},
+				TreeOffsets: map[string]prover.Vec2{"precious_proof": {X: 250, Y: -120}},
 			},
 			"updateLayout": true,
 		}},
@@ -473,23 +481,24 @@ func TestMutateWorkerFailuresNeverOverwriteDiskFile(t *testing.T) {
 		err      error
 		wantCode int
 	}{
-		{"worker_timeout", lean.ErrWorkerTimeout, http.StatusGatewayTimeout},
-		{"worker_memory_limit", lean.ErrWorkerMemoryLimit, http.StatusUnprocessableEntity},
-		{"toolchain_missing", lean.ErrLeanToolchainNotFound, http.StatusServiceUnavailable},
-		{"worker_crash", fmt.Errorf("broken pipe to lean-worker"), http.StatusServiceUnavailable},
+		{"worker_timeout", prover.ErrWorkerTimeout, http.StatusGatewayTimeout},
+		{"worker_memory_limit", prover.ErrWorkerMemoryLimit, http.StatusUnprocessableEntity},
+		{"toolchain_missing", prover.ErrToolchainNotFound, http.StatusServiceUnavailable},
+		{"worker_crash", fmt.Errorf("%w: broken pipe to lean-worker", prover.ErrWorkerUnavailable), http.StatusServiceUnavailable},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			callSeq.Store(0)
-			nextErr.Store(tc.err)
+			e := tc.err
+			nextErr.Store(&e)
 
 			rec := httptest.NewRecorder()
-			mux.ServeHTTP(rec, newJSONReq(t, http.MethodPost, "/api/mutate", lean.MutateRequest{
+			mux.ServeHTTP(rec, newJSONReq(t, http.MethodPost, "/api/mutate", prover.MutateRequest{
 				WorkspaceID: wsID,
 				Filename:    "Precious.lean",
 				Source:      origSrc,
-				SourceHash:  lean.ComputeSourceHash(origSrc),
+				SourceHash:  prover.ComputeSourceHash(origSrc),
 				Operation:   "apply_tactic",
 				NodeID:      "tree_precious_proof_r",
 				ActionID:    "intro",
@@ -516,10 +525,10 @@ func TestMutateWorkerFailuresNeverOverwriteDiskFile(t *testing.T) {
 func TestGetWorkspaceElaborateFalseSkipsDispatcher(t *testing.T) {
 	var dispatchCount atomic.Int32
 	rootFS, webSub := fixtureAssetsFS(t)
-	srv, err := NewWithWorkspaces(rootFS, t.TempDir(), WithWorkerDispatcher(funcDispatcher(
-		func(_ context.Context, _ lean.DispatchContext, filename, cleanSource string, _ lean.WorkspaceResolution) (*lean.ProofForest, error) {
+	srv, err := NewWithWorkspaces(rootFS, t.TempDir(), WithProverAdapter(funcAdapter(
+		func(_ context.Context, _ prover.DispatchContext, in prover.ElaborateInput) (*prover.ProofForest, error) {
 			dispatchCount.Add(1)
-			return syntheticForest(filename, cleanSource), nil
+			return syntheticForest(in.Filename, in.Source), nil
 		},
 	)))
 	if err != nil {
@@ -565,4 +574,271 @@ func TestGetWorkspaceElaborateFalseSkipsDispatcher(t *testing.T) {
 	if defaultSnap.Forest == nil || dispatchCount.Load() != 1 {
 		t.Fatalf("expected default GET to elaborate once (forest=%v dispatches=%d)", defaultSnap.Forest, dispatchCount.Load())
 	}
+}
+
+func TestServerPackageNeverImportsLean(t *testing.T) {
+	entries, err := os.ReadDir(".")
+	if err != nil {
+		t.Fatalf("ReadDir: %v", err)
+	}
+	fset := token.NewFileSet()
+	checked := 0
+	for _, ent := range entries {
+		if ent.IsDir() || !strings.HasSuffix(ent.Name(), ".go") {
+			continue
+		}
+		f, pErr := parser.ParseFile(fset, ent.Name(), nil, parser.ImportsOnly)
+		if pErr != nil {
+			t.Fatalf("ParseFile(%s): %v", ent.Name(), pErr)
+		}
+		checked++
+		for _, imp := range f.Imports {
+			pathVal, _ := strconv.Unquote(imp.Path.Value)
+			if pathVal == "proof-forest/internal/lean" || strings.HasPrefix(pathVal, "proof-forest/internal/lean/") {
+				t.Fatalf("internal/server/%s imports engine-specific package %q; server must remain prover-agnostic", ent.Name(), pathVal)
+			}
+		}
+	}
+	if checked == 0 {
+		t.Fatalf("expected >=1 .go file in internal/server")
+	}
+}
+
+func TestMultiWorkerCatalogEnvironmentRoutingAndCapabilityGuards(t *testing.T) {
+	var stdHits, mathlibHits, rocqHits atomic.Int32
+
+	makeMockWorkerServer := func(env prover.EnvironmentInfo, hits *atomic.Int32) *httptest.Server {
+		ad := &customMockWorkerAdapter{env: env, hits: hits}
+		return httptest.NewServer(prover.NewWorkerHTTPHandler(ad))
+	}
+
+	stdSrv := makeMockWorkerServer(prover.EnvironmentInfo{
+		ID:              "lean4-4.36.0-std",
+		Language:        "lean4",
+		DisplayName:     "Lean 4.36.0 (Std)",
+		EngineVersion:   "Lean 4.36.0",
+		EngineMode:      "lean4-proof-only",
+		Extensions:      []string{".lean"},
+		ExecutionPolicy: prover.PolicyProofOnly,
+		Capabilities:    prover.Capabilities{Diagnostics: true, Forest: true, Mutate: true},
+	}, &stdHits)
+	defer stdSrv.Close()
+
+	mathlibSrv := makeMockWorkerServer(prover.EnvironmentInfo{
+		ID:              "lean4-4.37.1-mathlib",
+		Language:        "lean4",
+		DisplayName:     "Lean 4.37.1 (Mathlib)",
+		EngineVersion:   "Lean 4.37.1",
+		EngineMode:      "lean4-kernel",
+		Extensions:      []string{".lean"},
+		ExecutionPolicy: prover.PolicyUnrestricted,
+		Capabilities:    prover.Capabilities{Diagnostics: true, Forest: true, Mutate: true},
+	}, &mathlibHits)
+	defer mathlibSrv.Close()
+
+	rocqSrv := makeMockWorkerServer(prover.EnvironmentInfo{
+		ID:              "rocq-9.0",
+		Language:        "rocq",
+		DisplayName:     "Rocq 9.0",
+		EngineVersion:   "Rocq 9.0",
+		EngineMode:      "rocq-kernel",
+		Extensions:      []string{".v"},
+		ExecutionPolicy: prover.PolicyUnrestricted,
+		Capabilities:    prover.Capabilities{Diagnostics: true, Forest: true, Mutate: false},
+	}, &rocqHits)
+	defer rocqSrv.Close()
+
+	reg := prover.NewRegistry()
+	reg.SetAllowUnrestricted(true)
+	reg.SetRemoteWorkerURLs(strings.Join([]string{stdSrv.URL, mathlibSrv.URL, rocqSrv.URL}, ","))
+
+	_, mux := newTestServer(t, t.TempDir(), WithProverRegistry(reg))
+
+	// 1. `/api/status` exposes all 3 environments cleanly
+	recSt := httptest.NewRecorder()
+	mux.ServeHTTP(recSt, newJSONReq(t, http.MethodGet, "/api/status", nil))
+	if recSt.Code != http.StatusOK {
+		t.Fatalf("/api/status failed: %d %s", recSt.Code, recSt.Body.String())
+	}
+	var st StatusResponse
+	if err := json.Unmarshal(recSt.Body.Bytes(), &st); err != nil {
+		t.Fatalf("decode StatusResponse: %v", err)
+	}
+	if len(st.Environments) != 3 || st.DefaultEnvironmentID != "lean4-4.36.0-std" {
+		t.Fatalf("expected 3 environments with default lean4-4.36.0-std, got %+v", st)
+	}
+
+	// 2. Creating a workspace with `environmentId: "rocq-9.0"` creates `Main.v` and routes to `rocq-9.0`
+	recCreateRocq := httptest.NewRecorder()
+	mux.ServeHTTP(recCreateRocq, newJSONReq(t, http.MethodPost, "/api/workspaces", map[string]string{
+		"title":         "Rocq Lab",
+		"environmentId": "rocq-9.0",
+	}))
+	if recCreateRocq.Code != http.StatusCreated {
+		t.Fatalf("create Rocq workspace failed: %d %s", recCreateRocq.Code, recCreateRocq.Body.String())
+	}
+	var rocqSnap WorkspaceSnapshot
+	_ = json.Unmarshal(recCreateRocq.Body.Bytes(), &rocqSnap)
+	if rocqSnap.EnvironmentID != "rocq-9.0" || rocqSnap.ActiveFile != "Main.v" || rocqHits.Load() != 1 {
+		t.Fatalf("expected Main.v elaborated once on rocq-9.0, got env=%q active=%q hits=%d",
+			rocqSnap.EnvironmentID, rocqSnap.ActiveFile, rocqHits.Load())
+	}
+
+	// Capability guard: `rocq-9.0` has `capabilities.mutate: false` -> `POST /api/mutate` returns 501 Not Implemented
+	recRocqMut := httptest.NewRecorder()
+	mux.ServeHTTP(recRocqMut, newJSONReq(t, http.MethodPost, "/api/mutate", prover.MutateRequest{
+		WorkspaceID: rocqSnap.ID,
+		Filename:    "Main.v",
+		Source:      rocqSnap.Files[0].Source,
+		Operation:   "add_theorem",
+		DeclName:    "nope",
+		Goal:        "True",
+	}))
+	if recRocqMut.Code != http.StatusNotImplemented {
+		t.Fatalf("expected 501 Not Implemented for Tier-2 non-mutable environment, got %d (%s)", recRocqMut.Code, recRocqMut.Body.String())
+	}
+
+	// 3. Lean workspace starts on default `lean4-4.36.0-std`, then switches to `lean4-4.37.1-mathlib` via PATCH
+	recCreateLean := httptest.NewRecorder()
+	mux.ServeHTTP(recCreateLean, newJSONReq(t, http.MethodPost, "/api/workspaces", map[string]string{
+		"title": "Mathlib Upgrade",
+	}))
+	var leanSnap WorkspaceSnapshot
+	_ = json.Unmarshal(recCreateLean.Body.Bytes(), &leanSnap)
+	if stdHits.Load() != 1 || mathlibHits.Load() != 0 {
+		t.Fatalf("expected default Lean workspace to hit std worker once, got std=%d mathlib=%d", stdHits.Load(), mathlibHits.Load())
+	}
+
+	recSwitch := httptest.NewRecorder()
+	mux.ServeHTTP(recSwitch, newJSONReq(t, http.MethodPatch, "/api/workspaces/"+leanSnap.ID, map[string]any{
+		"environmentId": "lean4-4.37.1-mathlib",
+		"elaborate":     true,
+	}))
+	if recSwitch.Code != http.StatusOK {
+		t.Fatalf("PATCH workspace environmentId failed: %d %s", recSwitch.Code, recSwitch.Body.String())
+	}
+	var switchedSnap WorkspaceSnapshot
+	_ = json.Unmarshal(recSwitch.Body.Bytes(), &switchedSnap)
+	if switchedSnap.EnvironmentID != "lean4-4.37.1-mathlib" || mathlibHits.Load() != 1 {
+		t.Fatalf("expected PATCH to switch to lean4-4.37.1-mathlib and elaborate on mathlib worker, got env=%q hits=%d",
+			switchedSnap.EnvironmentID, mathlibHits.Load())
+	}
+	if switchedSnap.Forest == nil || switchedSnap.Forest.EnvironmentID != "lean4-4.37.1-mathlib" {
+		t.Fatalf("expected returned forest tagged with lean4-4.37.1-mathlib, got %+v", switchedSnap.Forest)
+	}
+
+	// Forking preserves `environmentId`
+	recFork := httptest.NewRecorder()
+	mux.ServeHTTP(recFork, newJSONReq(t, http.MethodPost, "/api/workspaces/"+leanSnap.ID+"/fork", map[string]any{}))
+	var forkedSnap WorkspaceSnapshot
+	_ = json.Unmarshal(recFork.Body.Bytes(), &forkedSnap)
+	if forkedSnap.EnvironmentID != "lean4-4.37.1-mathlib" {
+		t.Fatalf("expected forked workspace to inherit environmentId=lean4-4.37.1-mathlib, got %q", forkedSnap.EnvironmentID)
+	}
+
+	// 4. In `AUTH_MODE=proxy` with `AllowPublicPlayground=true`, anonymous visitors only see and execute
+	// `proof-only` environments, while authenticated users unlock `unrestricted` workers.
+	proxyAuth, authErr := NewAuthenticator(AuthConfig{
+		Mode:                     AuthModeProxy,
+		TrustedProxyCIDRs:        "127.0.0.0/8,::1/128",
+		ProxyUserHeader:          "X-Forwarded-User",
+		AllowPublicPlayground:    true,
+		AllowUnrestrictedWorkers: true,
+	})
+	if authErr != nil {
+		t.Fatalf("NewAuthenticator(proxy): %v", authErr)
+	}
+	_, proxyMux := newTestServer(t, t.TempDir(), WithAuthenticator(proxyAuth), WithProverRegistry(reg))
+
+	anonStReq := newJSONReq(t, http.MethodGet, "/api/status", nil)
+	anonStReq.RemoteAddr = "127.0.0.1:4242"
+	anonStReq.Header.Set("X-Forwarded-Proto", "https")
+	recAnonSt := httptest.NewRecorder()
+	proxyMux.ServeHTTP(recAnonSt, anonStReq)
+	var anonSt StatusResponse
+	_ = json.Unmarshal(recAnonSt.Body.Bytes(), &anonSt)
+	if len(anonSt.Environments) != 1 || anonSt.Environments[0].ID != "lean4-4.36.0-std" {
+		t.Fatalf("expected anonymous public-playground visitor to see only proof-only environment, got %+v", anonSt.Environments)
+	}
+
+	anonElabReq := newJSONReq(t, http.MethodPost, "/api/elaborate", map[string]string{
+		"environmentId": "lean4-4.37.1-mathlib",
+		"filename":      "Main.lean",
+		"source":        "theorem t : True := trivial\n",
+	})
+	anonElabReq.RemoteAddr = "127.0.0.1:4242"
+	anonElabReq.Header.Set("X-Forwarded-Proto", "https")
+	recAnonElab := httptest.NewRecorder()
+	proxyMux.ServeHTTP(recAnonElab, anonElabReq)
+	if recAnonElab.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 Unauthorized when anonymous visitor requests unrestricted worker, got %d (%s)",
+			recAnonElab.Code, recAnonElab.Body.String())
+	}
+
+	authedElabReq := newJSONReq(t, http.MethodPost, "/api/elaborate", map[string]string{
+		"environmentId": "lean4-4.37.1-mathlib",
+		"filename":      "Main.lean",
+		"source":        "theorem t : True := trivial\n",
+	})
+	authedElabReq.RemoteAddr = "127.0.0.1:4242"
+	authedElabReq.Header.Set("X-Forwarded-Proto", "https")
+	authedElabReq.Header.Set("X-Forwarded-User", "alice")
+	recAuthedElab := httptest.NewRecorder()
+	proxyMux.ServeHTTP(recAuthedElab, authedElabReq)
+	if recAuthedElab.Code != http.StatusOK {
+		t.Fatalf("expected authenticated proxy user to execute unrestricted worker, got %d (%s)",
+			recAuthedElab.Code, recAuthedElab.Body.String())
+	}
+}
+
+type customMockWorkerAdapter struct {
+	env  prover.EnvironmentInfo
+	hits *atomic.Int32
+}
+
+func (c *customMockWorkerAdapter) Info(_ context.Context) prover.WorkerInfoResponse {
+	env := c.env
+	env.Available = true
+	return prover.WorkerInfoResponse{
+		OK:              true,
+		ProtocolVersion: prover.ProtocolVersion,
+		Environment:     env,
+		WorkerActive:    true,
+		WorkerSlots:     2,
+		EngineMode:      env.EngineMode,
+	}
+}
+
+func (c *customMockWorkerAdapter) Elaborate(_ context.Context, _ prover.DispatchContext, in prover.ElaborateInput) (*prover.ProofForest, error) {
+	if c.hits != nil {
+		c.hits.Add(1)
+	}
+	clean := prover.StripEmbeddedLayout(in.Filename, in.Source)
+	return &prover.ProofForest{
+		EnvironmentID: c.env.ID,
+		Language:      c.env.Language,
+		FileExt:       c.env.Extensions[0],
+		Filename:      in.Filename,
+		Source:        clean,
+		SourceHash:    prover.ComputeSourceHash(clean),
+		EngineMode:    c.env.EngineMode,
+		EngineVersion: c.env.EngineVersion,
+		Trees:         []prover.DerivationTree{},
+	}, nil
+}
+
+func (c *customMockWorkerAdapter) Mutate(ctx context.Context, meta prover.DispatchContext, in prover.MutateInput) (*prover.MutateResponse, error) {
+	if !c.env.Capabilities.Mutate {
+		return nil, prover.ErrMutateUnsupported
+	}
+	f, err := c.Elaborate(ctx, meta, prover.ElaborateInput{
+		AffinityKey: in.AffinityKey,
+		Filename:    in.Request.Filename,
+		Source:      in.Request.Source,
+		Files:       in.Files,
+	})
+	if err != nil {
+		return nil, err
+	}
+	return &prover.MutateResponse{Forest: f, Summary: "ok"}, nil
 }

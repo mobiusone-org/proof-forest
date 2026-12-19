@@ -11,7 +11,7 @@ import (
 	"sync"
 	"time"
 
-	"proof-forest/internal/lean"
+	"proof-forest/internal/prover"
 )
 
 const (
@@ -65,7 +65,6 @@ func (e *CooldownError) RetryAfterSeconds() int {
 }
 
 // RequestActor identifies the caller for fair scheduling and rate-limiting.
-// Authenticator embeds ActorResolver to map authenticated users and client IPs to scheduling keys.
 type RequestActor struct {
 	Key string
 }
@@ -89,7 +88,7 @@ func directPeerActor(r *http.Request) RequestActor {
 	return RequestActor{Key: "ip:" + host}
 }
 
-// QueueConfig configures the API server's centralized fair elaboration scheduler.
+// QueueConfig configures the API server's centralized prover-agnostic fair elaboration scheduler.
 type QueueConfig struct {
 	MaxConcurrency      int
 	MaxQueueDepth       int
@@ -99,6 +98,7 @@ type QueueConfig struct {
 	CooldownWindow      time.Duration
 	CooldownDuration    time.Duration
 	Now                 func() time.Time
+	CapacityFunc        func() int
 }
 
 type queuedTicket struct {
@@ -108,14 +108,14 @@ type queuedTicket struct {
 	abortedErr error
 }
 
-// FairQueueDispatcher centralizes all elaboration queueing in the API server:
+// FairQueueScheduler centralizes all prover worker queueing in the API server without inspecting
+// engine-specific request payloads:
 //   - Round-robin scheduling across distinct actors
 //   - Per-actor concurrency and queue depth caps
 //   - Immediate cancellation when `ctx.Done()` fires while still waiting in queue
 //   - Per-actor cooldown after repeated worker timeouts or subprocess memory-limit kills
-type FairQueueDispatcher struct {
-	cfg     QueueConfig
-	backend lean.WorkerDispatcher
+type FairQueueScheduler struct {
+	cfg QueueConfig
 
 	mu              sync.Mutex
 	inFlightTotal   int
@@ -128,8 +128,7 @@ type FairQueueDispatcher struct {
 	cooldownUntil   map[string]time.Time
 }
 
-// NewFairQueueDispatcher constructs a FairQueueDispatcher wrapping `backend` (defaulting to `lean.DefaultWorkerDispatcher()`).
-func NewFairQueueDispatcher(cfg QueueConfig, backend lean.WorkerDispatcher) *FairQueueDispatcher {
+func NewFairQueueScheduler(cfg QueueConfig) *FairQueueScheduler {
 	if cfg.MaxQueueDepth <= 0 {
 		cfg.MaxQueueDepth = defaultMaxQueueDepth
 	}
@@ -148,13 +147,9 @@ func NewFairQueueDispatcher(cfg QueueConfig, backend lean.WorkerDispatcher) *Fai
 	if cfg.Now == nil {
 		cfg.Now = time.Now
 	}
-	if backend == nil {
-		backend = lean.DefaultWorkerDispatcher()
-	}
 
-	return &FairQueueDispatcher{
+	return &FairQueueScheduler{
 		cfg:             cfg,
-		backend:         backend,
 		inFlightByActor: make(map[string]int),
 		actorQueues:     make(map[string][]*queuedTicket),
 		strikesByActor:  make(map[string][]time.Time),
@@ -162,60 +157,43 @@ func NewFairQueueDispatcher(cfg QueueConfig, backend lean.WorkerDispatcher) *Fai
 	}
 }
 
-// UnwrapWorkerDispatcher returns the underlying backend dispatcher wrapped by this queue.
-func (q *FairQueueDispatcher) UnwrapWorkerDispatcher() lean.WorkerDispatcher {
-	if q == nil {
-		return nil
-	}
-	return q.backend
-}
-
-func (q *FairQueueDispatcher) effectiveMaxConcurrency() int {
+func (q *FairQueueScheduler) effectiveMaxConcurrency() int {
 	if q.cfg.MaxConcurrency > 0 {
 		return q.cfg.MaxConcurrency
 	}
-	return lean.EffectiveWorkerCapacity()
+	if q.cfg.CapacityFunc != nil {
+		if cap := q.cfg.CapacityFunc(); cap > 0 {
+			return cap
+		}
+	}
+	return 1
 }
 
-func (q *FairQueueDispatcher) effectiveMaxPerActorInFlight(maxConc int) int {
+func (q *FairQueueScheduler) effectiveMaxPerActorInFlight(maxConc int) int {
 	if q.cfg.MaxPerActorInFlight > 0 {
 		if q.cfg.MaxPerActorInFlight > maxConc {
 			return maxConc
 		}
 		return q.cfg.MaxPerActorInFlight
 	}
-	// Reserve capacity on multi-slot pools so one actor never monopolizes all slots:
-	// 1..3 slots -> 1 in-flight per actor; 4+ slots -> 2 in-flight per actor.
 	if maxConc >= 4 {
 		return 2
 	}
 	return 1
 }
 
-func (q *FairQueueDispatcher) Dispatch(ctx context.Context, meta lean.DispatchContext, filename, cleanSource string, res lean.WorkspaceResolution) (*lean.ProofForest, error) {
+// Acquire waits for an actor-fair execution slot (or rejects immediately on queue limit / cooldown)
+// and returns a `release(execErr)` callback that records timeout/memory strikes and wakes the next queued actor.
+func (q *FairQueueScheduler) Acquire(ctx context.Context, rawActor string) (func(error), error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	actor := strings.TrimSpace(meta.ActorKey)
-	if actor == "" {
-		actor = "ip:loopback"
-	}
-
-	release, err := q.acquire(ctx, actor)
-	if err != nil {
-		return nil, err
-	}
-
-	// `ctx` remains cancellable during any pre-execution busy/warmup wait; the underlying worker
-	// backend detaches cancellation (`context.WithoutCancel`) once a warm Lean slot accepts the job.
-	forest, execErr := q.backend.Dispatch(ctx, meta, filename, cleanSource, res)
-	release(execErr)
-	return forest, execErr
-}
-
-func (q *FairQueueDispatcher) acquire(ctx context.Context, actor string) (func(error), error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
+	}
+	actor := strings.TrimSpace(rawActor)
+	if actor == "" {
+		actor = "ip:loopback"
 	}
 
 	maxConc := q.effectiveMaxConcurrency()
@@ -232,7 +210,6 @@ func (q *FairQueueDispatcher) acquire(ctx context.Context, actor string) (func(e
 		delete(q.cooldownUntil, actor)
 	}
 
-	// Fast path: immediate admission when capacity is free and nobody is queued ahead of us.
 	if q.totalQueued == 0 && q.inFlightTotal < maxConc && q.inFlightByActor[actor] < maxPerActor {
 		q.inFlightTotal++
 		q.inFlightByActor[actor]++
@@ -268,8 +245,6 @@ func (q *FairQueueDispatcher) acquire(ctx context.Context, actor string) (func(e
 		}
 		release := q.makeReleaseFunc(actor)
 		if err := ctx.Err(); err != nil {
-			// Canceled right as the ticket was granted before starting worker execution:
-			// hand the slot straight to the next waiting actor without touching `lean-worker`.
 			release(nil)
 			return nil, err
 		}
@@ -293,7 +268,7 @@ func (q *FairQueueDispatcher) acquire(ctx context.Context, actor string) (func(e
 	}
 }
 
-func (q *FairQueueDispatcher) makeReleaseFunc(actor string) func(error) {
+func (q *FairQueueScheduler) makeReleaseFunc(actor string) func(error) {
 	var once sync.Once
 	return func(execErr error) {
 		once.Do(func() {
@@ -310,7 +285,7 @@ func (q *FairQueueDispatcher) makeReleaseFunc(actor string) func(error) {
 				q.inFlightByActor[actor] = cur - 1
 			}
 
-			if errors.Is(execErr, lean.ErrWorkerTimeout) || errors.Is(execErr, lean.ErrWorkerMemoryLimit) {
+			if errors.Is(execErr, prover.ErrWorkerTimeout) || errors.Is(execErr, prover.ErrWorkerMemoryLimit) {
 				q.recordStrikeLocked(actor)
 			}
 
@@ -320,7 +295,7 @@ func (q *FairQueueDispatcher) makeReleaseFunc(actor string) func(error) {
 	}
 }
 
-func (q *FairQueueDispatcher) sweepExpiredStateLocked(now time.Time) {
+func (q *FairQueueScheduler) sweepExpiredStateLocked(now time.Time) {
 	cutoff := now.Add(-q.cfg.CooldownWindow)
 	for actor, until := range q.cooldownUntil {
 		if !now.Before(until) {
@@ -334,7 +309,7 @@ func (q *FairQueueDispatcher) sweepExpiredStateLocked(now time.Time) {
 	}
 }
 
-func (q *FairQueueDispatcher) recordStrikeLocked(actor string) {
+func (q *FairQueueScheduler) recordStrikeLocked(actor string) {
 	now := q.cfg.Now()
 	if len(q.strikesByActor)+len(q.cooldownUntil) > 128 {
 		q.sweepExpiredStateLocked(now)
@@ -357,8 +332,6 @@ func (q *FairQueueDispatcher) recordStrikeLocked(actor string) {
 	until := now.Add(q.cfg.CooldownDuration)
 	q.cooldownUntil[actor] = until
 
-	// Immediately drain any queued requests belonging to the cooled-down actor so their backlog
-	// cannot continue thrashing warm workers.
 	if pending := q.actorQueues[actor]; len(pending) > 0 {
 		cdErr := &CooldownError{RetryAfter: q.cfg.CooldownDuration}
 		for _, t := range pending {
@@ -372,7 +345,7 @@ func (q *FairQueueDispatcher) recordStrikeLocked(actor string) {
 	}
 }
 
-func (q *FairQueueDispatcher) removeTicketLocked(target *queuedTicket) {
+func (q *FairQueueScheduler) removeTicketLocked(target *queuedTicket) {
 	list := q.actorQueues[target.actor]
 	for i, t := range list {
 		if t == target {
@@ -389,7 +362,7 @@ func (q *FairQueueDispatcher) removeTicketLocked(target *queuedTicket) {
 	}
 }
 
-func (q *FairQueueDispatcher) removeActorFromRingLocked(actor string) {
+func (q *FairQueueScheduler) removeActorFromRingLocked(actor string) {
 	for i, a := range q.actorRing {
 		if a == actor {
 			q.actorRing = append(q.actorRing[:i], q.actorRing[i+1:]...)
@@ -405,7 +378,7 @@ func (q *FairQueueDispatcher) removeActorFromRingLocked(actor string) {
 	}
 }
 
-func (q *FairQueueDispatcher) scheduleLocked(maxConc, maxPerActor int) {
+func (q *FairQueueScheduler) scheduleLocked(maxConc, maxPerActor int) {
 	for q.inFlightTotal < maxConc && len(q.actorRing) > 0 {
 		ringLen := len(q.actorRing)
 		if q.rrCursor >= ringLen || q.rrCursor < 0 {

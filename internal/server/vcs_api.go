@@ -7,7 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 
-	"proof-forest/internal/lean"
+	"proof-forest/internal/prover"
 	"proof-forest/internal/vcs"
 )
 
@@ -30,7 +30,7 @@ func WithVCSConfig(cfg VCSConfig) ServerOption {
 	return func(o *serverBuildOptions) { o.vcsCfg = &cfg }
 }
 
-func initServerVCS(workspacesDir string, authMode string, readOnlyDisk bool, opt *VCSConfig) (*vcs.Engine, *vcs.CredentialBroker, error) {
+func initServerVCS(workspacesDir string, authMode string, readOnlyDisk bool, opt *VCSConfig, workerURLs []string) (*vcs.Engine, *vcs.CredentialBroker, error) {
 	var cfg VCSConfig
 	if opt != nil {
 		cfg = *opt
@@ -52,14 +52,14 @@ func initServerVCS(workspacesDir string, authMode string, readOnlyDisk bool, opt
 	guard.AllowInsecureHTTP = cfg.AllowInsecureHTTP
 	guard.AllowFileProtocol = cfg.AllowFileProtocol
 
-	// Always block configured internal `lean-worker` hosts in Git SSRF checks.
-	for _, wURL := range lean.GetRemoteWorkerURLs() {
+	// Always block all configured internal prover worker hosts in Git SSRF checks.
+	for _, wURL := range workerURLs {
 		if u, err := url.Parse(wURL); err == nil && u.Hostname() != "" {
 			guard.AddBlockedHosts(u.Hostname())
 		}
 	}
 
-	engine := vcs.NewEngine(guard, allowAmbient, lean.SupportedExtensions())
+	engine := vcs.NewEngine(guard, allowAmbient, prover.SupportedExtensions())
 	if cfg.MaxGitWorkspaceBytes > 0 {
 		engine.MaxWorkspaceBytes = cfg.MaxGitWorkspaceBytes
 	}

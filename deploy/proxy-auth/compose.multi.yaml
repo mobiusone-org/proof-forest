@@ -1,0 +1,90 @@
+# Multi-worker override for proxy-auth stack (layers onto deploy/proxy-auth/compose.yaml)
+# Anonymous public-playground visitors receive the two Proof-Only environments (4.36.0 & 4.37.1);
+# signing in via Authelia unlocks the isolated `Lean 4.36.0 (Full)` worker as well.
+# Usage: docker compose -f deploy/proxy-auth/compose.yaml -f deploy/proxy-auth/compose.multi.yaml up -d --build
+
+services:
+  proof-forest:
+    environment:
+      - PROOF_FOREST_WORKERS=http://lean-worker:8421,http://lean-worker-437:8421,http://lean-worker-full:8421
+      - PROOF_FOREST_DEFAULT_ENV=lean4-4.36.0-proof-only
+      - PROOF_FOREST_ALLOW_UNRESTRICTED_WORKERS=true
+    depends_on:
+      lean-worker:
+        condition: service_healthy
+      lean-worker-437:
+        condition: service_healthy
+      lean-worker-full:
+        condition: service_healthy
+
+  lean-worker:
+    environment:
+      - PROOF_FOREST_LEAN_MODE=proof-only
+      - PROOF_FOREST_ENV_ID=lean4-4.36.0-proof-only
+      - PROOF_FOREST_ENV_LABEL=Lean 4.36.0
+
+  lean-worker-437:
+    image: proof-forest-lean-worker:4.37.1-slim
+    build:
+      context: ../..
+      dockerfile: Dockerfile.lean
+      target: worker-slim
+      args:
+        LEAN_VERSION: "4.37.1"
+    environment:
+      - PROOF_FOREST_LEAN_MODE=proof-only
+      - PROOF_FOREST_ENV_ID=lean4-4.37.1-proof-only
+      - PROOF_FOREST_ENV_LABEL=Lean 4.37.1
+      - LEAN_WORKER_PROCS=${LEAN_WORKER_PROCS:-2}
+    read_only: true
+    tmpfs:
+      - /tmp:size=512m,mode=1777
+    cap_drop:
+      - ALL
+    pids_limit: 128
+    cpus: "2.0"
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 4g
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/lean-worker", "-healthcheck"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 5s
+    networks:
+      - lean-sandbox
+    restart: unless-stopped
+
+  lean-worker-full:
+    image: proof-forest-lean-worker:4.36.0-full
+    build:
+      context: ../..
+      dockerfile: Dockerfile.lean
+      target: worker-full
+      args:
+        LEAN_VERSION: "4.36.0"
+    environment:
+      - PROOF_FOREST_LEAN_MODE=full
+      - PROOF_FOREST_ENV_ID=lean4-4.36.0-full
+      - PROOF_FOREST_ENV_LABEL=Lean 4.36.0
+      - LEAN_WORKER_PROCS=${LEAN_WORKER_PROCS:-2}
+    read_only: true
+    tmpfs:
+      - /tmp:size=512m,mode=1777
+    cap_drop:
+      - ALL
+    pids_limit: 128
+    cpus: "2.0"
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 4g
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/lean-worker", "-healthcheck"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 5s
+    networks:
+      - lean-sandbox
+    restart: unless-stopped

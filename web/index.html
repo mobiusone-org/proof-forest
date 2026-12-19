@@ -237,8 +237,21 @@
           <span class="brand-logo-mark"><span>Γ</span><span>⊢</span></span>
         </span>
         <span class="brand-name">Proof Forest</span>
-        <span class="status-dot" id="engine-status-dot" data-tone="pending" aria-hidden="true"></span>
-        <span class="engine-status" id="engine-badge">CHECKING KERNEL…</span>
+        <span id="prover-status-static" class="prover-status-static">
+          <span class="status-dot" id="engine-status-dot" data-tone="pending" aria-hidden="true"></span>
+          <span class="engine-status" id="engine-badge">Checking…</span>
+        </span>
+        <button type="button" id="btn-prover-menu" class="flat-btn compact prover-status-btn" popovertarget="prover-popover" hidden title="Switch prover environment">
+          <span class="status-dot" id="prover-btn-dot" data-tone="pending" aria-hidden="true"></span>
+          <span class="prover-btn-label" id="prover-btn-label">Checking…</span>
+          <svg id="prover-picker-caret" class="ui-icon prover-picker-caret" width="10" height="10" aria-hidden="true"><use href="#ico-chevron"></use></svg>
+        </button>
+        <div id="prover-popover" popover="auto" class="settings-popover prover-popover" role="region" aria-label="Prover environment">
+          <div class="settings-pop-head">
+            <span class="settings-pop-title">Prover Environment</span>
+          </div>
+          <div id="prover-env-list" class="prover-env-list" role="group" aria-label="Prover environments"></div>
+        </div>
       </div>
 
       <div class="module-group">
@@ -340,7 +353,7 @@
             <div class="ws-pop-actions">
               <button type="button" id="btn-ws-import-files" class="flat-btn compact">
                 <svg class="ui-icon" width="12" height="12" aria-hidden="true"><use href="#ico-import"></use></svg>
-                <span>Import .lean / .zip…</span>
+                <span>Import Files / .zip…</span>
               </button>
               <button type="button" id="btn-ws-import-folder" class="flat-btn compact">
                 <svg class="ui-icon" width="12" height="12" aria-hidden="true"><use href="#ico-import"></use></svg>
@@ -354,9 +367,9 @@
           </div>
         </div>
 
-        <input type="file" id="file-open-input" accept=".lean,.v,.json,.zip" multiple hidden>
+        <input type="file" id="file-open-input" accept=".lean,.v,.thy,.json,.zip" multiple hidden>
         <input type="file" id="folder-open-input" webkitdirectory multiple hidden>
-        <input type="file" id="workspace-add-files-input" accept=".lean,.v,.json,.zip" multiple hidden>
+        <input type="file" id="workspace-add-files-input" accept=".lean,.v,.thy,.json,.zip" multiple hidden>
 
         <button type="button" id="btn-open-export" class="flat-btn export-topbar-btn" aria-label="Export proof workspace" title="Export workspace (.zip) or current proof file">
           <svg class="ui-icon" width="14" height="14" aria-hidden="true"><use href="#ico-export"></use></svg>
@@ -460,17 +473,17 @@
           </span>
           <div class="section-bar-right file-drawer-tools">
             <span id="explorer-readonly-badge" class="explorer-readonly-badge" hidden title="Read-only workspace — Fork to add, rename, or delete files">Read-only</span>
-            <button type="button" id="btn-explorer-import" class="flat-btn icon-btn compact" aria-label="Import files into current workspace" title="Import .lean / .proof-forest.json files into this workspace">
+            <button type="button" id="btn-explorer-import" class="flat-btn icon-btn compact" aria-label="Import files into current workspace" title="Import proof or layout files into this workspace">
               <svg class="ui-icon" width="13" height="13" aria-hidden="true"><use href="#ico-import"></use></svg>
             </button>
-            <button type="button" id="btn-explorer-new-file" class="flat-btn icon-btn compact" aria-label="New Lean file" title="New .lean file in this workspace">
+            <button type="button" id="btn-explorer-new-file" class="flat-btn icon-btn compact" aria-label="New proof file" title="New proof file in this workspace">
               <svg class="ui-icon" width="13" height="13" aria-hidden="true"><use href="#ico-plus"></use></svg>
             </button>
           </div>
         </div>
 
         <form id="explorer-inline-form" class="explorer-inline-form" hidden>
-          <label for="explorer-inline-input" id="explorer-inline-label" class="explorer-inline-label">New .lean file path</label>
+          <label for="explorer-inline-input" id="explorer-inline-label" class="explorer-inline-label">New proof file path</label>
           <input
             type="text"
             id="explorer-inline-input"
@@ -951,8 +964,8 @@
             </button>
           </form>
         </div>
-        <p class="dialog-desc">
-          Download the entire multi-file workspace directory as a <code>.zip</code> archive or export the active <code>.lean</code> file with full whiteboard layout preservation.
+        <p id="export-dialog-desc" class="dialog-desc">
+          Download the entire multi-file workspace directory as a <code>.zip</code> archive or export the active proof file with full whiteboard layout preservation.
         </p>
       </div>
 
@@ -971,11 +984,11 @@
         <div class="toolbar-segmented export-mode-bar" role="group" aria-label="Layout metadata format">
           <button type="button" class="seg-btn" id="mode-sidecar" aria-pressed="true">
             <svg class="ui-icon" width="14" height="14" aria-hidden="true"><use href="#ico-arrange"></use></svg>
-            <span>Pure <code>.lean</code> + Sidecar <code>.proof-forest.json</code></span>
+            <span id="mode-sidecar-label">Pure <code>.lean</code> + Sidecar <code>.proof-forest.json</code></span>
           </button>
           <button type="button" class="seg-btn" id="mode-embedded" aria-pressed="false">
             <svg class="ui-icon" width="14" height="14" aria-hidden="true"><use href="#ico-code"></use></svg>
-            <span>Embedded <code>/-! @proof-forest -/</code></span>
+            <span id="mode-embedded-label">Embedded <code>/-! @proof-forest -/</code></span>
           </button>
         </div>
       </div>

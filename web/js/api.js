@@ -100,13 +100,14 @@ export async function uploadBinary(url, { contentType, body, timeoutMs = 45_000 
 
 export const api = {
   fetchStatus: () => requestJSON('/api/status', { timeoutMs: 5_000 }),
-  elaborate: ({ workspaceId, workspaceFiles, filename, source }, { signal } = {}) =>
+  elaborate: ({ workspaceId, environmentId, workspaceFiles, filename, source }, { signal } = {}) =>
     requestJSON('/api/elaborate', {
       method: 'POST',
       timeoutMs: ELABORATE_TIMEOUT_MS,
       signal,
       body: {
         workspaceId: workspaceId || undefined,
+        environmentId: environmentId || undefined,
         workspaceFiles: workspaceFiles || undefined,
         filename,
         source,
@@ -133,11 +134,14 @@ export const api = {
       timeoutMs: elaborate ? ELABORATE_TIMEOUT_MS : DEFAULT_TIMEOUT_MS,
     });
   },
-  createWorkspace: ({ title = '' } = {}) =>
+  createWorkspace: ({ title = '', environmentId = '' } = {}) =>
     requestJSON('/api/workspaces', {
       method: 'POST',
       timeoutMs: ELABORATE_TIMEOUT_MS,
-      body: { title },
+      body: {
+        title,
+        environmentId: environmentId || undefined,
+      },
     }),
   forkWorkspace: (wsId, payload = {}) =>
     requestJSON(`/api/workspaces/${encodeURIComponent(wsId)}/fork`, {

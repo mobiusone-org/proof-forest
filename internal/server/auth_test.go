@@ -16,12 +16,10 @@ import (
 	"sync/atomic"
 	"testing"
 
-	"proof-forest/internal/lean"
+	"proof-forest/internal/prover"
 )
 
 func TestStartupConfigModeGuards(t *testing.T) {
-	t.Cleanup(func() { lean.SetRemoteWorkerURL("") })
-
 	// 1. `--lean-mode=full` is restricted to single-user loopback (`AUTH_MODE=none` + loopback bind & allowed-hosts).
 	if mode, _, err := ValidateStartupConfig("full", "127.0.0.1:8420", "localhost,[::1]", AuthConfig{Mode: AuthModeNone}); err != nil || mode != "full" {
 		t.Fatalf("expected full mode on loopback binding to pass, got mode=%q err=%v", mode, err)
@@ -52,19 +50,39 @@ func TestStartupConfigModeGuards(t *testing.T) {
 	if _, _, err := ValidateStartupConfig("proof-only", ":8420", "", AuthConfig{Mode: AuthModeNone}); err == nil {
 		t.Fatalf("expected AUTH_MODE=none on wildcard :8420 to fail without AllowInsecureNone")
 	}
-	lean.SetRemoteWorkerURL("http://lean-worker:8421")
 	if _, _, err := ValidateStartupConfig("proof-only", "0.0.0.0", "", AuthConfig{Mode: AuthModeNone}); err == nil {
-		t.Fatalf("expected AUTH_MODE=none with PROOF_FOREST_BIND_ADDR=0.0.0.0 to fail even with remote worker configured")
+		t.Fatalf("expected AUTH_MODE=none with PROOF_FOREST_BIND_ADDR=0.0.0.0 to fail")
 	}
 	if _, _, err := ValidateStartupConfig("full", "0.0.0.0", "", AuthConfig{Mode: AuthModeNone}); err == nil {
-		t.Fatalf("expected --lean-mode=full with PROOF_FOREST_BIND_ADDR=0.0.0.0 to fail even with remote worker configured")
+		t.Fatalf("expected --lean-mode=full with PROOF_FOREST_BIND_ADDR=0.0.0.0 to fail")
 	}
 
-	// 3. Default `docker compose up` (`PROOF_FOREST_BIND_ADDR=127.0.0.1` + remote worker URL) works out-of-the-box.
+	// 3. Default `docker compose up` (`PROOF_FOREST_BIND_ADDR=127.0.0.1`) works out-of-the-box.
 	if _, _, err := ValidateStartupConfig("proof-only", "127.0.0.1", "", AuthConfig{Mode: AuthModeNone}); err != nil {
 		t.Fatalf("expected default local docker compose configuration (127.0.0.1) to pass, got: %v", err)
 	}
-	lean.SetRemoteWorkerURL("")
+
+	// 3b. Self-hosted `AllowUnrestrictedWorkers` opt-in succeeds on `AUTH_MODE=proxy` and loopback `none`,
+	//     but fails closed on unauthenticated `AUTH_MODE=public` or non-loopback `AUTH_MODE=none`.
+	if _, _, err := ValidateStartupConfig("proof-only", "0.0.0.0:8420", "proof.example.edu", AuthConfig{
+		Mode:                     AuthModeProxy,
+		AllowUnrestrictedWorkers: true,
+	}); err != nil {
+		t.Fatalf("expected AllowUnrestrictedWorkers on AUTH_MODE=proxy to succeed, got: %v", err)
+	}
+	if _, _, err := ValidateStartupConfig("proof-only", "0.0.0.0:8420", "proof.example.edu", AuthConfig{
+		Mode:                     AuthModePublic,
+		AllowUnrestrictedWorkers: true,
+	}); err == nil {
+		t.Fatalf("expected AllowUnrestrictedWorkers on unauthenticated AUTH_MODE=public to fail")
+	}
+	if _, _, err := ValidateStartupConfig("proof-only", "0.0.0.0:8420", "proof.example.edu", AuthConfig{
+		Mode:                     AuthModeNone,
+		AllowInsecureNone:        true,
+		AllowUnrestrictedWorkers: true,
+	}); err == nil {
+		t.Fatalf("expected AllowUnrestrictedWorkers on non-loopback AUTH_MODE=none to fail")
+	}
 
 	if _, _, err := ValidateStartupConfig("proof-only", "0.0.0.0:8420", "proof.example.edu", AuthConfig{
 		Mode:              AuthModeNone,
@@ -196,10 +214,10 @@ func extractAPIRoutesFromSource(t *testing.T) map[string]bool {
 
 func TestExhaustiveAPIRouteAuthorizationMatrix(t *testing.T) {
 	var workerCalls atomic.Int64
-	disp := funcDispatcher(func(_ context.Context, _ lean.DispatchContext, filename, cleanSource string, _ lean.WorkspaceResolution) (*lean.ProofForest, error) {
+	disp := funcAdapter(func(_ context.Context, _ prover.DispatchContext, in prover.ElaborateInput) (*prover.ProofForest, error) {
 		workerCalls.Add(1)
-		f := syntheticForest(filename, cleanSource)
-		f.Source = cleanSource
+		f := syntheticForest(in.Filename, in.Source)
+		f.Source = in.Source
 		return f, nil
 	})
 
@@ -418,7 +436,7 @@ func TestExhaustiveAPIRouteAuthorizationMatrix(t *testing.T) {
 
 			// Stateless `POST /api/mutate` (`add_theorem`) works in memory (`persisted: false`) without modifying disk.
 			recMut := httptest.NewRecorder()
-			mux.ServeHTTP(recMut, newProxyReq(t, http.MethodPost, "/api/mutate", caller, lean.MutateRequest{
+			mux.ServeHTTP(recMut, newProxyReq(t, http.MethodPost, "/api/mutate", caller, prover.MutateRequest{
 				WorkspaceID: readableID,
 				Filename:    snap.ActiveFile,
 				Source:      snap.Files[0].Source,
@@ -430,7 +448,7 @@ func TestExhaustiveAPIRouteAuthorizationMatrix(t *testing.T) {
 			if recMut.Code != http.StatusOK {
 				t.Fatalf("caller %q stateless mutate on %s failed: %d %s", caller, readableID, recMut.Code, recMut.Body.String())
 			}
-			var mutRes lean.MutateResponse
+			var mutRes prover.MutateResponse
 			if err := json.Unmarshal(recMut.Body.Bytes(), &mutRes); err != nil {
 				t.Fatalf("decode mutate response: %v", err)
 			}

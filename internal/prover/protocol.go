@@ -691,6 +691,28 @@ func (p *RemotePoolAdapter) Elaborate(ctx context.Context, meta DispatchContext,
 	}
 }
 
+func wrapSentinelOnce(sentinel error, detail string) error {
+	detail = strings.TrimSpace(detail)
+	if detail == "" || detail == sentinel.Error() {
+		return sentinel
+	}
+	base := sentinel.Error()
+	if strings.HasPrefix(detail, base) {
+		suffix := detail[len(base):]
+		if strings.HasPrefix(suffix, ":") {
+			rest := strings.TrimSpace(suffix[1:])
+			if rest == "" {
+				return sentinel
+			}
+			return fmt.Errorf("%w: %s", sentinel, rest)
+		}
+		if strings.HasPrefix(suffix, " ") {
+			return fmt.Errorf("%w %s", sentinel, strings.TrimSpace(suffix))
+		}
+	}
+	return fmt.Errorf("%w: %s", sentinel, detail)
+}
+
 func (p *RemotePoolAdapter) callSingleElaborate(ctx context.Context, workerURL string, bodyBytes []byte) (*ProofForest, error) {
 	// Detach request cancellation once dispatched so client HTTP disconnects do not tear down an in-flight
 	// worker slot mid-IPC (preserving warm subprocess caches inside the worker, bounded by `client.Timeout`).
@@ -731,28 +753,16 @@ func (p *RemotePoolAdapter) callSingleElaborate(ctx context.Context, workerURL s
 	decodeErr := json.NewDecoder(resp.Body).Decode(&env)
 
 	if resp.StatusCode == http.StatusServiceUnavailable && (env.Busy || env.ErrorCode == "busy") || env.Busy {
-		if env.Error != "" {
-			return nil, fmt.Errorf("%w: %s", ErrWorkerBusy, env.Error)
-		}
-		return nil, ErrWorkerBusy
+		return nil, wrapSentinelOnce(ErrWorkerBusy, env.Error)
 	}
 	if env.ErrorCode == "toolchain_missing" {
-		if env.Error != "" {
-			return nil, fmt.Errorf("%w: %s", ErrToolchainNotFound, env.Error)
-		}
-		return nil, ErrToolchainNotFound
+		return nil, wrapSentinelOnce(ErrToolchainNotFound, env.Error)
 	}
 	if resp.StatusCode == http.StatusGatewayTimeout || env.TimedOut || env.ErrorCode == "timeout" {
-		if env.Error != "" {
-			return nil, fmt.Errorf("%w: %s", ErrWorkerTimeout, env.Error)
-		}
-		return nil, ErrWorkerTimeout
+		return nil, wrapSentinelOnce(ErrWorkerTimeout, env.Error)
 	}
 	if env.MemoryLimit || env.ErrorCode == "memory_limit" {
-		if env.Error != "" {
-			return nil, fmt.Errorf("%w: %s", ErrWorkerMemoryLimit, env.Error)
-		}
-		return nil, ErrWorkerMemoryLimit
+		return nil, wrapSentinelOnce(ErrWorkerMemoryLimit, env.Error)
 	}
 	if env.Error != "" {
 		return nil, errors.New(env.Error)
@@ -859,35 +869,17 @@ func (p *RemotePoolAdapter) callSingleMutate(ctx context.Context, workerURL stri
 	case resp.StatusCode == http.StatusConflict || env.ErrorCode == "stale_source":
 		return nil, ErrStaleSourceHash
 	case resp.StatusCode == http.StatusNotImplemented || env.ErrorCode == "unsupported":
-		if env.Error != "" {
-			return nil, fmt.Errorf("%w: %s", ErrMutateUnsupported, env.Error)
-		}
-		return nil, ErrMutateUnsupported
+		return nil, wrapSentinelOnce(ErrMutateUnsupported, env.Error)
 	case (resp.StatusCode == http.StatusServiceUnavailable && (env.Busy || env.ErrorCode == "busy")) || env.Busy:
-		if env.Error != "" {
-			return nil, fmt.Errorf("%w: %s", ErrWorkerBusy, env.Error)
-		}
-		return nil, ErrWorkerBusy
+		return nil, wrapSentinelOnce(ErrWorkerBusy, env.Error)
 	case resp.StatusCode == http.StatusGatewayTimeout || env.TimedOut || env.ErrorCode == "timeout":
-		if env.Error != "" {
-			return nil, fmt.Errorf("%w: %s", ErrWorkerTimeout, env.Error)
-		}
-		return nil, ErrWorkerTimeout
+		return nil, wrapSentinelOnce(ErrWorkerTimeout, env.Error)
 	case env.MemoryLimit || env.ErrorCode == "memory_limit":
-		if env.Error != "" {
-			return nil, fmt.Errorf("%w: %s", ErrWorkerMemoryLimit, env.Error)
-		}
-		return nil, ErrWorkerMemoryLimit
+		return nil, wrapSentinelOnce(ErrWorkerMemoryLimit, env.Error)
 	case env.ErrorCode == "toolchain_missing":
-		if env.Error != "" {
-			return nil, fmt.Errorf("%w: %s", ErrToolchainNotFound, env.Error)
-		}
-		return nil, ErrToolchainNotFound
+		return nil, wrapSentinelOnce(ErrToolchainNotFound, env.Error)
 	case resp.StatusCode == http.StatusServiceUnavailable || env.ErrorCode == "worker_unavailable":
-		if env.Error != "" {
-			return nil, fmt.Errorf("%w: %s", ErrWorkerUnavailable, env.Error)
-		}
-		return nil, ErrWorkerUnavailable
+		return nil, wrapSentinelOnce(ErrWorkerUnavailable, env.Error)
 	}
 	if env.Error != "" {
 		return nil, errors.New(env.Error)

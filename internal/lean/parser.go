@@ -195,6 +195,9 @@ func elaborateLeanSource(ctx context.Context, meta DispatchContext, dispatcher W
 
 	forest, err := dispatcher.Dispatch(ctx, meta, filename, clean, res)
 	if err != nil {
+		if errors.Is(err, ErrWorkerMemoryLimit) {
+			err = enrichMemoryLimitError(err, clean, res)
+		}
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || IsDispatchRejection(err) {
 			return nil, err
 		}
@@ -217,6 +220,43 @@ func elaborateLeanSource(ctx context.Context, meta DispatchContext, dispatcher W
 		return mkErrorForest(err, rt.EngineMode, rt.LeanVersion, "Lean kernel error: "+err.Error()), nil
 	}
 	return finalize(forest, true), nil
+}
+
+// enrichMemoryLimitError appends an actionable, idempotent remediation hint to `ErrWorkerMemoryLimit`
+// while preserving `%w` sentinel unwrapping across local and remote worker boundaries.
+func enrichMemoryLimitError(err error, cleanSource string, res WorkspaceResolution) error {
+	if err == nil || strings.Contains(err.Error(), "Hint:") {
+		return err
+	}
+	hasModule := HasLeanModuleHeader(cleanSource)
+	importsUmbrellaMathlib := false
+	importsAnyMathlib := false
+	for _, si := range res.StdlibImports {
+		mod := strings.TrimSpace(si.Module)
+		if mod == "Mathlib" || mod == "Mathlib.All" {
+			importsUmbrellaMathlib = true
+			importsAnyMathlib = true
+			break
+		}
+		if strings.HasPrefix(mod, "Mathlib.") {
+			importsAnyMathlib = true
+		}
+	}
+
+	var hint string
+	switch {
+	case importsUmbrellaMathlib && !hasModule:
+		hint = "add 'module' at line 1 ('module' then 'import Mathlib') to skip private module data, import narrower submodules (e.g. 'import Mathlib.Tactic'), or raise LEAN_SUBPROCESS_MAX_RSS_MB (and container memory)."
+	case importsAnyMathlib && !hasModule:
+		hint = "add 'module' at line 1 before 'import Mathlib...', import narrower submodules, or raise LEAN_SUBPROCESS_MAX_RSS_MB (and container memory)."
+	default:
+		hint = "import narrower submodules, simplify heavy proof search, or raise LEAN_SUBPROCESS_MAX_RSS_MB (and container memory)."
+	}
+	msg := strings.TrimRight(err.Error(), ".")
+	if msg != err.Error() {
+		return fmt.Errorf("%w Hint: %s", err, hint)
+	}
+	return fmt.Errorf("%w. Hint: %s", err, hint)
 }
 
 // stripLineComments strips nested `/- ... -/` block comments and `--` line comments from rawLine,

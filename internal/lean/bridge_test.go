@@ -535,3 +535,205 @@ func TestLeanAdapterConformanceProofOnlyFullAndOverHTTP(t *testing.T) {
 	}
 	prover.RunAdapterConformanceSuite(t, localAdapter, fx)
 }
+
+func TestMathlibStyleLemmaMacroImportsAndHoisting(t *testing.T) {
+	t.Cleanup(func() {
+		_ = SetLeanMode(LeanModeProofOnly)
+	})
+	if err := SetLeanMode(LeanModeFull); err != nil {
+		t.Fatal(err)
+	}
+
+	// Emulate Mathlib/Batteries `lemma` command macro without requiring Mathlib installed on the Go test host.
+	lemmaMacroSrc := `import Lean
+
+open Lean in
+syntax (name := lemma) (priority := default + 1) declModifiers
+  group("lemma " declId ppIndent(declSig) declVal) : command
+
+open Lean in
+@[macro «lemma»] def expandLemma : Macro := fun stx => do
+  let stx := stx.modifyArg 1 fun stx =>
+    let stx := stx.modifyArg 0 (mkAtomFrom · "theorem" (canonical := true))
+    stx.setKind ` + "``" + `Parser.Command.theorem
+  pure <| stx.setKind ` + "``" + `Parser.Command.declaration
+`
+	helperSrc := `import Macro.LemmaSyntax
+
+lemma imported_helper (P : Prop) (hp : P) : P := by
+  exact hp
+`
+	mainSrc := `import Std
+import Macro.Helpers
+
+theorem needs_hoisted_lemma (Q : Prop) (hq : Q) : Q := by
+  sorry
+
+lemma hoisted_later_lemma (Q : Prop) : Q → Q := by
+  rintro hq
+  exact imported_helper Q hq
+`
+	wsFiles := map[string]string{
+		"Macro/LemmaSyntax.lean": lemmaMacroSrc,
+		"Macro/Helpers.lean":     helperSrc,
+		"Macro/Main.lean":        mainSrc,
+	}
+
+	f0 := mustElaborateLean(t, "Macro/Main.lean", mainSrc, wsFiles)
+	foundImported := false
+	for _, impThm := range f0.ImportedTheorems {
+		if impThm.Name == "imported_helper" && impThm.Verdict == "verified" {
+			foundImported = true
+			break
+		}
+	}
+	if !foundImported {
+		t.Fatalf("expected `lemma imported_helper` from sibling module in ImportedTheorems, got %+v (diags=%+v)",
+			f0.ImportedTheorems, f0.Diagnostics)
+	}
+
+	// Verify `connect_lemma` hoists `lemma hoisted_later_lemma` above `theorem needs_hoisted_lemma`
+	mutRes, err := mutateLean(MutateRequest{
+		Filename:   "Macro/Main.lean",
+		Source:     f0.Source,
+		SourceHash: f0.SourceHash,
+		Operation:  "connect_lemma",
+		DeclName:   "hoisted_later_lemma",
+		NodeID:     "tree_needs_hoisted_lemma_r",
+	}, wsFiles)
+	if err != nil {
+		t.Fatalf("connect_lemma hoisting `lemma` declaration failed: %v", err)
+	}
+	for _, d := range mutRes.Forest.Diagnostics {
+		if d.Severity == "error" {
+			t.Fatalf("unexpected error after hoisting `lemma`: %+v\nsource:\n%s", d, mutRes.Forest.Source)
+		}
+	}
+	if mutRes.Forest.Stats.OpenGoals != 1 {
+		t.Fatalf("expected 1 open premise subgoal after connecting hoisted `lemma`, got %d\nsource:\n%s",
+			mutRes.Forest.Stats.OpenGoals, mutRes.Forest.Source)
+	}
+	if !strings.HasPrefix(strings.TrimSpace(strings.Split(mutRes.Forest.Source, "theorem needs_hoisted_lemma")[0]), "import Std\nimport Macro.Helpers\n\nlemma hoisted_later_lemma") {
+		t.Fatalf("expected `lemma hoisted_later_lemma` hoisted before `theorem needs_hoisted_lemma`, got:\n%s", mutRes.Forest.Source)
+	}
+
+	// Verify `rintro` inside hoisted `lemma` classified as `→I` (`intro`) and closing the premise yields `verified`
+	if mutRes.Forest.Trees[0].Name != "hoisted_later_lemma" || len(mutRes.Forest.Trees[0].Nodes) == 0 || mutRes.Forest.Trees[0].Nodes[len(mutRes.Forest.Trees[0].Nodes)-1].RuleName != "→I" {
+		t.Fatalf("expected hoisted `lemma` root ruleName='→I' for `rintro`, got %+v", mutRes.Forest.Trees[0])
+	}
+	closedRes, err := mutateLean(MutateRequest{
+		Filename:   "Macro/Main.lean",
+		Source:     mutRes.Forest.Source,
+		SourceHash: mutRes.Forest.SourceHash,
+		Operation:  "apply_tactic",
+		NodeID:     mutRes.SelectedNodeID,
+		ActionID:   "custom_tactic",
+		Tactic:     "exact hq",
+	}, wsFiles)
+	if err != nil {
+		t.Fatalf("close premise after connecting hoisted `lemma` failed: %v", err)
+	}
+	if closedRes.Forest.Stats.OpenGoals != 0 || closedRes.Forest.Trees[1].Verdict != "verified" {
+		t.Fatalf("expected verified consumer theorem with 0 open goals, got trees=%+v", closedRes.Forest.Trees)
+	}
+}
+
+type staticErrorDispatcher struct {
+	err error
+}
+
+func (d staticErrorDispatcher) Dispatch(_ context.Context, _ DispatchContext, _, _ string, _ WorkspaceResolution) (*ProofForest, error) {
+	return nil, d.err
+}
+
+func TestHasLeanModuleHeaderAndMemoryLimitHints(t *testing.T) {
+	headerCases := []struct {
+		name   string
+		source string
+		want   bool
+	}{
+		{"plain_module", "module\nimport Mathlib\n", true},
+		{"comments_before_module", "-- header note\n/- nested /- block -/ -/\nmodule\nimport Mathlib\n", true},
+		{"legacy_import", "import Mathlib\n", false},
+		{"module_only_in_ident_or_body", "import Std\ntheorem module_helper : True := trivial\n", false},
+		{"empty", "\n  -- comment only\n", false},
+	}
+	for _, tc := range headerCases {
+		if got := HasLeanModuleHeader(tc.source); got != tc.want {
+			t.Fatalf("HasLeanModuleHeader(%s) = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+
+	baseErr := fmt.Errorf("%w (2610 MiB > 2560 MiB); worker restarted", ErrWorkerMemoryLimit)
+	disp := staticErrorDispatcher{err: baseErr}
+
+	// 1. Legacy `import Mathlib` without `module`: strict path (used by `Adapter.Elaborate` / `Mutate`)
+	_, err := elaborateLeanSourceStrict(context.Background(), DispatchContext{}, disp, "Main.lean", "import Mathlib\nexample : True := trivial\n", nil)
+	if !errors.Is(err, ErrWorkerMemoryLimit) {
+		t.Fatalf("expected ErrWorkerMemoryLimit, got %v", err)
+	}
+	for _, frag := range []string{"Hint:", "add 'module' at line 1", "skip private module data", "import Mathlib.Tactic", "LEAN_SUBPROCESS_MAX_RSS_MB"} {
+		if !strings.Contains(err.Error(), frag) {
+			t.Fatalf("expected %q in memory-limit error, got %q", frag, err.Error())
+		}
+	}
+
+	// Idempotent when wrapped a second time (e.g. across remote worker -> client dispatcher)
+	onceMsg := err.Error()
+	res := ResolveWorkspaceImports("Main.lean", "import Mathlib\n", nil)
+	if got := enrichMemoryLimitError(err, "import Mathlib\n", res).Error(); got != onceMsg {
+		t.Fatalf("expected idempotent hint enrichment, got %q vs %q", got, onceMsg)
+	}
+
+	// 2. Submodule `import Mathlib.Algebra.Ring.Basic` without `module`
+	_, subErr := elaborateLeanSourceStrict(context.Background(), DispatchContext{}, disp, "Main.lean", "import Mathlib.Algebra.Ring.Basic\n", nil)
+	if !errors.Is(subErr, ErrWorkerMemoryLimit) || !strings.Contains(subErr.Error(), "add 'module' at line 1") {
+		t.Fatalf("expected module hint for Mathlib submodule without module, got %v", subErr)
+	}
+
+	// 3. `module` already present: do not suggest adding `module` again
+	_, modErr := elaborateLeanSourceStrict(context.Background(), DispatchContext{}, disp, "Main.lean", "module\nimport Mathlib\n", nil)
+	if !errors.Is(modErr, ErrWorkerMemoryLimit) || strings.Contains(modErr.Error(), "add 'module'") || !strings.Contains(modErr.Error(), "LEAN_SUBPROCESS_MAX_RSS_MB") {
+		t.Fatalf("expected generic memory hint when module is already present, got %v", modErr)
+	}
+}
+
+func TestMultiFileModuleHeaderElaborationInFullMode(t *testing.T) {
+	rt := DetectLocalLeanToolchain()
+	if !rt.LeanDetected {
+		t.Skip("Lean 4 toolchain not installed locally")
+	}
+
+	prevMode := GetLeanMode()
+	t.Cleanup(func() {
+		_ = SetLeanMode(prevMode)
+	})
+	if err := SetLeanMode(LeanModeProofOnly); err != nil {
+		t.Fatalf("SetLeanMode(proof-only): %v", err)
+	}
+	if err := SetLeanMode(LeanModeFull); err != nil {
+		t.Fatalf("SetLeanMode(full): %v", err)
+	}
+
+	wsFiles := map[string]string{
+		"Mod/LegacyHelper.lean": "import Std\ntheorem legacy_helper (p : Prop) (hp : p) : p := by exact hp\n",
+		"Mod/ModuleHelper.lean": "module\npublic import Std\npublic theorem mod_helper (p : Prop) (hp : p) : p := by exact hp\n",
+		"Mod/Main.lean":         "module\nimport Std\nimport Mod.LegacyHelper\nimport Mod.ModuleHelper\n\ntheorem combined (p : Prop) (hp : p) : p := by\n  exact mod_helper p (legacy_helper p hp)\n",
+	}
+
+	f, err := ElaborateLeanSource(context.Background(), DispatchContext{}, nil, "Mod/Main.lean", wsFiles["Mod/Main.lean"], wsFiles)
+	if err != nil {
+		t.Fatalf("multi-file module elaboration failed: %v", err)
+	}
+	for _, d := range f.Diagnostics {
+		if d.Severity == "error" {
+			t.Fatalf("unexpected diagnostic in multi-file module elaboration: %+v", d)
+		}
+	}
+	if len(f.Trees) != 1 || f.Trees[0].Verdict != "verified" {
+		t.Fatalf("expected verified `combined` theorem in multi-file module workspace, got %+v", f.Trees)
+	}
+	if len(f.ImportedTheorems) != 2 {
+		t.Fatalf("expected 2 imported theorems (legacy_helper & mod_helper), got %+v", f.ImportedTheorems)
+	}
+}

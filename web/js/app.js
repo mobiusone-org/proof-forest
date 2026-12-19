@@ -236,6 +236,7 @@ const btnWsPopFork = document.getElementById('btn-ws-pop-fork');
 const btnWsPopForkLabel = document.getElementById('btn-ws-pop-fork-label');
 const btnWsPopSignin = document.getElementById('btn-ws-pop-signin');
 const wsOwnerShareBox = document.getElementById('ws-owner-share-box');
+const btnNewTheorem = document.getElementById('btn-new-theorem');
 const wsVisRadios = Array.from(document.querySelectorAll('input[name="ws-visibility"]'));
 const wsVisPublicInput = document.getElementById('ws-vis-public');
 const wsVisPublicPill = document.getElementById('ws-vis-public-pill');
@@ -265,6 +266,13 @@ const explorerInlineSubmit = document.getElementById('explorer-inline-submit');
 const fileTreeNav = document.getElementById('file-tree-nav');
 const explorerFileCount = document.getElementById('explorer-file-count');
 
+const proverStatusStatic = document.getElementById('prover-status-static');
+const btnProverMenu = document.getElementById('btn-prover-menu');
+const proverBtnDot = document.getElementById('prover-btn-dot');
+const proverBtnLabel = document.getElementById('prover-btn-label');
+const proverPickerCaret = document.getElementById('prover-picker-caret');
+const proverPopover = document.getElementById('prover-popover');
+const proverEnvList = document.getElementById('prover-env-list');
 const engineBadge = document.getElementById('engine-badge');
 const engineStatusDot = document.getElementById('engine-status-dot');
 const stageEmptyStatus = document.getElementById('stage-empty-status');
@@ -967,11 +975,20 @@ async function init() {
   } catch (err) {
     setStageEmptyStatus('hidden');
     if (engineBadge) {
-      engineBadge.textContent = 'OFFLINE';
+      engineBadge.textContent = 'Offline';
       engineBadge.title = 'Cannot reach the Proof Forest server';
+    }
+    if (proverBtnLabel) {
+      proverBtnLabel.textContent = 'Offline';
+    }
+    if (btnProverMenu) {
+      btnProverMenu.title = 'Cannot reach the Proof Forest server';
     }
     if (engineStatusDot) {
       engineStatusDot.dataset.tone = 'offline';
+    }
+    if (proverBtnDot) {
+      proverBtnDot.dataset.tone = 'offline';
     }
     if (!state.scene && inspectorBody) {
       inspectorBody.innerHTML = '<p class="empty-hint">Cannot reach the Proof Forest server.</p>';
@@ -1141,13 +1158,6 @@ function applyFontScale(pct, persist = true) {
       }
     }
   });
-}
-
-function formatShortLeanVersion(raw) {
-  if (!raw) return 'LEAN 4';
-  const m = String(raw).match(/version\s+([0-9]+\.[0-9]+(?:\.[0-9]+)?(?:-[A-Za-z0-9.]+)?)/i);
-  if (m) return `LEAN ${m[1]}`;
-  return String(raw).length > 18 ? 'LEAN 4' : String(raw).toUpperCase();
 }
 
 let pendingThemeTarget = null;
@@ -3097,10 +3107,15 @@ function syncCloudTopbarUI() {
   }
   if (btnExplorerNewFile) {
     btnExplorerNewFile.hidden = !canWrite;
+    const ext = activeWorkspaceProfile().extensions?.[0] || '.lean';
+    btnExplorerNewFile.setAttribute('aria-label', `New ${ext} file`);
+    btnExplorerNewFile.title = `New ${ext} file in this workspace`;
   }
   if (btnExplorerImport) {
     btnExplorerImport.hidden = !canWrite;
   }
+
+  syncProverPopoverUI(state.forest || {});
 
   if (wsAccessPanel) {
     const showReadonly = hasReadonlyContext || isAuthLocked;
@@ -3417,6 +3432,13 @@ function hasFileTransfer(dt) {
 }
 
 function wireFileExplorerAndCloudMenu() {
+  wirePopoverFallback(btnProverMenu, proverPopover, {
+    align: 'start',
+    placement: 'below',
+    gap: 6,
+    fallbackWidth: 288,
+  });
+
   wirePopoverFallback(btnWorkspaceMenu, workspacePopover, {
     align: 'start',
     placement: 'below',
@@ -3595,13 +3617,37 @@ function wireFileExplorerAndCloudMenu() {
       }
       return;
     }
-    const snap = await ws.createWorkspace({ title: 'Untitled Proof' }).catch((err) => {
+    const snap = await ws.createWorkspace({
+      title: 'Untitled Proof',
+      environmentId: ws.current.environmentId || '',
+    }).catch((err) => {
       announceStatus(err.message);
       return null;
     });
     if (snap) {
       announceStatus(`Created blank workspace ${snap.title}`);
       openWorkspaceRenameForm(snap.id, snap.title);
+    }
+  });
+
+  proverEnvList?.addEventListener('click', async (e) => {
+    const item = e.target.closest('[data-prover-env]');
+    if (!item || item.disabled) return;
+    const nextEnvId = item.dataset.proverEnv || '';
+    hidePopoverSafe(proverPopover);
+    try {
+      await ws.setEnvironment(nextEnvId);
+      syncEngineBadge(state.forest || {});
+      const chosen = nextEnvId ? ws.getEnvironmentById(nextEnvId) : ws.resolveAutoEnvironment();
+      const targetName = chosen ? formatCleanProverName(chosen) : '';
+      const policySuffix = chosen?.executionPolicy === 'unrestricted' ? ' · Full' : '';
+      const label = nextEnvId
+        ? (targetName ? `${targetName}${policySuffix}` : nextEnvId)
+        : (targetName ? `Auto · ${targetName}${policySuffix}` : 'Auto');
+      announceStatus(`Switched prover environment to ${label}`);
+    } catch (err) {
+      announceStatus(`Failed to switch environment: ${err.message}`);
+      syncEngineBadge(state.forest || {});
     }
   });
 
@@ -3756,7 +3802,7 @@ function wireFileExplorerAndCloudMenu() {
       const ok = await askConfirmation({
         title: `Delete ${targetPath}?`,
         desc: isLast
-          ? `Delete "${targetPath}" and reset this workspace to a fresh Main.lean file?`
+          ? `Delete "${targetPath}" and reset this workspace to a fresh Main${activeWorkspaceProfile().extensions?.[0] || '.lean'} file?`
           : `Remove "${targetPath}" from workspace "${ws.current.title}" on the server?`,
         confirmLabel: 'Delete File',
       });
@@ -3895,38 +3941,214 @@ function setStageEmptyStatus(mode, label = '') {
       if (!state.scene && stageEmptyStatus.dataset.mode === 'loading') {
         stageEmptyStatus.hidden = false;
         if (stageStatusLabel) {
-          stageStatusLabel.textContent = 'Waiting for Lean 4 kernel…';
+          stageStatusLabel.textContent = `Waiting for ${activeWorkspaceProfile().displayName} kernel…`;
         }
       }
     }, STAGE_LOADING_SLOW_HINT_MS - elapsedMs);
   }
 }
 
-function syncEngineBadge({ engineMode = '', leanVersion = '', language = '', canExecute = true } = {}) {
+function resolveActiveProverEnvironment(forestLike = state.forest) {
+  const envId = forestLike?.environmentId || ws.current.environmentId || '';
+  if (envId) {
+    const byId = ws.getEnvironmentById(envId);
+    if (byId) return byId;
+  }
+  const fname = forestLike?.filename || ws.current.activePath || '';
+  return ws.resolveEffectiveEnvironment(fname);
+}
+
+function canMutateCurrentEnvironment() {
+  if (state.forest?.engineMode === 'no-kernel') return false;
+  const env = resolveActiveProverEnvironment(state.forest);
+  if (env && env.capabilities && env.capabilities.mutate === false) {
+    return false;
+  }
+  return true;
+}
+
+function syncBoardMutationControls() {
+  const canMut = canMutateCurrentEnvironment();
+  if (btnNewTheorem) {
+    btnNewTheorem.disabled = !canMut;
+    btnNewTheorem.title = canMut
+      ? ''
+      : 'Interactive whiteboard proof construction is not supported by this prover environment';
+  }
+}
+
+function describeEnvironmentPolicyBadge(env, { canExecute = true, missingSelected = false, engineMode = '' } = {}) {
+  if (!canExecute) {
+    return { label: 'LOCKED', tone: 'amber', dotTone: 'warn' };
+  }
+  if (missingSelected) {
+    return { label: 'UNAVAILABLE', tone: 'danger', dotTone: 'offline' };
+  }
+  if (!env) {
+    if (engineMode === 'lean4-kernel') {
+      return { label: 'FULL', tone: 'amber', dotTone: 'warn' };
+    }
+    if (engineMode === 'lean4-proof-only') {
+      return { label: 'PROOF-ONLY', tone: 'mint', dotTone: '' };
+    }
+    return { label: 'SOURCE-ONLY', tone: 'neutral', dotTone: 'pending' };
+  }
+  if (env.available === false || engineMode === 'no-kernel') {
+    return { label: 'OFFLINE', tone: 'danger', dotTone: 'offline' };
+  }
+  if (env.executionPolicy === 'unrestricted') {
+    return { label: 'FULL', tone: 'amber', dotTone: 'warn' };
+  }
+  return { label: 'PROOF-ONLY', tone: 'mint', dotTone: '' };
+}
+
+function formatCleanProverName(env, fallbackVersion = '') {
+  const stripPolicy = (raw) =>
+    String(raw || '')
+      .replace(/\s*\((?:proof[- ]only|full(?:\s+kernel)?)\)\s*$/i, '')
+      .replace(/\s*·\s*(?:proof[- ]only|full(?:\s+kernel)?)\s*$/i, '')
+      .trim();
+  const normalizeVer = (raw) => {
+    const cleaned = stripPolicy(raw);
+    if (!cleaned) return '';
+    const m = cleaned.match(/version\s+([0-9]+\.[0-9]+(?:\.[0-9]+)?(?:-[A-Za-z0-9.]+)?)/i);
+    if (m) return `Lean ${m[1]}`;
+    return cleaned;
+  };
+  const fromDisp = normalizeVer(env?.displayName);
+  if (fromDisp) return fromDisp;
+  const fromVer = normalizeVer(fallbackVersion || env?.engineVersion);
+  if (fromVer) return fromVer;
+  if (env?.language === 'lean4') return 'Lean 4';
+  return stripPolicy(env?.id) || 'Prover';
+}
+
+function syncProverPopoverUI(forestLike = null) {
+  const canExecute = ws.session.canExecute !== false;
+  const envs = ws.session.environments || [];
+  const curEnvId = ws.current.environmentId || '';
+  const isAutoSelected = curEnvId === '';
+  const hasMissingSelectedEnv = Boolean(curEnvId && !envs.some((e) => e.id === curEnvId));
+  const showEnvPicker = canExecute && (envs.length > 1 || hasMissingSelectedEnv);
+
+  if (!showEnvPicker) {
+    hidePopoverSafe(proverPopover);
+  }
+  if (proverStatusStatic) {
+    proverStatusStatic.hidden = showEnvPicker;
+  }
+  if (btnProverMenu) {
+    btnProverMenu.hidden = !showEnvPicker;
+  }
+
+  const activeFilename = forestLike?.filename || state.forest?.filename || ws.current.activePath || '';
+
+  if (proverEnvList && showEnvPicker) {
+    const autoEnv = ws.resolveAutoEnvironment(activeFilename);
+    const autoPolicy = describeEnvironmentPolicyBadge(autoEnv, { canExecute });
+    const autoName = autoEnv
+      ? `Auto · ${formatCleanProverName(autoEnv)}`
+      : 'Auto (by file extension)';
+    const autoTagTone = autoPolicy.tone && autoPolicy.tone !== 'neutral' ? ` data-tone="${autoPolicy.tone}"` : '';
+    const rows = [
+      `<button type="button" class="prover-env-item" data-prover-env="" data-tone="${autoPolicy.tone}" aria-current="${isAutoSelected ? 'true' : 'false'}">` +
+        `<span class="prover-env-name">${escapeHTML(autoName)}</span>` +
+        `<span class="prover-env-tag"${autoTagTone}>${escapeHTML(autoPolicy.label)}</span>` +
+      `</button>`,
+    ];
+    for (const env of envs) {
+      const isCurrent = curEnvId === env.id;
+      const pol = describeEnvironmentPolicyBadge(env, { canExecute });
+      const tagTone = pol.tone && pol.tone !== 'neutral' ? ` data-tone="${pol.tone}"` : '';
+      const cleanName = formatCleanProverName(env);
+      rows.push(
+        `<button type="button" class="prover-env-item" data-prover-env="${escapeHTML(env.id)}" data-tone="${pol.tone}" aria-current="${isCurrent ? 'true' : 'false'}">` +
+          `<span class="prover-env-name">${escapeHTML(cleanName)}</span>` +
+          `<span class="prover-env-tag"${tagTone}>${escapeHTML(pol.label)}</span>` +
+        `</button>`,
+      );
+    }
+    if (hasMissingSelectedEnv) {
+      rows.push(
+        `<button type="button" class="prover-env-item" data-prover-env="${escapeHTML(curEnvId)}" data-tone="danger" aria-current="true">` +
+          `<span class="prover-env-name">${escapeHTML(curEnvId)}</span>` +
+          `<span class="prover-env-tag" data-tone="danger">UNAVAILABLE</span>` +
+        `</button>`,
+      );
+    }
+    proverEnvList.innerHTML = rows.join('');
+  }
+}
+
+function syncEngineBadge({
+  environmentId = '',
+  engineMode = '',
+  engineVersion = '',
+  leanVersion = '',
+  language = '',
+  filename = '',
+  canExecute = true,
+} = {}) {
   if (!engineBadge) return;
+  syncBoardMutationControls();
+  syncProverPopoverUI({ environmentId, engineMode, engineVersion, leanVersion, language, filename });
+  const curEnvId = ws.current.environmentId || '';
+  const isAutoSelected = curEnvId === '';
+  const hasMissingSelectedEnv = Boolean(
+    curEnvId &&
+    Array.isArray(ws.session.environments) &&
+    !ws.session.environments.some((e) => e.id === curEnvId),
+  );
+  const setDotTone = (tone) => {
+    for (const dot of [engineStatusDot, proverBtnDot]) {
+      if (!dot) continue;
+      if (tone) dot.dataset.tone = tone;
+      else delete dot.dataset.tone;
+    }
+  };
+  const setStatusLabels = (text, tip) => {
+    engineBadge.textContent = text;
+    engineBadge.title = tip;
+    if (proverStatusStatic) proverStatusStatic.title = tip;
+    if (proverBtnLabel) proverBtnLabel.textContent = text;
+    if (btnProverMenu) btnProverMenu.title = `${tip} · Click to switch environment`;
+  };
   if (canExecute === false) {
-    engineBadge.textContent = 'AUTH REQUIRED';
-    engineBadge.title = 'Sign in through the authentication proxy to run the Lean 4 kernel';
-    if (engineStatusDot) engineStatusDot.dataset.tone = 'warn';
+    setStatusLabels('Auth Required', 'Sign in through the authentication proxy to run the prover kernel');
+    setDotTone('warn');
     return;
   }
-  if (engineMode === 'lean4-proof-only') {
-    engineBadge.textContent = `${formatShortLeanVersion(leanVersion)} · PROOF ONLY`;
-    engineBadge.title = `${leanVersion || 'Lean 4'} (Proof-only kernel mode)`;
-    if (engineStatusDot) delete engineStatusDot.dataset.tone;
-  } else if (engineMode === 'lean4-kernel') {
-    engineBadge.textContent = `${formatShortLeanVersion(leanVersion)} · FULL KERNEL`;
-    engineBadge.title = `${leanVersion || 'Lean 4'} (Full kernel mode)`;
-    if (engineStatusDot) delete engineStatusDot.dataset.tone;
-  } else if (language && language !== 'lean4') {
+  if (hasMissingSelectedEnv) {
+    setStatusLabels(`${curEnvId} (unavailable)`, `Prover environment "${curEnvId}" is unavailable on this server`);
+    setDotTone('offline');
+    return;
+  }
+
+  const matchedEnv = (environmentId && ws.getEnvironmentById(environmentId)) || resolveActiveProverEnvironment({ environmentId, filename }) || null;
+  const pol = describeEnvironmentPolicyBadge(matchedEnv, { canExecute, engineMode });
+  const ver = leanVersion || engineVersion || matchedEnv?.engineVersion || '';
+  const hasActiveKernel =
+    (matchedEnv && matchedEnv.available !== false && engineMode !== 'no-kernel') ||
+    Boolean(engineMode && engineMode !== 'no-kernel');
+
+  if (hasActiveKernel) {
+    const baseName = formatCleanProverName(matchedEnv, ver);
+    const isFull = pol.label === 'FULL';
+    const topbarText = isFull ? `${baseName} · Full` : baseName;
+    const modeDesc = isFull ? 'Full kernel mode' : 'Proof-only kernel mode';
+    const autoNote = isAutoSelected && (ws.session.environments?.length || 0) > 1 ? ', Auto' : '';
+    setStatusLabels(topbarText, `${baseName} (${modeDesc}${autoNote})`);
+    setDotTone(pol.dotTone);
+    return;
+  }
+
+  if (language && language !== 'lean4') {
     const prof = resolveLanguageProfile({ language });
-    engineBadge.textContent = `${prof.displayName.toUpperCase()} · SOURCE ONLY`;
-    engineBadge.title = 'No kernel worker configured for this language';
-    if (engineStatusDot) engineStatusDot.dataset.tone = 'warn';
+    setStatusLabels(`${prof.displayName} · Source Only`, 'No kernel worker configured for this language');
+    setDotTone('pending');
   } else {
-    engineBadge.textContent = 'NO LEAN KERNEL';
-    engineBadge.title = 'Lean 4 toolchain not detected';
-    if (engineStatusDot) engineStatusDot.dataset.tone = 'warn';
+    setStatusLabels('No Prover Kernel', 'Prover toolchain not detected');
+    setDotTone('offline');
   }
 }
 
@@ -7523,6 +7745,7 @@ async function elaborateEditorSource(announceSaved = false) {
       const forest = await api.elaborate(
         {
           workspaceId: targetWsId,
+          environmentId: ws.current.environmentId || undefined,
           workspaceFiles: ws.getPlaygroundOverlayFiles(targetPath),
           filename: targetPath,
           source: active.source,
@@ -7692,6 +7915,7 @@ async function restoreSnapshot(snap) {
     res = await api.elaborate(
       {
         workspaceId: targetWsId || undefined,
+        environmentId: ws.current.environmentId || undefined,
         workspaceFiles: ws.getPlaygroundOverlayFiles(targetFilename),
         filename: targetFilename,
         source: snap.source,
@@ -7773,6 +7997,7 @@ async function executeWorkspaceSymbolRename(edits) {
         } else {
           preDefiningForest = await api.elaborate({
             workspaceId: targetWsId || undefined,
+            environmentId: ws.current.environmentId || undefined,
             workspaceFiles: ws.getPlaygroundOverlayFiles(activePath),
             filename: activePath,
             source: activeEdit ? activeEdit.prevSource : originSourceFallback,
@@ -7784,6 +8009,7 @@ async function executeWorkspaceSymbolRename(edits) {
         } else {
           preDefiningForest = await api.elaborate({
             workspaceId: targetWsId || undefined,
+            environmentId: ws.current.environmentId || undefined,
             workspaceFiles: ws.getPlaygroundOverlayFiles(defRec.path),
             filename: defRec.path,
             source: defRec.source,
@@ -7900,6 +8126,7 @@ async function executeWorkspaceSymbolRename(edits) {
           const postDefForest = defEdit
             ? await api.elaborate({
                 workspaceId: targetWsId || undefined,
+                environmentId: ws.current.environmentId || undefined,
                 workspaceFiles: ws.getPlaygroundOverlayFiles(defRec.path),
                 filename: defRec.path,
                 source: defEdit.source,
@@ -8006,6 +8233,10 @@ async function performRedo() {
 async function mutateProof(payload) {
   flushActiveNoteEdit();
   if (!state.forest || state.mutating) return null;
+  if (!canMutateCurrentEnvironment()) {
+    announceStatus('Interactive whiteboard edits are not supported by this prover environment — edit source directly.');
+    return null;
+  }
   if (isBoardStale()) {
     announceStatus(`Source has un-elaborated edits — press Elaborate (${SHORTCUTS.mod}↵) before applying rules`);
     return null;
@@ -8029,6 +8260,7 @@ async function mutateProof(payload) {
     const { position: _omitPos, ...serverPayload } = payload;
     const data = await api.mutate({
       workspaceId: targetWsId || undefined,
+      environmentId: ws.current.environmentId || undefined,
       workspaceFiles: ws.getPlaygroundOverlayFiles(curFile),
       filename: curFile,
       source: sendingSource,
@@ -8782,6 +9014,10 @@ function addBoardNoteAt(worldX, worldY, opts = {}) {
 }
 
 function openNewTheoremModal(customPos = null) {
+  if (!canMutateCurrentEnvironment()) {
+    announceStatus('Interactive whiteboard edits are not supported by this prover environment — edit source directly.');
+    return;
+  }
   if (isBoardStale()) {
     announceStatus(`Source edited — press Elaborate (${SHORTCUTS.mod}↵) before adding a theorem`);
     return;
@@ -8913,12 +9149,13 @@ function openCanvasContextMenu(worldX, worldY, clientX, clientY, { focusFirst = 
   const linksChecked = Boolean(state.ui.showLinks);
   const canArrange = hasAnyTreeOffsets(state.layout, state.forest?.trees || []);
   const stale = isBoardStale();
+  const canMut = canMutateCurrentEnvironment();
   const selSection = buildMultiSelectionMenuSectionHTML({ includeLeadingSep: true });
 
   const html = `
     <div class="popover-head is-sans">${hasBoardSelection() ? describeBoardSelection() : 'Whiteboard'}</div>
     <div focusgroup="menu nomemory" class="popover-menu-list" aria-label="Whiteboard actions">
-      <button type="button" class="popover-item is-recommended" data-ctx-op="new-theorem-here" data-wx="${wx}" data-wy="${wy}" ${stale ? 'disabled' : ''}>
+      <button type="button" class="popover-item is-recommended" data-ctx-op="new-theorem-here" data-wx="${wx}" data-wy="${wy}" ${(stale || !canMut) ? 'disabled' : ''}>
         <span class="popover-item-main">
           <svg class="ui-icon popover-item-icon" width="13" height="13" aria-hidden="true"><use href="#ico-theorem-add"></use></svg>
           <span>New Theorem Here…</span>
@@ -9421,6 +9658,20 @@ async function refreshExportPreview() {
   const prof = resolveLanguageProfile({ filename: activePath });
   const ext = prof.extensions?.[0] || '.lean';
 
+  const exportDialogDesc = document.getElementById('export-dialog-desc');
+  const modeSidecarLabel = document.getElementById('mode-sidecar-label');
+  const modeEmbeddedLabel = document.getElementById('mode-embedded-label');
+  const embedTag = ext === '.v' ? '(** @proof-forest *)' : (ext === '.thy' ? '(* @proof-forest *)' : '/-! @proof-forest -/');
+
+  if (exportDialogDesc) {
+    exportDialogDesc.innerHTML = `Download the entire multi-file workspace directory as a <code>.zip</code> archive or export the active <code>${escapeHTML(ext)}</code> file with full whiteboard layout preservation.`;
+  }
+  if (modeSidecarLabel) {
+    modeSidecarLabel.innerHTML = `Pure <code>${escapeHTML(ext)}</code> + Sidecar <code>.proof-forest.json</code>`;
+  }
+  if (modeEmbeddedLabel) {
+    modeEmbeddedLabel.innerHTML = `Embedded <code>${escapeHTML(embedTag)}</code>`;
+  }
   if (scopeFileLabel) {
     scopeFileLabel.innerHTML = `Current File (<code>${escapeHTML(data.filename)}</code>)`;
   }

@@ -1,113 +1,37 @@
 package lean
 
 import (
-	"container/list"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
-	"sync"
 	"unicode/utf8"
+
+	"proof-forest/internal/prover"
 )
 
 // ComputeSourceHash returns the hex SHA-256 digest of normalized clean source.
 func ComputeSourceHash(cleanSource string) string {
-	sum := sha256.Sum256([]byte(cleanSource))
-	return hex.EncodeToString(sum[:16])
+	return prover.ComputeSourceHash(cleanSource)
 }
 
 // StripEmbeddedLayout returns pure LF-normalized .lean code without any @proof-forest layout block.
 func StripEmbeddedLayout(source string) string {
-	return leanLayoutCodec.strip(source)
+	return prover.Lean4Spec.Codec.Strip(source)
 }
 
 const (
-	defaultForestCacheMaxEntries = 256
-	defaultForestCacheMaxBytes   = 32 << 20 // 32 MiB serialized ProofForest budget
+	defaultForestCacheMaxEntries = prover.DefaultForestCacheMaxEntries
+	defaultForestCacheMaxBytes   = prover.DefaultForestCacheMaxBytes
 )
 
-type forestCacheEntry struct {
-	key  string
-	json []byte
-}
-
-type forestCache struct {
-	mu         sync.Mutex
-	maxEntries int
-	maxBytes   int
-	curBytes   int
-	ll         *list.List
-	byKey      map[string]*list.Element
-}
-
-func newForestCache(maxEntries, maxBytes int) *forestCache {
-	return &forestCache{
-		maxEntries: maxEntries,
-		maxBytes:   maxBytes,
-		ll:         list.New(),
-		byKey:      make(map[string]*list.Element, maxEntries),
-	}
+func newForestCache(maxEntries, maxBytes int) *prover.ForestCache {
+	return prover.NewForestCache(maxEntries, maxBytes)
 }
 
 var globalForestLRU = newForestCache(defaultForestCacheMaxEntries, defaultForestCacheMaxBytes)
-
-func (c *forestCache) get(key string) *ProofForest {
-	if key == "" {
-		return nil
-	}
-	c.mu.Lock()
-	elem, ok := c.byKey[key]
-	if !ok {
-		c.mu.Unlock()
-		return nil
-	}
-	c.ll.MoveToFront(elem)
-	raw := elem.Value.(forestCacheEntry).json
-	c.mu.Unlock()
-
-	var out ProofForest
-	if json.Unmarshal(raw, &out) == nil {
-		return &out
-	}
-	return nil
-}
-
-func (c *forestCache) put(key string, forest *ProofForest) {
-	if forest == nil || key == "" {
-		return
-	}
-	raw, err := json.Marshal(forest)
-	if err != nil {
-		return
-	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-
-	if elem, ok := c.byKey[key]; ok {
-		prev := elem.Value.(forestCacheEntry)
-		c.curBytes -= len(prev.json)
-		elem.Value = forestCacheEntry{key: key, json: raw}
-		c.curBytes += len(raw)
-		c.ll.MoveToFront(elem)
-	} else {
-		elem := c.ll.PushFront(forestCacheEntry{key: key, json: raw})
-		c.byKey[key] = elem
-		c.curBytes += len(raw)
-	}
-
-	for c.ll.Len() > c.maxEntries || (c.curBytes > c.maxBytes && c.ll.Len() > 1) {
-		back := c.ll.Back()
-		if back == nil {
-			break
-		}
-		evicted := c.ll.Remove(back).(forestCacheEntry)
-		delete(c.byKey, evicted.key)
-		c.curBytes -= len(evicted.json)
-	}
-}
 
 func buildForestCacheKey(backendKey, filename, cleanSource string, res WorkspaceResolution) string {
 	var b strings.Builder
@@ -137,6 +61,9 @@ func usesKernelBackend(d WorkerDispatcher) bool {
 			continue
 		}
 		break
+	}
+	if kb, ok := d.(interface{ isKernelBackend() bool }); ok {
+		return kb.isKernelBackend()
 	}
 	_, isDefault := d.(defaultBackendDispatcher)
 	return isDefault
@@ -177,7 +104,7 @@ func elaborateLeanSource(ctx context.Context, meta DispatchContext, dispatcher W
 	useCache := usesKernelBackend(dispatcher)
 	cacheKey := buildForestCacheKey(backendTag, filename, clean, res)
 	if useCache {
-		if cached := globalForestLRU.get(cacheKey); cached != nil {
+		if cached := globalForestLRU.Get(cacheKey); cached != nil {
 			return cached, nil
 		}
 	}
@@ -223,9 +150,10 @@ func elaborateLeanSource(ctx context.Context, meta DispatchContext, dispatcher W
 		if forest.MetaLinks == nil {
 			forest.MetaLinks = []MetaLink{}
 		}
+		prover.NormalizePositionsAndDiagnostics(clean, forest)
 		enrichForestForEditing(forest)
 		if useCache && cacheable {
-			globalForestLRU.put(cacheKey, forest)
+			globalForestLRU.Put(cacheKey, forest)
 		}
 		return forest
 	}

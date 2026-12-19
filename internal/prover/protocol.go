@@ -1,0 +1,1027 @@
+package prover
+
+import (
+	"bytes"
+	"container/list"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"hash/fnv"
+	"net/http"
+	"sort"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+var (
+	// ErrWorkerTimeout indicates a single elaboration or mutation exceeded the active worker timeout.
+	ErrWorkerTimeout = errors.New("prover worker elaboration timed out")
+
+	// ErrWorkerMemoryLimit indicates a worker subprocess exceeded its configured memory limit.
+	ErrWorkerMemoryLimit = errors.New("prover worker exceeded subprocess memory limit")
+
+	// ErrWorkerBusy indicates all slots on a worker instance are occupied (HTTP 503).
+	ErrWorkerBusy = errors.New("all prover worker slots are busy")
+
+	// ErrToolchainNotFound indicates the requested prover toolchain is not installed or available.
+	ErrToolchainNotFound = errors.New("prover toolchain not found")
+
+	// ErrWorkerUnavailable indicates the worker process or remote endpoint failed unexpectedly.
+	ErrWorkerUnavailable = errors.New("prover worker unavailable")
+
+	// ErrStaleSourceHash indicates the client attempted to mutate an outdated ProofForest.
+	ErrStaleSourceHash = errors.New("proof board is out of sync with un-elaborated source edits; press Elaborate (⌘↵) first")
+
+	// ErrMutateUnsupported indicates the selected prover environment does not support interactive board mutations.
+	ErrMutateUnsupported = errors.New("interactive whiteboard edits are not supported by this prover environment")
+
+	// ErrEnvironmentNotFound indicates the workspace requested an environment ID not registered on this server.
+	ErrEnvironmentNotFound = errors.New("requested prover environment is not available on this server")
+)
+
+// DispatchRejection marks queue-admission, rate-limit, or worker-busy errors that must propagate
+// out of `Elaborate` / `Mutate` as HTTP status errors rather than in-band diagnostics.
+type DispatchRejection interface {
+	error
+	IsDispatchRejection() bool
+}
+
+// IsDispatchRejection reports whether `err` represents a queue-admission, rate-limit, or worker-busy rejection.
+func IsDispatchRejection(err error) bool {
+	if err == nil {
+		return false
+	}
+	var rej DispatchRejection
+	return errors.As(err, &rej) || errors.Is(err, ErrWorkerBusy)
+}
+
+// Capabilities declares the feature depth supported by a prover worker environment.
+type Capabilities struct {
+	Diagnostics bool `json:"diagnostics"` // Tier 1: Source verification & diagnostics
+	Forest      bool `json:"forest"`      // Tier 2: Derivation forest extraction & visualization
+	Mutate      bool `json:"mutate"`      // Tier 3: Interactive whiteboard proof construction
+}
+
+// EnvironmentInfo describes a selectable prover runtime environment (engine, version, variant, policy, capabilities).
+// Safe to expose directly in `/api/status` (contains no internal URLs, filesystem paths, or slot counts).
+type EnvironmentInfo struct {
+	ID              string       `json:"id"`
+	Language        string       `json:"language"`
+	DisplayName     string       `json:"displayName"`
+	EngineVersion   string       `json:"engineVersion,omitempty"`
+	EngineMode      string       `json:"engineMode"`
+	Extensions      []string     `json:"extensions"`
+	ExecutionPolicy string       `json:"executionPolicy"` // "proof-only" | "unrestricted"
+	Capabilities    Capabilities `json:"capabilities"`
+	Available       bool         `json:"available"`
+}
+
+// WorkerInfoResponse is the wire payload returned by `GET /v1/info` and `GET /healthz`.
+type WorkerInfoResponse struct {
+	OK              bool            `json:"ok"`
+	ProtocolVersion string          `json:"protocolVersion"`
+	Environment     EnvironmentInfo `json:"environment"`
+	WorkerActive    bool            `json:"workerActive"`
+	WorkerSlots     int             `json:"workerSlots"`
+	BusySlots       int             `json:"busySlots"`
+	GoArch          string          `json:"goArch,omitempty"`
+
+	// Backward-compatible status fields
+	EngineMode  string `json:"engineMode,omitempty"`
+	LeanMode    string `json:"leanMode,omitempty"`
+	LeanVersion string `json:"leanVersion,omitempty"`
+}
+
+// ElaborateInput is the wire request sent to `POST /v1/elaborate`.
+type ElaborateInput struct {
+	AffinityKey string            `json:"affinityKey,omitempty"`
+	Filename    string            `json:"filename"`
+	Source      string            `json:"source"`
+	Files       map[string]string `json:"files,omitempty"`
+}
+
+// WorkerElaborateResponse is the wire response returned by `POST /v1/elaborate`.
+type WorkerElaborateResponse struct {
+	Error       string       `json:"error,omitempty"`
+	ErrorCode   string       `json:"errorCode,omitempty"`
+	Busy        bool         `json:"busy,omitempty"`
+	TimedOut    bool         `json:"timedOut,omitempty"`
+	MemoryLimit bool         `json:"memoryLimit,omitempty"`
+	Forest      *ProofForest `json:"forest,omitempty"`
+}
+
+// MutateInput is the wire request sent to `POST /v1/mutate`.
+type MutateInput struct {
+	AffinityKey string            `json:"affinityKey,omitempty"`
+	Request     MutateRequest     `json:"request"`
+	Files       map[string]string `json:"files,omitempty"`
+}
+
+// WorkerMutateResponse is the wire response returned by `POST /v1/mutate`.
+type WorkerMutateResponse struct {
+	Error       string          `json:"error,omitempty"`
+	ErrorCode   string          `json:"errorCode,omitempty"`
+	Busy        bool            `json:"busy,omitempty"`
+	TimedOut    bool            `json:"timedOut,omitempty"`
+	MemoryLimit bool            `json:"memoryLimit,omitempty"`
+	Result      *MutateResponse `json:"result,omitempty"`
+}
+
+// DispatchContext carries request-scoped scheduling and routing metadata.
+type DispatchContext struct {
+	ActorKey      string
+	WorkspaceID   string
+	EnvironmentID string
+}
+
+// Adapter is the unified prover backend contract implemented equally by in-process adapters,
+// remote HTTP worker pools, and no-kernel language stubs.
+type Adapter interface {
+	Info(ctx context.Context) WorkerInfoResponse
+	Elaborate(ctx context.Context, meta DispatchContext, in ElaborateInput) (*ProofForest, error)
+	Mutate(ctx context.Context, meta DispatchContext, in MutateInput) (*MutateResponse, error)
+}
+
+// StubAdapter provides source-only storage and informative roadmap diagnostics for languages
+// that have no active worker connected.
+type StubAdapter struct {
+	Spec LanguageSpec
+}
+
+func NewStubAdapter(spec LanguageSpec) *StubAdapter {
+	return &StubAdapter{Spec: spec}
+}
+
+func (s *StubAdapter) Info(_ context.Context) WorkerInfoResponse {
+	ext := ".lean"
+	if len(s.Spec.Extensions) > 0 {
+		ext = s.Spec.Extensions[0]
+	}
+	return WorkerInfoResponse{
+		OK:              false,
+		ProtocolVersion: ProtocolVersion,
+		Environment: EnvironmentInfo{
+			ID:              s.Spec.ID + "-stub",
+			Language:        s.Spec.ID,
+			DisplayName:     s.Spec.DisplayName + " (Source Only)",
+			EngineMode:      "no-kernel",
+			Extensions:      []string{ext},
+			ExecutionPolicy: PolicyProofOnly,
+			Capabilities:    Capabilities{},
+			Available:       false,
+		},
+		EngineMode: "no-kernel",
+	}
+}
+
+func (s *StubAdapter) Elaborate(ctx context.Context, _ DispatchContext, in ElaborateInput) (*ProofForest, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+	}
+	ext := ".lean"
+	if len(s.Spec.Extensions) > 0 {
+		ext = s.Spec.Extensions[0]
+	}
+	clean := s.Spec.Codec.Strip(in.Source)
+	return &ProofForest{
+		Language:   s.Spec.ID,
+		FileExt:    ext,
+		Filename:   in.Filename,
+		Source:     clean,
+		SourceHash: ComputeSourceHash(clean),
+		EngineMode: "no-kernel",
+		Trees:      []DerivationTree{},
+		LemmaLinks: []LemmaLink{},
+		MetaLinks:  []MetaLink{},
+		Diagnostics: []Diagnostic{{
+			Line:     1,
+			Column:   1,
+			Severity: "info",
+			Message:  s.Spec.DisplayName + " kernel integration is planned for a future release; Source Studio editing and workspace storage are active.",
+		}},
+	}, nil
+}
+
+func (s *StubAdapter) Mutate(_ context.Context, _ DispatchContext, _ MutateInput) (*MutateResponse, error) {
+	return nil, fmt.Errorf("%w: %s kernel integration is planned for a future release; interactive whiteboard edits are not available yet", ErrMutateUnsupported, s.Spec.DisplayName)
+}
+
+// NewWorkerHTTPHandler exposes any `Adapter` over the standard Worker API v1 HTTP endpoints:
+//   - `GET /v1/info` (and `GET /healthz`)
+//   - `POST /v1/elaborate` (and `POST /elaborate` backward compatibility)
+//   - `POST /v1/mutate`
+func NewWorkerHTTPHandler(adapter Adapter) http.Handler {
+	mux := http.NewServeMux()
+
+	handleInfo := func(w http.ResponseWriter, r *http.Request) {
+		resp := adapter.Info(r.Context())
+		if resp.ProtocolVersion == "" {
+			resp.ProtocolVersion = ProtocolVersion
+		}
+		if resp.EngineMode == "" {
+			resp.EngineMode = resp.Environment.EngineMode
+		}
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		if !resp.OK {
+			w.WriteHeader(http.StatusServiceUnavailable)
+		}
+		_ = json.NewEncoder(w).Encode(resp)
+	}
+
+	handleElaborate := func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		r.Body = http.MaxBytesReader(w, r.Body, MaxWorkerRequestBytes)
+		var req ElaborateInput
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			var maxErr *http.MaxBytesError
+			if errors.As(err, &maxErr) {
+				w.WriteHeader(http.StatusRequestEntityTooLarge)
+				_ = json.NewEncoder(w).Encode(WorkerElaborateResponse{
+					Error:     "elaboration request exceeds 40 MiB limit",
+					ErrorCode: "payload_too_large",
+				})
+				return
+			}
+			w.WriteHeader(http.StatusBadRequest)
+			_ = json.NewEncoder(w).Encode(WorkerElaborateResponse{
+				Error:     "invalid JSON request",
+				ErrorCode: "bad_request",
+			})
+			return
+		}
+
+		meta := DispatchContext{
+			WorkspaceID: req.AffinityKey,
+		}
+		forest, err := adapter.Elaborate(r.Context(), meta, req)
+		if err != nil {
+			writeWorkerElaborateError(w, err)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(WorkerElaborateResponse{Forest: forest})
+	}
+
+	handleMutate := func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		r.Body = http.MaxBytesReader(w, r.Body, MaxWorkerRequestBytes)
+		var req MutateInput
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			var maxErr *http.MaxBytesError
+			if errors.As(err, &maxErr) {
+				w.WriteHeader(http.StatusRequestEntityTooLarge)
+				_ = json.NewEncoder(w).Encode(WorkerMutateResponse{
+					Error:     "mutation request exceeds 40 MiB limit",
+					ErrorCode: "payload_too_large",
+				})
+				return
+			}
+			w.WriteHeader(http.StatusBadRequest)
+			_ = json.NewEncoder(w).Encode(WorkerMutateResponse{
+				Error:     "invalid JSON mutation request",
+				ErrorCode: "bad_request",
+			})
+			return
+		}
+
+		info := adapter.Info(r.Context())
+		if !info.Environment.Capabilities.Mutate {
+			w.WriteHeader(http.StatusNotImplemented)
+			_ = json.NewEncoder(w).Encode(WorkerMutateResponse{
+				Error:     ErrMutateUnsupported.Error(),
+				ErrorCode: "unsupported",
+			})
+			return
+		}
+
+		affinity := req.AffinityKey
+		if affinity == "" {
+			affinity = req.Request.WorkspaceID
+		}
+		meta := DispatchContext{
+			WorkspaceID: affinity,
+		}
+		res, err := adapter.Mutate(r.Context(), meta, req)
+		if err != nil {
+			writeWorkerMutateError(w, err)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(WorkerMutateResponse{Result: res})
+	}
+
+	mux.HandleFunc("GET /v1/info", handleInfo)
+	mux.HandleFunc("GET /healthz", handleInfo)
+	mux.HandleFunc("POST /v1/elaborate", handleElaborate)
+	mux.HandleFunc("POST /elaborate", handleElaborate)
+	mux.HandleFunc("POST /v1/mutate", handleMutate)
+	return mux
+}
+
+func writeWorkerElaborateError(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, ErrWorkerBusy) || IsDispatchRejection(err):
+		w.Header().Set("Retry-After", "1")
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_ = json.NewEncoder(w).Encode(WorkerElaborateResponse{
+			Error:     err.Error(),
+			ErrorCode: "busy",
+			Busy:      true,
+		})
+	case errors.Is(err, ErrWorkerTimeout):
+		w.WriteHeader(http.StatusGatewayTimeout)
+		_ = json.NewEncoder(w).Encode(WorkerElaborateResponse{
+			Error:     err.Error(),
+			ErrorCode: "timeout",
+			TimedOut:  true,
+		})
+	case errors.Is(err, ErrWorkerMemoryLimit):
+		w.WriteHeader(http.StatusUnprocessableEntity)
+		_ = json.NewEncoder(w).Encode(WorkerElaborateResponse{
+			Error:       err.Error(),
+			ErrorCode:   "memory_limit",
+			MemoryLimit: true,
+		})
+	case errors.Is(err, ErrToolchainNotFound):
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_ = json.NewEncoder(w).Encode(WorkerElaborateResponse{
+			Error:     err.Error(),
+			ErrorCode: "toolchain_missing",
+		})
+	default:
+		w.WriteHeader(http.StatusInternalServerError)
+		_ = json.NewEncoder(w).Encode(WorkerElaborateResponse{
+			Error:     err.Error(),
+			ErrorCode: "internal_error",
+		})
+	}
+}
+
+func writeWorkerMutateError(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, ErrStaleSourceHash):
+		w.WriteHeader(http.StatusConflict)
+		_ = json.NewEncoder(w).Encode(WorkerMutateResponse{
+			Error:     err.Error(),
+			ErrorCode: "stale_source",
+		})
+	case errors.Is(err, ErrMutateUnsupported):
+		w.WriteHeader(http.StatusNotImplemented)
+		_ = json.NewEncoder(w).Encode(WorkerMutateResponse{
+			Error:     err.Error(),
+			ErrorCode: "unsupported",
+		})
+	case errors.Is(err, ErrWorkerBusy) || IsDispatchRejection(err):
+		w.Header().Set("Retry-After", "1")
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_ = json.NewEncoder(w).Encode(WorkerMutateResponse{
+			Error:     err.Error(),
+			ErrorCode: "busy",
+			Busy:      true,
+		})
+	case errors.Is(err, ErrWorkerTimeout):
+		w.WriteHeader(http.StatusGatewayTimeout)
+		_ = json.NewEncoder(w).Encode(WorkerMutateResponse{
+			Error:     err.Error(),
+			ErrorCode: "timeout",
+			TimedOut:  true,
+		})
+	case errors.Is(err, ErrWorkerMemoryLimit):
+		w.WriteHeader(http.StatusUnprocessableEntity)
+		_ = json.NewEncoder(w).Encode(WorkerMutateResponse{
+			Error:       err.Error(),
+			ErrorCode:   "memory_limit",
+			MemoryLimit: true,
+		})
+	case errors.Is(err, ErrToolchainNotFound) || errors.Is(err, ErrWorkerUnavailable):
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_ = json.NewEncoder(w).Encode(WorkerMutateResponse{
+			Error:     err.Error(),
+			ErrorCode: "worker_unavailable",
+		})
+	default:
+		w.WriteHeader(http.StatusBadRequest)
+		_ = json.NewEncoder(w).Encode(WorkerMutateResponse{
+			Error:     err.Error(),
+			ErrorCode: "bad_request",
+		})
+	}
+}
+
+// ─── Remote HTTP Worker Client & Replica Pool ───
+
+var (
+	defaultHealthHTTPClient = &http.Client{Timeout: 2 * time.Second}
+	defaultWorkerHTTPClient = &http.Client{Timeout: 65 * time.Second}
+)
+
+// NormalizeLegacyWorkerInfo populates `Environment` when probing an older `/healthz` response
+// that only emitted legacy Lean fields (`engineMode`, `leanMode`, `leanVersion`).
+func NormalizeLegacyWorkerInfo(info WorkerInfoResponse) WorkerInfoResponse {
+	if info.ProtocolVersion == "" {
+		info.ProtocolVersion = ProtocolVersion
+	}
+	if info.Environment.ID != "" {
+		info.Environment.Available = info.OK
+		if info.EngineMode == "" {
+			info.EngineMode = info.Environment.EngineMode
+		}
+		if info.LeanVersion == "" && info.Environment.Language == "lean4" {
+			info.LeanVersion = info.Environment.EngineVersion
+		}
+		return info
+	}
+
+	mode := strings.TrimSpace(info.LeanMode)
+	if mode == "" {
+		if info.EngineMode == "lean4-kernel" {
+			mode = "full"
+		} else {
+			mode = PolicyProofOnly
+		}
+	}
+	engMode := strings.TrimSpace(info.EngineMode)
+	if engMode == "" {
+		if mode == "full" {
+			engMode = "lean4-kernel"
+		} else {
+			engMode = "lean4-proof-only"
+		}
+	}
+	policy := PolicyProofOnly
+	if mode == "full" || engMode == "lean4-kernel" {
+		policy = PolicyUnrestricted
+	}
+	dispVer := strings.TrimSpace(info.LeanVersion)
+	dispName := FormatShortLeanDisplayName(dispVer)
+	envID := "lean4-" + mode
+	info.EngineMode = engMode
+	info.LeanMode = mode
+	info.Environment = EnvironmentInfo{
+		ID:              envID,
+		Language:        "lean4",
+		DisplayName:     dispName,
+		EngineVersion:   dispVer,
+		EngineMode:      engMode,
+		Extensions:      []string{".lean"},
+		ExecutionPolicy: policy,
+		Capabilities: Capabilities{
+			Diagnostics: true,
+			Forest:      true,
+			Mutate:      true,
+		},
+		Available: info.OK,
+	}
+	return info
+}
+
+// FormatShortLeanDisplayName normalizes a raw `lean --version` string or version number
+// into a clean `"Lean X.Y.Z"` display name without redundant execution-policy suffixes.
+func FormatShortLeanDisplayName(rawVer string) string {
+	v := strings.TrimSpace(rawVer)
+	if v == "" {
+		return "Lean 4"
+	}
+	lower := strings.ToLower(v)
+	if idx := strings.Index(lower, "version "); idx >= 0 {
+		rest := strings.TrimSpace(v[idx+len("version "):])
+		end := strings.IndexAny(rest, ",) \t\r\n")
+		if end > 0 {
+			rest = rest[:end]
+		}
+		if rest != "" {
+			return "Lean " + rest
+		}
+	}
+	if idx := strings.Index(v, "("); idx > 0 {
+		v = strings.TrimSpace(v[:idx])
+	}
+	if v == "" || strings.EqualFold(v, "lean") {
+		return "Lean 4"
+	}
+	if strings.HasPrefix(strings.ToLower(v), "lean") {
+		return v
+	}
+	return "Lean " + v
+}
+
+// ProbeWorkerInfo queries `<baseURL>/v1/info` (falling back to `<baseURL>/healthz` when
+// `/v1/info` is unsupported) and returns `(info, true)` when the worker responds HTTP 200 with `ok: true`.
+func ProbeWorkerInfo(baseURL string) (WorkerInfoResponse, bool) {
+	return ProbeWorkerEndpoints(baseURL, "/v1/info", "/healthz")
+}
+
+// ProbeWorkerEndpoints probes `endpoints` in order against `baseURL` and returns the normalized
+// `WorkerInfoResponse` from the first endpoint responding HTTP 200 with `ok: true`.
+func ProbeWorkerEndpoints(baseURL string, endpoints ...string) (WorkerInfoResponse, bool) {
+	u := strings.TrimRight(strings.TrimSpace(baseURL), "/")
+	if u == "" || len(endpoints) == 0 {
+		return WorkerInfoResponse{}, false
+	}
+	for i, endpoint := range endpoints {
+		isLast := i == len(endpoints)-1
+		resp, err := defaultHealthHTTPClient.Get(u + endpoint)
+		if err != nil {
+			return WorkerInfoResponse{}, false
+		}
+		if resp.StatusCode != http.StatusOK {
+			_ = resp.Body.Close()
+			if !isLast {
+				continue
+			}
+			return WorkerInfoResponse{}, false
+		}
+		var body WorkerInfoResponse
+		decErr := json.NewDecoder(resp.Body).Decode(&body)
+		_ = resp.Body.Close()
+		if decErr != nil || !body.OK {
+			if !isLast && (decErr != nil || strings.TrimSpace(body.ProtocolVersion) == "") {
+				continue
+			}
+			return WorkerInfoResponse{}, false
+		}
+		return NormalizeLegacyWorkerInfo(body), true
+	}
+	return WorkerInfoResponse{}, false
+}
+
+// HashAffinityIndex deterministically maps an affinity key (e.g. workspace ID) onto `[0, count)`.
+func HashAffinityIndex(key string, count int) int {
+	if count <= 1 || key == "" {
+		return 0
+	}
+	h := fnv.New32a()
+	_, _ = h.Write([]byte(key))
+	return int(h.Sum32() % uint32(count))
+}
+
+// RemotePoolAdapter dispatches `Elaborate` and `Mutate` requests across one or more remote HTTP
+// worker replicas sharing the same environment, with workspace soft affinity and HTTP 503 Busy failover.
+type RemotePoolAdapter struct {
+	urls          []string
+	clientTimeout func() time.Duration
+	expectedEnv   EnvironmentInfo
+	calls         atomic.Int64
+}
+
+func NewRemotePoolAdapter(urls []string, expectedEnv EnvironmentInfo, timeoutFn func() time.Duration) *RemotePoolAdapter {
+	clean := make([]string, 0, len(urls))
+	seen := map[string]bool{}
+	for _, raw := range urls {
+		u := strings.TrimRight(strings.TrimSpace(raw), "/")
+		if u != "" && !seen[u] {
+			seen[u] = true
+			clean = append(clean, u)
+		}
+	}
+	return &RemotePoolAdapter{
+		urls:          clean,
+		expectedEnv:   expectedEnv,
+		clientTimeout: timeoutFn,
+	}
+}
+
+func (p *RemotePoolAdapter) URLs() []string {
+	out := make([]string, len(p.urls))
+	copy(out, p.urls)
+	return out
+}
+
+// Calls returns the number of non-503 requests dispatched by this pool adapter.
+func (p *RemotePoolAdapter) Calls() int64 {
+	return p.calls.Load()
+}
+
+func (p *RemotePoolAdapter) httpTimeout() time.Duration {
+	if p.clientTimeout != nil {
+		if d := p.clientTimeout(); d > 0 {
+			return d
+		}
+	}
+	return 65 * time.Second
+}
+
+func (p *RemotePoolAdapter) Info(_ context.Context) WorkerInfoResponse {
+	var agg WorkerInfoResponse
+	agg.ProtocolVersion = ProtocolVersion
+	agg.Environment = p.expectedEnv
+	anyOK := false
+	for _, u := range p.urls {
+		info, ok := ProbeWorkerInfo(u)
+		if !ok {
+			continue
+		}
+		if !anyOK {
+			agg = info
+			anyOK = true
+		} else {
+			slots := info.WorkerSlots
+			if slots <= 0 {
+				slots = 1
+			}
+			agg.WorkerSlots += slots
+			agg.BusySlots += info.BusySlots
+			if info.WorkerActive {
+				agg.WorkerActive = true
+			}
+		}
+		if agg.WorkerSlots <= 0 {
+			agg.WorkerSlots = 1
+		}
+	}
+	agg.OK = anyOK
+	agg.Environment.Available = anyOK
+	return agg
+}
+
+func (p *RemotePoolAdapter) Elaborate(ctx context.Context, meta DispatchContext, in ElaborateInput) (*ProofForest, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if len(p.urls) == 0 {
+		return nil, ErrWorkerUnavailable
+	}
+	if in.AffinityKey == "" {
+		in.AffinityKey = meta.WorkspaceID
+	}
+	bodyBytes, err := json.Marshal(in)
+	if err != nil {
+		return nil, err
+	}
+
+	startIdx := HashAffinityIndex(in.AffinityKey, len(p.urls))
+	deadline := time.Now().Add(p.httpTimeout())
+
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		var lastErr error
+		allBusy := true
+		for k := 0; k < len(p.urls); k++ {
+			targetURL := p.urls[(startIdx+k)%len(p.urls)]
+			forest, callErr := p.callSingleElaborate(ctx, targetURL, bodyBytes)
+			if callErr == nil {
+				return forest, nil
+			}
+			lastErr = callErr
+			if !errors.Is(callErr, ErrWorkerBusy) {
+				allBusy = false
+				return nil, callErr
+			}
+		}
+		if !allBusy || time.Now().After(deadline) {
+			return nil, lastErr
+		}
+		timer := time.NewTimer(20 * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return nil, ctx.Err()
+		case <-timer.C:
+		}
+	}
+}
+
+func (p *RemotePoolAdapter) callSingleElaborate(ctx context.Context, workerURL string, bodyBytes []byte) (*ProofForest, error) {
+	// Detach request cancellation once dispatched so client HTTP disconnects do not tear down an in-flight
+	// worker slot mid-IPC (preserving warm subprocess caches inside the worker, bounded by `client.Timeout`).
+	reqCtx := context.WithoutCancel(ctx)
+	client := &http.Client{
+		Transport: defaultWorkerHTTPClient.Transport,
+		Timeout:   p.httpTimeout(),
+	}
+
+	var resp *http.Response
+	for _, endpoint := range []string{"/v1/elaborate", "/elaborate"} {
+		httpReq, err := http.NewRequestWithContext(reqCtx, http.MethodPost, workerURL+endpoint, bytes.NewReader(bodyBytes))
+		if err != nil {
+			return nil, err
+		}
+		httpReq.Header.Set("Content-Type", "application/json")
+		r, doErr := client.Do(httpReq)
+		if doErr != nil {
+			return nil, fmt.Errorf("%w: %w", ErrWorkerUnavailable, doErr)
+		}
+		if r.StatusCode == http.StatusNotFound && endpoint == "/v1/elaborate" {
+			_ = r.Body.Close()
+			continue
+		}
+		resp = r
+		break
+	}
+	if resp == nil {
+		return nil, ErrWorkerUnavailable
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusServiceUnavailable {
+		p.calls.Add(1)
+	}
+
+	var env WorkerElaborateResponse
+	decodeErr := json.NewDecoder(resp.Body).Decode(&env)
+
+	if resp.StatusCode == http.StatusServiceUnavailable && (env.Busy || env.ErrorCode == "busy") || env.Busy {
+		if env.Error != "" {
+			return nil, fmt.Errorf("%w: %s", ErrWorkerBusy, env.Error)
+		}
+		return nil, ErrWorkerBusy
+	}
+	if env.ErrorCode == "toolchain_missing" {
+		if env.Error != "" {
+			return nil, fmt.Errorf("%w: %s", ErrToolchainNotFound, env.Error)
+		}
+		return nil, ErrToolchainNotFound
+	}
+	if resp.StatusCode == http.StatusGatewayTimeout || env.TimedOut || env.ErrorCode == "timeout" {
+		if env.Error != "" {
+			return nil, fmt.Errorf("%w: %s", ErrWorkerTimeout, env.Error)
+		}
+		return nil, ErrWorkerTimeout
+	}
+	if env.MemoryLimit || env.ErrorCode == "memory_limit" {
+		if env.Error != "" {
+			return nil, fmt.Errorf("%w: %s", ErrWorkerMemoryLimit, env.Error)
+		}
+		return nil, ErrWorkerMemoryLimit
+	}
+	if env.Error != "" {
+		return nil, errors.New(env.Error)
+	}
+	if resp.StatusCode >= http.StatusBadRequest {
+		return nil, fmt.Errorf("%w: remote worker returned HTTP %d", ErrWorkerUnavailable, resp.StatusCode)
+	}
+	if decodeErr != nil {
+		return nil, decodeErr
+	}
+	if env.Forest == nil {
+		return nil, fmt.Errorf("%w: empty forest from remote worker", ErrWorkerUnavailable)
+	}
+	if p.expectedEnv.EngineMode != "" && p.expectedEnv.EngineMode != "no-kernel" {
+		if env.Forest.EngineMode == "" {
+			env.Forest.EngineMode = p.expectedEnv.EngineMode
+		} else if env.Forest.EngineMode != p.expectedEnv.EngineMode {
+			return nil, fmt.Errorf("remote worker engineMode %q does not match expected %q", env.Forest.EngineMode, p.expectedEnv.EngineMode)
+		}
+	}
+	return env.Forest, nil
+}
+
+func (p *RemotePoolAdapter) Mutate(ctx context.Context, meta DispatchContext, in MutateInput) (*MutateResponse, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if len(p.urls) == 0 {
+		return nil, ErrWorkerUnavailable
+	}
+	if in.AffinityKey == "" {
+		if meta.WorkspaceID != "" {
+			in.AffinityKey = meta.WorkspaceID
+		} else {
+			in.AffinityKey = in.Request.WorkspaceID
+		}
+	}
+	bodyBytes, err := json.Marshal(in)
+	if err != nil {
+		return nil, err
+	}
+
+	startIdx := HashAffinityIndex(in.AffinityKey, len(p.urls))
+	deadline := time.Now().Add(p.httpTimeout())
+
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		var lastErr error
+		allBusy := true
+		for k := 0; k < len(p.urls); k++ {
+			targetURL := p.urls[(startIdx+k)%len(p.urls)]
+			res, callErr := p.callSingleMutate(ctx, targetURL, bodyBytes)
+			if callErr == nil {
+				return res, nil
+			}
+			lastErr = callErr
+			if !errors.Is(callErr, ErrWorkerBusy) {
+				allBusy = false
+				return nil, callErr
+			}
+		}
+		if !allBusy || time.Now().After(deadline) {
+			return nil, lastErr
+		}
+		timer := time.NewTimer(20 * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return nil, ctx.Err()
+		case <-timer.C:
+		}
+	}
+}
+
+func (p *RemotePoolAdapter) callSingleMutate(ctx context.Context, workerURL string, bodyBytes []byte) (*MutateResponse, error) {
+	// Detach request cancellation once dispatched so client HTTP disconnects do not tear down an in-flight
+	// worker slot mid-IPC (bounded by `client.Timeout`).
+	reqCtx := context.WithoutCancel(ctx)
+	httpReq, err := http.NewRequestWithContext(reqCtx, http.MethodPost, workerURL+"/v1/mutate", bytes.NewReader(bodyBytes))
+	if err != nil {
+		return nil, err
+	}
+	httpReq.Header.Set("Content-Type", "application/json")
+
+	client := &http.Client{
+		Transport: defaultWorkerHTTPClient.Transport,
+		Timeout:   p.httpTimeout(),
+	}
+	resp, err := client.Do(httpReq)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrWorkerUnavailable, err)
+	}
+	defer resp.Body.Close()
+
+	var env WorkerMutateResponse
+	decodeErr := json.NewDecoder(resp.Body).Decode(&env)
+
+	switch {
+	case resp.StatusCode == http.StatusConflict || env.ErrorCode == "stale_source":
+		return nil, ErrStaleSourceHash
+	case resp.StatusCode == http.StatusNotImplemented || env.ErrorCode == "unsupported":
+		if env.Error != "" {
+			return nil, fmt.Errorf("%w: %s", ErrMutateUnsupported, env.Error)
+		}
+		return nil, ErrMutateUnsupported
+	case (resp.StatusCode == http.StatusServiceUnavailable && (env.Busy || env.ErrorCode == "busy")) || env.Busy:
+		if env.Error != "" {
+			return nil, fmt.Errorf("%w: %s", ErrWorkerBusy, env.Error)
+		}
+		return nil, ErrWorkerBusy
+	case resp.StatusCode == http.StatusGatewayTimeout || env.TimedOut || env.ErrorCode == "timeout":
+		if env.Error != "" {
+			return nil, fmt.Errorf("%w: %s", ErrWorkerTimeout, env.Error)
+		}
+		return nil, ErrWorkerTimeout
+	case env.MemoryLimit || env.ErrorCode == "memory_limit":
+		if env.Error != "" {
+			return nil, fmt.Errorf("%w: %s", ErrWorkerMemoryLimit, env.Error)
+		}
+		return nil, ErrWorkerMemoryLimit
+	case env.ErrorCode == "toolchain_missing":
+		if env.Error != "" {
+			return nil, fmt.Errorf("%w: %s", ErrToolchainNotFound, env.Error)
+		}
+		return nil, ErrToolchainNotFound
+	case resp.StatusCode == http.StatusServiceUnavailable || env.ErrorCode == "worker_unavailable":
+		if env.Error != "" {
+			return nil, fmt.Errorf("%w: %s", ErrWorkerUnavailable, env.Error)
+		}
+		return nil, ErrWorkerUnavailable
+	}
+	if env.Error != "" {
+		return nil, errors.New(env.Error)
+	}
+	if resp.StatusCode >= http.StatusBadRequest {
+		return nil, fmt.Errorf("%w: remote worker returned HTTP %d", ErrWorkerUnavailable, resp.StatusCode)
+	}
+	if decodeErr != nil {
+		return nil, decodeErr
+	}
+	if env.Result == nil || env.Result.Forest == nil {
+		return nil, fmt.Errorf("%w: empty mutation result from remote worker", ErrWorkerUnavailable)
+	}
+	return env.Result, nil
+}
+
+// ─── Prover-Agnostic Bounded ProofForest LRU Cache ───
+
+const (
+	DefaultForestCacheMaxEntries = 256
+	DefaultForestCacheMaxBytes   = 32 << 20 // 32 MiB serialized ProofForest budget
+)
+
+type forestCacheEntry struct {
+	key  string
+	json []byte
+}
+
+type ForestCache struct {
+	mu         sync.Mutex
+	maxEntries int
+	maxBytes   int
+	curBytes   int
+	ll         *list.List
+	byKey      map[string]*list.Element
+}
+
+func NewForestCache(maxEntries, maxBytes int) *ForestCache {
+	if maxEntries <= 0 {
+		maxEntries = DefaultForestCacheMaxEntries
+	}
+	if maxBytes <= 0 {
+		maxBytes = DefaultForestCacheMaxBytes
+	}
+	return &ForestCache{
+		maxEntries: maxEntries,
+		maxBytes:   maxBytes,
+		ll:         list.New(),
+		byKey:      make(map[string]*list.Element, maxEntries),
+	}
+}
+
+func (c *ForestCache) Get(key string) *ProofForest {
+	if c == nil || key == "" {
+		return nil
+	}
+	c.mu.Lock()
+	elem, ok := c.byKey[key]
+	if !ok {
+		c.mu.Unlock()
+		return nil
+	}
+	c.ll.MoveToFront(elem)
+	raw := elem.Value.(forestCacheEntry).json
+	c.mu.Unlock()
+
+	var out ProofForest
+	if json.Unmarshal(raw, &out) == nil {
+		return &out
+	}
+	return nil
+}
+
+func (c *ForestCache) Put(key string, forest *ProofForest) {
+	if c == nil || forest == nil || key == "" {
+		return
+	}
+	raw, err := json.Marshal(forest)
+	if err != nil {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	if elem, ok := c.byKey[key]; ok {
+		prev := elem.Value.(forestCacheEntry)
+		c.curBytes -= len(prev.json)
+		elem.Value = forestCacheEntry{key: key, json: raw}
+		c.curBytes += len(raw)
+		c.ll.MoveToFront(elem)
+	} else {
+		elem := c.ll.PushFront(forestCacheEntry{key: key, json: raw})
+		c.byKey[key] = elem
+		c.curBytes += len(raw)
+	}
+
+	for c.ll.Len() > c.maxEntries || (c.curBytes > c.maxBytes && c.ll.Len() > 1) {
+		back := c.ll.Back()
+		if back == nil {
+			break
+		}
+		evicted := c.ll.Remove(back).(forestCacheEntry)
+		delete(c.byKey, evicted.key)
+		c.curBytes -= len(evicted.json)
+	}
+}
+
+// BuildWorkspaceForestCacheKey computes a deterministic SHA-256 cache key across `(envTag, filename, cleanSource)`
+// and all clean sibling workspace files so cross-file imports never return stale cached forests.
+func BuildWorkspaceForestCacheKey(envTag, filename, cleanSource string, files map[string]string) string {
+	var b strings.Builder
+	b.WriteString(envTag)
+	b.WriteByte(0)
+	b.WriteString(filename)
+	b.WriteByte(0)
+	b.WriteString(cleanSource)
+	if len(files) > 0 {
+		keys := make([]string, 0, len(files))
+		for k := range files {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			if k == filename {
+				continue
+			}
+			cleanDep := StripEmbeddedLayout(k, files[k])
+			sum := sha256.Sum256([]byte(cleanDep))
+			b.WriteByte(0)
+			b.WriteString(k)
+			b.WriteByte('=')
+			b.WriteString(hex.EncodeToString(sum[:12]))
+		}
+	}
+	sum := sha256.Sum256([]byte(b.String()))
+	return hex.EncodeToString(sum[:])
+}

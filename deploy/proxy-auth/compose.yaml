@@ -34,6 +34,9 @@ services:
       context: ../..
       dockerfile: Dockerfile
     environment:
+      - PROOF_FOREST_WORKERS=${PROOF_FOREST_WORKERS:-}
+      - PROOF_FOREST_DEFAULT_ENV=${PROOF_FOREST_DEFAULT_ENV:-}
+      - PROOF_FOREST_ALLOW_UNRESTRICTED_WORKERS=${PROOF_FOREST_ALLOW_UNRESTRICTED_WORKERS:-false}
       - LEAN_WORKER_URL=http://lean-worker:8421
       - LEAN_WORKER_PROCS=${LEAN_WORKER_PROCS:-2}
       - PROOF_FOREST_BIND_ADDR=0.0.0.0
@@ -74,6 +77,8 @@ services:
         LEAN_VERSION: "4.36.0"
     environment:
       - PROOF_FOREST_LEAN_MODE=proof-only
+      - PROOF_FOREST_ENV_ID=${PROOF_FOREST_ENV_ID:-}
+      - PROOF_FOREST_ENV_LABEL=${PROOF_FOREST_ENV_LABEL:-}
       - LEAN_WORKER_PROCS=${LEAN_WORKER_PROCS:-2}
     read_only: true
     tmpfs:

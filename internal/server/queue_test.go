@@ -12,7 +12,7 @@ import (
 	"testing"
 	"time"
 
-	"proof-forest/internal/lean"
+	"proof-forest/internal/prover"
 )
 
 func TestFairQueuePerActorCapRoundRobinAndLimits(t *testing.T) {
@@ -23,7 +23,7 @@ func TestFairQueuePerActorCapRoundRobinAndLimits(t *testing.T) {
 	releaseA := make(chan struct{})
 	var bCompletedBeforeAReleased atomic.Bool
 
-	disp2 := funcDispatcher(func(_ context.Context, meta lean.DispatchContext, filename, cleanSource string, _ lean.WorkspaceResolution) (*lean.ProofForest, error) {
+	disp2 := funcAdapter(func(_ context.Context, meta prover.DispatchContext, in prover.ElaborateInput) (*prover.ProofForest, error) {
 		if meta.ActorKey == "user:alice" {
 			select {
 			case a1Started <- struct{}{}:
@@ -37,14 +37,14 @@ func TestFairQueuePerActorCapRoundRobinAndLimits(t *testing.T) {
 				bCompletedBeforeAReleased.Store(true)
 			}
 		}
-		return syntheticForest(filename, cleanSource), nil
+		return syntheticForest(in.Filename, in.Source), nil
 	})
 
 	_, mux2 := newTestServer(
 		t,
 		t.TempDir(),
 		WithAuthenticator(headerAuthenticator{}),
-		WithWorkerDispatcher(disp2),
+		WithProverAdapter(disp2),
 		WithQueueConfig(QueueConfig{
 			MaxConcurrency:      2,
 			MaxQueueDepth:       8,
@@ -97,24 +97,24 @@ func TestFairQueuePerActorCapRoundRobinAndLimits(t *testing.T) {
 	var executionOrderMu sync.Mutex
 	var executionOrder []string
 
-	disp1 := funcDispatcher(func(_ context.Context, _ lean.DispatchContext, filename, cleanSource string, _ lean.WorkspaceResolution) (*lean.ProofForest, error) {
-		if filename == "Blocker.lean" {
+	disp1 := funcAdapter(func(_ context.Context, _ prover.DispatchContext, in prover.ElaborateInput) (*prover.ProofForest, error) {
+		if in.Filename == "Blocker.lean" {
 			close(blockerStarted)
 			<-releaseBlocker
-			return syntheticForest(filename, cleanSource), nil
+			return syntheticForest(in.Filename, in.Source), nil
 		}
 		executionOrderMu.Lock()
-		executionOrder = append(executionOrder, filename)
+		executionOrder = append(executionOrder, in.Filename)
 		executionOrderMu.Unlock()
 		time.Sleep(5 * time.Millisecond)
-		return syntheticForest(filename, cleanSource), nil
+		return syntheticForest(in.Filename, in.Source), nil
 	})
 
 	_, mux1 := newTestServer(
 		t,
 		t.TempDir(),
 		WithAuthenticator(headerAuthenticator{}),
-		WithWorkerDispatcher(disp1),
+		WithProverAdapter(disp1),
 		WithQueueConfig(QueueConfig{
 			MaxConcurrency:      1,
 			MaxQueueDepth:       3,
@@ -218,15 +218,20 @@ func TestCancelWhileQueuedDropsWithoutWorkerCallAndActiveFinishes(t *testing.T) 
 
 	mockWorker := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/v1/info" || r.URL.Path == "/healthz" {
+			_ = json.NewEncoder(w).Encode(funcAdapter(nil).Info(r.Context()))
+			return
+		}
 		if forceAllBusy.Load() {
 			w.WriteHeader(http.StatusServiceUnavailable)
-			_ = json.NewEncoder(w).Encode(lean.WorkerElaborateResponse{
-				Error: "all Lean 4 worker slots are busy",
-				Busy:  true,
+			_ = json.NewEncoder(w).Encode(prover.WorkerElaborateResponse{
+				Error:     "all worker slots are busy",
+				ErrorCode: "busy",
+				Busy:      true,
 			})
 			return
 		}
-		var req lean.WorkerElaborateRequest
+		var req prover.ElaborateInput
 		_ = json.NewDecoder(r.Body).Decode(&req)
 		if req.Filename == "ActiveFirst.lean" {
 			close(firstStarted)
@@ -238,20 +243,21 @@ func TestCancelWhileQueuedDropsWithoutWorkerCallAndActiveFinishes(t *testing.T) 
 		} else if req.Filename == "QueuedCancel.lean" {
 			workerCallsForCanceled.Add(1)
 		}
-		_ = json.NewEncoder(w).Encode(lean.WorkerElaborateResponse{
+		_ = json.NewEncoder(w).Encode(prover.WorkerElaborateResponse{
 			Forest: syntheticForest(req.Filename, req.Source),
 		})
 	}))
 	defer mockWorker.Close()
 
-	t.Cleanup(func() { lean.SetRemoteWorkerURL("") })
-	lean.SetRemoteWorkerURL(mockWorker.URL)
+	reg := prover.NewRegistry()
+	reg.SetRemoteWorkerURLs(mockWorker.URL)
 
 	_, mux := newTestServer(
 		t,
 		t.TempDir(),
 		WithAuthenticator(headerAuthenticator{}),
-		WithWorkerDispatcher(lean.DefaultWorkerDispatcher()),
+		WithProverRegistry(reg),
+		WithEnableForestCache(false),
 		WithQueueConfig(QueueConfig{
 			MaxConcurrency:      1,
 			MaxQueueDepth:       8,
@@ -321,7 +327,6 @@ func TestCancelWhileQueuedDropsWithoutWorkerCallAndActiveFinishes(t *testing.T) 
 	case <-time.After(500 * time.Millisecond):
 		t.Fatalf("expected request in 503 busy retry loop to abort immediately on context cancellation")
 	}
-	lean.SetRemoteWorkerURL("")
 }
 
 func TestRepeatedTimeoutAndMemoryCooldownPerActor(t *testing.T) {
@@ -339,22 +344,22 @@ func TestRepeatedTimeoutAndMemoryCooldownPerActor(t *testing.T) {
 	}
 
 	var strikeCount atomic.Int32
-	disp := funcDispatcher(func(_ context.Context, meta lean.DispatchContext, filename, cleanSource string, _ lean.WorkspaceResolution) (*lean.ProofForest, error) {
-		if meta.ActorKey == "user:heavy" && strings.HasPrefix(filename, "Runaway") {
+	disp := funcAdapter(func(_ context.Context, meta prover.DispatchContext, in prover.ElaborateInput) (*prover.ProofForest, error) {
+		if meta.ActorKey == "user:heavy" && strings.HasPrefix(in.Filename, "Runaway") {
 			n := strikeCount.Add(1)
 			if n == 1 {
-				return nil, fmt.Errorf("%w (simulated timeout)", lean.ErrWorkerTimeout)
+				return nil, fmt.Errorf("%w (simulated timeout)", prover.ErrWorkerTimeout)
 			}
-			return nil, fmt.Errorf("%w (simulated RSS overrun)", lean.ErrWorkerMemoryLimit)
+			return nil, fmt.Errorf("%w (simulated RSS overrun)", prover.ErrWorkerMemoryLimit)
 		}
-		return syntheticForest(filename, cleanSource), nil
+		return syntheticForest(in.Filename, in.Source), nil
 	})
 
 	_, mux := newTestServer(
 		t,
 		t.TempDir(),
 		WithAuthenticator(headerAuthenticator{}),
-		WithWorkerDispatcher(disp),
+		WithProverAdapter(disp),
 		WithQueueConfig(QueueConfig{
 			MaxConcurrency:   2,
 			CooldownStrikes:  2,
@@ -428,12 +433,12 @@ func TestProxyQueueActorCooldownIsolation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewAuthenticator: %v", err)
 	}
-	disp := funcDispatcher(func(_ context.Context, meta lean.DispatchContext, filename, cleanSource string, _ lean.WorkspaceResolution) (*lean.ProofForest, error) {
-		if meta.ActorKey == "user:alice@example.edu" && strings.Contains(cleanSource, "boom") {
-			return nil, lean.ErrWorkerTimeout
+	disp := funcAdapter(func(_ context.Context, meta prover.DispatchContext, in prover.ElaborateInput) (*prover.ProofForest, error) {
+		if meta.ActorKey == "user:alice@example.edu" && strings.Contains(in.Source, "boom") {
+			return nil, prover.ErrWorkerTimeout
 		}
-		f := syntheticForest(filename, cleanSource)
-		f.Source = cleanSource
+		f := syntheticForest(in.Filename, in.Source)
+		f.Source = in.Source
 		return f, nil
 	})
 	srv, mux := newTestServer(
@@ -441,7 +446,7 @@ func TestProxyQueueActorCooldownIsolation(t *testing.T) {
 		t.TempDir(),
 		WithAuthenticator(auth),
 		WithStoreConfig(StoreConfig{SharedMode: true}),
-		WithWorkerDispatcher(disp),
+		WithProverAdapter(disp),
 		WithQueueConfig(QueueConfig{
 			MaxConcurrency:   2,
 			CooldownStrikes:  2,
@@ -494,7 +499,7 @@ func TestProxyQueueActorCooldownIsolation(t *testing.T) {
 func TestQueueFullWorkspaceEndpointsSkipElaborationCleanly(t *testing.T) {
 	_, mux := buildAuthTestStack(t, t.TempDir(), AuthConfig{
 		Mode: AuthModeProxy,
-	}, StoreConfig{SharedMode: true}, alwaysBusyDispatcher{})
+	}, StoreConfig{SharedMode: true}, alwaysBusyAdapter{})
 
 	// 1. Direct `/api/elaborate` returns `503 Service Unavailable`.
 	recElab := httptest.NewRecorder()
@@ -542,9 +547,9 @@ func TestQueueFullWorkspaceEndpointsSkipElaborationCleanly(t *testing.T) {
 		t.Fatalf("save while busy failed: %d %s", recSave.Code, recSave.Body.String())
 	}
 	var saveResp struct {
-		Forest             *lean.ProofForest `json:"forest"`
-		ElaborationSkipped string            `json:"elaborationSkipped"`
-		Workspace          WorkspaceSnapshot `json:"workspace"`
+		Forest             *prover.ProofForest `json:"forest"`
+		ElaborationSkipped string              `json:"elaborationSkipped"`
+		Workspace          WorkspaceSnapshot   `json:"workspace"`
 	}
 	_ = json.Unmarshal(recSave.Body.Bytes(), &saveResp)
 	if saveResp.Forest != nil || saveResp.ElaborationSkipped == "" || saveResp.Workspace.Files[0].Source != "theorem uncached_busy_save_2 : True := trivial\n" {

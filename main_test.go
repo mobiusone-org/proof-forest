@@ -427,7 +427,7 @@ func TestEmbeddedWebAssetsCSPAndProxyAuthURLs(t *testing.T) {
 
 	scriptTagRe := regexp.MustCompile(`(?i)<script\b[^>]*>`)
 	onHandlerRe := regexp.MustCompile(`(?i)\son[a-z]+\s*=`)
-	for _, assetPath := range []string{"/", "/styles.css", "/js/app.js", "/js/editor.js", "/js/code-minimap.js", "/js/workspace.js", "/js/api.js", "/js/git.js", "/js/tutorial.js"} {
+	for _, assetPath := range []string{"/", "/styles.css", "/js/app.js", "/js/dashboard.js", "/js/editor.js", "/js/code-minimap.js", "/js/workspace.js", "/js/api.js", "/js/git.js", "/js/tutorial.js"} {
 		rec := httptest.NewRecorder()
 		mux.ServeHTTP(rec, newAppJSONReq(t, http.MethodGet, assetPath, "proof.example.edu", "", nil))
 		if rec.Code != http.StatusOK || rec.Body.Len() == 0 {
@@ -449,6 +449,9 @@ func TestEmbeddedWebAssetsCSPAndProxyAuthURLs(t *testing.T) {
 				`id="session-popover"`,
 				`id="session-action-link"`,
 				`id="btn-session-git-creds"`,
+				`id="ws-vis-members"`,
+				`id="ws-browser-dialog"`,
+				`id="ws-pinned-section"`,
 			} {
 				if !strings.Contains(html, requiredSnippet) {
 					t.Fatalf("expected embedded index.html to contain %s", requiredSnippet)

@@ -20,9 +20,11 @@ const (
 	OwnerSystem = "system"
 	OwnerLocal  = "local"
 
-	VisibilityPrivate  = "private"
+	VisibilityPrivate = "private"
+	VisibilityMembers = "members"
+	VisibilityPublic  = "public"
+	// VisibilityUnlisted is retained as a legacy alias that migrates transparently to VisibilityMembers.
 	VisibilityUnlisted = "unlisted"
-	VisibilityPublic   = "public"
 
 	defaultProxyUserHeader = "X-Forwarded-User"
 	defaultTrustedCIDRs    = "127.0.0.0/8,::1/128"
@@ -92,12 +94,12 @@ func NormalizeVisibility(raw string) (string, error) {
 	switch strings.ToLower(strings.TrimSpace(raw)) {
 	case "", VisibilityPrivate:
 		return VisibilityPrivate, nil
-	case VisibilityUnlisted:
-		return VisibilityUnlisted, nil
+	case VisibilityMembers, VisibilityUnlisted:
+		return VisibilityMembers, nil
 	case VisibilityPublic:
 		return VisibilityPublic, nil
 	default:
-		return "", fmt.Errorf("unsupported visibility %q (expected %q, %q, or %q)", raw, VisibilityPrivate, VisibilityUnlisted, VisibilityPublic)
+		return "", fmt.Errorf("unsupported visibility %q (expected %q, %q, or %q)", raw, VisibilityPrivate, VisibilityMembers, VisibilityPublic)
 	}
 }
 

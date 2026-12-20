@@ -58,6 +58,7 @@ import {
   clamp,
 } from './math.js';
 import { WorkspaceController, buildFolderTree } from './workspace.js';
+import { WorkspaceDashboardController } from './dashboard.js';
 import { GitController } from './git.js';
 import { TutorialController, TUTORIAL_STORAGE_KEY } from './tutorial.js';
 import {
@@ -235,19 +236,31 @@ const wsReadonlyText = document.getElementById('ws-readonly-text');
 const btnWsPopFork = document.getElementById('btn-ws-pop-fork');
 const btnWsPopForkLabel = document.getElementById('btn-ws-pop-fork-label');
 const btnWsPopSignin = document.getElementById('btn-ws-pop-signin');
+const btnWsPopPin = document.getElementById('btn-ws-pop-pin');
+const btnWsPopPinLabel = document.getElementById('btn-ws-pop-pin-label');
+const btnWsOwnerPin = document.getElementById('btn-ws-owner-pin');
+const btnWsOwnerPinLabel = document.getElementById('btn-ws-owner-pin-label');
 const wsOwnerShareBox = document.getElementById('ws-owner-share-box');
 const btnNewTheorem = document.getElementById('btn-new-theorem');
+const btnAddNote = document.getElementById('btn-add-note');
 const wsVisRadios = Array.from(document.querySelectorAll('input[name="ws-visibility"]'));
+const wsVisMembersInput = document.getElementById('ws-vis-members');
+const wsVisMembersPill = document.getElementById('ws-vis-members-pill');
 const wsVisPublicInput = document.getElementById('ws-vis-public');
 const wsVisPublicPill = document.getElementById('ws-vis-public-pill');
 const wsShareLinkRow = document.getElementById('ws-share-link-row');
 const wsShareUrlInput = document.getElementById('ws-share-url-input');
+const wsPinnedSection = document.getElementById('ws-pinned-section');
+const wsPinnedListEl = document.getElementById('ws-pinned-list');
 const wsOwnedSection = document.getElementById('ws-owned-section');
 const wsOwnedKicker = document.getElementById('ws-owned-kicker');
-const wsSharedSection = document.getElementById('ws-shared-section');
-const wsSharedListEl = document.getElementById('ws-shared-list');
 const wsSamplesSection = document.getElementById('ws-samples-section');
 const wsSamplesListEl = document.getElementById('ws-samples-list');
+const wsBrowseSection = document.getElementById('ws-browse-section');
+const btnWsBrowseAll = document.getElementById('btn-ws-browse-all');
+const btnWsBrowseAllLabel = document.getElementById('btn-ws-browse-all-label');
+const wsBrowseCountBadge = document.getElementById('ws-browse-count-badge');
+const wsImportSection = document.getElementById('ws-import-section');
 const wsImportKicker = document.getElementById('ws-import-kicker');
 const btnWsNewBlank = document.getElementById('btn-ws-new-blank');
 const btnWsNewBlankLabel = document.getElementById('btn-ws-new-blank-label');
@@ -460,6 +473,7 @@ function selectNodeForSourceLine(line, { announceKind = '' } = {}) {
 
 let savedBoardCamera = null;
 let gitCtl = null;
+let dashboardCtl = null;
 let tutorialCtl = null;
 
 function findFirstOpenGoalNode() {
@@ -905,6 +919,87 @@ async function init() {
     onFileBadgesChanged: () => renderFileExplorerTree(),
   });
 
+  dashboardCtl = new WorkspaceDashboardController({
+    ws,
+    api,
+    announceStatus,
+    describeEnv: (env, opts) => describeProverEnvironmentDisplay(env, opts),
+    onOpenWorkspace: async (id) => {
+      if (!id) return;
+      const hasPlaygroundDraft = !ws.canWriteCurrent && ws.hasUnsavedPlaygroundEdits();
+      if (id === ws.current.id && !hasPlaygroundDraft) return;
+      if (hasPlaygroundDraft) {
+        const isResetSame = id === ws.current.id;
+        const ok = await askConfirmation({
+          title: isResetSame ? 'Discard Local Draft?' : 'Discard Unsaved Playground Draft?',
+          desc: isResetSame
+            ? `Reload "${ws.current.title}" from the server and discard your unsaved browser edits?`
+            : `Switching workspaces will discard your unsaved browser edits in "${ws.current.title}".`,
+          note: ws.session.canPersist
+            ? 'Use Fork / Save Copy first if you want to keep your edits on the server.'
+            : 'Use Export (.zip / .lean) first if you want to keep a copy.',
+          confirmLabel: isResetSame ? 'Discard Draft' : 'Discard & Switch',
+        });
+        if (!ok) return;
+      }
+      try {
+        await ws.openWorkspace(id);
+        syncBrowserWorkspaceQueryParam();
+        announceStatus(`Opened workspace ${ws.current.title}`);
+      } catch (err) {
+        announceStatus(err.message);
+      }
+    },
+    onForkWorkspace: async (id) => {
+      if (!id) return;
+      const hasPlaygroundDraft = !ws.canWriteCurrent && ws.hasUnsavedPlaygroundEdits();
+      if (hasPlaygroundDraft && id !== ws.current.id) {
+        const ok = await askConfirmation({
+          title: 'Discard Unsaved Playground Draft?',
+          desc: `Forking another workspace will discard your unsaved browser edits in "${ws.current.title}".`,
+          note: 'Use Fork / Save Copy on the current workspace first if you want to keep those edits.',
+          confirmLabel: 'Discard & Fork',
+        });
+        if (!ok) return;
+      }
+      try {
+        const forked = await ws.forkWorkspaceById(id);
+        syncBrowserWorkspaceQueryParam();
+        announceStatus(`Forked workspace "${forked.title}"`);
+      } catch (err) {
+        announceStatus(`Fork failed: ${err.message}`);
+      }
+    },
+    onDeleteWorkspace: async (id, title) => {
+      const ok = await askConfirmation({
+        title: 'Delete Server Workspace?',
+        desc: `Permanently delete "${title}" and all its source files from server workspaces?`,
+        note: 'Built-in samples remain available under Samples.',
+        confirmLabel: 'Delete Workspace',
+      });
+      if (!ok) return false;
+      try {
+        await ws.deleteWorkspace(id);
+        syncBrowserWorkspaceQueryParam();
+        announceStatus(`Deleted workspace ${title}`);
+        return true;
+      } catch (err) {
+        announceStatus(err.message);
+        return false;
+      }
+    },
+    onCreateBlank: () => {
+      btnWsNewBlank?.click();
+    },
+    onImportFiles: () => {
+      fileOpenInput.value = '';
+      fileOpenInput.click();
+    },
+    onCloneGit: () => {
+      gitCtl?.openCloneDialog();
+    },
+  });
+
   tutorialCtl = new TutorialController({
     shortcuts: SHORTCUTS,
     isCompactViewport,
@@ -961,12 +1056,18 @@ async function init() {
     syncEngineBadge(statusRes);
     await ws.bootstrap(savedWsId, { urlWsId });
     if (!statusRes.canExecute) {
-      setStageEmptyStatus('hidden');
-      if (inspectorBody) {
-        inspectorBody.innerHTML = '<p class="empty-hint">Sign in to open workspaces and verify proofs.</p>';
+      if (ws.current.id) {
+        if (leanEditor) leanEditor.readOnly = true;
+        announceStatus('Viewing public read-only workspace — sign in to edit or run proofs.');
+      } else {
+        setStageEmptyStatus('hidden');
+        if (inspectorBody) {
+          inspectorBody.innerHTML = '<p class="empty-hint">Sign in to open workspaces and verify proofs.</p>';
+        }
+        announceStatus('Authentication required — access this server through your configured sign-in proxy.');
       }
-      announceStatus('Authentication required — access this server through your configured sign-in proxy.');
     } else {
+      if (leanEditor) leanEditor.readOnly = false;
       tutorialCtl?.maybeAutoStart({
         urlSearch: window.location.search,
         canExecute: Boolean(statusRes.canExecute),
@@ -2807,7 +2908,7 @@ function syncBrowserWorkspaceQueryParam() {
       ws.isSharedAuthMode &&
       Boolean(ws.current.id) &&
       ws.current.ownerId !== 'system' &&
-      (ws.current.visibility === 'unlisted' || ws.current.visibility === 'public');
+      (ws.current.visibility === 'members' || ws.current.visibility === 'public');
 
     if (isShareableNonSystem) {
       if (curParam !== ws.current.id) {
@@ -2985,17 +3086,37 @@ function syncAuthSessionUI(statusRes = ws.session) {
 
 function syncCloudTopbarUI() {
   const count = ws.current.files.size;
+  const canWrite = ws.canWriteCurrent;
+  const canPersist = Boolean(ws.session.canPersist);
+  const canExecute = Boolean(ws.session.canExecute);
+  const isStaticPublicView = Boolean(!canExecute && ws.current.id);
   const isAuthLocked = Boolean(
     ws.session.authMode === 'proxy' &&
     !ws.session.authenticated &&
-    !ws.session.canExecute,
+    !canExecute &&
+    !ws.current.id,
   );
-  const wsTitle = isAuthLocked && !ws.current.id && count === 0
+  const wsTitle = isAuthLocked && count === 0
     ? 'Sign in required'
     : !ws.isBootstrapped && !ws.current.id && count === 0
       ? 'Loading…'
       : (ws.current.title || ws.current.id || 'Workspace');
   if (topbarWsTitle) topbarWsTitle.textContent = wsTitle;
+
+  if (leanEditor) {
+    leanEditor.readOnly = !canExecute;
+  }
+  if (renderer) {
+    const prevRo = Boolean(renderer.notesReadOnly);
+    renderer.notesReadOnly = !canExecute;
+    if (prevRo !== renderer.notesReadOnly && renderer.stageVisible && state.scene) {
+      renderSceneNow();
+    }
+  }
+  syncBoardMutationControls();
+  if (wsImportSection) {
+    wsImportSection.hidden = !(canPersist || canExecute);
+  }
 
   syncPaneLayoutControls();
 
@@ -3003,9 +3124,6 @@ function syncCloudTopbarUI() {
     explorerFileCount.textContent = String(count);
   }
 
-  const canWrite = ws.canWriteCurrent;
-  const canPersist = Boolean(ws.session.canPersist);
-  const canExecute = Boolean(ws.session.canExecute);
   const isGuestPlayground = Boolean(canExecute && !canPersist);
   const canSaveScratch = Boolean(canPersist && !canWrite && !ws.current.id && count > 0);
   const canForkCurrent = Boolean((canPersist && !canWrite && ws.current.id) || canSaveScratch);
@@ -3040,16 +3158,24 @@ function syncCloudTopbarUI() {
           wsStageDetail.textContent = ws.session.authLoginUrl
             ? 'Sign in to open workspaces'
             : 'Access via authentication proxy';
+        } else if (isStaticPublicView) {
+          wsStageDetail.textContent = ws.session.authLoginUrl
+            ? 'Public link · sign in to edit & run prover'
+            : 'Public read-only workspace';
         } else if (!ws.current.id) {
           wsStageDetail.textContent = ws.current.unsavedLocalBuffer ? 'Local buffer' : 'Scratch buffer';
         } else if (ws.current.ownerId === 'system') {
           wsStageDetail.textContent = 'Built-in sample';
         } else if (ws.current.visibility === 'public') {
           wsStageDetail.textContent = ws.current.ownerLabel
+            ? `Shared by @${ws.current.ownerLabel} · public link`
+            : 'Public link workspace';
+        } else if (ws.current.visibility === 'members') {
+          wsStageDetail.textContent = ws.current.ownerLabel
             ? `Shared by @${ws.current.ownerLabel}`
-            : 'Shared workspace';
+            : 'Shared with members';
         } else {
-          wsStageDetail.textContent = isGuestPlayground ? 'Shared link' : 'Shared read-only link';
+          wsStageDetail.textContent = isGuestPlayground ? 'Shared link' : 'Shared read-only workspace';
         }
       }
 
@@ -3065,10 +3191,12 @@ function syncCloudTopbarUI() {
       if (btnStageSignin) {
         if (showStageSignin) {
           btnStageSignin.href = ws.session.authLoginUrl;
-          btnStageSignin.textContent = isAuthLocked ? 'Sign in' : 'Sign in to Save';
+          btnStageSignin.textContent = (isAuthLocked || isStaticPublicView) ? 'Sign in' : 'Sign in to Save';
           btnStageSignin.title = isAuthLocked
             ? 'Sign in through authentication proxy to open workspaces'
-            : 'Sign in through authentication proxy to save workspaces';
+            : isStaticPublicView
+              ? 'Sign in through authentication proxy to edit or verify proofs'
+              : 'Sign in through authentication proxy to save workspaces';
           btnStageSignin.hidden = false;
         } else {
           btnStageSignin.hidden = true;
@@ -3129,6 +3257,10 @@ function syncCloudTopbarUI() {
           wsReadonlyText.textContent = ws.session.authLoginUrl
             ? 'Authentication required · sign in to open workspaces'
             : 'Authentication required · access via proxy';
+        } else if (isStaticPublicView) {
+          wsReadonlyText.textContent = ws.session.authLoginUrl
+            ? 'Public read-only link · sign in to edit & run prover'
+            : 'Public read-only workspace (static view)';
         } else if (!ws.current.id) {
           wsReadonlyText.textContent = canPersist
             ? 'Local draft buffer · save to My Workspaces'
@@ -3145,12 +3277,27 @@ function syncCloudTopbarUI() {
           }
         } else if (ws.current.visibility === 'public') {
           wsReadonlyText.textContent = canPersist
-            ? (hasDraftEdits ? 'Unsaved draft on shared workspace · fork to save' : 'Shared server workspace (read-only) · fork to save')
-            : 'Shared server workspace · draft auto-saved in browser';
+            ? (hasDraftEdits ? 'Unsaved draft on public workspace · fork to save' : 'Public link workspace (read-only) · fork to save')
+            : 'Public link workspace · draft auto-saved in browser';
         } else {
           wsReadonlyText.textContent = canPersist
-            ? (hasDraftEdits ? 'Unsaved draft on shared link · fork to save' : 'Shared read-only link · fork to save')
-            : 'Shared workspace link · draft auto-saved in browser';
+            ? (hasDraftEdits ? 'Unsaved draft on shared workspace · fork to save' : 'Shared member workspace (read-only) · fork to save')
+            : 'Shared workspace · draft auto-saved in browser';
+        }
+      }
+      if (btnWsPopPin) {
+        const showPin = Boolean(
+          !isAuthLocked &&
+          canPersist &&
+          ws.current.id &&
+          ws.current.ownerId !== 'system',
+        );
+        btnWsPopPin.hidden = !showPin;
+        if (showPin) {
+          const pinned = ws.isPinned(ws.current.id);
+          btnWsPopPin.setAttribute('aria-pressed', String(pinned));
+          if (btnWsPopPinLabel) btnWsPopPinLabel.textContent = pinned ? 'Pinned' : 'Pin';
+          btnWsPopPin.title = pinned ? 'Unpin from Quick Switcher' : 'Pin to Quick Switcher';
         }
       }
       if (btnWsPopFork) {
@@ -3163,10 +3310,12 @@ function syncCloudTopbarUI() {
         const showPopSignin = Boolean(!canPersist && ws.session.authMode === 'proxy' && ws.session.authLoginUrl);
         if (showPopSignin) {
           btnWsPopSignin.href = ws.session.authLoginUrl;
-          btnWsPopSignin.textContent = isAuthLocked ? 'Sign in' : 'Sign in to Save';
+          btnWsPopSignin.textContent = (isAuthLocked || isStaticPublicView) ? 'Sign in' : 'Sign in to Save';
           btnWsPopSignin.title = isAuthLocked
             ? 'Sign in through authentication proxy to open workspaces'
-            : 'Sign in through authentication proxy to save workspaces';
+            : isStaticPublicView
+              ? 'Sign in through authentication proxy to edit or verify proofs'
+              : 'Sign in through authentication proxy to save workspaces';
           btnWsPopSignin.hidden = false;
         } else {
           btnWsPopSignin.hidden = true;
@@ -3181,6 +3330,22 @@ function syncCloudTopbarUI() {
       if (showOwnerShare) {
         const curVis = ws.current.visibility || 'private';
         const allowPublic = ws.session.allowPublicListing !== false;
+        if (btnWsOwnerPin) {
+          const showOwnerPin = Boolean(canPersist && ws.current.id);
+          btnWsOwnerPin.hidden = !showOwnerPin;
+          if (showOwnerPin) {
+            const pinned = ws.isPinned(ws.current.id);
+            btnWsOwnerPin.setAttribute('aria-pressed', String(pinned));
+            if (btnWsOwnerPinLabel) btnWsOwnerPinLabel.textContent = pinned ? 'Pinned' : 'Pin';
+            btnWsOwnerPin.title = pinned ? 'Unpin from Quick Switcher' : 'Pin to Quick Switcher';
+          }
+        }
+        if (wsVisMembersInput && wsVisMembersPill) {
+          const hideMembersOption = !allowPublic && curVis !== 'members';
+          wsVisMembersInput.hidden = hideMembersOption;
+          wsVisMembersPill.hidden = hideMembersOption;
+          wsVisMembersInput.disabled = !allowPublic;
+        }
         if (wsVisPublicInput && wsVisPublicPill) {
           const hidePublicOption = !allowPublic && curVis !== 'public';
           wsVisPublicInput.hidden = hidePublicOption;
@@ -3190,7 +3355,7 @@ function syncCloudTopbarUI() {
         for (const r of wsVisRadios) {
           r.checked = r.value === curVis;
         }
-        const hasShareLink = curVis === 'unlisted' || curVis === 'public';
+        const hasShareLink = curVis === 'members' || curVis === 'public';
         if (wsShareLinkRow) {
           wsShareLinkRow.hidden = !hasShareLink;
         }
@@ -3204,12 +3369,15 @@ function syncCloudTopbarUI() {
   const active = ws.activeFile;
   const btnElaborate = document.getElementById('btn-elaborate');
   if (btnElaborate) {
-    btnElaborate.classList.toggle('is-dirty', Boolean(active?.dirty));
-    btnElaborate.title = !canWrite
-      ? `Re-elaborate proof source (${SHORTCUTS.mod}Enter)`
-      : active?.saving
-        ? 'Saving & elaborating…'
-        : `Elaborate & save proof source (${SHORTCUTS.mod}Enter / ${SHORTCUTS.mod}S)`;
+    btnElaborate.disabled = !canExecute;
+    btnElaborate.classList.toggle('is-dirty', Boolean(canExecute && active?.dirty));
+    btnElaborate.title = !canExecute
+      ? 'Sign in to run the prover'
+      : !canWrite
+        ? `Re-elaborate proof source (${SHORTCUTS.mod}Enter)`
+        : active?.saving
+          ? 'Saving & elaborating…'
+          : `Elaborate & save proof source (${SHORTCUTS.mod}Enter / ${SHORTCUTS.mod}S)`;
   }
 
   syncDocumentTitle(state.forest);
@@ -3243,26 +3411,35 @@ function createSvgSpriteIcon(symbolHref, sizePx) {
   return svg;
 }
 
-function buildWorkspaceListItemEl(item) {
+function buildWorkspaceListItemEl(item, { section = 'recent', pinIndex = -1, pinCount = 0 } = {}) {
   const isCurrent = item.id === ws.current.id;
   const itemWritable = Boolean(item.canWrite && ws.session.canPersist);
   const canDelete = itemWritable;
   const canForkRow = !itemWritable && Boolean(ws.session.canPersist && item.id);
+  const canPinRow = Boolean(ws.session.canPersist && item.id && section !== 'samples');
+  const isPinned = ws.isPinned(item.id);
 
   let kindTag;
+  let badgeTone = '';
   if (item.ownerId === 'system') {
     kindTag = 'sample';
   } else if (!itemWritable && ws.isSharedAuthMode) {
-    kindTag = item.ownerLabel ? `@${item.ownerLabel}` : 'public';
+    kindTag = item.ownerLabel ? `@${item.ownerLabel}` : (item.visibility === 'public' ? 'public' : 'members');
+    badgeTone = item.visibility === 'public' ? 'mint' : 'sky';
   } else if (item.vcsMode === 'git') {
     const visSuffix = ws.isSharedAuthMode && item.visibility === 'public'
       ? ' · public'
-      : (ws.isSharedAuthMode && item.visibility === 'unlisted' ? ' · link' : '');
+      : (ws.isSharedAuthMode && item.visibility === 'members' ? ' · members' : '');
     kindTag = `git · ${item.gitBranch || 'HEAD'}${visSuffix}`;
+    if (ws.isSharedAuthMode) {
+      badgeTone = item.visibility === 'public' ? 'mint' : (item.visibility === 'members' ? 'sky' : '');
+    }
   } else if (ws.isSharedAuthMode && item.visibility === 'public') {
     kindTag = 'public';
-  } else if (ws.isSharedAuthMode && item.visibility === 'unlisted') {
-    kindTag = 'link';
+    badgeTone = 'mint';
+  } else if (ws.isSharedAuthMode && item.visibility === 'members') {
+    kindTag = 'members';
+    badgeTone = 'sky';
   } else {
     kindTag = `${item.fileCount} ${item.fileCount === 1 ? 'file' : 'files'}`;
   }
@@ -3282,14 +3459,55 @@ function buildWorkspaceListItemEl(item) {
 
   const badgeSpan = document.createElement('span');
   badgeSpan.className = 'ws-pop-badge';
+  if (badgeTone) {
+    badgeSpan.dataset.tone = badgeTone;
+  }
   badgeSpan.textContent = kindTag;
 
   selectBtn.append(nameSpan, badgeSpan);
   li.appendChild(selectBtn);
 
-  if (itemWritable || canDelete || canForkRow) {
+  if (canPinRow || itemWritable || canDelete || canForkRow) {
     const actionsSpan = document.createElement('span');
     actionsSpan.className = 'ws-row-actions';
+
+    if (section === 'pinned' && pinCount > 1) {
+      if (pinIndex > 0) {
+        const upBtn = document.createElement('button');
+        upBtn.type = 'button';
+        upBtn.className = 'ws-pop-icon-btn';
+        upBtn.dataset.wsPinMove = item.id;
+        upBtn.dataset.wsPinDelta = '-1';
+        upBtn.title = 'Move pinned workspace up';
+        upBtn.setAttribute('aria-label', `Move ${item.title} up in Pinned`);
+        upBtn.appendChild(createSvgSpriteIcon('#ico-arrow-up', 11));
+        actionsSpan.appendChild(upBtn);
+      }
+      if (pinIndex < pinCount - 1) {
+        const downBtn = document.createElement('button');
+        downBtn.type = 'button';
+        downBtn.className = 'ws-pop-icon-btn';
+        downBtn.dataset.wsPinMove = item.id;
+        downBtn.dataset.wsPinDelta = '1';
+        downBtn.title = 'Move pinned workspace down';
+        downBtn.setAttribute('aria-label', `Move ${item.title} down in Pinned`);
+        downBtn.appendChild(createSvgSpriteIcon('#ico-arrow-down', 11));
+        actionsSpan.appendChild(downBtn);
+      }
+    }
+
+    if (canPinRow) {
+      const pinBtn = document.createElement('button');
+      pinBtn.type = 'button';
+      pinBtn.className = `ws-pop-icon-btn${isPinned ? ' is-pinned' : ''}`;
+      pinBtn.dataset.wsPin = item.id;
+      pinBtn.dataset.wsTitle = item.title;
+      pinBtn.setAttribute('aria-pressed', String(isPinned));
+      pinBtn.setAttribute('aria-label', `${isPinned ? 'Unpin' : 'Pin'} workspace ${item.title}`);
+      pinBtn.title = isPinned ? 'Unpin from Quick Switcher' : 'Pin to Quick Switcher';
+      pinBtn.appendChild(createSvgSpriteIcon('#ico-pin', 12));
+      actionsSpan.appendChild(pinBtn);
+    }
     if (canForkRow) {
       const forkBtn = document.createElement('button');
       forkBtn.type = 'button';
@@ -3331,28 +3549,63 @@ function buildWorkspaceListItemEl(item) {
 function renderWorkspacePopoverLists() {
   if (!workspaceListEl) return;
 
-  const ownedItems = ws.workspaces.filter((w) => w.canWrite);
-  const sharedItems = ws.workspaces.filter((w) => !w.canWrite && w.ownerId !== 'system');
-  const sampleItems = ws.workspaces.filter((w) => w.ownerId === 'system');
+  const pinnedItems = ws.pinnedWorkspaces || [];
+  const recentItems = ws.recentWorkspaces || [];
+  const sampleItems = ws.sampleWorkspaces || [];
 
-  if (wsOwnedSection) wsOwnedSection.hidden = ownedItems.length === 0;
-  if (wsOwnedKicker) wsOwnedKicker.hidden = ownedItems.length === 0;
-  workspaceListEl.replaceChildren(
-    ...ownedItems.map((item) => buildWorkspaceListItemEl(item)),
-  );
-
-  if (wsSharedSection && wsSharedListEl) {
-    wsSharedSection.hidden = sharedItems.length === 0;
-    wsSharedListEl.replaceChildren(
-      ...sharedItems.map((item) => buildWorkspaceListItemEl(item)),
+  if (wsPinnedSection && wsPinnedListEl) {
+    wsPinnedSection.hidden = pinnedItems.length === 0;
+    wsPinnedListEl.replaceChildren(
+      ...pinnedItems.map((item, idx) =>
+        buildWorkspaceListItemEl(item, {
+          section: 'pinned',
+          pinIndex: idx,
+          pinCount: pinnedItems.length,
+        }),
+      ),
     );
   }
 
+  if (wsOwnedSection) wsOwnedSection.hidden = recentItems.length === 0;
+  if (wsOwnedKicker) wsOwnedKicker.hidden = recentItems.length === 0;
+  workspaceListEl.replaceChildren(
+    ...recentItems.map((item) => buildWorkspaceListItemEl(item, { section: 'recent' })),
+  );
+
   if (wsSamplesSection && wsSamplesListEl) {
-    wsSamplesSection.hidden = sampleItems.length === 0;
+    wsSamplesSection.hidden = !ws.session.canExecute || sampleItems.length === 0;
     wsSamplesListEl.replaceChildren(
-      ...sampleItems.map((item) => buildWorkspaceListItemEl(item)),
+      ...sampleItems.map((item) => buildWorkspaceListItemEl(item, { section: 'samples' })),
     );
+  }
+
+  if (wsBrowseSection) {
+    const canBrowse = Boolean(ws.session.canExecute && (ws.session.canPersist || sampleItems.length > 0));
+    wsBrowseSection.hidden = !canBrowse;
+    if (canBrowse) {
+      const showPortal = Boolean(
+        ws.isSharedAuthMode &&
+        ws.session.authenticated &&
+        ws.session.allowPublicListing !== false,
+      );
+      if (btnWsBrowseAllLabel) {
+        btnWsBrowseAllLabel.textContent = showPortal
+          ? 'Search & Server Portal…'
+          : 'Search All Workspaces…';
+      }
+      if (wsBrowseCountBadge) {
+        if (showPortal) {
+          wsBrowseCountBadge.textContent = `${ws.ownedTotal} mine · ${ws.portalTotal} shared`;
+          wsBrowseCountBadge.hidden = false;
+        } else if (ws.session.canPersist) {
+          wsBrowseCountBadge.textContent = `${ws.ownedTotal}`;
+          wsBrowseCountBadge.hidden = false;
+        } else {
+          wsBrowseCountBadge.textContent = '';
+          wsBrowseCountBadge.hidden = true;
+        }
+      }
+    }
   }
 }
 
@@ -3501,6 +3754,39 @@ function wireFileExplorerAndCloudMenu() {
   });
 
   workspacePopover?.addEventListener('click', async (e) => {
+    const movePinBtn = e.target.closest('[data-ws-pin-move]');
+    if (movePinBtn) {
+      e.stopPropagation();
+      const id = movePinBtn.dataset.wsPinMove;
+      const delta = Number(movePinBtn.dataset.wsPinDelta || 0);
+      if (!id || !delta) return;
+      try {
+        await ws.movePin(id, delta);
+      } catch (err) {
+        announceStatus(`Failed to reorder pinned workspace: ${err.message}`);
+      }
+      return;
+    }
+
+    const pinRowBtn = e.target.closest('[data-ws-pin]');
+    if (pinRowBtn) {
+      e.stopPropagation();
+      const id = pinRowBtn.dataset.wsPin;
+      const title = pinRowBtn.dataset.wsTitle || id;
+      if (!id) return;
+      try {
+        const pinned = await ws.togglePin(id);
+        announceStatus(
+          pinned
+            ? `Pinned "${title}" to Quick Switcher`
+            : `Unpinned "${title}" from Quick Switcher`,
+        );
+      } catch (err) {
+        announceStatus(`Pin update failed: ${err.message}`);
+      }
+      return;
+    }
+
     const renBtn = e.target.closest('[data-ws-rename]');
     if (renBtn) {
       e.stopPropagation();
@@ -3640,7 +3926,10 @@ function wireFileExplorerAndCloudMenu() {
       syncEngineBadge(state.forest || {});
       const chosen = nextEnvId ? ws.getEnvironmentById(nextEnvId) : ws.resolveAutoEnvironment();
       const targetName = chosen ? formatCleanProverName(chosen) : '';
-      const policySuffix = chosen?.executionPolicy === 'unrestricted' ? ' · Full' : '';
+      const hasMathlib = isMathlibEnvironment(chosen);
+      const policySuffix = hasMathlib
+        ? (/\bmathlib\b/i.test(targetName) ? '' : ' + Mathlib')
+        : (chosen?.executionPolicy === 'unrestricted' ? ' · Full' : '');
       const label = nextEnvId
         ? (targetName ? `${targetName}${policySuffix}` : nextEnvId)
         : (targetName ? `Auto · ${targetName}${policySuffix}` : 'Auto');
@@ -3671,6 +3960,12 @@ function wireFileExplorerAndCloudMenu() {
 
   const prepareForSignInNav = () => {
     ws.flushBrowserDraftSync();
+    const pendingWs = new URLSearchParams(window.location.search).get('ws') || ws.current.id || '';
+    if (pendingWs) {
+      try {
+        localStorage.setItem(STORAGE_KEYS.lastWorkspaceId, pendingWs);
+      } catch {}
+    }
   };
   btnSessionGitCreds?.addEventListener('click', () => {
     hidePopoverSafe(sessionPopover);
@@ -3688,6 +3983,37 @@ function wireFileExplorerAndCloudMenu() {
       prepareForSignInNav();
     }
   });
+  const handleToggleCurrentPin = async () => {
+    if (!ws.current.id || !ws.session.canPersist) return;
+    try {
+      const pinned = await ws.togglePin(ws.current.id);
+      announceStatus(
+        pinned
+          ? `Pinned "${ws.current.title}" to Quick Switcher`
+          : `Unpinned "${ws.current.title}" from Quick Switcher`,
+      );
+    } catch (err) {
+      announceStatus(`Pin update failed: ${err.message}`);
+    }
+  };
+  btnWsPopPin?.addEventListener('click', handleToggleCurrentPin);
+  btnWsOwnerPin?.addEventListener('click', handleToggleCurrentPin);
+
+  const openWorkspaceDashboard = (preferredTab = '') => {
+    closeWorkspaceRenameForm();
+    hidePopoverSafe(workspacePopover);
+    dashboardCtl?.open(preferredTab);
+  };
+  btnWsBrowseAll?.addEventListener('click', () => {
+    const showPortal = Boolean(
+      ws.isSharedAuthMode &&
+      ws.session.authenticated &&
+      ws.session.allowPublicListing !== false &&
+      ws.portalTotal > 0,
+    );
+    openWorkspaceDashboard(showPortal ? 'portal' : 'mine');
+  });
+
   btnStageSignin?.addEventListener('click', prepareForSignInNav);
   btnWsPopSignin?.addEventListener('click', prepareForSignInNav);
 
@@ -3700,9 +4026,9 @@ function wireFileExplorerAndCloudMenu() {
         syncBrowserWorkspaceQueryParam();
         announceStatus(
           nextVis === 'public'
-            ? 'Workspace is now listed under Shared on Server (read-only for others)'
-            : nextVis === 'unlisted'
-              ? 'Unlisted link sharing enabled — anyone with the link can view read-only'
+            ? 'Public Link enabled — listed in Server Portal and viewable read-only via link without sign-in'
+            : nextVis === 'members'
+              ? 'Shared with Members — listed in Server Portal for signed-in users'
               : 'Sharing disabled — workspace is private',
         );
       } catch (err) {
@@ -3959,6 +4285,7 @@ function resolveActiveProverEnvironment(forestLike = state.forest) {
 }
 
 function canMutateCurrentEnvironment() {
+  if (!ws.session.canExecute) return false;
   if (state.forest?.engineMode === 'no-kernel') return false;
   const env = resolveActiveProverEnvironment(state.forest);
   if (env && env.capabilities && env.capabilities.mutate === false) {
@@ -3968,13 +4295,47 @@ function canMutateCurrentEnvironment() {
 }
 
 function syncBoardMutationControls() {
+  const canExec = Boolean(ws.session.canExecute);
   const canMut = canMutateCurrentEnvironment();
   if (btnNewTheorem) {
     btnNewTheorem.disabled = !canMut;
-    btnNewTheorem.title = canMut
-      ? ''
-      : 'Interactive whiteboard proof construction is not supported by this prover environment';
+    btnNewTheorem.title = !canExec
+      ? 'Sign in to add or edit theorems'
+      : canMut
+        ? ''
+        : 'Interactive whiteboard proof construction is not supported by this prover environment';
   }
+  if (btnAddNote) {
+    btnAddNote.disabled = !canExec;
+    btnAddNote.title = canExec
+      ? `Add comment note (${SHORTCUTS.note})`
+      : 'Sign in to add whiteboard notes';
+  }
+}
+
+function isMathlibEnvironment(env) {
+  return /\bmathlib\b/i.test(String(env?.id || '')) || /\bmathlib\b/i.test(String(env?.displayName || ''));
+}
+
+function describeProverEnvironmentDisplay(env, { includeProofOnlySuffix = false } = {}) {
+  const rawId = String(env?.id || env?.displayName || '');
+  const baseLabel = formatCleanProverName(env) || rawId;
+  if (isMathlibEnvironment(env)) {
+    return {
+      label: /\bmathlib\b/i.test(baseLabel) ? baseLabel : `${baseLabel} + Mathlib`,
+      tone: 'violet',
+    };
+  }
+  if (env?.executionPolicy === 'unrestricted' || /\bfull\b/i.test(rawId)) {
+    return {
+      label: /\bfull\b/i.test(baseLabel) ? baseLabel : `${baseLabel} · Full`,
+      tone: 'amber',
+    };
+  }
+  return {
+    label: includeProofOnlySuffix ? `${baseLabel} · Proof-Only` : baseLabel,
+    tone: '',
+  };
 }
 
 function describeEnvironmentPolicyBadge(env, { canExecute = true, missingSelected = false, engineMode = '' } = {}) {
@@ -3995,6 +4356,9 @@ function describeEnvironmentPolicyBadge(env, { canExecute = true, missingSelecte
   }
   if (env.available === false || engineMode === 'no-kernel') {
     return { label: 'OFFLINE', tone: 'danger', dotTone: 'offline' };
+  }
+  if (isMathlibEnvironment(env)) {
+    return { label: 'MATHLIB', tone: 'violet', dotTone: 'violet' };
   }
   if (env.executionPolicy === 'unrestricted') {
     return { label: 'FULL', tone: 'amber', dotTone: 'warn' };
@@ -4133,11 +4497,20 @@ function syncEngineBadge({
 
   if (hasActiveKernel) {
     const baseName = formatCleanProverName(matchedEnv, ver);
+    const isMathlib = pol.label === 'MATHLIB';
     const isFull = pol.label === 'FULL';
-    const topbarText = isFull ? `${baseName} · Full` : baseName;
-    const modeDesc = isFull ? 'Full kernel mode' : 'Proof-only kernel mode';
+    const topbarText = isMathlib
+      ? (/\bmathlib\b/i.test(baseName) ? baseName : `${baseName} + Mathlib`)
+      : isFull
+        ? `${baseName} · Full`
+        : baseName;
+    const modeDesc = isMathlib
+      ? 'Mathlib full kernel mode'
+      : isFull
+        ? 'Full kernel mode'
+        : 'Proof-only kernel mode';
     const autoNote = isAutoSelected && (ws.session.environments?.length || 0) > 1 ? ', Auto' : '';
-    setStatusLabels(topbarText, `${baseName} (${modeDesc}${autoNote})`);
+    setStatusLabels(topbarText, `${topbarText} (${modeDesc}${autoNote})`);
     setDotTone(pol.dotTone);
     return;
   }
@@ -4219,14 +4592,26 @@ function applyVerifyingSource(filename, source) {
 }
 
 function applyUnverifiedSource(filename, source, reason = '') {
+  const isStaticReadonly = reason === 'static-readonly' || !ws.session.canExecute;
   resetUnrenderedBoardState({
     filename,
     source,
-    boardStale: true,
+    boardStale: !isStaticReadonly,
     stageMode: 'unverified',
-    stageLabel: reason ? 'Verification skipped' : 'Verification pending',
-    openGoalBadge: 'PENDING',
+    stageLabel: isStaticReadonly ? 'Static read-only view' : (reason ? 'Verification skipped' : 'Verification pending'),
+    openGoalBadge: isStaticReadonly ? 'READ-ONLY' : 'PENDING',
   });
+  if (isStaticReadonly) {
+    inspectorBody.innerHTML = `
+      <div class="insp-empty-actions">
+        <p class="empty-hint">Static read-only view — no pre-verified proof tree is cached for <code>${escapeHTML(filename)}</code>. Sign in to run the prover.</p>
+      </div>
+    `;
+    if (renderer.stageVisible) {
+      renderSceneNow();
+    }
+    return;
+  }
   const detailText = reason
     ? `Verification skipped (${escapeHTML(reason)}) — press Elaborate (${SHORTCUTS.elaborate}) to verify.`
     : `Source modified — press Elaborate (${SHORTCUTS.elaborate}) to verify.`;
@@ -4485,6 +4870,7 @@ function resetSelectedTreesLayout() {
 }
 
 function deleteSelectedBoardNotes() {
+  if (!ws.session.canExecute) return;
   if (!Array.isArray(state.layout.notes) || state.ui.selectedNoteIds.size === 0) return;
   const delSet = new Set();
   for (const nid of state.ui.selectedNoteIds) {
@@ -6511,7 +6897,7 @@ function anchorNoteToNearestSequent(noteId) {
 }
 
 function setBoardNoteColor(noteId, nextColor, card = null) {
-  if (!state.layout.notes || !nextColor) return;
+  if (!ws.session.canExecute || !state.layout.notes || !nextColor) return;
   const nt = state.layout.notes.find((n) => n.id === noteId);
   if (!nt) return;
   const normalizedCur = normalizeNoteColor(nt.color);
@@ -6543,7 +6929,7 @@ function setBoardNoteColor(noteId, nextColor, card = null) {
 }
 
 function deleteBoardNote(noteId) {
-  if (!state.layout.notes) return;
+  if (!ws.session.canExecute || !state.layout.notes) return;
   pushCurrentStateToUndo('Remove note');
   state.layout.notes = state.layout.notes.filter((n) => n.id !== noteId);
   if (state.ui.noteSprings.delete(noteId)) noteSpringEpoch++;
@@ -6745,6 +7131,8 @@ function renderInspector(node) {
       ).join('')
     : `<div>∅ (empty context)</div>`;
 
+  const canExec = Boolean(ws.session.canExecute);
+  const canMut = canMutateCurrentEnvironment();
   const canFold = node.premiseIds && node.premiseIds.length > 0;
   const foldBtn = canFold
     ? `<button type="button" class="flat-btn compact" data-insp-action="fold" data-node-id="${escapeHTML(node.id)}">
@@ -6758,23 +7146,26 @@ function renderInspector(node) {
          <span>Snap Back</span>
        </button>`
     : '';
-  const pruneBtn = node.canPrune
+  const pruneBtn = (canMut && node.canPrune)
     ? `<button type="button" class="flat-btn compact danger-hover" data-insp-action="prune" data-node-id="${escapeHTML(node.id)}" title="Reset this tactic step and its premises back to an open sorry goal"${staleAttr}>
          <svg class="ui-icon" width="12" height="12" aria-hidden="true"><use href="#ico-reset"></use></svg>
          <span>Reset to sorry</span>
        </button>`
     : '';
-  const extractBtn = (node.canEdit && !hasErr)
+  const extractBtn = (canMut && node.canEdit && !hasErr)
     ? `<button type="button" class="flat-btn compact" data-insp-action="extract-lemma" data-node-id="${escapeHTML(node.id)}" title="Extract this open subgoal as a standalone theorem tree on the whiteboard"${staleAttr}>
          <svg class="ui-icon" width="12" height="12" aria-hidden="true"><use href="#ico-extract"></use></svg>
          <span>Extract Theorem…</span>
        </button>`
     : '';
-  const addNoteBtn = `<button type="button" class="flat-btn compact" data-insp-action="add-note" data-node-id="${escapeHTML(node.id)}" title="Attach a comment note to this sequent (${SHORTCUTS.shiftPrefix}N)">
-       <svg class="ui-icon" width="12" height="12" aria-hidden="true"><use href="#ico-note"></use></svg>
-       <span>Add Note</span>
-     </button>`;
-  const actionsRow = `<div class="insp-actions">${foldBtn}${unpinBtn}${extractBtn}${addNoteBtn}${pruneBtn}</div>`;
+  const addNoteBtn = canExec
+    ? `<button type="button" class="flat-btn compact" data-insp-action="add-note" data-node-id="${escapeHTML(node.id)}" title="Attach a comment note to this sequent (${SHORTCUTS.shiftPrefix}N)">
+         <svg class="ui-icon" width="12" height="12" aria-hidden="true"><use href="#ico-note"></use></svg>
+         <span>Add Note</span>
+       </button>`
+    : '';
+  const hasActionBtns = Boolean(foldBtn || unpinBtn || extractBtn || addNoteBtn || pruneBtn);
+  const actionsRow = hasActionBtns ? `<div class="insp-actions">${foldBtn}${unpinBtn}${extractBtn}${addNoteBtn}${pruneBtn}</div>` : '';
 
   let errorBoxHtml = '';
   if (hasErr) {
@@ -6797,7 +7188,7 @@ function renderInspector(node) {
   }
 
   let editSectionHtml = '';
-  if (node.canEdit) {
+  if (canMut && node.canEdit) {
     const chipsHtml = (node.actions || []).map((act, idx) => `
       <button
         type="button"
@@ -7435,6 +7826,10 @@ function wireEditorAndExport() {
   window.addEventListener('drop', async (e) => {
     if (!hasFileTransfer(e.dataTransfer)) return;
     e.preventDefault();
+    if (!ws.session.canExecute) {
+      announceStatus('Sign in to import proof files.');
+      return;
+    }
     try {
       const snap = await ws.importDataTransfer(e.dataTransfer, { intoCurrent: false });
       if (snap) announceStatus(`Opened imported workspace ${snap.title}`);
@@ -7489,7 +7884,14 @@ function wireEditorAndExport() {
     scopeWorkspace.title = !ws.current.id
       ? 'Workspace .zip export requires a server workspace'
       : (!canExportZip ? 'Fork workspace or export Current File to include unsaved read-only edits' : '');
-    const defaultScope = canExportZip && ws.current.files.size > 1 ? 'workspace' : 'file';
+    if (!ws.session.canExecute) {
+      state.exportMode = 'sidecar';
+      modeSidecar.setAttribute('aria-pressed', 'true');
+      modeEmbedded.setAttribute('aria-pressed', 'false');
+    }
+    modeEmbedded.disabled = !ws.session.canExecute;
+    modeEmbedded.title = ws.session.canExecute ? '' : 'Sign in to embed whiteboard layout inside source comments';
+    const defaultScope = canExportZip && (ws.current.files.size > 1 || !ws.session.canExecute) ? 'workspace' : 'file';
     state.exportScope = defaultScope;
     scopeWorkspace.setAttribute('aria-pressed', String(defaultScope === 'workspace'));
     scopeFile.setAttribute('aria-pressed', String(defaultScope === 'file'));
@@ -7713,6 +8115,10 @@ async function saveAndElaborateCloud() {
 }
 
 async function elaborateEditorSource(announceSaved = false) {
+  if (!ws.session.canExecute) {
+    announceStatus('Static read-only view — sign in to run the prover.');
+    return;
+  }
   const active = ws.activeFile;
   const targetWsId = ws.current.id;
   if (!active) return;
@@ -7906,7 +8312,22 @@ async function restoreSnapshot(snap) {
 
   if (restoreElabAbort) {
     restoreElabAbort.abort();
+    restoreElabAbort = null;
   }
+
+  const activeNow = ws.activeFile;
+  if (
+    activeNow?.forest &&
+    (!ws.session.canExecute || activeNow.elaboratedSource === snap.source)
+  ) {
+    inFlightRestoreSnap = null;
+    state.layout = restoredLayout;
+    applyForest(activeNow.forest, false, snap.selectedNodeId);
+    activeNow.layout = normalizeLayout(state.layout, state.orientation);
+    ws.scheduleLayoutAutoSave(activeNow.layout);
+    return;
+  }
+
   const ctl = new AbortController();
   restoreElabAbort = ctl;
 
@@ -7952,6 +8373,10 @@ async function restoreSnapshot(snap) {
 }
 
 async function executeWorkspaceSymbolRename(edits) {
+  if (!ws.session.canExecute) {
+    announceStatus('Static read-only view — sign in to rename symbols.');
+    return;
+  }
   if (!edits || !Array.isArray(edits.fileEdits) || edits.fileEdits.length === 0 || state.mutating) return;
   flushActiveNoteEdit();
   cancelInFlightEditorElaboration();
@@ -8895,6 +9320,10 @@ function ensureNoteVisibleForEditing(worldX, worldY, autoZoom = true) {
 }
 
 function addNoteForNode(nodeId, { customWorldPos = null, autoZoom = true } = {}) {
+  if (!ws.session.canExecute) {
+    announceStatus('Static read-only view — sign in to add whiteboard notes.');
+    return;
+  }
   if (!state.forest || !state.scene) return;
   const node = state.scene.nodesById.get(nodeId);
   if (!node) return;
@@ -8943,6 +9372,10 @@ function addNoteForNode(nodeId, { customWorldPos = null, autoZoom = true } = {})
 }
 
 function addSequentNoteFromShortcut() {
+  if (!ws.session.canExecute) {
+    announceStatus('Static read-only view — sign in to add whiteboard notes.');
+    return;
+  }
   if (!state.forest) return;
   if (state.scene && state.scene.visibleNodes.length > 0) {
     const viewBox = renderer.getViewportWorldBox(state.camera, 160);
@@ -8971,6 +9404,10 @@ function addSequentNoteFromShortcut() {
 }
 
 function addBoardNoteAt(worldX, worldY, opts = {}) {
+  if (!ws.session.canExecute) {
+    announceStatus('Static read-only view — sign in to add whiteboard notes.');
+    return;
+  }
   if (!state.forest) return;
   const autoZoom = typeof opts === 'boolean' ? opts : Boolean(opts.autoZoom);
   const stagger = typeof opts === 'object' && Boolean(opts.stagger);
@@ -9014,6 +9451,10 @@ function addBoardNoteAt(worldX, worldY, opts = {}) {
 }
 
 function openNewTheoremModal(customPos = null) {
+  if (!ws.session.canExecute) {
+    announceStatus('Static read-only view — sign in to add or edit theorems.');
+    return;
+  }
   if (!canMutateCurrentEnvironment()) {
     announceStatus('Interactive whiteboard edits are not supported by this prover environment — edit source directly.');
     return;
@@ -9149,6 +9590,7 @@ function openCanvasContextMenu(worldX, worldY, clientX, clientY, { focusFirst = 
   const linksChecked = Boolean(state.ui.showLinks);
   const canArrange = hasAnyTreeOffsets(state.layout, state.forest?.trees || []);
   const stale = isBoardStale();
+  const canExec = Boolean(ws.session.canExecute);
   const canMut = canMutateCurrentEnvironment();
   const selSection = buildMultiSelectionMenuSectionHTML({ includeLeadingSep: true });
 
@@ -9162,7 +9604,7 @@ function openCanvasContextMenu(worldX, worldY, clientX, clientY, { focusFirst = 
         </span>
         <span class="popover-item-code" aria-hidden="true">T</span>
       </button>
-      <button type="button" class="popover-item" data-ctx-op="new-note-here" data-wx="${wx}" data-wy="${wy}">
+      <button type="button" class="popover-item" data-ctx-op="new-note-here" data-wx="${wx}" data-wy="${wy}" ${canExec ? '' : 'disabled'}>
         <span class="popover-item-main">
           <svg class="ui-icon popover-item-icon" width="13" height="13" aria-hidden="true"><use href="#ico-note"></use></svg>
           <span>Add Note Here</span>
@@ -9204,6 +9646,23 @@ function openCanvasContextMenu(worldX, worldY, clientX, clientY, { focusFirst = 
 function openNoteContextMenu(noteId, clientX, clientY, { focusFirst = false } = {}) {
   const sceneNt = state.scene?.notes?.find((n) => n.id === noteId);
   if (!sceneNt) return;
+  if (!ws.session.canExecute) {
+    if (!sceneNt.resolvedAnchorId) return;
+    const headHtml = `<div class="popover-head">Note · ⊢ ${formatFormulaHTML(sceneNt.resolvedAnchorGoal)}</div>`;
+    const html = `
+      ${headHtml}
+      <div focusgroup="menu nomemory" class="popover-menu-list" aria-label="Note actions">
+        <button type="button" class="popover-item" data-ctx-op="note-focus-anchor" data-note-id="${escapeHTML(noteId)}">
+          <span>Inspect Anchored Sequent</span>
+        </button>
+      </div>
+    `;
+    presentContextMenuAt(html, clientX, clientY, {
+      focusFirst,
+      menuLabel: 'Note actions',
+    });
+    return;
+  }
   const hasSequents = Boolean(state.scene?.visibleNodes?.length);
 
   let listHtml = '';
@@ -9303,18 +9762,25 @@ function openTheoremContextMenu(treeId, clientX, clientY, { focusFirst = false }
   if (!rawTree) return;
 
   const stale = isBoardStale();
+  const canExec = Boolean(ws.session.canExecute);
+  const canMut = canMutateCurrentEnvironment();
   const hasSubtrees = rawTree.nodes.some((n) => n.depth >= 1 && n.premiseIds?.length > 0);
   const anyUnfolded = rawTree.nodes.some((n) => n.depth >= 1 && n.premiseIds?.length > 0 && !state.layout.foldedNodes[n.id]);
   const hasTreeOffset = Boolean(getTreeOffset(state.layout, rawTree));
 
-  let listHtml = `
-    <button type="button" class="popover-item" data-ctx-op="thm-add-note" data-tree-id="${escapeHTML(rawTree.id)}">
-      <span class="popover-item-main">
-        <svg class="ui-icon popover-item-icon" width="13" height="13" aria-hidden="true"><use href="#ico-note"></use></svg>
-        <span>Add Note</span>
-      </span>
-      <span class="popover-item-code" aria-hidden="true">${SHORTCUTS.shiftPrefix}N</span>
-    </button>
+  let listHtml = '';
+  if (canExec) {
+    listHtml += `
+      <button type="button" class="popover-item" data-ctx-op="thm-add-note" data-tree-id="${escapeHTML(rawTree.id)}">
+        <span class="popover-item-main">
+          <svg class="ui-icon popover-item-icon" width="13" height="13" aria-hidden="true"><use href="#ico-note"></use></svg>
+          <span>Add Note</span>
+        </span>
+        <span class="popover-item-code" aria-hidden="true">${SHORTCUTS.shiftPrefix}N</span>
+      </button>
+    `;
+  }
+  listHtml += `
     <button type="button" class="popover-item" data-ctx-op="thm-focus-source" data-tree-id="${escapeHTML(rawTree.id)}">
       <span class="popover-item-main">
         <svg class="ui-icon popover-item-icon" width="13" height="13" aria-hidden="true"><use href="#ico-code"></use></svg>
@@ -9353,7 +9819,7 @@ function openTheoremContextMenu(treeId, clientX, clientY, { focusFirst = false }
     });
   }
 
-  if (rootNode?.canPrune) {
+  if (canMut && rootNode?.canPrune) {
     listHtml += `
       <hr class="popover-sep">
       <button type="button" class="popover-item is-danger" data-ctx-op="prune" data-node-id="${escapeHTML(rootNode.id)}" ${stale ? 'disabled' : ''}>
@@ -9381,12 +9847,14 @@ function openNodeContextMenu(nodeId, clientX, clientY, fromStub = false, { focus
   const node = state.scene?.nodesById.get(nodeId);
   if (!node) return;
   const stale = isBoardStale();
+  const canExec = Boolean(ws.session.canExecute);
+  const canMut = canMutateCurrentEnvironment();
   const disAttr = stale ? ' disabled' : '';
 
   let listHtml = '';
 
-  const hasRuleList = Boolean(node.canEdit && node.actions?.length);
-  const showPrune = Boolean(node.canPrune && (!hasRuleList || node.hasError));
+  const hasRuleList = Boolean(canMut && node.canEdit && node.actions?.length);
+  const showPrune = Boolean(canMut && node.canPrune && (!hasRuleList || node.hasError));
 
   if (fromStub) {
     listHtml += `
@@ -9459,7 +9927,7 @@ function openNodeContextMenu(nodeId, clientX, clientY, fromStub = false, { focus
     }
   }
 
-  if (!fromStub) {
+  if (!fromStub && canExec) {
     listHtml += `
       <button type="button" class="popover-item" data-ctx-op="node-add-note" data-node-id="${escapeHTML(node.id)}">
         <span>Add Note</span>
@@ -9642,12 +10110,20 @@ function installValidationAriaSync() {
 async function refreshExportPreview() {
   const activePath = ws.current.activePath || state.forest?.filename || 'ExportedProof.lean';
   const layout = normalizeLayout(state.layout, state.orientation);
-  const data = await api.exportFile({
-    filename: activePath,
-    source: leanEditor.value,
-    mode: state.exportMode,
-    layout,
-  });
+  const baseName = activePath.split('/').pop() || 'ExportedProof.lean';
+  const data = ws.session.canExecute
+    ? await api.exportFile({
+        filename: activePath,
+        source: leanEditor.value,
+        mode: state.exportMode,
+        layout,
+      })
+    : {
+        filename: baseName,
+        sidecarName: sidecarPathForSource(baseName),
+        leanContent: leanEditor.value,
+        sidecarJson: JSON.stringify(layout, null, 2),
+      };
 
   const scopeFileLabel = document.getElementById('scope-file-label');
   const previewLeanLabel = document.getElementById('preview-lean-label');

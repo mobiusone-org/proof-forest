@@ -80,7 +80,7 @@ go build -o proof-forest .
 
 ### 共有環境・リバースプロキシ配下での公開（`AUTH_MODE=public` / `proxy`）
 
-非ループバック環境で TLS 終端プロキシの背後に公開する場合は、`PROOF_FOREST_ALLOWED_HOSTS`（例：`"proof.example.edu"`）とあわせて、`AUTH_MODE=public`（サーバ側ディスク書き込みゼロ・ブラウザ側自動ドラフト保護つきの公開プレイグラウンド）または `AUTH_MODE=proxy` + `TRUSTED_PROXY_CIDRS`（認証プロキシと連携したユーザ別ワークスペース保存・`unlisted` リンク共有・サーバ内一覧公開 `public`・ワンクリック Fork。`PROOF_FOREST_ALLOW_PUBLIC_PLAYGROUND=true` および任意の `PROOF_FOREST_AUTH_LOGIN_URL` / `PROOF_FOREST_AUTH_LOGOUT_URL` で未ログイン試用から SSO ログイン保存への引き継ぎも併用可）を設定してください。
+非ループバック環境で TLS 終端プロキシの背後に公開する場合は、`PROOF_FOREST_ALLOWED_HOSTS`（例：`"proof.example.edu"`）とあわせて、`AUTH_MODE=public`（サーバ側ディスク書き込みゼロ・ブラウザ側自動ドラフト保護つきの公開プレイグラウンド）または `AUTH_MODE=proxy` + `TRUSTED_PROXY_CIDRS`（認証プロキシと連携したユーザ別ワークスペース保存・3 段階公開範囲 `private` / `members`（ログインユーザ向けポータル検索・ピン留め） / `public`（計算資源ゼロ消費の未ログイン静的リンク閲覧＋ポータル掲載）・ワンクリック Fork。任意の `PROOF_FOREST_AUTH_LOGIN_URL` / `PROOF_FOREST_AUTH_LOGOUT_URL` および `PROOF_FOREST_ALLOW_PUBLIC_PLAYGROUND=true` による未ログイン試用からの SSO 引き継ぎも併用可）を設定してください。
 
 `AUTH_MODE=proxy` を使用する際は、ヘッダ偽装によるなりすましを防ぐため以下の **2 条件** を必ず満たしてください。
 
@@ -98,14 +98,14 @@ docker compose -f deploy/proxy-auth/compose.yaml up -d --build
 
 | 環境変数 | 既定値 | 用途 |
 | :--- | :--- | :--- |
-| `AUTH_MODE` | `none` | `none`（ローカル単一ユーザ）、`public`（保存なし公開プレイグラウンド）、`proxy`（認証プロキシ連携＋`unlisted`/`public` 共有＋Fork） |
+| `AUTH_MODE` | `none` | `none`（ローカル単一ユーザ）、`public`（保存なし公開プレイグラウンド）、`proxy`（認証プロキシ連携＋`private`/`members`/`public` 共有＋ポータル検索・ピン留め＋Fork） |
 | `PROOF_FOREST_BIND_ADDR` / `PROOF_FOREST_PORT` | `127.0.0.1` / `8080` | `compose.yaml` でのホスト側バインド IP と公開 HTTP ポート。`AUTH_MODE=none` や `full` モードの誤公開を起動時に防止 |
 | `PROOF_FOREST_ALLOWED_HOSTS` | ループバックのみ | 許可する `Host` ヘッダまたは `.domain` サフィックスのカンマ区切り（例：`proof.example.edu`） |
 | `TRUSTED_PROXY_CIDRS` | `127.0.0.0/8,::1/128` | `X-Forwarded-*` ヘッダを信頼するプロキシ送信元 IP / CIDR リスト |
 | `PROOF_FOREST_PROXY_USER_HEADER` | `X-Forwarded-User` | `proxy` モードで認証済みユーザ ID を受け取るヘッダ名 |
 | `PROOF_FOREST_AUTH_LOGIN_URL` / `PROOF_FOREST_AUTH_LOGOUT_URL` | *(空)* | `proxy` モードでのサインイン／サインアウト遷移先 URL（`/path` または `https://...`、例：`/oauth2/sign_in`） |
-| `PROOF_FOREST_ALLOW_PUBLIC_PLAYGROUND` | `false` | `proxy` モードで未ログイン訪問者にもプレイグラウンド試用・`unlisted`/`public` 閲覧を許可 |
-| `PROOF_FOREST_ALLOW_PUBLIC_LISTING` / `PROOF_FOREST_MAX_PUBLIC_LISTED` | `true` / `100` | 共有モードでのサーバ内一覧公開（`Server Public`）の許可（講義・試験等で `false` にすると `private`/`unlisted` のみに制限）と一覧返却上限 |
+| `PROOF_FOREST_ALLOW_PUBLIC_PLAYGROUND` | `false` | `proxy` モードで未ログイン訪問者にも組み込みサンプルのプレイグラウンド試用と `public` リンク上での一時検証を許可（`false` でも `public` リンクのワーカー起動ゼロ静的閲覧は可能） |
+| `PROOF_FOREST_ALLOW_PUBLIC_LISTING` / `PROOF_FOREST_MAX_PUBLIC_LISTED` | `true` / `100` | 共有モードでのサーバ内ポータル共有（`members` / `public`）の許可（講義・試験等で `false` にすると `private` のみに制限）とポータル掲載上限 |
 | `PROOF_FOREST_ALLOW_INSECURE_NONE` / `PROOF_FOREST_ALLOW_INSECURE_HTTP` | `false` | 非ループバックでの `AUTH_MODE=none` 許可 ／ 非ループバック `proxy` での平文 HTTP 許可 |
 | `PROOF_FOREST_WORKSPACES_DIR` | `./workspaces` | ワークスペース永続化ディレクトリ（通常ワークスペースあたり最大 `250` ファイル／`32 MiB`） |
 | `PROOF_FOREST_MAX_WORKSPACES_PER_USER` / `PROOF_FOREST_LEGACY_OWNER` | `64` / *(空)* | 共有モードでのユーザ別最大ワークスペース数 ／ 既存の所有者未設定ワークスペースを引き継ぐユーザ ID |

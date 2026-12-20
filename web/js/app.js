@@ -81,6 +81,7 @@ import {
   matchesTheoremName,
   sidecarPathForSource,
   pathToModuleName,
+  scanInertToken,
 } from './languages/index.js';
 
 const SHORTCUTS = formatPlatformShortcuts();
@@ -7052,6 +7053,15 @@ function wireInspectorActions() {
       return;
     }
 
+    const branchBtn = e.target.closest('[data-insp-branch-node]');
+    if (branchBtn) {
+      const targetId = branchBtn.dataset.inspBranchNode || '';
+      if (targetId) {
+        focusInspectorBranchNode(targetId);
+      }
+      return;
+    }
+
     const ruleBtn = e.target.closest('[data-rule-idx]');
     if (ruleBtn && state.ui.selectedNodeId) {
       if (ruleBtn.getAttribute('aria-disabled') === 'true' || isBoardStale()) {
@@ -7134,6 +7144,405 @@ function wireInspectorActions() {
       }).catch(() => {});
     }
   });
+}
+
+function focusInspectorBranchNode(targetNodeId) {
+  if (!targetNodeId || !state.forest) return;
+  const hadInspectorFocus = Boolean(
+    inspectorBody && document.activeElement && inspectorBody.contains(document.activeElement),
+  );
+  let unfoldedAny = false;
+  for (const rawTree of state.forest.trees || []) {
+    if (!Array.isArray(rawTree.nodes)) continue;
+    const byId = new Map(rawTree.nodes.map((n) => [n.id, n]));
+    const targetRaw = byId.get(targetNodeId);
+    if (!targetRaw) continue;
+    let curParent = targetRaw.parentId || '';
+    const visited = new Set();
+    while (curParent && !visited.has(curParent)) {
+      visited.add(curParent);
+      if (state.layout?.foldedNodes?.[curParent]) {
+        if (!unfoldedAny) {
+          pushCurrentStateToUndo('Unfold subtree');
+        }
+        delete state.layout.foldedNodes[curParent];
+        unfoldedAny = true;
+      }
+      curParent = byId.get(curParent)?.parentId || '';
+    }
+    break;
+  }
+  if (unfoldedAny) {
+    clearNoteSprings();
+    rebuildScene();
+    ws.scheduleLayoutAutoSave(state.layout);
+  }
+  selectNode(targetNodeId, false, true);
+  const placed = state.scene?.nodesById.get(targetNodeId);
+  if (placed) {
+    ensureNodeVisibleInStage(placed, { minZoom: 0.72 });
+    const loc = placed.sourceLine > 0 ? ` (L${placed.sourceLine})` : '';
+    announceStatus(`Focused premise branch ⊢ ${placed.goal}${loc}`);
+  }
+  if (hadInspectorFocus && inspectorBody) {
+    const nextTarget =
+      inspectorBody.querySelector('.insp-branch-btn, .rule-chip:not([aria-disabled="true"]), #insp-tactic-input, .insp-actions button');
+    nextTarget?.focus?.();
+  }
+}
+
+function highlightInspectorCodeHTML(code, profile) {
+  const src = String(code || '');
+  if (!src) return '';
+  const activeProfile = profile || sourceStudio?.profile || resolveLanguageProfile({
+    language: state.forest?.language,
+    filename: state.forest?.filename,
+  });
+  if (!activeProfile || typeof activeProfile.tokenize !== 'function') {
+    return escapeHTML(src);
+  }
+  const tokens = activeProfile.tokenize(src);
+  if (!tokens.length) return escapeHTML(src);
+
+  let out = '';
+  let cursor = 0;
+  for (let i = 0; i < tokens.length; i++) {
+    const tok = tokens[i];
+    if (tok.start > cursor) {
+      out += escapeHTML(src.slice(cursor, tok.start));
+    }
+    out += `<span class="syn-${escapeHTML(tok.kind)}">${escapeHTML(src.slice(tok.start, tok.end))}</span>`;
+    cursor = tok.end;
+  }
+  if (cursor < src.length) {
+    out += escapeHTML(src.slice(cursor));
+  }
+  return out;
+}
+
+function stepInspectorBracketDepth(ch, depth) {
+  if (ch === '(' || ch === '[' || ch === '{' || ch === '⟨') return depth + 1;
+  if (ch === ')' || ch === ']' || ch === '}' || ch === '⟩') return Math.max(0, depth - 1);
+  return depth;
+}
+
+function splitTopLevelTacticSegments(line, profile) {
+  const segs = [];
+  let depth = 0;
+  let segStart = -1;
+  for (let i = 0; i < line.length; ) {
+    const ch = line[i];
+    if (depth === 0 && /\s/.test(ch)) {
+      if (segStart >= 0) {
+        segs.push(line.slice(segStart, i));
+        segStart = -1;
+      }
+      i++;
+      continue;
+    }
+    if (segStart < 0) segStart = i;
+    const inert = scanInertToken(line, i, profile);
+    if (inert) {
+      i = inert.end;
+      continue;
+    }
+    depth = stepInspectorBracketDepth(ch, depth);
+    i++;
+  }
+  if (segStart >= 0) {
+    segs.push(line.slice(segStart));
+  }
+  return segs;
+}
+
+function packTacticSegmentsLines(segs, maxCols, baseIndent = '') {
+  if (segs.length <= 1) return baseIndent + (segs[0] || '');
+  const contIndent = `${baseIndent}  `;
+  const isLongBracketGroup = (s) =>
+    s.length >= 24 && (s[0] === '(' || s[0] === '[' || s[0] === '{' || s[0] === '⟨');
+
+  const lines = [];
+  let curLine = `${baseIndent}${segs[0]}`;
+  let startIdx = 1;
+  if (segs.length >= 2 && !isLongBracketGroup(segs[1]) && (curLine.length + 1 + segs[1].length <= maxCols || segs.length > 2)) {
+    curLine += ` ${segs[1]}`;
+    startIdx = 2;
+  }
+
+  let prevSegWasLongGroup = false;
+  for (let i = startIdx; i < segs.length; i++) {
+    const seg = segs[i];
+    const segLongGroup = isLongBracketGroup(seg);
+    const fitsOnCurrent =
+      lines.length > 0 &&
+      !prevSegWasLongGroup &&
+      !segLongGroup &&
+      (curLine.length + 1 + seg.length <= maxCols);
+    const fitsOnFirst =
+      lines.length === 0 &&
+      !segLongGroup &&
+      (curLine.length + 1 + seg.length <= maxCols);
+
+    if (fitsOnFirst || fitsOnCurrent) {
+      curLine += ` ${seg}`;
+      prevSegWasLongGroup = segLongGroup;
+    } else {
+      lines.push(curLine);
+      curLine = `${contIndent}${seg}`;
+      prevSegWasLongGroup = segLongGroup;
+    }
+  }
+  lines.push(curLine);
+  return lines.join('\n');
+}
+
+function formatStepTacticDisplay(ownTactic, profile) {
+  const text = String(ownTactic || '').trim();
+  if (!text) return '';
+  if (text.includes('\n')) return text;
+
+  const lineComment = profile?.lineComment || '--';
+  if (lineComment && text.startsWith(lineComment)) {
+    return text;
+  }
+
+  const MAX_INLINE_COLS = 52;
+  if (text.length <= MAX_INLINE_COLS) {
+    return text;
+  }
+
+  const headMatch = /^([A-Za-z_\u0370-\u03FF][A-Za-z0-9_'?!₀-₉]*)\b/.exec(text);
+  const head = headMatch ? headMatch[1] : '';
+
+  // 1. Cut / local binding declarations (`have h : T := by`, `let x : T := ...`, `suffices h : T by`)
+  if (head === 'have' || head === 'let' || head === 'suffices') {
+    let depth = 0;
+    let colonIdx = -1;
+    let assignIdx = -1;
+    for (let i = head.length; i < text.length; ) {
+      const inert = scanInertToken(text, i, profile);
+      if (inert) {
+        i = inert.end;
+        continue;
+      }
+      if (depth === 0) {
+        if (text[i] === ':' && text[i + 1] === '=') {
+          if (assignIdx < 0) assignIdx = i;
+          i += 2;
+          continue;
+        }
+        if (text[i] === ':' && colonIdx < 0) {
+          colonIdx = i;
+          break;
+        }
+      }
+      depth = stepInspectorBracketDepth(text[i], depth);
+      i++;
+    }
+    const splitEnd = colonIdx > 0 ? colonIdx + 1 : (assignIdx > 0 ? assignIdx + 2 : -1);
+    if (splitEnd > 0) {
+      const lhs = text.slice(0, splitEnd).trim();
+      const rhs = text.slice(splitEnd).trim();
+      if (rhs) {
+        const formattedRhs = rhs.length > MAX_INLINE_COLS - 2
+          ? packTacticSegmentsLines(splitTopLevelTacticSegments(rhs, profile), MAX_INLINE_COLS, '  ')
+          : `  ${rhs}`;
+        return `${lhs}\n${formattedRhs}`;
+      }
+    }
+  }
+
+  // 2. Bracketed rewrite / simp rule lists (`rw [a, b, c] at h`, `simp only [a, b, c]`)
+  if (head === 'rw' || head === 'rewrite' || head === 'erw' || head === 'rwa' || head === 'simp' || head === 'simp_all' || head === 'simpa' || head === 'dsimp') {
+    let depth = 0;
+    let openBr = -1;
+    let closeBr = -1;
+    const commas = [];
+    for (let i = 0; i < text.length; ) {
+      const inert = scanInertToken(text, i, profile);
+      if (inert) {
+        i = inert.end;
+        continue;
+      }
+      if (depth === 0 && text[i] === '[' && openBr < 0) {
+        openBr = i;
+        depth = 1;
+        i++;
+        continue;
+      }
+      if (openBr >= 0 && closeBr < 0) {
+        if (depth === 1 && text[i] === ',') {
+          commas.push(i);
+          i++;
+          continue;
+        }
+        if (depth === 1 && text[i] === ']') {
+          closeBr = i;
+          depth = 0;
+          break;
+        }
+      }
+      depth = stepInspectorBracketDepth(text[i], depth);
+      i++;
+    }
+    if (openBr >= 0 && closeBr > openBr && commas.length >= 1 && (closeBr - openBr) > 34) {
+      const prefix = text.slice(0, openBr + 1).trim();
+      const suffix = text.slice(closeBr).trim();
+      const items = [];
+      let prev = openBr + 1;
+      for (const cIdx of commas) {
+        items.push(text.slice(prev, cIdx).trim());
+        prev = cIdx + 1;
+      }
+      const lastItem = text.slice(prev, closeBr).trim();
+      if (lastItem) items.push(lastItem);
+      if (items.length >= 2) {
+        return `${prefix}\n  ${items.join(',\n  ')}\n${suffix}`;
+      }
+    }
+  }
+
+  // 3. General tactic / theorem application with top-level arguments
+  const segs = splitTopLevelTacticSegments(text, profile);
+  if (segs.length <= 1) return text;
+  return packTacticSegmentsLines(segs, MAX_INLINE_COLS, '');
+}
+
+function formatInspectorRuleBadge(node, ownTactic) {
+  if (node.ruleKind === 'open') {
+    return { label: 'Open', isMuted: false };
+  }
+  const rawBadge = String(node.ruleName || '').trim();
+  const cleanTac = String(ownTactic || '').trim();
+  if (!rawBadge && !cleanTac) {
+    return { label: node.declKind || 'Theorem', isMuted: true };
+  }
+  let badge = rawBadge;
+  if (badge.startsWith('exact ')) {
+    badge = 'exact';
+  } else if (badge.startsWith('App (')) {
+    badge = 'App';
+  } else if (badge.startsWith('refine (')) {
+    badge = 'refine';
+  } else if (badge.startsWith("refine' (")) {
+    badge = "refine'";
+  } else if (node.ruleKind === 'rewrite' && badge.includes(' ')) {
+    badge = badge.split(/\s+/)[0];
+  }
+
+  if (!badge || badge === cleanTac) {
+    switch (node.ruleKind) {
+      case 'axiom':
+        badge = 'Axiom';
+        break;
+      case 'macro':
+        badge = 'Auto';
+        break;
+      case 'intro':
+        badge = 'Intro';
+        break;
+      case 'rewrite':
+        badge = 'Rewrite';
+        break;
+      default:
+        badge = rawBadge && rawBadge !== cleanTac ? rawBadge : 'Rule';
+        break;
+    }
+  }
+  return { label: badge, isMuted: false };
+}
+
+function summarizeSubtreeStatus(rawNodesById, startId) {
+  let openCount = 0;
+  let errorCount = 0;
+  if (!rawNodesById || !startId) {
+    return { tone: 'tone-proven', openCount: 0, errorCount: 0 };
+  }
+  const visited = new Set();
+  const stack = [startId];
+  while (stack.length > 0) {
+    const nid = stack.pop();
+    if (!nid || visited.has(nid)) continue;
+    visited.add(nid);
+    const cur = rawNodesById.get(nid);
+    if (!cur) continue;
+    if (cur.hasError || cur.status === 'error') errorCount++;
+    else if (cur.status === 'open') openCount++;
+    if (Array.isArray(cur.premiseIds)) {
+      for (let i = 0; i < cur.premiseIds.length; i++) {
+        stack.push(cur.premiseIds[i]);
+      }
+    }
+  }
+  const tone = errorCount > 0 ? 'tone-error' : (openCount > 0 ? 'tone-open' : 'tone-proven');
+  return { tone, openCount, errorCount };
+}
+
+function buildInspectorBranchesHTML(node, rawNodesById) {
+  const pids = Array.isArray(node.premiseIds) ? node.premiseIds : [];
+  if (pids.length < 2) return '';
+
+  const children = pids
+    .map((pid) => rawNodesById?.get(pid) || state.scene?.nodesById.get(pid) || null)
+    .filter(Boolean);
+  if (children.length < 2) return '';
+
+  const goalSet = new Set(children.map((ch) => String(ch.goal || '').trim()));
+  const siblingsShareGoal = goalSet.size < children.length;
+
+  const newNameSigs = children.map((ch) =>
+    (ch.hypotheses || []).filter((h) => h.isNew).map((h) => h.name).join(',')
+  );
+  const nonEmptySigs = newNameSigs.filter(Boolean);
+  const siblingsShareNewNames = new Set(nonEmptySigs).size < nonEmptySigs.length;
+
+  const rowsHtml = children.map((ch, idx) => {
+    const sub = summarizeSubtreeStatus(rawNodesById, ch.id);
+    let label = String(ch.branchLabel || '').trim();
+    if (!label) {
+      const newHyps = (ch.hypotheses || []).filter((h) => h.isNew);
+      if (newHyps.length > 0 && (siblingsShareGoal || node.ruleKind === 'structural')) {
+        const desc = newHyps.slice(0, 2).map((h) =>
+          siblingsShareNewNames ? `${h.name} : ${h.type}` : h.name
+        ).join(', ');
+        const suffix = newHyps.length > 2 ? ', …' : '';
+        label = `· ${idx + 1} (${desc}${suffix})`;
+      } else {
+        label = `· ${idx + 1}`;
+      }
+    }
+
+    let iconHtml = `<svg class="ui-icon" width="12" height="12" aria-hidden="true"><use href="#ico-check"></use></svg>`;
+    let srStateHtml = `<span class="visually-hidden">Proven, </span>`;
+    let pillHtml = '';
+    if (sub.tone === 'tone-error') {
+      iconHtml = `<span aria-hidden="true">!</span>`;
+      srStateHtml = '';
+      pillHtml = `<span class="insp-branch-pill tone-error">${sub.errorCount > 1 ? `${sub.errorCount} err` : 'error'}</span>`;
+    } else if (sub.tone === 'tone-open') {
+      iconHtml = `<svg class="ui-icon" width="12" height="12" aria-hidden="true"><use href="#ico-open-goal"></use></svg>`;
+      srStateHtml = '';
+      pillHtml = `<span class="insp-branch-pill tone-open">${sub.openCount > 1 ? `${sub.openCount} open` : 'open'}</span>`;
+    }
+
+    const locHtml = ch.sourceLine > 0
+      ? `<span class="insp-branch-loc">L${ch.sourceLine}</span>`
+      : '';
+
+    return `<li class="insp-branch-item">
+      <button type="button" class="insp-branch-btn" data-insp-branch-node="${escapeHTML(ch.id)}">
+        <span class="insp-branch-icon ${sub.tone}">${iconHtml}</span>
+        ${srStateHtml}
+        <span class="insp-branch-label">${escapeHTML(label)}</span>
+        <span class="insp-branch-sep" aria-hidden="true">→</span>
+        <span class="insp-branch-goal">⊢ ${formatFormulaHTML(ch.goal)}</span>
+        ${pillHtml}
+        ${locHtml}
+      </button>
+    </li>`;
+  }).join('');
+
+  return `<ul class="insp-branch-list" role="list" aria-label="Premise branches">${rowsHtml}</ul>`;
 }
 
 function renderInspector(node) {
@@ -7225,6 +7634,27 @@ function renderInspector(node) {
     `;
   }
 
+  const activeProfile = sourceStudio?.profile || resolveLanguageProfile({
+    language: state.forest?.language,
+    filename: state.forest?.filename,
+  });
+  const rawTree = state.forest?.trees?.find((t) => t.id === node.treeId) || null;
+  const rawNodesById = rawTree?.nodes
+    ? new Map(rawTree.nodes.map((n) => [n.id, n]))
+    : null;
+  const ownTactic = String(node.rawTactic || node.tactic || '').trim();
+  const formattedTactic = formatStepTacticDisplay(ownTactic, activeProfile);
+  const badgeMeta = formatInspectorRuleBadge(node, ownTactic);
+  const badgeTone = badgeMeta.isMuted ? 'tone-muted' : statusTone;
+  const isScrollableRulePre = formattedTactic.split('\n').length > 5 || formattedTactic.length > 220;
+  const rulePreA11yAttrs = isScrollableRulePre
+    ? ' role="region" aria-label="Inference tactic code" tabindex="0"'
+    : '';
+  const codeDisplayHtml = formattedTactic
+    ? highlightInspectorCodeHTML(formattedTactic, activeProfile)
+    : `<span class="syn-comment">${escapeHTML(node.treeName || 'declaration')}</span>`;
+  const branchesHtml = buildInspectorBranchesHTML(node, rawNodesById);
+
   let editSectionHtml = '';
   if (canMut && node.canEdit) {
     const chipsHtml = (node.actions || []).map((act, idx) => `
@@ -7262,9 +7692,10 @@ function renderInspector(node) {
          </form>`
       : '';
 
+    const singleLineOwnTac = ownTactic.replace(/\s+/g, ' ').trim();
     const prefillTac = state.ui.lastFailedTactic?.nodeId === node.id
       ? state.ui.lastFailedTactic.tactic
-      : (hasErr && node.ruleKind !== 'open' ? node.rawTactic : '');
+      : (hasErr && node.ruleKind !== 'open' ? (singleLineOwnTac || node.tactic || '') : '');
     const ariaInvalidAttr = hasErr
       ? ' aria-invalid="true" aria-describedby="insp-kernel-error"'
       : ' aria-invalid="false"';
@@ -7335,7 +7766,13 @@ function renderInspector(node) {
         <svg class="ui-icon" width="12" height="12" aria-hidden="true"><use href="#${statusIconId}"></use></svg>
         <span>Rule · ${escapeHTML(meta.label)}</span>
       </span>
-      <div class="insp-code">${escapeHTML(node.ruleName)} &nbsp;—&nbsp; ${escapeHTML(node.rawTactic)}</div>
+      <div class="insp-rule-card">
+        <div class="insp-rule-step">
+          <span class="insp-rule-badge" data-tone="${badgeTone}">${escapeHTML(badgeMeta.label)}</span>
+          <pre class="insp-rule-pre"${rulePreA11yAttrs}><code class="insp-rule-code">${codeDisplayHtml}</code></pre>
+        </div>
+        ${branchesHtml}
+      </div>
       ${lemmaRefsHtml}
       ${actionsRow}
     </div>

@@ -132,6 +132,11 @@ type Store interface {
 	AllowPublicListing() bool
 	GetWorkspaceMeta(wsID string) (WorkspaceMeta, bool)
 	ListWorkspaces(p Principal) ([]WorkspaceMeta, error)
+	QueryWorkspaces(p Principal, opts WorkspaceQueryOptions) (*WorkspaceQueryResult, error)
+	GetUserWorkspacePrefs(userID string) UserWorkspacePrefs
+	UpdateUserWorkspacePrefs(userID string, upd UserWorkspacePrefsUpdate) (UserWorkspacePrefs, error)
+	ReadCachedWorkspaceForest(wsID, relPath string) (json.RawMessage, bool)
+	WriteCachedWorkspaceForest(wsID, requestedEnvID, relPath, inputSignature string, forest *prover.ProofForest) error
 	CreateWorkspace(ownerID, title string) (*WorkspaceSnapshot, error)
 	CreateWorkspaceWithEnvironment(ownerID, title, envID, starterPath, starterSource string) (*WorkspaceSnapshot, error)
 	ForkWorkspace(sourceWsID, newOwnerID, customTitle, activeFile string, overrides []BatchFileUpdate) (*WorkspaceSnapshot, error)
@@ -172,6 +177,7 @@ type WorkspaceStore struct {
 	metaIndex      map[string]WorkspaceMeta
 	wsLocks        map[string]*sync.RWMutex
 	reservedOwners map[string]string
+	prefsMu        sync.Mutex
 }
 
 func defaultTemplates() []WorkspaceTemplate {
@@ -339,7 +345,7 @@ func (s *WorkspaceStore) initVirtualSystemSamples() error {
 			Description: tmpl.Description,
 			TemplateID:  tmpl.ID,
 			OwnerID:     OwnerSystem,
-			Visibility:  VisibilityUnlisted,
+			Visibility:  VisibilityPublic,
 			ActiveFile:  active,
 			FileCount:   len(files),
 			UpdatedAt:   nowStr,
@@ -391,16 +397,31 @@ func CanWriteWorkspace(meta WorkspaceMeta, p Principal) bool {
 
 // CanReadWorkspace reports whether principal `p` may read `meta` (and its dependency files).
 func CanReadWorkspace(meta WorkspaceMeta, p Principal) bool {
-	if !p.CanExecute {
-		return false
-	}
 	if CanWriteWorkspace(meta, p) {
 		return true
 	}
 	if meta.OwnerID == OwnerSystem {
-		return true
+		return p.CanExecute
 	}
-	return meta.Visibility == VisibilityUnlisted || meta.Visibility == VisibilityPublic
+	normVis, err := NormalizeVisibility(meta.Visibility)
+	if err != nil {
+		return false
+	}
+	if p.Authenticated {
+		return p.CanExecute && (normVis == VisibilityMembers || normVis == VisibilityPublic)
+	}
+	// Unauthenticated callers may only read explicit `public` user workspaces via direct link.
+	return normVis == VisibilityPublic
+}
+
+// CanStaticPublicReadWorkspace reports whether an unauthenticated caller without `CanExecute`
+// may view `meta` as a zero-compute static public link (`?ws=<id>`).
+func CanStaticPublicReadWorkspace(meta WorkspaceMeta, allowPublicListing bool) bool {
+	if !allowPublicListing || meta.OwnerID == "" || meta.OwnerID == OwnerSystem {
+		return false
+	}
+	normVis, err := NormalizeVisibility(meta.Visibility)
+	return err == nil && normVis == VisibilityPublic
 }
 
 func derivePublicOwnerLabel(ownerID string) string {
@@ -418,19 +439,23 @@ func derivePublicOwnerLabel(ownerID string) string {
 }
 
 // AnnotateMetaForPrincipal computes `CanWrite` for `p`, redacts other users' raw `OwnerID` PII,
-// and attaches a domain-stripped `OwnerLabel` on `public` workspaces for signed-in peers.
+// and attaches a domain-stripped `OwnerLabel` on `members`/`public` workspaces for signed-in peers.
 func AnnotateMetaForPrincipal(meta WorkspaceMeta, p Principal) WorkspaceMeta {
 	meta.CanWrite = CanWriteWorkspace(meta, p)
 	meta.OwnerLabel = ""
 	if meta.Visibility == "" {
 		if meta.OwnerID == OwnerSystem {
-			meta.Visibility = VisibilityUnlisted
+			meta.Visibility = VisibilityPublic
 		} else {
 			meta.Visibility = VisibilityPrivate
 		}
+	} else if normVis, err := NormalizeVisibility(meta.Visibility); err == nil {
+		meta.Visibility = normVis
+	} else {
+		meta.Visibility = VisibilityPrivate
 	}
 	if meta.OwnerID != OwnerSystem && meta.OwnerID != OwnerLocal && !meta.CanWrite {
-		if meta.Visibility == VisibilityPublic && p.Authenticated {
+		if (meta.Visibility == VisibilityMembers || meta.Visibility == VisibilityPublic) && p.Authenticated {
 			meta.OwnerLabel = derivePublicOwnerLabel(meta.OwnerID)
 		}
 		meta.OwnerID = ""
@@ -611,6 +636,7 @@ func (s *WorkspaceStore) reserveNewWorkspaceLock(preferred, ownerID string) (str
 	abort := func() {
 		_ = os.RemoveAll(wsDir)
 		_ = removeExternalProjectMetaFile(wsDir, wsID)
+	_ = s.removeWorkspaceForestCacheDir(wsID)
 		s.indexMu.Lock()
 		delete(s.reservedOwners, wsID)
 		delete(s.wsLocks, wsID)
@@ -682,8 +708,12 @@ func (s *WorkspaceStore) bootstrapIndex() error {
 					continue
 				}
 			}
+			rawVis := strings.ToLower(strings.TrimSpace(meta.Visibility))
 			if normVis, vErr := NormalizeVisibility(meta.Visibility); vErr == nil {
 				meta.Visibility = normVis
+				if rawVis == VisibilityUnlisted && !s.readOnlyDisk {
+					_ = writeProjectMetaFile(wsDir, meta)
+				}
 			} else {
 				meta.Visibility = VisibilityPrivate
 			}
@@ -1224,41 +1254,11 @@ func (s *WorkspaceStore) readWorkspaceSourcesOnly(wsDir string) (map[string]stri
 }
 
 func (s *WorkspaceStore) ListWorkspaces(p Principal) ([]WorkspaceMeta, error) {
-	var owned []WorkspaceMeta
-	var sharedPublic []WorkspaceMeta
-	s.indexMu.RLock()
-	for _, meta := range s.metaIndex {
-		if CanWriteWorkspace(meta, p) {
-			owned = append(owned, AnnotateMetaForPrincipal(meta, p))
-		} else if s.sharedMode && s.allowPublicListing && meta.Visibility == VisibilityPublic && meta.OwnerID != OwnerSystem {
-			sharedPublic = append(sharedPublic, AnnotateMetaForPrincipal(meta, p))
-		}
+	res, err := s.QueryWorkspaces(p, WorkspaceQueryOptions{Scope: "quick"})
+	if err != nil {
+		return nil, err
 	}
-	s.indexMu.RUnlock()
-
-	sortByUpdatedDesc := func(items []WorkspaceMeta) {
-		sort.Slice(items, func(i, j int) bool {
-			if items[i].UpdatedAt != items[j].UpdatedAt {
-				return items[i].UpdatedAt > items[j].UpdatedAt
-			}
-			return items[i].ID < items[j].ID
-		})
-	}
-	sortByUpdatedDesc(owned)
-	sortByUpdatedDesc(sharedPublic)
-	if s.maxPublicListed > 0 && len(sharedPublic) > s.maxPublicListed {
-		sharedPublic = sharedPublic[:s.maxPublicListed]
-	}
-
-	out := make([]WorkspaceMeta, 0, len(owned)+len(sharedPublic)+len(s.systemOrder))
-	out = append(out, owned...)
-	out = append(out, sharedPublic...)
-	for _, slug := range s.systemOrder {
-		if sysSnap, ok := s.systemSnaps[slug]; ok {
-			out = append(out, AnnotateMetaForPrincipal(sysSnap.WorkspaceMeta, p))
-		}
-	}
-	return out, nil
+	return res.Workspaces, nil
 }
 
 func (s *WorkspaceStore) CreateWorkspace(ownerID, title string) (*WorkspaceSnapshot, error) {
@@ -1510,7 +1510,7 @@ func (s *WorkspaceStore) UpdateWorkspaceMetaWithEnvironment(wsID, newTitle, acti
 		if vErr != nil {
 			return nil, vErr
 		}
-		if normVis == VisibilityPublic && !s.allowPublicListing {
+		if (normVis == VisibilityMembers || normVis == VisibilityPublic) && !s.allowPublicListing {
 			return nil, ErrPublicListingDisabled
 		}
 		meta.Visibility = normVis
@@ -1552,6 +1552,7 @@ func (s *WorkspaceStore) DeleteWorkspace(wsID string) error {
 		return err
 	}
 	_ = removeExternalProjectMetaFile(wsDir, wsID)
+	_ = s.removeWorkspaceForestCacheDir(wsID)
 
 	s.indexMu.Lock()
 	delete(s.metaIndex, wsID)

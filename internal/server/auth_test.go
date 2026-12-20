@@ -1,6 +1,7 @@
 package server
 
 import (
+	"archive/zip"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -236,6 +237,8 @@ func TestExhaustiveAPIRouteAuthorizationMatrix(t *testing.T) {
 		"POST /api/workspaces":                       PolicyPersist,
 		"POST /api/workspaces/import":                PolicyPersist,
 		"POST /api/workspaces/clone":                 PolicyPersist,
+		"GET /api/user/workspace-prefs":              PolicyPersist,
+		"PUT /api/user/workspace-prefs":              PolicyPersist,
 		"GET /api/workspaces/{ws}":                   PolicyWorkspaceRead,
 		"POST /api/workspaces/{ws}/fork":             PolicyWorkspaceFork,
 		"PATCH /api/workspaces/{ws}":                 PolicyWorkspaceOwner,
@@ -244,7 +247,7 @@ func TestExhaustiveAPIRouteAuthorizationMatrix(t *testing.T) {
 		"POST /api/workspaces/{ws}/rename":           PolicyWorkspaceOwner,
 		"DELETE /api/workspaces/{ws}/file":           PolicyWorkspaceOwner,
 		"GET /api/workspaces/{ws}/export-zip":        PolicyWorkspaceRead,
-		"GET /api/workspaces/{ws}/git/status":        PolicyWorkspaceRead,
+		"GET /api/workspaces/{ws}/git/status":        PolicyWorkspaceExecuteRead,
 		"POST /api/workspaces/{ws}/git/init":         PolicyWorkspaceOwner,
 		"POST /api/workspaces/{ws}/git/config":       PolicyWorkspaceOwner,
 		"POST /api/workspaces/{ws}/git/deploy-key":   PolicyWorkspaceOwner,
@@ -321,19 +324,33 @@ func TestExhaustiveAPIRouteAuthorizationMatrix(t *testing.T) {
 	}
 
 	wsPriv := createForAlice("Alice Secret Proof")
-	wsUnlisted := createForAlice("Alice Shared Exercise")
+	wsMembers := createForAlice("Alice Members Exercise")
+	wsPublic := createForAlice("Alice Public Exercise")
 
+	// Legacy `"unlisted"` payload transparently migrates to `VisibilityMembers` (`"members"`).
 	recVis := httptest.NewRecorder()
-	mux.ServeHTTP(recVis, newProxyReq(t, http.MethodPatch, "/api/workspaces/"+wsUnlisted.ID, "alice@example.edu", map[string]string{
+	mux.ServeHTTP(recVis, newProxyReq(t, http.MethodPatch, "/api/workspaces/"+wsMembers.ID, "alice@example.edu", map[string]string{
 		"visibility": "unlisted",
 	}))
 	if recVis.Code != http.StatusOK {
-		t.Fatalf("Alice toggle unlisted failed: %d %s", recVis.Code, recVis.Body.String())
+		t.Fatalf("Alice toggle members (via legacy unlisted) failed: %d %s", recVis.Code, recVis.Body.String())
+	}
+	var migratedSnap WorkspaceSnapshot
+	_ = json.Unmarshal(recVis.Body.Bytes(), &migratedSnap)
+	if migratedSnap.Visibility != VisibilityMembers {
+		t.Fatalf("expected legacy 'unlisted' to normalize to %q, got %q", VisibilityMembers, migratedSnap.Visibility)
 	}
 
-	// 1. `GET /api/workspaces` visibility isolation:
-	//    - Alice sees her 2 workspaces + 5 system samples.
-	//    - Bob and Guest see ONLY the 5 system samples (neither `wsPriv` nor `wsUnlisted` leaks into others' lists).
+	recPubVis := httptest.NewRecorder()
+	mux.ServeHTTP(recPubVis, newProxyReq(t, http.MethodPatch, "/api/workspaces/"+wsPublic.ID, "alice@example.edu", map[string]string{
+		"visibility": VisibilityPublic,
+	}))
+	if recPubVis.Code != http.StatusOK {
+		t.Fatalf("Alice toggle public failed: %d %s", recPubVis.Code, recPubVis.Body.String())
+	}
+
+	// 1. `GET /api/workspaces` (Quick Switcher) isolation:
+	//    - Bob and Guest see ONLY the 5 system samples (none of Alice's unpinned workspaces flood others' Quick Switcher).
 	for _, caller := range []string{"bob@example.edu", ""} {
 		recList := httptest.NewRecorder()
 		mux.ServeHTTP(recList, newProxyReq(t, http.MethodGet, "/api/workspaces", caller, nil))
@@ -350,13 +367,25 @@ func TestExhaustiveAPIRouteAuthorizationMatrix(t *testing.T) {
 			t.Fatalf("caller %q expected 5 system samples only, got %d: %+v", caller, len(payload.Workspaces), payload.Workspaces)
 		}
 		for _, w := range payload.Workspaces {
-			if w.ID == wsPriv.ID || w.ID == wsUnlisted.ID {
-				t.Fatalf("caller %q leaked Alice workspace %q in list", caller, w.ID)
+			if w.ID == wsPriv.ID || w.ID == wsMembers.ID || w.ID == wsPublic.ID {
+				t.Fatalf("caller %q leaked Alice workspace %q in quick list", caller, w.ID)
 			}
 			if w.CanWrite || w.OwnerID != OwnerSystem {
 				t.Fatalf("expected read-only system sample for %q, got %+v", caller, w)
 			}
 		}
+	}
+
+	// Guest cannot read Alice's `members` workspace (`404` in playground mode), whereas Bob can (`200`).
+	recGuestMembers := httptest.NewRecorder()
+	mux.ServeHTTP(recGuestMembers, newProxyReq(t, http.MethodGet, "/api/workspaces/"+wsMembers.ID, "", nil))
+	if recGuestMembers.Code != http.StatusNotFound {
+		t.Fatalf("expected guest GET on members workspace to return 404, got %d", recGuestMembers.Code)
+	}
+	recBobMembers := httptest.NewRecorder()
+	mux.ServeHTTP(recBobMembers, newProxyReq(t, http.MethodGet, "/api/workspaces/"+wsMembers.ID, "bob@example.edu", nil))
+	if recBobMembers.Code != http.StatusOK {
+		t.Fatalf("expected signed-in Bob GET on members workspace to return 200, got %d", recBobMembers.Code)
 	}
 
 	// 2. Every route touching Alice's `private` workspace returns `404` for Bob and Guest (zero existence oracle, zero worker dispatch).
@@ -408,15 +437,15 @@ func TestExhaustiveAPIRouteAuthorizationMatrix(t *testing.T) {
 		t.Fatalf("expected 0 worker dispatches on rejected private workspace probes, got %d", gotCalls)
 	}
 
-	// 3. System sample (`01-logic`) and Alice's `unlisted` workspace (`wsUnlisted`) for Bob & Guest:
-	//    - Readable (`200`), `canWrite == false`, raw `ownerId` redacted on `wsUnlisted`.
+	// 3. System sample (`01-logic`) and Alice's `public` workspace (`wsPublic`) for Bob & Guest:
+	//    - Readable (`200`), `canWrite == false`, raw `ownerId` redacted on `wsPublic`.
 	//    - Stateless `mutate` succeeds (`200`, `persisted == false`) without touching Alice's disk file.
 	//    - Write endpoints return `403 Forbidden`.
-	origUnlistedDisk, err := os.ReadFile(filepath.Join(wsRoot, wsUnlisted.ID, "Main.lean"))
+	origPublicDisk, err := os.ReadFile(filepath.Join(wsRoot, wsPublic.ID, "Main.lean"))
 	if err != nil {
-		t.Fatalf("read Alice unlisted Main.lean: %v", err)
+		t.Fatalf("read Alice public Main.lean: %v", err)
 	}
-	for _, readableID := range []string{"01-logic", wsUnlisted.ID} {
+	for _, readableID := range []string{"01-logic", wsPublic.ID} {
 		for _, caller := range []string{"bob@example.edu", ""} {
 			recGet := httptest.NewRecorder()
 			mux.ServeHTTP(recGet, newProxyReq(t, http.MethodGet, "/api/workspaces/"+readableID, caller, nil))
@@ -430,8 +459,8 @@ func TestExhaustiveAPIRouteAuthorizationMatrix(t *testing.T) {
 			if snap.CanWrite {
 				t.Fatalf("caller %q expected canWrite=false on %s", caller, readableID)
 			}
-			if readableID == wsUnlisted.ID && snap.OwnerID != "" {
-				t.Fatalf("expected Alice ownerId PII to be redacted for %q on unlisted workspace, got %q", caller, snap.OwnerID)
+			if readableID == wsPublic.ID && snap.OwnerID != "" {
+				t.Fatalf("expected Alice ownerId PII to be redacted for %q on public workspace, got %q", caller, snap.OwnerID)
 			}
 
 			// Stateless `POST /api/mutate` (`add_theorem`) works in memory (`persisted: false`) without modifying disk.
@@ -474,7 +503,7 @@ func TestExhaustiveAPIRouteAuthorizationMatrix(t *testing.T) {
 					t.Fatalf("caller %q %s %s got %d (%s), want 403", caller, wr.method, wr.path, recW.Code, recW.Body.String())
 				}
 			}
-			// Bob attempting `POST /api/workspaces/import` targeting `01-logic` or Alice's `wsUnlisted` returns `403`.
+			// Bob attempting `POST /api/workspaces/import` targeting `01-logic` or Alice's `wsPublic` returns `403`.
 			if caller == "bob@example.edu" {
 				recImpZip := httptest.NewRecorder()
 				mux.ServeHTTP(recImpZip, newProxyReq(t, http.MethodPost, "/api/workspaces/import?targetWs="+readableID, caller, []byte("not-even-a-zip")))
@@ -492,18 +521,18 @@ func TestExhaustiveAPIRouteAuthorizationMatrix(t *testing.T) {
 			}
 		}
 	}
-	afterUnlistedDisk, err := os.ReadFile(filepath.Join(wsRoot, wsUnlisted.ID, "Main.lean"))
+	afterPublicDisk, err := os.ReadFile(filepath.Join(wsRoot, wsPublic.ID, "Main.lean"))
 	if err != nil {
-		t.Fatalf("re-read Alice unlisted Main.lean: %v", err)
+		t.Fatalf("re-read Alice public Main.lean: %v", err)
 	}
-	if !bytes.Equal(origUnlistedDisk, afterUnlistedDisk) {
-		t.Fatalf("Alice unlisted Main.lean was mutated on disk by non-owner")
+	if !bytes.Equal(origPublicDisk, afterPublicDisk) {
+		t.Fatalf("Alice public Main.lean was mutated on disk by non-owner")
 	}
 
-	// 3b. Owner file mutations (`PUT .../files`, `POST .../rename`, `DELETE .../file`) on `wsUnlisted`
-	//     preserve `Visibility == "unlisted"` and `OwnerID == "alice@example.edu"`.
+	// 3b. Owner file mutations (`PUT .../files`, `POST .../rename`, `DELETE .../file`) on `wsMembers`
+	//     preserve `Visibility == "members"` and `OwnerID == "alice@example.edu"`.
 	recAliceBatch := httptest.NewRecorder()
-	mux.ServeHTTP(recAliceBatch, newProxyReq(t, http.MethodPut, "/api/workspaces/"+wsUnlisted.ID+"/files", "alice@example.edu", map[string]any{
+	mux.ServeHTTP(recAliceBatch, newProxyReq(t, http.MethodPut, "/api/workspaces/"+wsMembers.ID+"/files", "alice@example.edu", map[string]any{
 		"files": []map[string]any{
 			{"path": "Main.lean", "source": "theorem main_ok : True := trivial\n"},
 			{"path": "Extra.lean", "source": "theorem extra_ok : True := trivial\n"},
@@ -513,7 +542,7 @@ func TestExhaustiveAPIRouteAuthorizationMatrix(t *testing.T) {
 		t.Fatalf("Alice batch save failed: %d %s", recAliceBatch.Code, recAliceBatch.Body.String())
 	}
 	recAliceRen := httptest.NewRecorder()
-	mux.ServeHTTP(recAliceRen, newProxyReq(t, http.MethodPost, "/api/workspaces/"+wsUnlisted.ID+"/rename", "alice@example.edu", map[string]string{
+	mux.ServeHTTP(recAliceRen, newProxyReq(t, http.MethodPost, "/api/workspaces/"+wsMembers.ID+"/rename", "alice@example.edu", map[string]string{
 		"oldPath": "Extra.lean",
 		"newPath": "RenamedExtra.lean",
 	}))
@@ -521,7 +550,7 @@ func TestExhaustiveAPIRouteAuthorizationMatrix(t *testing.T) {
 		t.Fatalf("Alice rename failed: %d %s", recAliceRen.Code, recAliceRen.Body.String())
 	}
 	recAliceDel := httptest.NewRecorder()
-	mux.ServeHTTP(recAliceDel, newProxyReq(t, http.MethodDelete, "/api/workspaces/"+wsUnlisted.ID+"/file?path=RenamedExtra.lean", "alice@example.edu", nil))
+	mux.ServeHTTP(recAliceDel, newProxyReq(t, http.MethodDelete, "/api/workspaces/"+wsMembers.ID+"/file?path=RenamedExtra.lean", "alice@example.edu", nil))
 	if recAliceDel.Code != http.StatusOK {
 		t.Fatalf("Alice delete file failed: %d %s", recAliceDel.Code, recAliceDel.Body.String())
 	}
@@ -529,13 +558,13 @@ func TestExhaustiveAPIRouteAuthorizationMatrix(t *testing.T) {
 	if err := json.Unmarshal(recAliceDel.Body.Bytes(), &afterLifeSnap); err != nil {
 		t.Fatalf("decode Alice snapshot after lifecycle: %v", err)
 	}
-	if afterLifeSnap.Visibility != VisibilityUnlisted || afterLifeSnap.OwnerID != "alice@example.edu" || !afterLifeSnap.CanWrite {
-		t.Fatalf("expected unlisted visibility & Alice ownership preserved across save/rename/delete, got %+v", afterLifeSnap.WorkspaceMeta)
+	if afterLifeSnap.Visibility != VisibilityMembers || afterLifeSnap.OwnerID != "alice@example.edu" || !afterLifeSnap.CanWrite {
+		t.Fatalf("expected members visibility & Alice ownership preserved across save/rename/delete, got %+v", afterLifeSnap.WorkspaceMeta)
 	}
 	recBobStillReads := httptest.NewRecorder()
-	mux.ServeHTTP(recBobStillReads, newProxyReq(t, http.MethodGet, "/api/workspaces/"+wsUnlisted.ID, "bob@example.edu", nil))
+	mux.ServeHTTP(recBobStillReads, newProxyReq(t, http.MethodGet, "/api/workspaces/"+wsMembers.ID, "bob@example.edu", nil))
 	if recBobStillReads.Code != http.StatusOK {
-		t.Fatalf("expected wsUnlisted to remain link-readable for Bob after owner file ops, got %d", recBobStillReads.Code)
+		t.Fatalf("expected wsMembers to remain readable for Bob after owner file ops, got %d", recBobStillReads.Code)
 	}
 
 	// 4. Bob forks `01-logic` with unsaved playground edits -> creates a `private`, `canWrite=true`, `ws_<32hex>` workspace owned by Bob.
@@ -819,15 +848,15 @@ func TestProxyAuthNavigationURLsAndPublicVisibility(t *testing.T) {
 	}
 
 	wsPriv := createFor("alice@example.edu", "Alice Secret Research")
-	wsUnlisted := createFor("alice@example.edu", "Alice Unlisted Draft")
+	wsMembers := createFor("alice@example.edu", "Alice Members Draft")
 	wsPub := createFor("alice@example.edu", "Course Exercise 01")
 
-	recSetUnlisted := httptest.NewRecorder()
-	mux.ServeHTTP(recSetUnlisted, newProxyReq(t, http.MethodPatch, "/api/workspaces/"+wsUnlisted.ID, "alice@example.edu", map[string]string{
-		"visibility": "unlisted",
+	recSetMembers := httptest.NewRecorder()
+	mux.ServeHTTP(recSetMembers, newProxyReq(t, http.MethodPatch, "/api/workspaces/"+wsMembers.ID, "alice@example.edu", map[string]string{
+		"visibility": "members",
 	}))
-	if recSetUnlisted.Code != http.StatusOK {
-		t.Fatalf("set unlisted: %d %s", recSetUnlisted.Code, recSetUnlisted.Body.String())
+	if recSetMembers.Code != http.StatusOK {
+		t.Fatalf("set members: %d %s", recSetMembers.Code, recSetMembers.Body.String())
 	}
 
 	recSetPub := httptest.NewRecorder()
@@ -838,53 +867,78 @@ func TestProxyAuthNavigationURLsAndPublicVisibility(t *testing.T) {
 		t.Fatalf("set public: %d %s", recSetPub.Code, recSetPub.Body.String())
 	}
 
-	// 4. Bob lists workspaces: sees `wsPub` (read-only, raw email redacted, `ownerLabel == "alice"`),
-	//    does NOT see `wsPriv` or `wsUnlisted` in list, cannot mutate `wsPub`, and forks `wsPub` into a `private` copy.
-	recBobList := httptest.NewRecorder()
-	mux.ServeHTTP(recBobList, newProxyReq(t, http.MethodGet, "/api/workspaces", "bob@example.edu", nil))
-	if recBobList.Code != http.StatusOK {
-		t.Fatalf("Bob list workspaces: %d %s", recBobList.Code, recBobList.Body.String())
+	// 4. Bob's Quick Switcher (`GET /api/workspaces`) contains zero unpinned workspaces from Alice,
+	//    while `GET /api/workspaces?scope=portal` lists BOTH `wsMembers` and `wsPub` (with `ownerLabel == "alice"` and raw email redacted),
+	//    and omits `wsPriv`.
+	recBobQuick := httptest.NewRecorder()
+	mux.ServeHTTP(recBobQuick, newProxyReq(t, http.MethodGet, "/api/workspaces", "bob@example.edu", nil))
+	if recBobQuick.Code != http.StatusOK {
+		t.Fatalf("Bob quick list workspaces: %d %s", recBobQuick.Code, recBobQuick.Body.String())
 	}
-	var bobList struct {
-		Workspaces []WorkspaceMeta `json:"workspaces"`
+	var bobQuick WorkspaceQueryResult
+	_ = json.Unmarshal(recBobQuick.Body.Bytes(), &bobQuick)
+	for _, w := range bobQuick.Workspaces {
+		if w.ID == wsPriv.ID || w.ID == wsMembers.ID || w.ID == wsPub.ID {
+			t.Fatalf("Bob quick switcher leaked unpinned Alice workspace %q", w.ID)
+		}
 	}
-	_ = json.Unmarshal(recBobList.Body.Bytes(), &bobList)
+	if bobQuick.PortalTotal != 2 {
+		t.Fatalf("expected Bob portalTotal=2 (wsMembers + wsPub), got %d", bobQuick.PortalTotal)
+	}
 
-	var sawPub *WorkspaceMeta
-	for i := range bobList.Workspaces {
-		w := &bobList.Workspaces[i]
-		if w.ID == wsPriv.ID || w.ID == wsUnlisted.ID {
-			t.Fatalf("Bob workspace list leaked non-public workspace %q (%s)", w.ID, w.Visibility)
+	recBobPortal := httptest.NewRecorder()
+	mux.ServeHTTP(recBobPortal, newProxyReq(t, http.MethodGet, "/api/workspaces?scope=portal", "bob@example.edu", nil))
+	if recBobPortal.Code != http.StatusOK {
+		t.Fatalf("Bob portal list workspaces: %d %s", recBobPortal.Code, recBobPortal.Body.String())
+	}
+	var bobPortal WorkspaceQueryResult
+	_ = json.Unmarshal(recBobPortal.Body.Bytes(), &bobPortal)
+
+	var sawMembers, sawPub *WorkspaceMeta
+	for i := range bobPortal.Workspaces {
+		w := &bobPortal.Workspaces[i]
+		if w.ID == wsPriv.ID {
+			t.Fatalf("Bob portal leaked private workspace %q", w.ID)
+		}
+		if w.ID == wsMembers.ID {
+			sawMembers = w
 		}
 		if w.ID == wsPub.ID {
 			sawPub = w
 		}
 	}
-	if sawPub == nil {
-		t.Fatalf("expected Bob to discover Alice's public workspace %q in GET /api/workspaces", wsPub.ID)
+	if sawMembers == nil || sawPub == nil {
+		t.Fatalf("expected Bob portal to discover both wsMembers and wsPub, got %+v", bobPortal.Workspaces)
+	}
+	if sawMembers.CanWrite || sawMembers.OwnerID != "" || sawMembers.OwnerLabel != "alice" || sawMembers.Visibility != VisibilityMembers {
+		t.Fatalf("unexpected members workspace metadata for Bob: %+v", *sawMembers)
 	}
 	if sawPub.CanWrite || sawPub.OwnerID != "" || sawPub.OwnerLabel != "alice" || sawPub.Visibility != VisibilityPublic {
-		t.Fatalf("unexpected public workspace metadata for signed-in peer Bob: %+v", *sawPub)
+		t.Fatalf("unexpected public workspace metadata for Bob: %+v", *sawPub)
 	}
 
-	// Guest lists workspaces: sees `wsPub` with BOTH `OwnerID` and `OwnerLabel` empty (zero user handle leak to anonymous visitors).
-	recGuestList := httptest.NewRecorder()
-	mux.ServeHTTP(recGuestList, newProxyReq(t, http.MethodGet, "/api/workspaces", "", nil))
-	var guestList struct {
-		Workspaces []WorkspaceMeta `json:"workspaces"`
-	}
-	_ = json.Unmarshal(recGuestList.Body.Bytes(), &guestList)
-	foundGuestPub := false
-	for _, w := range guestList.Workspaces {
-		if w.ID == wsPub.ID {
-			foundGuestPub = true
-			if w.OwnerID != "" || w.OwnerLabel != "" || w.CanWrite {
-				t.Fatalf("expected anonymous guest view of public workspace to redact ownerId and ownerLabel, got %+v", w)
+	// Unauthenticated Guest NEVER receives user workspaces in `GET /api/workspaces` or `scope=portal` (only Built-in Samples).
+	for _, guestURL := range []string{"/api/workspaces", "/api/workspaces?scope=portal"} {
+		recGuestList := httptest.NewRecorder()
+		mux.ServeHTTP(recGuestList, newProxyReq(t, http.MethodGet, guestURL, "", nil))
+		var guestList WorkspaceQueryResult
+		_ = json.Unmarshal(recGuestList.Body.Bytes(), &guestList)
+		for _, w := range guestList.Workspaces {
+			if w.OwnerID != OwnerSystem {
+				t.Fatalf("expected anonymous guest %s to omit all user workspaces, leaked %+v", guestURL, w)
 			}
 		}
 	}
-	if !foundGuestPub {
-		t.Fatalf("expected anonymous guest in playground mode to discover public workspace")
+	// Guest direct-link `GET /api/workspaces/{wsPub}` succeeds with both `OwnerID` and `OwnerLabel` redacted.
+	recGuestPub := httptest.NewRecorder()
+	mux.ServeHTTP(recGuestPub, newProxyReq(t, http.MethodGet, "/api/workspaces/"+wsPub.ID, "", nil))
+	if recGuestPub.Code != http.StatusOK {
+		t.Fatalf("expected guest direct link to public workspace to succeed, got %d", recGuestPub.Code)
+	}
+	var guestPubSnap WorkspaceSnapshot
+	_ = json.Unmarshal(recGuestPub.Body.Bytes(), &guestPubSnap)
+	if guestPubSnap.OwnerID != "" || guestPubSnap.OwnerLabel != "" || guestPubSnap.CanWrite {
+		t.Fatalf("expected guest direct link to redact ownerId and ownerLabel, got %+v", guestPubSnap.WorkspaceMeta)
 	}
 
 	// Bob cannot write or change visibility on Alice's public workspace (`403`), and his fork defaults to `private`.
@@ -967,42 +1021,42 @@ func TestPublicListingGovernanceAndCap(t *testing.T) {
 		t.Fatalf("expected allowPublicListing=false in /api/status, got %+v", st)
 	}
 
-	// Creating a new workspace and trying to promote it to `public` is rejected `403`, whereas `unlisted` succeeds.
+	// Creating a new workspace and trying to promote it to `public` or `members` is rejected `403` when `AllowPublicListing: false`.
 	recNew := httptest.NewRecorder()
 	muxExam.ServeHTTP(recNew, newProxyReq(t, http.MethodPost, "/api/workspaces", "alice@example.edu", map[string]string{"title": "Exam Submission"}))
 	var examWs WorkspaceSnapshot
 	_ = json.Unmarshal(recNew.Body.Bytes(), &examWs)
 
-	recPubDenied := httptest.NewRecorder()
-	muxExam.ServeHTTP(recPubDenied, newProxyReq(t, http.MethodPatch, "/api/workspaces/"+examWs.ID, "alice@example.edu", map[string]string{
-		"visibility": VisibilityPublic,
-	}))
-	if recPubDenied.Code != http.StatusForbidden {
-		t.Fatalf("expected 403 when promoting to public with AllowPublicListing=false, got %d: %s", recPubDenied.Code, recPubDenied.Body.String())
-	}
-
-	recUnlistedOK := httptest.NewRecorder()
-	muxExam.ServeHTTP(recUnlistedOK, newProxyReq(t, http.MethodPatch, "/api/workspaces/"+examWs.ID, "alice@example.edu", map[string]string{
-		"visibility": VisibilityUnlisted,
-	}))
-	if recUnlistedOK.Code != http.StatusOK {
-		t.Fatalf("expected unlisted link sharing to remain permitted, got %d: %s", recUnlistedOK.Code, recUnlistedOK.Body.String())
-	}
-
-	// Pre-existing `public` workspace on disk is omitted from Bob's and Guest's `GET /api/workspaces`,
-	// while owner Alice can still demote it back to `private`.
-	for _, actor := range []string{"bob@example.edu", ""} {
-		recList := httptest.NewRecorder()
-		muxExam.ServeHTTP(recList, newProxyReq(t, http.MethodGet, "/api/workspaces", actor, nil))
-		var listResp struct {
-			Workspaces []WorkspaceMeta `json:"workspaces"`
+	for _, deniedVis := range []string{VisibilityPublic, VisibilityMembers} {
+		recDenied := httptest.NewRecorder()
+		muxExam.ServeHTTP(recDenied, newProxyReq(t, http.MethodPatch, "/api/workspaces/"+examWs.ID, "alice@example.edu", map[string]string{
+			"visibility": deniedVis,
+		}))
+		if recDenied.Code != http.StatusForbidden {
+			t.Fatalf("expected 403 when promoting to %s with AllowPublicListing=false, got %d: %s", deniedVis, recDenied.Code, recDenied.Body.String())
 		}
-		_ = json.Unmarshal(recList.Body.Bytes(), &listResp)
-		for _, w := range listResp.Workspaces {
-			if w.ID == preExistingPub.ID {
-				t.Fatalf("expected pre-existing public workspace %q to be suppressed from listing for actor %q", preExistingPub.ID, actor)
+	}
+
+	// Pre-existing `public` workspace on disk is omitted from Bob's and Guest's `GET /api/workspaces` and `scope=portal`,
+	// AND direct link reads by peers (`Bob`) are also blocked (`404`) during exam lockdown,
+	// while owner Alice can still read and demote it back to `private`.
+	for _, actor := range []string{"bob@example.edu", ""} {
+		for _, urlPath := range []string{"/api/workspaces", "/api/workspaces?scope=portal"} {
+			recList := httptest.NewRecorder()
+			muxExam.ServeHTTP(recList, newProxyReq(t, http.MethodGet, urlPath, actor, nil))
+			var listResp WorkspaceQueryResult
+			_ = json.Unmarshal(recList.Body.Bytes(), &listResp)
+			for _, w := range listResp.Workspaces {
+				if w.ID == preExistingPub.ID {
+					t.Fatalf("expected pre-existing public workspace %q to be suppressed from %s for actor %q", preExistingPub.ID, urlPath, actor)
+				}
 			}
 		}
+	}
+	recBobDirectExam := httptest.NewRecorder()
+	muxExam.ServeHTTP(recBobDirectExam, newProxyReq(t, http.MethodGet, "/api/workspaces/"+preExistingPub.ID, "bob@example.edu", nil))
+	if recBobDirectExam.Code != http.StatusNotFound {
+		t.Fatalf("expected Bob direct GET on pre-existing public workspace with AllowPublicListing=false to return 404, got %d", recBobDirectExam.Code)
 	}
 
 	recDemote := httptest.NewRecorder()
@@ -1013,7 +1067,8 @@ func TestPublicListingGovernanceAndCap(t *testing.T) {
 		t.Fatalf("expected owner to be able to demote pre-existing public workspace to private, got %d: %s", recDemote.Code, recDemote.Body.String())
 	}
 
-	// Part B: `MaxPublicListed` caps the number of `sharedPublic` workspaces returned in `GET /api/workspaces`.
+	// Part B: `MaxPublicListed` caps the number of shared portal workspaces returned in `GET /api/workspaces?scope=portal`,
+	// while Quick Switcher (`GET /api/workspaces`) remains isolated from unpinned peer activity.
 	capRoot := t.TempDir()
 	_, muxCapped := buildAuthTestStack(t, capRoot, authCfg, StoreConfig{
 		SharedMode:      true,
@@ -1025,27 +1080,307 @@ func TestPublicListingGovernanceAndCap(t *testing.T) {
 	}
 	createPublicFor(muxCapped, "viewer@example.edu", "Viewer Own Public")
 
-	recViewerList := httptest.NewRecorder()
-	muxCapped.ServeHTTP(recViewerList, newProxyReq(t, http.MethodGet, "/api/workspaces", "viewer@example.edu", nil))
-	var cappedList struct {
-		Workspaces []WorkspaceMeta `json:"workspaces"`
-	}
-	_ = json.Unmarshal(recViewerList.Body.Bytes(), &cappedList)
-
-	ownedCount := 0
-	sharedPublicCount := 0
-	sampleCount := 0
-	for _, w := range cappedList.Workspaces {
-		switch {
-		case w.CanWrite:
-			ownedCount++
-		case w.OwnerID == OwnerSystem:
-			sampleCount++
-		default:
-			sharedPublicCount++
+	recViewerQuick := httptest.NewRecorder()
+	muxCapped.ServeHTTP(recViewerQuick, newProxyReq(t, http.MethodGet, "/api/workspaces", "viewer@example.edu", nil))
+	var quickRes WorkspaceQueryResult
+	_ = json.Unmarshal(recViewerQuick.Body.Bytes(), &quickRes)
+	for _, w := range quickRes.Workspaces {
+		if !w.CanWrite && w.OwnerID != OwnerSystem {
+			t.Fatalf("expected viewer quick switcher to contain 0 unpinned student workspaces, got %+v", w)
 		}
 	}
-	if ownedCount != 1 || sharedPublicCount != 3 || sampleCount < 5 {
-		t.Fatalf("expected 1 owned, 3 capped sharedPublic, and >=5 samples, got owned=%d shared=%d samples=%d", ownedCount, sharedPublicCount, sampleCount)
+	if quickRes.OwnedTotal != 1 || quickRes.PortalTotal != 3 {
+		t.Fatalf("expected ownedTotal=1 portalTotal=3, got owned=%d portal=%d", quickRes.OwnedTotal, quickRes.PortalTotal)
+	}
+
+	recViewerPortal := httptest.NewRecorder()
+	muxCapped.ServeHTTP(recViewerPortal, newProxyReq(t, http.MethodGet, "/api/workspaces?scope=portal", "viewer@example.edu", nil))
+	var portalRes WorkspaceQueryResult
+	_ = json.Unmarshal(recViewerPortal.Body.Bytes(), &portalRes)
+	if len(portalRes.Workspaces) != 3 || portalRes.Total != 3 {
+		t.Fatalf("expected 3 capped portal workspaces, got len=%d total=%d", len(portalRes.Workspaces), portalRes.Total)
+	}
+}
+
+func newCountingKernelFuncAdapter(calls *atomic.Int64, forceNoKern *atomic.Bool) funcAdapter {
+	return funcAdapter(func(_ context.Context, _ prover.DispatchContext, in prover.ElaborateInput) (*prover.ProofForest, error) {
+		calls.Add(1)
+		if forceNoKern != nil && forceNoKern.Load() {
+			return nil, prover.ErrWorkerUnavailable
+		}
+		return &prover.ProofForest{
+			EnvironmentID: "lean4-proof-only",
+			Language:      "lean4",
+			FileExt:       ".lean",
+			Filename:      in.Filename,
+			Source:        in.Source,
+			SourceHash:    prover.ComputeSourceHash(in.Source),
+			EngineMode:    "lean4-proof-only",
+			EngineVersion: "Lean 4.36.0",
+			Trees: []prover.DerivationTree{{
+				ID:        "tree_" + strings.TrimSuffix(filepath.Base(in.Filename), ".lean"),
+				Name:      "verified_" + filepath.Base(in.Filename),
+				DeclKind:  "theorem",
+				Statement: "True",
+				Verdict:   "verified",
+				RootID:    "n0",
+				Nodes: []*prover.DerivationNode{{
+					ID:     "n0",
+					TreeID: "tree_" + strings.TrimSuffix(filepath.Base(in.Filename), ".lean"),
+					Goal:   "True",
+					Status: "closed",
+				}},
+			}},
+			Stats: prover.ForestStats{TotalTrees: 1, TotalNodes: 1},
+		}, nil
+	})
+}
+
+func TestZeroComputePublicLinkForestCacheAndPinnedPortal(t *testing.T) {
+	wsRoot := t.TempDir()
+	closedAuth := AuthConfig{
+		Mode:                  AuthModeProxy,
+		AllowPublicPlayground: false,
+	}
+	var elabCalls1, elabCallsReboot atomic.Int64
+	var forceNoKern atomic.Bool
+	_, mux := buildAuthTestStack(t, wsRoot, closedAuth, StoreConfig{SharedMode: true}, newCountingKernelFuncAdapter(&elabCalls1, &forceNoKern))
+
+	createWs := func(user, title string) WorkspaceSnapshot {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, newProxyReq(t, http.MethodPost, "/api/workspaces", user, map[string]string{"title": title}))
+		if rec.Code != http.StatusCreated {
+			t.Fatalf("create %s: %d %s", title, rec.Code, rec.Body.String())
+		}
+		var snap WorkspaceSnapshot
+		_ = json.Unmarshal(rec.Body.Bytes(), &snap)
+		return snap
+	}
+
+	wsPriv := createWs("alice@example.edu", "Alice Private Lab Notes")
+	wsMembers := createWs("alice@example.edu", "Alice Lab Seminar Algebra")
+	wsPub := createWs("alice@example.edu", "Alice Conference Artifact")
+
+	// Alice populates 2 files in `wsPub`, promotes `wsMembers` to `members`, and `wsPub` to `public` (warming both files into `.forest-cache`).
+	recSave := httptest.NewRecorder()
+	mux.ServeHTTP(recSave, newProxyReq(t, http.MethodPut, "/api/workspaces/"+wsPub.ID+"/files", "alice@example.edu", map[string]any{
+		"files": []map[string]any{
+			{"path": "Main.lean", "source": "import Lemma\ntheorem main_thm : True := lemma_thm\n"},
+			{"path": "Lemma.lean", "source": "theorem lemma_thm : True := trivial\n"},
+		},
+		"activeFile": "Main.lean",
+		"elaborate":  true,
+		"setActive":  true,
+	}))
+	if recSave.Code != http.StatusOK {
+		t.Fatalf("save multi-file wsPub: %d %s", recSave.Code, recSave.Body.String())
+	}
+
+	recSetMembers := httptest.NewRecorder()
+	mux.ServeHTTP(recSetMembers, newProxyReq(t, http.MethodPatch, "/api/workspaces/"+wsMembers.ID, "alice@example.edu", map[string]string{
+		"visibility": VisibilityMembers,
+	}))
+	if recSetMembers.Code != http.StatusOK {
+		t.Fatalf("promote wsMembers: %d %s", recSetMembers.Code, recSetMembers.Body.String())
+	}
+
+	recSetPub := httptest.NewRecorder()
+	mux.ServeHTTP(recSetPub, newProxyReq(t, http.MethodPatch, "/api/workspaces/"+wsPub.ID, "alice@example.edu", map[string]string{
+		"visibility": VisibilityPublic,
+	}))
+	if recSetPub.Code != http.StatusOK {
+		t.Fatalf("promote wsPub: %d %s", recSetPub.Code, recSetPub.Body.String())
+	}
+
+	// Non-owner Bob running `POST /api/elaborate` with unsaved overlays and bogus filenames MUST NOT poison or bloat `.forest-cache`.
+	cacheDir := filepath.Join(wsRoot, ".forest-cache", wsPub.ID)
+	entriesBeforeBob, err := os.ReadDir(cacheDir)
+	if err != nil || len(entriesBeforeBob) != 2 {
+		t.Fatalf("expected exactly 2 pre-warmed forest cache files on disk, got len=%d err=%v", len(entriesBeforeBob), err)
+	}
+	recBobOverlay := httptest.NewRecorder()
+	mux.ServeHTTP(recBobOverlay, newProxyReq(t, http.MethodPost, "/api/elaborate", "bob@example.edu", map[string]any{
+		"workspaceId": wsPub.ID,
+		"filename":    "InjectedFake.lean",
+		"source":      "theorem injected : True := trivial\n",
+	}))
+	if recBobOverlay.Code != http.StatusOK {
+		t.Fatalf("Bob ephemeral elaborate: %d %s", recBobOverlay.Code, recBobOverlay.Body.String())
+	}
+	entriesAfterBob, _ := os.ReadDir(cacheDir)
+	if len(entriesAfterBob) != 2 {
+		t.Fatalf("non-owner elaborate bloated .forest-cache: got %d files, want 2", len(entriesAfterBob))
+	}
+
+	// Transient worker failure (`EngineMode: "no-kernel"`) when Alice opens `wsPub` MUST NOT overwrite valid `.forest-cache`.
+	forceNoKern.Store(true)
+	recOutageOpen := httptest.NewRecorder()
+	mux.ServeHTTP(recOutageOpen, newProxyReq(t, http.MethodGet, "/api/workspaces/"+wsPub.ID, "alice@example.edu", nil))
+	if recOutageOpen.Code != http.StatusOK {
+		t.Fatalf("Alice open during worker outage: %d", recOutageOpen.Code)
+	}
+	forceNoKern.Store(false)
+
+	// Reboot a fresh server stack (empty in-memory LRU cache) and reset kernel adapter counter to 0.
+	_, muxReboot := buildAuthTestStack(t, wsRoot, closedAuth, StoreConfig{SharedMode: true}, newCountingKernelFuncAdapter(&elabCallsReboot, nil))
+
+	// 1. Unauthenticated external visitor:
+	//    - `GET /api/workspaces`, `POST /api/elaborate`, `POST /api/mutate`, `GET .../git/status` -> `401`
+	//    - `GET /api/workspaces/{wsPriv}` and `GET /api/workspaces/{wsMembers}` -> `401` (zero existence oracle)
+	//    - `GET /api/workspaces/{wsPub}` and `?file=Lemma.lean` and `export-zip` -> `200` with ZERO worker `Elaborate` calls!
+	for _, deniedReq := range []struct {
+		method string
+		path   string
+		body   any
+	}{
+		{http.MethodGet, "/api/workspaces", nil},
+		{http.MethodGet, "/api/workspaces?scope=portal", nil},
+		{http.MethodPost, "/api/elaborate", map[string]string{"filename": "Main.lean", "source": "theorem x : True := trivial"}},
+		{http.MethodPost, "/api/mutate", map[string]string{"filename": "Main.lean", "source": "theorem x : True := trivial"}},
+		{http.MethodGet, "/api/workspaces/" + wsPriv.ID, nil},
+		{http.MethodGet, "/api/workspaces/" + wsMembers.ID, nil},
+		{http.MethodGet, "/api/workspaces/" + wsMembers.ID + "/export-zip", nil},
+		{http.MethodGet, "/api/workspaces/" + wsPub.ID + "/git/status", nil},
+	} {
+		rec := httptest.NewRecorder()
+		muxReboot.ServeHTTP(rec, newProxyReq(t, deniedReq.method, deniedReq.path, "", deniedReq.body))
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("unauthenticated %s %s: got %d (%s), want 401", deniedReq.method, deniedReq.path, rec.Code, rec.Body.String())
+		}
+	}
+
+	for _, filePath := range []string{"Main.lean", "Lemma.lean"} {
+		recStatic := httptest.NewRecorder()
+		muxReboot.ServeHTTP(recStatic, newProxyReq(t, http.MethodGet, "/api/workspaces/"+wsPub.ID+"?file="+filePath, "", nil))
+		if recStatic.Code != http.StatusOK {
+			t.Fatalf("unauthenticated static GET %s: %d %s", filePath, recStatic.Code, recStatic.Body.String())
+		}
+		var staticSnap WorkspaceSnapshot
+		if err := json.Unmarshal(recStatic.Body.Bytes(), &staticSnap); err != nil {
+			t.Fatalf("decode static snapshot: %v", err)
+		}
+		if staticSnap.Forest == nil || len(staticSnap.Forest.Trees) != 1 || staticSnap.Forest.Filename != filePath {
+			t.Fatalf("expected pre-baked ProofForest for %s without worker execution, got %+v", filePath, staticSnap.Forest)
+		}
+	}
+
+	recZip := httptest.NewRecorder()
+	muxReboot.ServeHTTP(recZip, newProxyReq(t, http.MethodGet, "/api/workspaces/"+wsPub.ID+"/export-zip", "", nil))
+	if recZip.Code != http.StatusOK {
+		t.Fatalf("unauthenticated export-zip on public workspace: %d", recZip.Code)
+	}
+	zr, zErr := zip.NewReader(bytes.NewReader(recZip.Body.Bytes()), int64(recZip.Body.Len()))
+	if zErr != nil || len(zr.File) < 2 {
+		t.Fatalf("expected valid zip archive with >=2 files, err=%v files=%d", zErr, len(zr.File))
+	}
+
+	if gotCalls := elabCallsReboot.Load(); gotCalls != 0 {
+		t.Fatalf("expected ZERO prover Elaborate calls from unauthenticated external requests, got %d", gotCalls)
+	}
+
+	// 2. Alice edits helper `Lemma.lean` on `public` workspace -> `Main.lean` cache is automatically re-warmed
+	//    so unauthenticated readers still receive a fresh verified forest for `Main.lean` without invoking workers!
+	recEditLemma := httptest.NewRecorder()
+	muxReboot.ServeHTTP(recEditLemma, newProxyReq(t, http.MethodPut, "/api/workspaces/"+wsPub.ID+"/files", "alice@example.edu", map[string]any{
+		"files":      []map[string]any{{"path": "Lemma.lean", "source": "-- updated helper\ntheorem lemma_thm : True := trivial\n"}},
+		"activeFile": "Lemma.lean",
+		"elaborate":  true,
+		"setActive":  true,
+	}))
+	if recEditLemma.Code != http.StatusOK {
+		t.Fatalf("Alice update Lemma.lean: %d %s", recEditLemma.Code, recEditLemma.Body.String())
+	}
+	beforeGuestAfterEdit := elabCallsReboot.Load()
+	recStaticMainAfterHelperEdit := httptest.NewRecorder()
+	muxReboot.ServeHTTP(recStaticMainAfterHelperEdit, newProxyReq(t, http.MethodGet, "/api/workspaces/"+wsPub.ID+"?file=Main.lean", "", nil))
+	var mainAfterHelperSnap WorkspaceSnapshot
+	_ = json.Unmarshal(recStaticMainAfterHelperEdit.Body.Bytes(), &mainAfterHelperSnap)
+	if mainAfterHelperSnap.Forest == nil || len(mainAfterHelperSnap.Forest.Trees) != 1 {
+		t.Fatalf("expected Main.lean cache to remain warm after sibling Lemma.lean edit, got %+v (skipped=%q)", mainAfterHelperSnap.Forest, mainAfterHelperSnap.ElaborationSkipped)
+	}
+	if elabCallsReboot.Load() != beforeGuestAfterEdit {
+		t.Fatalf("expected 0 guest worker calls after sibling edit")
+	}
+
+	// 3. Deterministic Pinned order & Portal search for signed-in Bob:
+	recSearch := httptest.NewRecorder()
+	muxReboot.ServeHTTP(recSearch, newProxyReq(t, http.MethodGet, "/api/workspaces?scope=portal&q=algebra", "bob@example.edu", nil))
+	var searchRes WorkspaceQueryResult
+	_ = json.Unmarshal(recSearch.Body.Bytes(), &searchRes)
+	if len(searchRes.Workspaces) != 1 || searchRes.Workspaces[0].ID != wsMembers.ID {
+		t.Fatalf("expected portal search 'algebra' to match wsMembers only, got %+v", searchRes.Workspaces)
+	}
+
+	for _, pinID := range []string{wsMembers.ID, wsPub.ID} {
+		recPin := httptest.NewRecorder()
+		muxReboot.ServeHTTP(recPin, newProxyReq(t, http.MethodPut, "/api/user/workspace-prefs", "bob@example.edu", map[string]any{
+			"pinId": pinID,
+		}))
+		if recPin.Code != http.StatusOK {
+			t.Fatalf("Bob pin %s: %d %s", pinID, recPin.Code, recPin.Body.String())
+		}
+	}
+
+	// Alice updates `wsPub` and publishes a brand-new `wsExtra` -> Bob's Quick Switcher `Pinned` order `[wsMembers, wsPub]`
+	// and `Recent` list MUST NOT shift or acquire `wsExtra`!
+	wsExtra := func() WorkspaceSnapshot {
+		recC := httptest.NewRecorder()
+		muxReboot.ServeHTTP(recC, newProxyReq(t, http.MethodPost, "/api/workspaces", "alice@example.edu", map[string]string{"title": "Alice Extra Noise"}))
+		var s WorkspaceSnapshot
+		_ = json.Unmarshal(recC.Body.Bytes(), &s)
+		muxReboot.ServeHTTP(httptest.NewRecorder(), newProxyReq(t, http.MethodPatch, "/api/workspaces/"+s.ID, "alice@example.edu", map[string]string{"visibility": VisibilityMembers}))
+		return s
+	}()
+	muxReboot.ServeHTTP(httptest.NewRecorder(), newProxyReq(t, http.MethodPatch, "/api/workspaces/"+wsPub.ID, "alice@example.edu", map[string]string{"title": "Alice Conference Artifact v2"}))
+
+	recBobQuick := httptest.NewRecorder()
+	muxReboot.ServeHTTP(recBobQuick, newProxyReq(t, http.MethodGet, "/api/workspaces?scope=quick", "bob@example.edu", nil))
+	var bobQuick WorkspaceQueryResult
+	_ = json.Unmarshal(recBobQuick.Body.Bytes(), &bobQuick)
+	if len(bobQuick.Pinned) != 2 || bobQuick.Pinned[0].ID != wsMembers.ID || bobQuick.Pinned[1].ID != wsPub.ID {
+		t.Fatalf("expected Bob pinned order [%s, %s] to remain invariant across Alice edits, got %+v", wsMembers.ID, wsPub.ID, bobQuick.Pinned)
+	}
+	for _, rItem := range bobQuick.Recent {
+		if rItem.ID == wsExtra.ID {
+			t.Fatalf("expected Alice's newly published workspace %s NOT to inject into Bob's Recent", wsExtra.ID)
+		}
+	}
+
+	// Bob explicitly reorders pins to `[wsPub, wsMembers]` and receives updated `quick` slice in a single round-trip.
+	recReorder := httptest.NewRecorder()
+	muxReboot.ServeHTTP(recReorder, newProxyReq(t, http.MethodPut, "/api/user/workspace-prefs", "bob@example.edu", map[string]any{
+		"pinnedIds": []string{wsPub.ID, wsMembers.ID},
+	}))
+	if recReorder.Code != http.StatusOK {
+		t.Fatalf("Bob reorder pins: %d %s", recReorder.Code, recReorder.Body.String())
+	}
+	var reorderResp struct {
+		Quick *WorkspaceQueryResult `json:"quick"`
+	}
+	_ = json.Unmarshal(recReorder.Body.Bytes(), &reorderResp)
+	if reorderResp.Quick == nil || len(reorderResp.Quick.Pinned) != 2 || reorderResp.Quick.Pinned[0].ID != wsPub.ID || reorderResp.Quick.Pinned[1].ID != wsMembers.ID {
+		t.Fatalf("expected single-roundtrip PUT workspace-prefs quick payload [%s, %s], got %+v", wsPub.ID, wsMembers.ID, reorderResp.Quick)
+	}
+
+	// Alice demotes `wsMembers` back to `private` -> immediately disappears from Bob's `Pinned` and `Portal`.
+	muxReboot.ServeHTTP(httptest.NewRecorder(), newProxyReq(t, http.MethodPatch, "/api/workspaces/"+wsMembers.ID, "alice@example.edu", map[string]string{
+		"visibility": VisibilityPrivate,
+	}))
+	recBobAfterDemote := httptest.NewRecorder()
+	muxReboot.ServeHTTP(recBobAfterDemote, newProxyReq(t, http.MethodGet, "/api/workspaces?scope=quick", "bob@example.edu", nil))
+	_ = json.Unmarshal(recBobAfterDemote.Body.Bytes(), &bobQuick)
+	if len(bobQuick.Pinned) != 1 || bobQuick.Pinned[0].ID != wsPub.ID {
+		t.Fatalf("expected demoted private workspace to disappear from Bob's Pinned list, got %+v", bobQuick.Pinned)
+	}
+
+	// Deleting `wsPub` cleans up `.forest-cache/<wsPub.ID>` completely.
+	recDelPub := httptest.NewRecorder()
+	muxReboot.ServeHTTP(recDelPub, newProxyReq(t, http.MethodDelete, "/api/workspaces/"+wsPub.ID, "alice@example.edu", nil))
+	if recDelPub.Code != http.StatusOK {
+		t.Fatalf("Alice delete wsPub: %d %s", recDelPub.Code, recDelPub.Body.String())
+	}
+	if _, statErr := os.Stat(cacheDir); !os.IsNotExist(statErr) {
+		t.Fatalf("expected .forest-cache/%s to be removed on workspace deletion, statErr=%v", wsPub.ID, statErr)
 	}
 }

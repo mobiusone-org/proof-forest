@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"hash/fnv"
+	"io"
 	"net/http"
 	"sort"
 	"strings"
@@ -213,6 +214,43 @@ func (s *StubAdapter) Mutate(_ context.Context, _ DispatchContext, _ MutateInput
 	return nil, fmt.Errorf("%w: %s kernel integration is planned for a future release; interactive whiteboard edits are not available yet", ErrMutateUnsupported, s.Spec.DisplayName)
 }
 
+// HeaderProofForestActor optionally propagates `DispatchContext.ActorKey` across internal Worker API v1 HTTP calls.
+const HeaderProofForestActor = "X-Proof-Forest-Actor"
+
+func sanitizeDispatchHeaderToken(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" || len(s) > 192 {
+		return ""
+	}
+	for _, r := range s {
+		if r < 0x20 || r >= 0x7f {
+			return ""
+		}
+	}
+	return s
+}
+
+func decodeWorkerJSONBody(w http.ResponseWriter, r *http.Request, dst any, maxBytesMsg, invalidMsg string) (errMsg, errCode string, status int) {
+	r.Body = http.MaxBytesReader(w, r.Body, MaxWorkerRequestBytes)
+	dec := json.NewDecoder(r.Body)
+	if err := dec.Decode(dst); err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			return maxBytesMsg, "payload_too_large", http.StatusRequestEntityTooLarge
+		}
+		return invalidMsg, "bad_request", http.StatusBadRequest
+	}
+	var trailing any
+	if err := dec.Decode(&trailing); !errors.Is(err, io.EOF) {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			return maxBytesMsg, "payload_too_large", http.StatusRequestEntityTooLarge
+		}
+		return invalidMsg, "bad_request", http.StatusBadRequest
+	}
+	return "", "", 0
+}
+
 // NewWorkerHTTPHandler exposes any `Adapter` over the standard Worker API v1 HTTP endpoints:
 //   - `GET /v1/info` (and `GET /healthz`)
 //   - `POST /v1/elaborate` (and `POST /elaborate` backward compatibility)
@@ -237,27 +275,22 @@ func NewWorkerHTTPHandler(adapter Adapter) http.Handler {
 
 	handleElaborate := func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
-		r.Body = http.MaxBytesReader(w, r.Body, MaxWorkerRequestBytes)
 		var req ElaborateInput
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-			var maxErr *http.MaxBytesError
-			if errors.As(err, &maxErr) {
-				w.WriteHeader(http.StatusRequestEntityTooLarge)
-				_ = json.NewEncoder(w).Encode(WorkerElaborateResponse{
-					Error:     "elaboration request exceeds 40 MiB limit",
-					ErrorCode: "payload_too_large",
-				})
-				return
-			}
-			w.WriteHeader(http.StatusBadRequest)
+		if errMsg, errCode, status := decodeWorkerJSONBody(
+			w, r, &req,
+			"elaboration request exceeds 40 MiB limit",
+			"invalid JSON request",
+		); status != 0 {
+			w.WriteHeader(status)
 			_ = json.NewEncoder(w).Encode(WorkerElaborateResponse{
-				Error:     "invalid JSON request",
-				ErrorCode: "bad_request",
+				Error:     errMsg,
+				ErrorCode: errCode,
 			})
 			return
 		}
 
 		meta := DispatchContext{
+			ActorKey:    sanitizeDispatchHeaderToken(r.Header.Get(HeaderProofForestActor)),
 			WorkspaceID: req.AffinityKey,
 		}
 		forest, err := adapter.Elaborate(r.Context(), meta, req)
@@ -270,22 +303,16 @@ func NewWorkerHTTPHandler(adapter Adapter) http.Handler {
 
 	handleMutate := func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
-		r.Body = http.MaxBytesReader(w, r.Body, MaxWorkerRequestBytes)
 		var req MutateInput
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-			var maxErr *http.MaxBytesError
-			if errors.As(err, &maxErr) {
-				w.WriteHeader(http.StatusRequestEntityTooLarge)
-				_ = json.NewEncoder(w).Encode(WorkerMutateResponse{
-					Error:     "mutation request exceeds 40 MiB limit",
-					ErrorCode: "payload_too_large",
-				})
-				return
-			}
-			w.WriteHeader(http.StatusBadRequest)
+		if errMsg, errCode, status := decodeWorkerJSONBody(
+			w, r, &req,
+			"mutation request exceeds 40 MiB limit",
+			"invalid JSON mutation request",
+		); status != 0 {
+			w.WriteHeader(status)
 			_ = json.NewEncoder(w).Encode(WorkerMutateResponse{
-				Error:     "invalid JSON mutation request",
-				ErrorCode: "bad_request",
+				Error:     errMsg,
+				ErrorCode: errCode,
 			})
 			return
 		}
@@ -305,6 +332,7 @@ func NewWorkerHTTPHandler(adapter Adapter) http.Handler {
 			affinity = req.Request.WorkspaceID
 		}
 		meta := DispatchContext{
+			ActorKey:    sanitizeDispatchHeaderToken(r.Header.Get(HeaderProofForestActor)),
 			WorkspaceID: affinity,
 		}
 		res, err := adapter.Mutate(r.Context(), meta, req)
@@ -639,6 +667,15 @@ func (p *RemotePoolAdapter) Info(_ context.Context) WorkerInfoResponse {
 	return agg
 }
 
+func (p *RemotePoolAdapter) resolveDispatchRouting(affinityKey, rawActorKey string) (actorHeader string, startIdx int) {
+	actorHeader = sanitizeDispatchHeaderToken(rawActorKey)
+	hashKey := affinityKey
+	if hashKey == "" {
+		hashKey = actorHeader
+	}
+	return actorHeader, HashAffinityIndex(hashKey, len(p.urls))
+}
+
 func (p *RemotePoolAdapter) Elaborate(ctx context.Context, meta DispatchContext, in ElaborateInput) (*ProofForest, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -657,7 +694,7 @@ func (p *RemotePoolAdapter) Elaborate(ctx context.Context, meta DispatchContext,
 		return nil, err
 	}
 
-	startIdx := HashAffinityIndex(in.AffinityKey, len(p.urls))
+	actorHeader, startIdx := p.resolveDispatchRouting(in.AffinityKey, meta.ActorKey)
 	deadline := time.Now().Add(p.httpTimeout())
 
 	for {
@@ -668,7 +705,7 @@ func (p *RemotePoolAdapter) Elaborate(ctx context.Context, meta DispatchContext,
 		allBusy := true
 		for k := 0; k < len(p.urls); k++ {
 			targetURL := p.urls[(startIdx+k)%len(p.urls)]
-			forest, callErr := p.callSingleElaborate(ctx, targetURL, bodyBytes)
+			forest, callErr := p.callSingleElaborate(ctx, targetURL, actorHeader, bodyBytes)
 			if callErr == nil {
 				return forest, nil
 			}
@@ -713,7 +750,7 @@ func wrapSentinelOnce(sentinel error, detail string) error {
 	return fmt.Errorf("%w: %s", sentinel, detail)
 }
 
-func (p *RemotePoolAdapter) callSingleElaborate(ctx context.Context, workerURL string, bodyBytes []byte) (*ProofForest, error) {
+func (p *RemotePoolAdapter) callSingleElaborate(ctx context.Context, workerURL, actorHeader string, bodyBytes []byte) (*ProofForest, error) {
 	// Detach request cancellation once dispatched so client HTTP disconnects do not tear down an in-flight
 	// worker slot mid-IPC (preserving warm subprocess caches inside the worker, bounded by `client.Timeout`).
 	reqCtx := context.WithoutCancel(ctx)
@@ -729,6 +766,9 @@ func (p *RemotePoolAdapter) callSingleElaborate(ctx context.Context, workerURL s
 			return nil, err
 		}
 		httpReq.Header.Set("Content-Type", "application/json")
+		if actorHeader != "" {
+			httpReq.Header.Set(HeaderProofForestActor, actorHeader)
+		}
 		r, doErr := client.Do(httpReq)
 		if doErr != nil {
 			return nil, fmt.Errorf("%w: %w", ErrWorkerUnavailable, doErr)
@@ -808,7 +848,7 @@ func (p *RemotePoolAdapter) Mutate(ctx context.Context, meta DispatchContext, in
 		return nil, err
 	}
 
-	startIdx := HashAffinityIndex(in.AffinityKey, len(p.urls))
+	actorHeader, startIdx := p.resolveDispatchRouting(in.AffinityKey, meta.ActorKey)
 	deadline := time.Now().Add(p.httpTimeout())
 
 	for {
@@ -819,7 +859,7 @@ func (p *RemotePoolAdapter) Mutate(ctx context.Context, meta DispatchContext, in
 		allBusy := true
 		for k := 0; k < len(p.urls); k++ {
 			targetURL := p.urls[(startIdx+k)%len(p.urls)]
-			res, callErr := p.callSingleMutate(ctx, targetURL, bodyBytes)
+			res, callErr := p.callSingleMutate(ctx, targetURL, actorHeader, bodyBytes)
 			if callErr == nil {
 				return res, nil
 			}
@@ -842,7 +882,7 @@ func (p *RemotePoolAdapter) Mutate(ctx context.Context, meta DispatchContext, in
 	}
 }
 
-func (p *RemotePoolAdapter) callSingleMutate(ctx context.Context, workerURL string, bodyBytes []byte) (*MutateResponse, error) {
+func (p *RemotePoolAdapter) callSingleMutate(ctx context.Context, workerURL, actorHeader string, bodyBytes []byte) (*MutateResponse, error) {
 	// Detach request cancellation once dispatched so client HTTP disconnects do not tear down an in-flight
 	// worker slot mid-IPC (bounded by `client.Timeout`).
 	reqCtx := context.WithoutCancel(ctx)
@@ -851,6 +891,9 @@ func (p *RemotePoolAdapter) callSingleMutate(ctx context.Context, workerURL stri
 		return nil, err
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
+	if actorHeader != "" {
+		httpReq.Header.Set(HeaderProofForestActor, actorHeader)
+	}
 
 	client := &http.Client{
 		Transport: defaultWorkerHTTPClient.Transport,

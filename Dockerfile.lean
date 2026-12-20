@@ -77,19 +77,33 @@ RUN set -eux; \
     chmod -R a+rX /stage-slim/opt/lean /stage-full/opt/lean
 
 # ─── Optional Mathlib4 Cache Staging (only executed when building `target: worker-mathlib`) ───
+# Runs natively on `$BUILDPLATFORM` (`BUILDARCH`) so cross-building `linux/amd64` on Apple Silicon avoids
+# QEMU multithreaded `lake exe cache get` futex hangs; Lean 4 `.olean`/`.ir` artifacts are portable across 64-bit LE.
 # Copies zero Proof Forest source files so Go/JS/Lean edits never invalidate the Mathlib `.olean` cache layer.
-FROM lean-toolchain AS mathlib-builder
+FROM --platform=$BUILDPLATFORM debian:bookworm-slim AS mathlib-builder
 
 ARG LEAN_VERSION=4.37.1
-ARG MATHLIB_VERSION=""
+ARG BUILDARCH
 
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends git \
+    && apt-get install -y --no-install-recommends ca-certificates curl git tar zstd findutils \
     && rm -rf /var/lib/apt/lists/*
+
+RUN set -eux; \
+    arch="${BUILDARCH:-$(uname -m)}"; \
+    case "${arch}" in \
+      arm64|aarch64) LEAN_ARCH="linux_aarch64" ;; \
+      amd64|x86_64) LEAN_ARCH="linux" ;; \
+      *) echo "Unsupported BUILDARCH: ${arch}" >&2; exit 1 ;; \
+    esac; \
+    mkdir -p /opt/lean; \
+    curl -fsSL "https://releases.lean-lang.org/lean4/v${LEAN_VERSION}/lean-${LEAN_VERSION}-${LEAN_ARCH}.tar.zst" \
+      | tar --zstd -xf - -C /opt/lean --strip-components=1
 
 ENV LEAN_SYSROOT="/opt/lean" \
     PATH="/opt/lean/bin:${PATH}"
 
+ARG MATHLIB_VERSION=""
 RUN set -eux; \
     tag="${MATHLIB_VERSION:-v${LEAN_VERSION}}"; \
     git clone --branch "${tag}" --depth 1 https://github.com/leanprover-community/mathlib4.git /src/mathlib4; \
@@ -111,7 +125,7 @@ RUN set -eux; \
         -exec cp --parents -a {} /stage-mathlib/opt/mathlib/lib/lean/ \;); \
     done; \
     chmod -R a+rX /stage-mathlib/opt/mathlib; \
-    rm -rf /root/.cache /src/mathlib4
+    rm -rf /root/.cache /src/mathlib4 /opt/lean
 
 # ─── Optional Target: `worker-full` (includes `Lean` namespace & `bin/lean` for isolated full mode) ───
 FROM debian:bookworm-slim AS worker-full
@@ -152,7 +166,7 @@ ENV LEAN_VERSION="${LEAN_VERSION}" \
     PROOF_FOREST_EXTRACTOR_BIN="/opt/lean/bin/proof-forest-extractor" \
     PROOF_FOREST_LEAN_MODE="full" \
     PROOF_FOREST_ENV_ID="lean4-${LEAN_VERSION}-mathlib" \
-    PROOF_FOREST_ENV_LABEL="Lean ${LEAN_VERSION} + Mathlib" \
+    PROOF_FOREST_ENV_LABEL="Lean ${LEAN_VERSION}" \
     LEAN_WORKER_PROCS="1" \
     LEAN_WORKER_TIMEOUT="55s" \
     LEAN_SUBPROCESS_MAX_RSS_MB="2560" \
@@ -168,9 +182,10 @@ USER leanuser
 WORKDIR /tmp
 
 # Build-time smoke test as non-root `leanuser`: verify permissions, `import Mathlib.Tactic.Ring`, `lemma`, and `ring`
+# (`LEAN_NUM_THREADS=1` prevents QEMU user-mode multithreaded futex deadlocks during cross-arch smoke checks)
 RUN set -eu; \
     out="$(printf '{"id":1,"module":"Smoke","filename":"Smoke.lean","source":"import Mathlib.Tactic.Ring\\nlemma smoke_ring (a b : Nat) : (a + b) ^ 2 = a ^ 2 + 2 * a * b + b ^ 2 := by\\n  ring\\n","stdlibImports":[],"deps":[]}\n' \
-      | /opt/lean/bin/proof-forest-extractor --mode=full)"; \
+      | LEAN_NUM_THREADS=1 /opt/lean/bin/proof-forest-extractor --mode=full)"; \
     printf '%s\n' "${out}" | grep -q '"verdict":"verified"' || { printf '%s\n' "${out}" >&2; exit 1; }
 
 EXPOSE 8421

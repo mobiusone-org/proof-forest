@@ -18,7 +18,9 @@ https://127.0.0.1:8443 {
 
   handle {
     request_header -X-Forwarded-User
+    request_header -X-Forwarded-Preferred-Username
     request_header -Remote-User
+    request_header -Remote-Name
     request_header -Remote-Email
 
     reverse_proxy authelia:9091 {
@@ -33,12 +35,14 @@ https://127.0.0.1:8443 {
       @authed status 2xx
       handle_response @authed {
         request_header X-Forwarded-User {rp.header.Remote-Email}
+        request_header X-Forwarded-Preferred-Username {rp.header.Remote-User}
         reverse_proxy proof-forest:8420
       }
 
       @guest status 3xx 4xx
       handle_response @guest {
         request_header -X-Forwarded-User
+        request_header -X-Forwarded-Preferred-Username
         reverse_proxy proof-forest:8420
       }
     }

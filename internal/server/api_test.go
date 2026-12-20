@@ -842,3 +842,198 @@ func (c *customMockWorkerAdapter) Mutate(ctx context.Context, meta prover.Dispat
 	}
 	return &prover.MutateResponse{Forest: f, Summary: "ok"}, nil
 }
+
+type dynamicEvalMockAdapter struct {
+	env     prover.EnvironmentInfo
+	counter atomic.Int32
+}
+
+func (d *dynamicEvalMockAdapter) Info(_ context.Context) prover.WorkerInfoResponse {
+	env := d.env
+	env.Available = true
+	return prover.WorkerInfoResponse{
+		OK:              true,
+		ProtocolVersion: prover.ProtocolVersion,
+		Environment:     env,
+		WorkerActive:    true,
+		WorkerSlots:     2,
+		EngineMode:      env.EngineMode,
+	}
+}
+
+func (d *dynamicEvalMockAdapter) Elaborate(_ context.Context, meta prover.DispatchContext, in prover.ElaborateInput) (*prover.ProofForest, error) {
+	seq := d.counter.Add(1)
+	clean := prover.StripEmbeddedLayout(in.Filename, in.Source)
+	return &prover.ProofForest{
+		EnvironmentID: d.env.ID,
+		Language:      "lean4",
+		FileExt:       ".lean",
+		Filename:      in.Filename,
+		Source:        clean,
+		SourceHash:    prover.ComputeSourceHash(clean),
+		EngineMode:    d.env.EngineMode,
+		EngineVersion: d.env.EngineVersion,
+		Trees:         []prover.DerivationTree{},
+		Diagnostics: []prover.Diagnostic{{
+			Line:     1,
+			Column:   1,
+			Severity: "info",
+			Message:  fmt.Sprintf("eval-run=%d actor=%s", seq, meta.ActorKey),
+		}},
+	}, nil
+}
+
+func (d *dynamicEvalMockAdapter) Mutate(ctx context.Context, meta prover.DispatchContext, in prover.MutateInput) (*prover.MutateResponse, error) {
+	f, err := d.Elaborate(ctx, meta, prover.ElaborateInput{
+		AffinityKey: in.AffinityKey,
+		Filename:    in.Request.Filename,
+		Source:      in.Request.Source,
+		Files:       in.Files,
+	})
+	if err != nil {
+		return nil, err
+	}
+	return &prover.MutateResponse{Forest: f, Summary: "mutated"}, nil
+}
+
+func TestUnrestrictedForestCacheBypassAndTrailingJSONRejection(t *testing.T) {
+	proofOnlyAd := &dynamicEvalMockAdapter{
+		env: prover.EnvironmentInfo{
+			ID:              "lean4-proof-only",
+			Language:        "lean4",
+			DisplayName:     "Lean 4 (Proof-Only)",
+			EngineVersion:   "Lean 4.37.1",
+			EngineMode:      "lean4-proof-only",
+			Extensions:      []string{".lean"},
+			ExecutionPolicy: prover.PolicyProofOnly,
+			Capabilities:    prover.Capabilities{Diagnostics: true, Forest: true, Mutate: true},
+			Available:       true,
+		},
+	}
+	unrestrictedAd := &dynamicEvalMockAdapter{
+		env: prover.EnvironmentInfo{
+			ID:              "lean4-mathlib",
+			Language:        "lean4",
+			DisplayName:     "Lean 4 + Mathlib",
+			EngineVersion:   "Lean 4.37.1",
+			EngineMode:      "lean4-kernel",
+			Extensions:      []string{".lean"},
+			ExecutionPolicy: prover.PolicyUnrestricted,
+			Capabilities:    prover.Capabilities{Diagnostics: true, Forest: true, Mutate: true},
+			Available:       true,
+		},
+	}
+
+	reg := prover.NewRegistry()
+	reg.SetAllowUnrestricted(true)
+	reg.RegisterLocalAdapter(proofOnlyAd)
+	reg.RegisterLocalAdapter(unrestrictedAd)
+
+	auth, err := NewAuthenticator(AuthConfig{
+		Mode:                     AuthModeProxy,
+		TrustedProxyCIDRs:        "127.0.0.1/32",
+		AllowUnrestrictedWorkers: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv, mux := newTestServer(
+		t,
+		t.TempDir(),
+		WithAuthenticator(auth),
+		WithStoreConfig(StoreConfig{SharedMode: true}),
+		WithProverRegistry(reg),
+		WithEnableForestCache(true),
+	)
+	srv.AddAllowedHosts("127.0.0.1:8420,proof.example.edu")
+
+	// 1. Trailing JSON tokens after a valid root JSON object are rejected with HTTP 400.
+	trailingReq := httptest.NewRequest(http.MethodPost, "/api/elaborate", strings.NewReader(`{"filename":"Main.lean","source":"theorem t : True := trivial"} {"extra":true}`))
+	trailingReq.RemoteAddr = "127.0.0.1:42000"
+	trailingReq.Host = "127.0.0.1:8420"
+	trailingReq.Header.Set("Content-Type", "application/json")
+	trailingReq.Header.Set("X-Forwarded-User", "alice")
+	recTrailing := httptest.NewRecorder()
+	mux.ServeHTTP(recTrailing, trailingReq)
+	if recTrailing.Code != http.StatusBadRequest {
+		t.Fatalf("expected trailing JSON tokens to be rejected with 400, got %d (%s)", recTrailing.Code, recTrailing.Body.String())
+	}
+
+	// 2. `proof-only` caches deterministically across identical elaborations.
+	for i := 0; i < 2; i++ {
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, newProxyReq(t, http.MethodPost, "/api/elaborate", "alice", map[string]string{
+			"environmentId": "lean4-proof-only",
+			"filename":      "Main.lean",
+			"source":        "theorem t : True := trivial\n",
+		}))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("proof-only elaborate %d failed: %d %s", i+1, rec.Code, rec.Body.String())
+		}
+	}
+	if got := proofOnlyAd.counter.Load(); got != 1 {
+		t.Fatalf("expected proof-only ForestCache hit after first call (1 worker hit), got %d", got)
+	}
+
+	// 3. `unrestricted` bypasses in-memory `ForestCache` so `#eval` re-runs fresh and never leaks across actors.
+	var diagMsgs []string
+	for _, user := range []string{"alice", "alice", "bob"} {
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, newProxyReq(t, http.MethodPost, "/api/elaborate", user, map[string]string{
+			"environmentId": "lean4-mathlib",
+			"filename":      "Eval.lean",
+			"source":        "#eval IO.monoMsNow\n",
+		}))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("unrestricted elaborate for %s failed: %d %s", user, rec.Code, rec.Body.String())
+		}
+		var forest prover.ProofForest
+		_ = json.Unmarshal(rec.Body.Bytes(), &forest)
+		if len(forest.Diagnostics) != 1 {
+			t.Fatalf("expected 1 diagnostic, got %+v", forest.Diagnostics)
+		}
+		diagMsgs = append(diagMsgs, forest.Diagnostics[0].Message)
+	}
+	if got := unrestrictedAd.counter.Load(); got != 3 {
+		t.Fatalf("expected all 3 unrestricted elaborations to bypass in-memory ForestCache, got %d worker calls", got)
+	}
+	if !strings.Contains(diagMsgs[2], "actor=user:bob") || diagMsgs[0] == diagMsgs[1] {
+		t.Fatalf("expected fresh per-call/per-actor unrestricted diagnostics, got %v", diagMsgs)
+	}
+
+	// 4. Publishing an owner's `unrestricted` workspace as `public` still persists `.forest-cache`
+	// so unauthenticated zero-compute static link readers receive the pre-verified forest.
+	recCreate := httptest.NewRecorder()
+	mux.ServeHTTP(recCreate, newProxyReq(t, http.MethodPost, "/api/workspaces", "alice", map[string]string{
+		"title":         "Mathlib Public Proof",
+		"environmentId": "lean4-mathlib",
+	}))
+	if recCreate.Code != http.StatusCreated {
+		t.Fatalf("create mathlib workspace: %d %s", recCreate.Code, recCreate.Body.String())
+	}
+	var created WorkspaceSnapshot
+	_ = json.Unmarshal(recCreate.Body.Bytes(), &created)
+
+	recPublish := httptest.NewRecorder()
+	mux.ServeHTTP(recPublish, newProxyReq(t, http.MethodPatch, "/api/workspaces/"+created.ID, "alice", map[string]string{
+		"visibility": VisibilityPublic,
+	}))
+	if recPublish.Code != http.StatusOK {
+		t.Fatalf("publish mathlib workspace: %d %s", recPublish.Code, recPublish.Body.String())
+	}
+	hitsBeforeAnon := unrestrictedAd.counter.Load()
+
+	recAnon := httptest.NewRecorder()
+	mux.ServeHTTP(recAnon, newProxyReq(t, http.MethodGet, "/api/workspaces/"+created.ID, "", nil))
+	if recAnon.Code != http.StatusOK {
+		t.Fatalf("anonymous static read of mathlib public workspace: %d %s", recAnon.Code, recAnon.Body.String())
+	}
+	var anonSnap WorkspaceSnapshot
+	_ = json.Unmarshal(recAnon.Body.Bytes(), &anonSnap)
+	if anonSnap.Forest == nil || anonSnap.ElaborationSkipped != "" {
+		t.Fatalf("expected static `.forest-cache` hit on public mathlib workspace, got forest=%v skipped=%q", anonSnap.Forest, anonSnap.ElaborationSkipped)
+	}
+	if unrestrictedAd.counter.Load() != hitsBeforeAnon {
+		t.Fatalf("expected zero worker calls on anonymous static public read")
+	}
+}

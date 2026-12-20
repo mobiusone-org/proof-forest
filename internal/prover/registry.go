@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -48,21 +49,21 @@ type resolvedEnvGroup struct {
 // Registry manages one or more prover environments (either local in-process adapters or remote HTTP worker
 // containers discovered via `/v1/info`) and routes workspace requests by `environmentId` or file extension.
 type Registry struct {
-	mu                 sync.RWMutex
-	localAdapters      []Adapter
-	remoteURLs         []string
-	defaultEnvID       string
-	expectedPolicy     string // optional server-enforced policy check (e.g. "proof-only" when unrestricted workers are disallowed)
-	allowUnrestricted  bool
-	remoteHTTPTimeout  func() time.Duration
+	mu                  sync.RWMutex
+	localAdapters       []Adapter
+	remoteURLs          []string
+	defaultEnvID        string
+	expectedPolicy      string // optional server-enforced policy check (e.g. "proof-only" when unrestricted workers are disallowed)
+	allowUnrestricted   bool
+	remoteHTTPTimeout   func() time.Duration
 	probeClientOverride func(url string) (WorkerInfoResponse, bool)
 
-	probeMu     sync.Mutex
-	cacheMu     sync.Mutex
-	cacheEpoch  uint64
-	cachedUntil time.Time
+	probeMu      sync.Mutex
+	cacheMu      sync.Mutex
+	cacheEpoch   uint64
+	cachedUntil  time.Time
 	cachedGroups []resolvedEnvGroup
-	cachedSnap  RegistrySnapshot
+	cachedSnap   RegistrySnapshot
 }
 
 // NewRegistry creates an empty prover Registry.
@@ -260,7 +261,6 @@ func (r *Registry) snapshotAndGroups(ctx context.Context) (RegistrySnapshot, []r
 	}
 
 	var groups []resolvedEnvGroup
-	var envs []EnvironmentInfo
 	totalSlots := 0
 	for _, id := range order {
 		acc := byID[id]
@@ -270,8 +270,12 @@ func (r *Registry) snapshotAndGroups(ctx context.Context) (RegistrySnapshot, []r
 			adapter: pool,
 			slots:   acc.slots,
 		})
-		envs = append(envs, acc.info)
 		totalSlots += acc.slots
+	}
+	sortResolvedEnvGroups(groups)
+	envs := make([]EnvironmentInfo, len(groups))
+	for i, g := range groups {
+		envs[i] = g.info
 	}
 
 	snap := assembleRegistrySnapshot(envs, prefDefault, totalSlots, anyOK)
@@ -327,11 +331,132 @@ func (r *Registry) buildLocalSnapshot(ctx context.Context) (RegistrySnapshot, []
 			adapter: ad,
 			slots:   slots,
 		})
-		envs = append(envs, env)
+	}
+	sortResolvedEnvGroups(groups)
+	envs = make([]EnvironmentInfo, len(groups))
+	for i, g := range groups {
+		envs[i] = g.info
 	}
 
 	snap := assembleRegistrySnapshot(envs, prefDefault, totalSlots, anyOK)
 	return snap, groups
+}
+
+func languageCatalogRank(lang string) int {
+	switch strings.ToLower(strings.TrimSpace(lang)) {
+	case "lean4":
+		return 0
+	case "rocq":
+		return 1
+	case "isabelle":
+		return 2
+	default:
+		return 3
+	}
+}
+
+func parseFirstNumericVersion(s string) []int {
+	n := len(s)
+	for i := 0; i < n; i++ {
+		if s[i] < '0' || s[i] > '9' {
+			continue
+		}
+		j := i
+		var segs []int
+		for j < n && s[j] >= '0' && s[j] <= '9' {
+			val := 0
+			for j < n && s[j] >= '0' && s[j] <= '9' {
+				val = val*10 + int(s[j]-'0')
+				j++
+			}
+			segs = append(segs, val)
+			if j < n && s[j] == '.' && j+1 < n && s[j+1] >= '0' && s[j+1] <= '9' {
+				j++
+				continue
+			}
+			break
+		}
+		if len(segs) >= 2 {
+			return segs
+		}
+		i = j
+	}
+	return nil
+}
+
+func extractEnvVersionSegments(env EnvironmentInfo) []int {
+	for _, cand := range []string{env.EngineVersion, env.DisplayName, env.ID} {
+		if segs := parseFirstNumericVersion(cand); len(segs) >= 2 {
+			return segs
+		}
+	}
+	return nil
+}
+
+func compareVersionSegmentsDesc(a, b []int) int {
+	if len(a) > 0 && len(b) == 0 {
+		return -1
+	}
+	if len(a) == 0 && len(b) > 0 {
+		return 1
+	}
+	limit := len(a)
+	if len(b) > limit {
+		limit = len(b)
+	}
+	for i := 0; i < limit; i++ {
+		av, bv := 0, 0
+		if i < len(a) {
+			av = a[i]
+		}
+		if i < len(b) {
+			bv = b[i]
+		}
+		if av != bv {
+			if av > bv {
+				return -1
+			}
+			return 1
+		}
+	}
+	return 0
+}
+
+func envProfileTier(env EnvironmentInfo) int {
+	if env.ExecutionPolicy != PolicyUnrestricted {
+		return 0
+	}
+	lowerID := strings.ToLower(env.ID)
+	lowerDisp := strings.ToLower(env.DisplayName)
+	if strings.Contains(lowerID, "mathlib") || strings.Contains(lowerDisp, "mathlib") {
+		return 2
+	}
+	return 1
+}
+
+// sortResolvedEnvGroups orders environments canonically by:
+//  1. Language (`lean4`, `rocq`, `isabelle`, ...)
+//  2. Semantic version descending (e.g. `4.37.1` variants before `4.36.0` variants)
+//  3. Profile tier ascending (`proof-only` -> `full` -> `mathlib`)
+func sortResolvedEnvGroups(groups []resolvedEnvGroup) {
+	sort.SliceStable(groups, func(i, j int) bool {
+		a, b := groups[i].info, groups[j].info
+		ra, rb := languageCatalogRank(a.Language), languageCatalogRank(b.Language)
+		if ra != rb {
+			return ra < rb
+		}
+		if !strings.EqualFold(a.Language, b.Language) {
+			return strings.ToLower(a.Language) < strings.ToLower(b.Language)
+		}
+		if cmp := compareVersionSegmentsDesc(extractEnvVersionSegments(a), extractEnvVersionSegments(b)); cmp != 0 {
+			return cmp < 0
+		}
+		ta, tb := envProfileTier(a), envProfileTier(b)
+		if ta != tb {
+			return ta < tb
+		}
+		return false
+	})
 }
 
 func assembleRegistrySnapshot(envs []EnvironmentInfo, prefDefault string, totalSlots int, anyOK bool) RegistrySnapshot {
@@ -346,9 +471,28 @@ func assembleRegistrySnapshot(envs []EnvironmentInfo, prefDefault string, totalS
 	}
 
 	chosen := envs[0]
+	foundDefault := false
 	if prefDefault != "" {
 		for _, e := range envs {
 			if e.ID == prefDefault {
+				chosen = e
+				foundDefault = true
+				break
+			}
+		}
+	}
+	if !foundDefault {
+		for _, e := range envs {
+			if e.Available && e.ExecutionPolicy != PolicyUnrestricted {
+				chosen = e
+				foundDefault = true
+				break
+			}
+		}
+	}
+	if !foundDefault {
+		for _, e := range envs {
+			if e.ExecutionPolicy != PolicyUnrestricted {
 				chosen = e
 				break
 			}
@@ -380,16 +524,26 @@ func (r *Registry) Resolve(ctx context.Context, envID, filename string) (Adapter
 	snap, groups := r.snapshotAndGroups(ctx)
 	wantID := strings.TrimSpace(envID)
 
+	rawExt := strings.ToLower(filepath.Ext(strings.TrimSpace(filename)))
+
 	if wantID != "" {
 		for _, g := range groups {
 			if g.info.ID == wantID {
-				return g.adapter, g.info, nil
+				if rawExt == "" || envSupportsExt(g.info, rawExt) {
+					return g.adapter, g.info, nil
+				}
+				// Mixed-language workspace fallback: `wantID` is valid, but `filename` carries a different
+				// extension (e.g. `.v` inside a Lean workspace), so fall back to extension-based resolution.
+				wantID = ""
+				break
 			}
 		}
-		return nil, EnvironmentInfo{}, fmt.Errorf("%w: %q", ErrEnvironmentNotFound, wantID)
+		if wantID != "" {
+			return nil, EnvironmentInfo{}, fmt.Errorf("%w: %q", ErrEnvironmentNotFound, wantID)
+		}
 	}
 
-	ext := strings.ToLower(filepath.Ext(strings.TrimSpace(filename)))
+	ext := rawExt
 	if ext == "" {
 		ext = ".lean"
 	}

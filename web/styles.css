@@ -849,6 +849,10 @@ svg[hidden] {
   }
 }
 
+.elaborate-btn {
+  font-variant-numeric: tabular-nums;
+}
+
 .elaborate-btn.is-busy {
   opacity: 0.72;
 }
@@ -4418,6 +4422,22 @@ hr.popover-sep {
   }
 }
 
+.stage-empty-status[data-placement="floating"] {
+  inset-block-start: 14px;
+  translate: -50% 0;
+  box-shadow: var(--shadow-float);
+}
+
+.workspace-layout:not(.is-code-first):has(#ws-stage-banner:not([hidden])) .stage-empty-status[data-placement="floating"] {
+  inset-block-start: calc(14px + max(28px, calc(1.85rem * var(--ui-scale))) + 8px);
+}
+
+@container stage (max-width: 44em) {
+  .stage-empty-status[data-placement="floating"] {
+    inset-block-start: calc(10px + max(28px, calc(1.85rem * var(--ui-scale))) + 8px);
+  }
+}
+
 .stage-empty-status[data-mode="unverified"] {
   pointer-events: auto;
   border-color: var(--border-mid);
@@ -4428,6 +4448,7 @@ hr.popover-sep {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+  font-variant-numeric: tabular-nums;
 }
 
 .stage-retry-btn {

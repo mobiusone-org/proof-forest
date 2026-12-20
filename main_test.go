@@ -830,3 +830,65 @@ func TestMultiEnvironmentPickerAndCapabilityFrontendContracts(t *testing.T) {
 		}
 	}
 }
+
+func TestMultiArchMathlibDockerfileAndElapsedProgressContracts(t *testing.T) {
+	dockerfileBytes, err := os.ReadFile("Dockerfile.lean")
+	if err != nil {
+		t.Fatalf("read Dockerfile.lean: %v", err)
+	}
+	dockerfileStr := string(dockerfileBytes)
+	for _, snippet := range []string{
+		"FROM --platform=$BUILDPLATFORM debian:bookworm-slim AS mathlib-builder",
+		"ARG BUILDARCH",
+		"LEAN_NUM_THREADS=1 /opt/lean/bin/proof-forest-extractor --mode=full",
+	} {
+		if !strings.Contains(dockerfileStr, snippet) {
+			t.Fatalf("expected Dockerfile.lean to contain %q", snippet)
+		}
+	}
+	if strings.Contains(dockerfileStr, "FROM lean-toolchain AS mathlib-builder") {
+		t.Fatalf("expected mathlib-builder not to run on target-arch lean-toolchain under QEMU")
+	}
+
+	indexHTML, err := fs.ReadFile(embeddedAssets, "web/index.html")
+	if err != nil {
+		t.Fatalf("read embedded index.html: %v", err)
+	}
+	if !strings.Contains(string(indexHTML), `id="btn-elaborate-label"`) {
+		t.Fatalf("expected web/index.html to contain #btn-elaborate-label")
+	}
+
+	appJS, err := fs.ReadFile(embeddedAssets, "web/js/app.js")
+	if err != nil {
+		t.Fatalf("read embedded app.js: %v", err)
+	}
+	for _, token := range []string{
+		"STAGE_REVERIFY_REVEAL_DELAY_MS",
+		"STAGE_LOADING_ELAPSED_START_MS",
+		"formatStageLoadingLabel",
+		"syncElaborateButtonProgressLabel",
+		"dataset.placement = 'floating'",
+		"`${baseLabel} · Mathlib`",
+	} {
+		if !strings.Contains(string(appJS), token) {
+			t.Fatalf("expected web/js/app.js to contain %s", token)
+		}
+	}
+	if strings.Contains(string(appJS), `data-prover-env=""`) {
+		t.Fatalf("expected redundant Auto prover row not to be rendered in web/js/app.js")
+	}
+
+	wsJS, err := fs.ReadFile(embeddedAssets, "web/js/workspace.js")
+	if err != nil {
+		t.Fatalf("read embedded workspace.js: %v", err)
+	}
+	for _, token := range []string{
+		"PREFERRED_ENV_STORAGE_KEY",
+		"resolvePreferredNewWorkspaceEnvironment",
+		"environmentSupportsFilename",
+	} {
+		if !strings.Contains(string(wsJS), token) {
+			t.Fatalf("expected web/js/workspace.js to contain %s", token)
+		}
+	}
+}

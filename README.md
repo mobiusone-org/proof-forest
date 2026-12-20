@@ -85,7 +85,7 @@ For non-loopback deployments behind TLS, set `PROOF_FOREST_ALLOWED_HOSTS` (e.g.,
 When running `AUTH_MODE=proxy`, **both** conditions below must hold so clients cannot forge identity headers:
 
 1. **Port `8420` is reachable only through the reverse proxy.** Keep `PROOF_FOREST_BIND_ADDR=127.0.0.1` for a same-host proxy, or use an internal Docker network without publishing `8420` externally. Never add a Docker bridge subnet to `TRUSTED_PROXY_CIDRS` while `0.0.0.0:8420` is published.
-2. **The proxy strips and overwrites incoming identity headers.** Discard client-supplied `X-Forwarded-User` (or `PROOF_FOREST_PROXY_USER_HEADER`), `X-Forwarded-For`, and `X-Forwarded-Proto` headers on every request, including unauthenticated requests.
+2. **The proxy strips and overwrites incoming identity headers.** Discard client-supplied `X-Forwarded-User` (or `PROOF_FOREST_PROXY_USER_HEADER` / `PROOF_FOREST_PROXY_DISPLAY_HEADER`), `X-Forwarded-For`, and `X-Forwarded-Proto` headers on every request, including unauthenticated requests.
 
 To test `AUTH_MODE=proxy` locally with TLS and forward-auth SSO (`Caddy` + `Authelia`, demo users `prof` / `alice` / `bob` with password `proof-forest-lab` — replace secrets before real use), run the example in [`deploy/proxy-auth/`](deploy/proxy-auth/compose.yaml) and open `https://127.0.0.1:8443` (can stay running alongside no-auth `http://127.0.0.1:8080`; `make verify-up` / `make verify-up-multi` / `make verify-status` / `make verify-down` manage both together, where `verify-up-multi` layers [`compose.multi.yaml`](compose.multi.yaml) to expose multiple Lean versions, `proof-only` / `full`, and `Mathlib` workers side-by-side):
 
@@ -103,6 +103,7 @@ docker compose -f deploy/proxy-auth/compose.yaml up -d --build
 | `PROOF_FOREST_ALLOWED_HOSTS` | loopback only | Comma-separated allowed `Host` headers or `.domain` suffixes (e.g., `proof.example.edu`) |
 | `TRUSTED_PROXY_CIDRS` | `127.0.0.0/8,::1/128` | Proxy peer IP/CIDR allowlist trusted to supply `X-Forwarded-*` headers |
 | `PROOF_FOREST_PROXY_USER_HEADER` | `X-Forwarded-User` | Header carrying the authenticated user ID in `proxy` mode |
+| `PROOF_FOREST_PROXY_DISPLAY_HEADER` | *(empty)* | Optional header carrying a human-readable display handle (`ownerLabel`) in `proxy` mode (e.g., `X-Forwarded-Preferred-Username`) |
 | `PROOF_FOREST_AUTH_LOGIN_URL` / `PROOF_FOREST_AUTH_LOGOUT_URL` | *(empty)* | Optional sign-in / sign-out navigation URLs in `proxy` mode (`/path` or `https://...`, e.g., `/oauth2/sign_in`) |
 | `PROOF_FOREST_ALLOW_PUBLIC_PLAYGROUND` | `false` | Allow unauthenticated visitors in `proxy` mode to run the stateless playground on built-in samples and `public` links (`false` still permits zero-compute static viewing of `public` links) |
 | `PROOF_FOREST_ALLOW_PUBLIC_LISTING` / `PROOF_FOREST_MAX_PUBLIC_LISTED` | `true` / `100` | Allow Server Portal sharing (`members` and `public` visibility) in shared modes (`false` restricts to `private` for courses/exams) and cap listed portal workspaces |

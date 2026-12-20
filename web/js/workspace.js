@@ -12,6 +12,7 @@ import {
 } from './languages/index.js';
 
 const PLAYGROUND_DRAFT_STORAGE_KEY = 'proof-forest.playgroundDraft.v1';
+const PREFERRED_ENV_STORAGE_KEY = 'proof-forest.preferredEnv.v1';
 const MAX_DRAFT_STORAGE_CHARS = 2_400_000;
 const MAX_DRAFT_AGE_MS = 7 * 24 * 60 * 60 * 1000;
 const DEFAULT_STARTER_LEAN_SOURCE =
@@ -131,6 +132,7 @@ export class WorkspaceController {
       authMode: 'none',
       authenticated: true,
       userId: '',
+      displayLabel: '',
       canPersist: true,
       canExecute: true,
       allowPublicListing: true,
@@ -179,6 +181,7 @@ export class WorkspaceController {
       authMode: status.authMode || 'none',
       authenticated: status.authenticated !== undefined ? Boolean(status.authenticated) : true,
       userId: status.userId || '',
+      displayLabel: status.displayLabel || '',
       canPersist: status.canPersist !== undefined ? Boolean(status.canPersist) : true,
       canExecute: status.canExecute !== undefined ? Boolean(status.canExecute) : true,
       allowPublicListing: status.allowPublicListing !== undefined ? Boolean(status.allowPublicListing) : true,
@@ -195,6 +198,38 @@ export class WorkspaceController {
     const id = String(envId || '').trim();
     if (!id) return null;
     return this.session.environments.find((e) => e.id === id) || null;
+  }
+
+  environmentSupportsFilename(env, filename = '') {
+    if (!env || !Array.isArray(env.extensions) || env.extensions.length === 0) return true;
+    const lower = String(filename || '').trim().toLowerCase();
+    const dotIdx = lower.lastIndexOf('.');
+    if (dotIdx < 0) return true;
+    const ext = lower.slice(dotIdx);
+    return env.extensions.some((x) => String(x).toLowerCase() === ext);
+  }
+
+  rememberPreferredEnvironment(envId) {
+    const clean = String(envId || '').trim();
+    if (!clean) return;
+    try {
+      localStorage.setItem(PREFERRED_ENV_STORAGE_KEY, clean);
+    } catch {}
+  }
+
+  resolvePreferredNewWorkspaceEnvironment() {
+    let stored = '';
+    try {
+      stored = String(localStorage.getItem(PREFERRED_ENV_STORAGE_KEY) || '').trim();
+    } catch {}
+    for (const candId of [stored, this.current.environmentId]) {
+      if (!candId) continue;
+      const env = this.getEnvironmentById(candId);
+      if (env && env.available !== false) {
+        return env.id;
+      }
+    }
+    return '';
   }
 
   resolveAutoEnvironment(filename = this.current.activePath) {
@@ -217,7 +252,11 @@ export class WorkspaceController {
 
   resolveEffectiveEnvironment(filename = this.current.activePath) {
     if (this.current.environmentId) {
-      return this.getEnvironmentById(this.current.environmentId);
+      const explicit = this.getEnvironmentById(this.current.environmentId);
+      if (!explicit) return null;
+      if (this.environmentSupportsFilename(explicit, filename)) {
+        return explicit;
+      }
     }
     return this.resolveAutoEnvironment(filename);
   }
@@ -260,6 +299,9 @@ export class WorkspaceController {
   prepareForSignOut() {
     this._signingOut = true;
     this.clearBrowserDraft();
+    try {
+      localStorage.removeItem(PREFERRED_ENV_STORAGE_KEY);
+    } catch {}
   }
 
   _hasDormantAuthenticatedDraftInStorage() {
@@ -876,22 +918,33 @@ export class WorkspaceController {
     return this._applySnapshot(snap, { fitAfter, clearFiles, refreshList, skipGitRefresh: true });
   }
 
-  async openLocalScratchWorkspace({ title = 'Scratch Playground' } = {}) {
+  async openLocalScratchWorkspace({ title = 'Scratch Playground', environmentId = undefined } = {}) {
     this._abortPendingElaboration();
     if (!this._hasDormantAuthenticatedDraftInStorage()) {
       this.clearBrowserDraft();
     }
     const cleanTitle = String(title || '').trim() || 'Scratch Playground';
+    const chosenEnvId = environmentId !== undefined
+      ? String(environmentId || '').trim()
+      : this.resolvePreferredNewWorkspaceEnvironment();
+    const chosenEnv = chosenEnvId ? this.getEnvironmentById(chosenEnvId) : null;
+    const starterExt = chosenEnv?.extensions?.[0] || '.lean';
+    const starterPath = `Main${starterExt}`;
+    const starterProfile = resolveLanguageProfile({ filename: starterPath });
+    const starterSrc = starterExt === '.lean'
+      ? DEFAULT_STARTER_LEAN_SOURCE
+      : (starterProfile?.starterSource || DEFAULT_STARTER_LEAN_SOURCE);
     return this._applySnapshot(
       {
         id: '',
         title: cleanTitle,
+        environmentId: chosenEnvId,
         fileCount: 1,
         canWrite: false,
         unsavedLocalBuffer: false,
         visibility: 'private',
-        activeFile: 'Main.lean',
-        files: [{ path: 'Main.lean', source: DEFAULT_STARTER_LEAN_SOURCE }],
+        activeFile: starterPath,
+        files: [{ path: starterPath, source: starterSrc }],
       },
       { fitAfter: true, clearFiles: true, refreshList: false },
     );
@@ -930,10 +983,13 @@ export class WorkspaceController {
     });
   }
 
-  async createWorkspace({ title = '', environmentId = '' } = {}) {
+  async createWorkspace({ title = '', environmentId = undefined } = {}) {
     this._abortPendingElaboration();
     await this.flushPendingSave();
-    const snap = await api.createWorkspace({ title, environmentId });
+    const chosenEnvId = environmentId !== undefined
+      ? String(environmentId || '').trim()
+      : this.resolvePreferredNewWorkspaceEnvironment();
+    const snap = await api.createWorkspace({ title, environmentId: chosenEnvId });
     this.clearBrowserDraft();
     return this._applySnapshot(snap, { fitAfter: true, clearFiles: true, refreshList: true });
   }
@@ -1054,8 +1110,13 @@ export class WorkspaceController {
 
   async setEnvironment(nextEnvironmentId) {
     const cleanEnvId = String(nextEnvironmentId || '').trim();
-    if (cleanEnvId === (this.current.environmentId || '')) {
+    const curEffectiveId = this.resolveEffectiveEnvironment()?.id || this.current.environmentId || '';
+    if (cleanEnvId === curEffectiveId) {
+      if (cleanEnvId) this.rememberPreferredEnvironment(cleanEnvId);
       return null;
+    }
+    if (cleanEnvId) {
+      this.rememberPreferredEnvironment(cleanEnvId);
     }
     this._abortPendingElaboration();
     if (this.canWriteCurrent && this.current.id) {

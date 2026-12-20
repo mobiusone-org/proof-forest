@@ -229,35 +229,35 @@ func TestExhaustiveAPIRouteAuthorizationMatrix(t *testing.T) {
 	}, StoreConfig{SharedMode: true}, disp)
 
 	expectedPolicies := map[string]RouteAuthPolicy{
-		"GET /api/status":                            PolicyPublicStatus,
-		"POST /api/elaborate":                        PolicyExecute,
-		"POST /api/mutate":                           PolicyExecute,
-		"POST /api/export":                           PolicyExecute,
-		"GET /api/workspaces":                        PolicyExecute,
-		"POST /api/workspaces":                       PolicyPersist,
-		"POST /api/workspaces/import":                PolicyPersist,
-		"POST /api/workspaces/clone":                 PolicyPersist,
-		"GET /api/user/workspace-prefs":              PolicyPersist,
-		"PUT /api/user/workspace-prefs":              PolicyPersist,
-		"GET /api/workspaces/{ws}":                   PolicyWorkspaceRead,
-		"POST /api/workspaces/{ws}/fork":             PolicyWorkspaceFork,
-		"PATCH /api/workspaces/{ws}":                 PolicyWorkspaceOwner,
-		"DELETE /api/workspaces/{ws}":                PolicyWorkspaceOwner,
-		"PUT /api/workspaces/{ws}/files":             PolicyWorkspaceOwner,
-		"POST /api/workspaces/{ws}/rename":           PolicyWorkspaceOwner,
-		"DELETE /api/workspaces/{ws}/file":           PolicyWorkspaceOwner,
-		"GET /api/workspaces/{ws}/export-zip":        PolicyWorkspaceRead,
-		"GET /api/workspaces/{ws}/git/status":        PolicyWorkspaceExecuteRead,
-		"POST /api/workspaces/{ws}/git/init":         PolicyWorkspaceOwner,
-		"POST /api/workspaces/{ws}/git/config":       PolicyWorkspaceOwner,
-		"POST /api/workspaces/{ws}/git/deploy-key":   PolicyWorkspaceOwner,
-		"POST /api/workspaces/{ws}/git/branch":       PolicyWorkspaceOwner,
-		"POST /api/workspaces/{ws}/git/commit":       PolicyWorkspaceOwner,
-		"POST /api/workspaces/{ws}/git/sync":         PolicyWorkspaceOwner,
-		"POST /api/workspaces/{ws}/git/discard":      PolicyWorkspaceOwner,
-		"GET /api/git/credentials":                   PolicyPersist,
-		"PUT /api/git/credentials":                   PolicyPersist,
-		"DELETE /api/git/credentials":                PolicyPersist,
+		"GET /api/status":                          PolicyPublicStatus,
+		"POST /api/elaborate":                      PolicyExecute,
+		"POST /api/mutate":                         PolicyExecute,
+		"POST /api/export":                         PolicyExecute,
+		"GET /api/workspaces":                      PolicyExecute,
+		"POST /api/workspaces":                     PolicyPersist,
+		"POST /api/workspaces/import":              PolicyPersist,
+		"POST /api/workspaces/clone":               PolicyPersist,
+		"GET /api/user/workspace-prefs":            PolicyPersist,
+		"PUT /api/user/workspace-prefs":            PolicyPersist,
+		"GET /api/workspaces/{ws}":                 PolicyWorkspaceRead,
+		"POST /api/workspaces/{ws}/fork":           PolicyWorkspaceFork,
+		"PATCH /api/workspaces/{ws}":               PolicyWorkspaceOwner,
+		"DELETE /api/workspaces/{ws}":              PolicyWorkspaceOwner,
+		"PUT /api/workspaces/{ws}/files":           PolicyWorkspaceOwner,
+		"POST /api/workspaces/{ws}/rename":         PolicyWorkspaceOwner,
+		"DELETE /api/workspaces/{ws}/file":         PolicyWorkspaceOwner,
+		"GET /api/workspaces/{ws}/export-zip":      PolicyWorkspaceRead,
+		"GET /api/workspaces/{ws}/git/status":      PolicyWorkspaceExecuteRead,
+		"POST /api/workspaces/{ws}/git/init":       PolicyWorkspaceOwner,
+		"POST /api/workspaces/{ws}/git/config":     PolicyWorkspaceOwner,
+		"POST /api/workspaces/{ws}/git/deploy-key": PolicyWorkspaceOwner,
+		"POST /api/workspaces/{ws}/git/branch":     PolicyWorkspaceOwner,
+		"POST /api/workspaces/{ws}/git/commit":     PolicyWorkspaceOwner,
+		"POST /api/workspaces/{ws}/git/sync":       PolicyWorkspaceOwner,
+		"POST /api/workspaces/{ws}/git/discard":    PolicyWorkspaceOwner,
+		"GET /api/git/credentials":                 PolicyPersist,
+		"PUT /api/git/credentials":                 PolicyPersist,
+		"DELETE /api/git/credentials":              PolicyPersist,
 	}
 
 	registered := closedSrv.registeredRoutes
@@ -1382,5 +1382,173 @@ func TestZeroComputePublicLinkForestCacheAndPinnedPortal(t *testing.T) {
 	}
 	if _, statErr := os.Stat(cacheDir); !os.IsNotExist(statErr) {
 		t.Fatalf("expected .forest-cache/%s to be removed on workspace deletion, statErr=%v", wsPub.ID, statErr)
+	}
+}
+
+func TestProxyDisplayHeaderSeparationAndOwnerLabelUpdates(t *testing.T) {
+	// 1. Invalid header token in ProxyDisplayHeader fails closed on startup.
+	if _, err := NewAuthenticator(AuthConfig{
+		Mode:               AuthModeProxy,
+		ProxyDisplayHeader: "Bad Header:Name",
+	}); err == nil {
+		t.Fatalf("expected invalid PROOF_FOREST_PROXY_DISPLAY_HEADER token to fail startup validation")
+	}
+
+	wsDir := t.TempDir()
+	auth, err := NewAuthenticator(AuthConfig{
+		Mode:                  AuthModeProxy,
+		TrustedProxyCIDRs:     "127.0.0.1/32",
+		ProxyUserHeader:       "X-Forwarded-User",
+		ProxyDisplayHeader:    "X-Forwarded-Preferred-Username",
+		AllowPublicPlayground: false,
+	})
+	if err != nil {
+		t.Fatalf("NewAuthenticator: %v", err)
+	}
+	srv, mux := newTestServer(t, wsDir, WithAuthenticator(auth), WithStoreConfig(StoreConfig{SharedMode: true}))
+	srv.AddAllowedHosts("127.0.0.1:8420,proof.example.edu")
+
+	const aliceUUID = "f47ac10b-58cc-4372-a567-0e02b2c3d479"
+	const bobUUID = "9b1deb4d-3b7d-4bad-9bdd-2b0d7b3dcb6d"
+
+	withDisplay := func(req *http.Request, display string) *http.Request {
+		if display != "" {
+			req.Header.Set("X-Forwarded-Preferred-Username", display)
+		}
+		return req
+	}
+
+	// 2. `/api/status` preserves immutable `userId` while exposing sanitized `displayLabel`.
+	recStatus := httptest.NewRecorder()
+	mux.ServeHTTP(recStatus, withDisplay(newProxyReq(t, http.MethodGet, "/api/status", aliceUUID, nil), "@alice.lab@example.edu"))
+	if recStatus.Code != http.StatusOK {
+		t.Fatalf("GET /api/status: %d %s", recStatus.Code, recStatus.Body.String())
+	}
+	var st StatusResponse
+	if err := json.Unmarshal(recStatus.Body.Bytes(), &st); err != nil {
+		t.Fatalf("unmarshal status: %v", err)
+	}
+	if st.UserID != aliceUUID || st.DisplayLabel != "alice.lab" {
+		t.Fatalf("expected immutable userId=%q and domain-stripped displayLabel=\"alice.lab\", got %+v", aliceUUID, st)
+	}
+
+	// 3. Alice creates and publishes a workspace under her immutable UUID + display handle.
+	recCreate := httptest.NewRecorder()
+	mux.ServeHTTP(recCreate, withDisplay(newProxyReq(t, http.MethodPost, "/api/workspaces", aliceUUID, map[string]string{
+		"title": "OIDC Shared Lecture",
+	}), "alice.lab"))
+	if recCreate.Code != http.StatusCreated {
+		t.Fatalf("Alice create workspace: %d %s", recCreate.Code, recCreate.Body.String())
+	}
+	var created WorkspaceSnapshot
+	_ = json.Unmarshal(recCreate.Body.Bytes(), &created)
+
+	recPub := httptest.NewRecorder()
+	mux.ServeHTTP(recPub, withDisplay(newProxyReq(t, http.MethodPatch, "/api/workspaces/"+created.ID, aliceUUID, map[string]string{
+		"visibility": VisibilityPublic,
+	}), "alice.lab"))
+	if recPub.Code != http.StatusOK {
+		t.Fatalf("Alice publish workspace: %d %s", recPub.Code, recPub.Body.String())
+	}
+
+	// Owner's own JSON response also omits internal persistence field `ownerDisplay`.
+	var pubFields map[string]any
+	_ = json.Unmarshal(recPub.Body.Bytes(), &pubFields)
+	if _, leaked := pubFields["ownerDisplay"]; leaked {
+		t.Fatalf("expected internal ownerDisplay field to be omitted from external HTTP JSON, got %v", pubFields["ownerDisplay"])
+	}
+
+	// Stored internal OwnerID remains the immutable UUID while OwnerDisplay holds the sanitized handle.
+	storedMeta, ok := srv.store.GetWorkspaceMeta(created.ID)
+	if !ok || storedMeta.OwnerID != aliceUUID || storedMeta.OwnerDisplay != "alice.lab" {
+		t.Fatalf("expected stored OwnerID=%q and OwnerDisplay=\"alice.lab\", got %+v", aliceUUID, storedMeta)
+	}
+
+	// 4. Signed-in peer Bob sees `ownerLabel: "alice.lab"` (never raw UUID) and can filter by `@alice.lab`.
+	recBobPortal := httptest.NewRecorder()
+	mux.ServeHTTP(recBobPortal, withDisplay(newProxyReq(t, http.MethodGet, "/api/workspaces?scope=portal&q=@alice.lab", bobUUID, nil), "bob"))
+	if recBobPortal.Code != http.StatusOK {
+		t.Fatalf("Bob portal query: %d %s", recBobPortal.Code, recBobPortal.Body.String())
+	}
+	var portalRes WorkspaceQueryResult
+	_ = json.Unmarshal(recBobPortal.Body.Bytes(), &portalRes)
+	if len(portalRes.Workspaces) != 1 || portalRes.Workspaces[0].OwnerLabel != "alice.lab" || portalRes.Workspaces[0].OwnerID != "" || portalRes.Workspaces[0].OwnerDisplay != "" {
+		t.Fatalf("expected Bob to see redacted ownerId/ownerDisplay and ownerLabel=\"alice.lab\", got %+v", portalRes.Workspaces)
+	}
+
+	// 5. Unauthenticated static reader receives NO ownerId, ownerDisplay, or ownerLabel (PII protection preserved).
+	recAnon := httptest.NewRecorder()
+	anonReq := newProxyReq(t, http.MethodGet, "/api/workspaces/"+created.ID, "", nil)
+	mux.ServeHTTP(recAnon, anonReq)
+	if recAnon.Code != http.StatusOK {
+		t.Fatalf("anonymous public read: %d %s", recAnon.Code, recAnon.Body.String())
+	}
+	var anonFields map[string]any
+	_ = json.Unmarshal(recAnon.Body.Bytes(), &anonFields)
+	for _, redactedKey := range []string{"ownerId", "ownerDisplay", "ownerLabel"} {
+		if v, exists := anonFields[redactedKey]; exists && v != "" {
+			t.Fatalf("expected %s to be redacted for anonymous reader, got %v", redactedKey, v)
+		}
+	}
+
+	// 6. Handle rename in IdP (`alice.lab` -> `prof-alice`) with same UUID retains ownership and updates `ownerLabel`.
+	recRenameHandle := httptest.NewRecorder()
+	mux.ServeHTTP(recRenameHandle, withDisplay(newProxyReq(t, http.MethodPatch, "/api/workspaces/"+created.ID, aliceUUID, map[string]string{
+		"title": "OIDC Shared Lecture Updated",
+	}), "prof-alice"))
+	if recRenameHandle.Code != http.StatusOK {
+		t.Fatalf("Alice update after handle rename: %d %s", recRenameHandle.Code, recRenameHandle.Body.String())
+	}
+	recBobGet := httptest.NewRecorder()
+	mux.ServeHTTP(recBobGet, withDisplay(newProxyReq(t, http.MethodGet, "/api/workspaces/"+created.ID+"?elaborate=false", bobUUID, nil), "bob"))
+	var bobSnap WorkspaceSnapshot
+	_ = json.Unmarshal(recBobGet.Body.Bytes(), &bobSnap)
+	if bobSnap.OwnerLabel != "prof-alice" {
+		t.Fatalf("expected updated ownerLabel=\"prof-alice\", got %q", bobSnap.OwnerLabel)
+	}
+
+	// 7. Reserved or malformed display header values do not break authentication and fall back safely to OwnerID prefix.
+	recReserved := httptest.NewRecorder()
+	mux.ServeHTTP(recReserved, withDisplay(newProxyReq(t, http.MethodPost, "/api/workspaces", bobUUID, map[string]string{
+		"title": "Bob Fallback Check",
+	}), "system"))
+	if recReserved.Code != http.StatusCreated {
+		t.Fatalf("expected reserved display header not to reject auth, got %d %s", recReserved.Code, recReserved.Body.String())
+	}
+	var bobCreated WorkspaceSnapshot
+	_ = json.Unmarshal(recReserved.Body.Bytes(), &bobCreated)
+
+	recBobPub := httptest.NewRecorder()
+	mux.ServeHTTP(recBobPub, withDisplay(newProxyReq(t, http.MethodPatch, "/api/workspaces/"+bobCreated.ID, bobUUID, map[string]string{
+		"visibility": VisibilityPublic,
+	}), "system"))
+	if recBobPub.Code != http.StatusOK {
+		t.Fatalf("Bob publish workspace: %d %s", recBobPub.Code, recBobPub.Body.String())
+	}
+
+	// 8. Reloading WorkspaceStore from disk preserves Alice's `OwnerDisplay` ("prof-alice") and Bob's UUID fallback.
+	srvReloaded, muxReloaded := newTestServer(t, wsDir, WithAuthenticator(auth), WithStoreConfig(StoreConfig{SharedMode: true}))
+	srvReloaded.AddAllowedHosts("127.0.0.1:8420,proof.example.edu")
+	recAliceCheck := httptest.NewRecorder()
+	muxReloaded.ServeHTTP(recAliceCheck, withDisplay(newProxyReq(t, http.MethodGet, "/api/workspaces?scope=portal", aliceUUID, nil), "prof-alice"))
+	if recAliceCheck.Code != http.StatusOK {
+		t.Fatalf("reloaded portal check: %d %s", recAliceCheck.Code, recAliceCheck.Body.String())
+	}
+	var reloadedPortal WorkspaceQueryResult
+	_ = json.Unmarshal(recAliceCheck.Body.Bytes(), &reloadedPortal)
+	labelsByID := map[string]string{}
+	for _, item := range reloadedPortal.Workspaces {
+		labelsByID[item.ID] = item.OwnerLabel
+	}
+	if labelsByID[bobCreated.ID] != derivePublicOwnerLabel(bobUUID) {
+		t.Fatalf("expected reserved display header to fall back to %q, got %q", derivePublicOwnerLabel(bobUUID), labelsByID[bobCreated.ID])
+	}
+
+	recBobCheck := httptest.NewRecorder()
+	muxReloaded.ServeHTTP(recBobCheck, withDisplay(newProxyReq(t, http.MethodGet, "/api/workspaces/"+created.ID+"?elaborate=false", bobUUID, nil), "bob"))
+	var reloadedAliceSnap WorkspaceSnapshot
+	_ = json.Unmarshal(recBobCheck.Body.Bytes(), &reloadedAliceSnap)
+	if reloadedAliceSnap.OwnerLabel != "prof-alice" {
+		t.Fatalf("expected persisted ownerLabel=\"prof-alice\" after store reload, got %q", reloadedAliceSnap.OwnerLabel)
 	}
 }

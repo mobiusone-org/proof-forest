@@ -179,6 +179,19 @@ func TestEmbeddedAssetsAndSeededWorkspaces(t *testing.T) {
 			if !hasLargeTree {
 				t.Fatalf("expected 05-scale to contain at least one single tree with >=100 derivation nodes")
 			}
+			_, php32Root := snap.Forest.FindNode("tree_php_3_2_cut_free_r")
+			if php32Root == nil || php32Root.RawTactic != "cases p₀" || len(php32Root.PremiseIDs) != 2 {
+				t.Fatalf("expected php_3_2_cut_free root RawTactic=\"cases p₀\" with 2 premises, got %+v", php32Root)
+			}
+			_, b0 := snap.Forest.FindNode(php32Root.PremiseIDs[0])
+			_, b1 := snap.Forest.FindNode(php32Root.PremiseIDs[1])
+			if b0 == nil || b1 == nil || b0.BranchLabel != "| hole0 h_0_0" || b1.BranchLabel != "| hole1 h_0_1" {
+				t.Fatalf("expected php_3_2_cut_free branch labels '| hole0 h_0_0' / '| hole1 h_0_1', got %+v / %+v", b0, b1)
+			}
+			_, cutRoot := snap.Forest.FindNode("tree_php_4_3_via_cut_r")
+			if cutRoot == nil || cutRoot.RawTactic != "cases p₃" || len(cutRoot.LemmaRefs) != 0 {
+				t.Fatalf("expected php_4_3_via_cut root RawTactic=\"cases p₃\" with 0 leaked LemmaRefs, got %+v", cutRoot)
+			}
 		}
 		if wsID == "02-hoare" || wsID == "03-compiler" {
 			if snap.Forest.Stats.OpenGoals != 0 {

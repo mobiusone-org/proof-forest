@@ -226,6 +226,19 @@
       <circle cx="8" cy="5.25" r="2.6"></circle>
       <path d="M3.1 13.5c.6-2.3 2.55-3.65 4.9-3.65s4.3 1.35 4.9 3.65"></path>
     </symbol>
+    <symbol id="ico-pin" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M9.8 2.3l3.9 3.9-1.5 1.1-1.9 3.3-.85.85-2.6-2.6L3.25 12.5M6.85 8.85l-2.3-2.3.85-.85 3.3-1.9 1.1-1.5"></path>
+    </symbol>
+    <symbol id="ico-search" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
+      <circle cx="7.1" cy="7.1" r="4.35"></circle>
+      <line x1="10.35" y1="10.35" x2="13.6" y2="13.6"></line>
+    </symbol>
+    <symbol id="ico-arrow-up" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M8 12.5V3.5M4.5 7L8 3.5 11.5 7"></path>
+    </symbol>
+    <symbol id="ico-arrow-down" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M8 3.5v9M4.5 9L8 12.5 11.5 9"></path>
+    </symbol>
   </svg>
 
   <div class="app-shell">
@@ -273,23 +286,35 @@
           <div id="ws-access-panel" class="ws-access-panel" hidden>
             <div id="ws-readonly-banner" class="ws-readonly-banner" hidden>
               <span id="ws-readonly-text" class="ws-readonly-text">Read-only · edits stay in browser</span>
-              <button type="button" id="btn-ws-pop-fork" class="flat-btn primary compact" hidden>
-                <svg class="ui-icon" width="12" height="12" aria-hidden="true"><use href="#ico-fork"></use></svg>
-                <span id="btn-ws-pop-fork-label">Fork to Save</span>
-              </button>
-              <a id="btn-ws-pop-signin" class="flat-btn primary compact" hidden>Sign in to Save</a>
+              <div class="ws-readonly-actions">
+                <button type="button" id="btn-ws-pop-pin" class="flat-btn compact ws-pin-btn" hidden title="Pin to Quick Switcher">
+                  <svg class="ui-icon" width="11" height="11" aria-hidden="true"><use href="#ico-pin"></use></svg>
+                  <span id="btn-ws-pop-pin-label">Pin</span>
+                </button>
+                <button type="button" id="btn-ws-pop-fork" class="flat-btn primary compact" hidden>
+                  <svg class="ui-icon" width="12" height="12" aria-hidden="true"><use href="#ico-fork"></use></svg>
+                  <span id="btn-ws-pop-fork-label">Fork to Save</span>
+                </button>
+                <a id="btn-ws-pop-signin" class="flat-btn primary compact" hidden>Sign in to Save</a>
+              </div>
             </div>
 
             <div id="ws-owner-share-box" class="ws-owner-share-box" hidden>
               <fieldset class="ws-vis-fieldset">
-                <legend class="ws-share-legend">Visibility</legend>
+                <div class="ws-share-legend-row">
+                  <legend class="ws-share-legend">Visibility</legend>
+                  <button type="button" id="btn-ws-owner-pin" class="flat-btn compact ws-pin-btn" hidden title="Pin to Quick Switcher">
+                    <svg class="ui-icon" width="11" height="11" aria-hidden="true"><use href="#ico-pin"></use></svg>
+                    <span id="btn-ws-owner-pin-label">Pin</span>
+                  </button>
+                </div>
                 <div class="ws-vis-radios">
                   <input type="radio" id="ws-vis-private" name="ws-visibility" value="private" class="sr-only" checked>
                   <label for="ws-vis-private" class="ws-vis-pill">Private</label>
-                  <input type="radio" id="ws-vis-unlisted" name="ws-visibility" value="unlisted" class="sr-only">
-                  <label for="ws-vis-unlisted" class="ws-vis-pill">Unlisted Link</label>
+                  <input type="radio" id="ws-vis-members" name="ws-visibility" value="members" class="sr-only">
+                  <label for="ws-vis-members" id="ws-vis-members-pill" class="ws-vis-pill">Members</label>
                   <input type="radio" id="ws-vis-public" name="ws-visibility" value="public" class="sr-only">
-                  <label for="ws-vis-public" id="ws-vis-public-pill" class="ws-vis-pill">Server Public</label>
+                  <label for="ws-vis-public" id="ws-vis-public-pill" class="ws-vis-pill">Public Link</label>
                 </div>
               </fieldset>
               <div id="ws-share-link-row" class="ws-share-link-row" hidden>
@@ -333,14 +358,24 @@
             </div>
           </form>
 
-          <div id="ws-owned-section" class="ws-pop-list-group">
-            <span id="ws-owned-kicker" class="ws-pop-kicker" hidden>My Workspaces</span>
-            <ul id="workspace-list" class="ws-pop-list" role="list"></ul>
+          <div id="ws-browse-section" class="ws-browse-top-section" hidden>
+            <button type="button" id="btn-ws-browse-all" class="flat-btn ws-browse-all-btn" title="Search all workspaces and browse shared server portal">
+              <span class="ws-browse-all-main">
+                <svg class="ui-icon" width="13" height="13" aria-hidden="true"><use href="#ico-search"></use></svg>
+                <span id="btn-ws-browse-all-label">Search &amp; Server Portal…</span>
+              </span>
+              <span id="ws-browse-count-badge" class="ws-pop-badge"></span>
+            </button>
           </div>
 
-          <div id="ws-shared-section" class="ws-pop-section" hidden>
-            <span class="ws-pop-kicker">Shared on Server</span>
-            <ul id="ws-shared-list" class="ws-pop-list" role="list"></ul>
+          <div id="ws-pinned-section" class="ws-pop-list-group" hidden>
+            <span class="ws-pop-kicker">Pinned</span>
+            <ul id="ws-pinned-list" class="ws-pop-list" role="list"></ul>
+          </div>
+
+          <div id="ws-owned-section" class="ws-pop-list-group">
+            <span id="ws-owned-kicker" class="ws-pop-kicker" hidden>Recent</span>
+            <ul id="workspace-list" class="ws-pop-list" role="list"></ul>
           </div>
 
           <div id="ws-samples-section" class="ws-pop-section" hidden>
@@ -348,7 +383,7 @@
             <ul id="ws-samples-list" class="ws-pop-list" role="list"></ul>
           </div>
 
-          <div class="ws-pop-section">
+          <div id="ws-import-section" class="ws-pop-section">
             <span id="ws-import-kicker" class="ws-pop-kicker">Import New Workspace</span>
             <div class="ws-pop-actions">
               <button type="button" id="btn-ws-import-files" class="flat-btn compact">
@@ -1518,6 +1553,90 @@
         </section>
 
         <div id="git-settings-feedback" class="server-error-banner" hidden></div>
+      </div>
+    </div>
+  </dialog>
+
+  <!-- Native Modal Dialog: Workspace Portal & Manager -->
+  <dialog id="ws-browser-dialog" closedby="any" aria-labelledby="ws-browser-dialog-title">
+    <div class="dialog-inner ws-browser-inner">
+      <div class="dialog-header-block">
+        <div class="dialog-head">
+          <h1 id="ws-browser-dialog-title">Workspaces &amp; Server Portal</h1>
+          <form method="dialog">
+            <button type="submit" value="close" class="flat-btn compact" aria-label="Close workspaces portal">
+              <svg class="ui-icon" width="13" height="13" aria-hidden="true"><use href="#ico-close"></use></svg>
+              <span>Close</span>
+            </button>
+          </form>
+        </div>
+        <p id="ws-browser-dialog-desc" class="dialog-desc">
+          Manage your projects, search workspaces shared on this server, and pin items to your Quick Switcher.
+        </p>
+      </div>
+
+      <div class="ws-browser-top-row">
+        <div class="toolbar-segmented ws-browser-tabs" role="group" aria-label="Workspace scope">
+          <button type="button" class="seg-btn" id="ws-tab-mine" aria-pressed="true">
+            <span>My Workspaces</span>
+            <span id="ws-tab-mine-count" class="ws-tab-count">0</span>
+          </button>
+          <button type="button" class="seg-btn" id="ws-tab-portal" aria-pressed="false" hidden>
+            <span>Server Portal</span>
+            <span id="ws-tab-portal-count" class="ws-tab-count">0</span>
+          </button>
+          <button type="button" class="seg-btn" id="ws-tab-samples" aria-pressed="false">
+            <span>Samples</span>
+            <span id="ws-tab-samples-count" class="ws-tab-count">0</span>
+          </button>
+        </div>
+
+        <div id="ws-browser-create-bar" class="ws-browser-create-bar">
+          <button type="button" id="btn-dash-new-blank" class="flat-btn compact">
+            <svg class="ui-icon" width="11" height="11" aria-hidden="true"><use href="#ico-plus"></use></svg>
+            <span>Blank Project</span>
+          </button>
+          <button type="button" id="btn-dash-import" class="flat-btn compact">
+            <svg class="ui-icon" width="11" height="11" aria-hidden="true"><use href="#ico-import"></use></svg>
+            <span>Import…</span>
+          </button>
+          <button type="button" id="btn-dash-clone" class="flat-btn compact">
+            <svg class="ui-icon" width="11" height="11" aria-hidden="true"><use href="#ico-git-branch"></use></svg>
+            <span>Clone Git…</span>
+          </button>
+        </div>
+      </div>
+
+      <div class="ws-browser-filter-row">
+        <div class="ws-browser-search-wrap">
+          <svg class="ui-icon ws-browser-search-ico" width="13" height="13" aria-hidden="true"><use href="#ico-search"></use></svg>
+          <input
+            type="search"
+            id="ws-browser-search"
+            class="flat-input compact-input ws-browser-search-input"
+            placeholder="Search by title, description, or @author…"
+            aria-label="Search workspaces"
+            autofocus
+          >
+        </div>
+        <select id="ws-browser-env-filter" class="flat-input compact-input ws-browser-select" aria-label="Filter by prover environment">
+          <option value="">All Environments</option>
+        </select>
+        <select id="ws-browser-sort" class="flat-input compact-input ws-browser-select" aria-label="Sort workspaces">
+          <option value="recent">Sort: Last Opened</option>
+          <option value="updated">Sort: Last Updated</option>
+          <option value="title">Sort: Title A–Z</option>
+        </select>
+      </div>
+
+      <div class="ws-browser-body">
+        <ul id="ws-browser-list" class="ws-browser-list" role="list"></ul>
+        <p id="ws-browser-empty" class="empty-hint ws-browser-empty" hidden></p>
+      </div>
+
+      <div class="ws-browser-footer">
+        <span id="ws-browser-summary" class="ws-browser-summary"></span>
+        <button type="button" id="btn-ws-browser-more" class="flat-btn compact" hidden>Load more</button>
       </div>
     </div>
   </dialog>

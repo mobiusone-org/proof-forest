@@ -2624,6 +2624,7 @@ export class ForestRenderer {
     for (const nt of notesInView) {
       let el = this.mountedNotes.get(nt.id);
       const color = normalizeNoteColor(nt.color);
+      const readOnly = Boolean(this.notesReadOnly);
       const anchorSig = `${nt.resolvedAnchorId || ''}|${nt.resolvedAnchorGoal || ''}|${hasSequents ? '1' : '0'}`;
 
       if (!el) {
@@ -2679,6 +2680,18 @@ export class ForestRenderer {
             }
           }
         }
+      }
+
+      if (el.dataset.readonly !== (readOnly ? '1' : '0')) {
+        el.dataset.readonly = readOnly ? '1' : '0';
+        const bodyEl = el.querySelector('.v-note-body');
+        if (bodyEl) bodyEl.readOnly = readOnly;
+        const delEl = el.querySelector('.v-note-del');
+        if (delEl) delEl.hidden = readOnly;
+        const footEl = el.querySelector('.v-note-foot');
+        if (footEl) footEl.hidden = readOnly;
+        const portEl = el.querySelector('.v-note-port');
+        if (portEl) portEl.disabled = readOnly;
       }
 
       if (el.dataset.anchorSig !== anchorSig) {

@@ -119,6 +119,13 @@ export class WorkspaceController {
   constructor(callbacks) {
     this.cb = callbacks;
     this.workspaces = [];
+    this.pinnedWorkspaces = [];
+    this.recentWorkspaces = [];
+    this.sampleWorkspaces = [];
+    this.pinnedIds = new Set();
+    this.ownedTotal = 0;
+    this.portalTotal = 0;
+    this.samplesTotal = 0;
     this.collapsedFolders = new Set();
     this.session = {
       authMode: 'none',
@@ -279,7 +286,7 @@ export class WorkspaceController {
   }
 
   scheduleBrowserDraftSave(delayMs = 350) {
-    if (this._signingOut) return;
+    if (this._signingOut || !this.session.canExecute) return;
     if (this._draftTimer) clearTimeout(this._draftTimer);
     this._draftTimer = setTimeout(() => {
       this._draftTimer = null;
@@ -292,7 +299,7 @@ export class WorkspaceController {
       clearTimeout(this._draftTimer);
       this._draftTimer = null;
     }
-    if (this._signingOut) {
+    if (this._signingOut || (!forceEmergency && !this.session.canExecute)) {
       return false;
     }
     if (captureLive) {
@@ -520,16 +527,25 @@ export class WorkspaceController {
   }
 
   async bootstrap(preferredWsId = '', { urlWsId = '' } = {}) {
+    const trimmedUrlWs = String(urlWsId || '').trim();
     if (!this.session.canExecute) {
+      this._applyListPayload({});
+      if (trimmedUrlWs) {
+        try {
+          await this.openWorkspace(trimmedUrlWs, '', { clearDraft: false, refreshList: false });
+          return;
+        } catch (err) {
+          this.cb.onUrlWorkspaceRejected?.(trimmedUrlWs, err);
+        }
+      }
       this._bootstrapped = true;
-      this.workspaces = [];
       this.cb.onWorkspaceListChanged?.();
       this.cb.onWorkspaceGitChanged?.('');
       return;
     }
 
-    const listData = await api.listWorkspaces();
-    this.workspaces = listData.workspaces || [];
+    const listData = await api.listWorkspaces({ scope: 'quick' });
+    this._applyListPayload(listData);
 
     let draft = this._readSavedBrowserDraft();
     let preserveDormantAuthDraft = false;
@@ -550,10 +566,9 @@ export class WorkspaceController {
     } else if (draft?.draftKind === 'owned-dirty' && !this.session.authenticated) {
       draft = null;
     }
-    const trimmedUrlWs = String(urlWsId || '').trim();
     if (trimmedUrlWs && (!draft || draft.baseWorkspaceId !== trimmedUrlWs)) {
       try {
-        await this.openWorkspace(trimmedUrlWs, '', { clearDraft: false, refreshList: false });
+        await this.openWorkspace(trimmedUrlWs, '', { clearDraft: false, refreshList: true });
         return;
       } catch (err) {
         this.cb.onUrlWorkspaceRejected?.(trimmedUrlWs, err);
@@ -706,10 +721,63 @@ export class WorkspaceController {
     }
   }
 
+  _applyListPayload(listData = {}) {
+    this.workspaces = Array.isArray(listData.workspaces) ? listData.workspaces : [];
+    this.pinnedWorkspaces = Array.isArray(listData.pinned) ? listData.pinned : [];
+    this.recentWorkspaces = Array.isArray(listData.recent) ? listData.recent : [];
+    this.sampleWorkspaces = Array.isArray(listData.samples)
+      ? listData.samples
+      : this.workspaces.filter((w) => w.ownerId === 'system');
+    this.pinnedIds = new Set(Array.isArray(listData.pinnedIds) ? listData.pinnedIds : []);
+    this.ownedTotal = Number(listData.ownedTotal || 0);
+    this.portalTotal = Number(listData.portalTotal || 0);
+    this.samplesTotal = Number(listData.samplesTotal ?? this.sampleWorkspaces.length);
+  }
+
   async refreshWorkspaceList() {
-    const listData = await api.listWorkspaces();
-    this.workspaces = listData.workspaces || [];
+    if (!this.session.canExecute) {
+      this._applyListPayload({});
+      this.cb.onWorkspaceListChanged?.();
+      return;
+    }
+    const listData = await api.listWorkspaces({ scope: 'quick' });
+    this._applyListPayload(listData);
     this.cb.onWorkspaceListChanged?.();
+  }
+
+  isPinned(wsId = this.current.id) {
+    return Boolean(wsId && this.pinnedIds.has(wsId));
+  }
+
+  async togglePin(wsId = this.current.id) {
+    const cleanId = String(wsId || '').trim();
+    if (!cleanId || !this.session.canPersist) return false;
+    const wasPinned = this.isPinned(cleanId);
+    const res = await api.updateUserWorkspacePrefs(wasPinned ? { unpinId: cleanId } : { pinId: cleanId });
+    if (res?.quick) {
+      this._applyListPayload(res.quick);
+      this.cb.onWorkspaceListChanged?.();
+    } else {
+      await this.refreshWorkspaceList();
+    }
+    return !wasPinned;
+  }
+
+  async movePin(wsId, delta) {
+    const cleanId = String(wsId || '').trim();
+    if (!cleanId || !this.session.canPersist || !delta) return;
+    const order = [...this.pinnedIds];
+    const idx = order.indexOf(cleanId);
+    const nextIdx = idx + delta;
+    if (idx < 0 || nextIdx < 0 || nextIdx >= order.length) return;
+    [order[idx], order[nextIdx]] = [order[nextIdx], order[idx]];
+    const res = await api.updateUserWorkspacePrefs({ pinnedIds: order });
+    if (res?.quick) {
+      this._applyListPayload(res.quick);
+      this.cb.onWorkspaceListChanged?.();
+    } else {
+      await this.refreshWorkspaceList();
+    }
   }
 
   _hydrateSnapshot(snap) {
@@ -846,11 +914,20 @@ export class WorkspaceController {
   async openWorkspace(wsId, preferredFile = '', { clearDraft = true, refreshList = true } = {}) {
     this._abortPendingElaboration();
     await this.flushPendingSave();
-    const snap = await api.openWorkspace(wsId, preferredFile, { elaborate: false });
+    const isStaticViewer = !this.session.canExecute;
+    const snap = await api.openWorkspace(wsId, preferredFile, {
+      elaborate: isStaticViewer,
+      touchRecent: !isStaticViewer,
+    });
     if (clearDraft) {
       this.clearBrowserDraft();
     }
-    await this._applySnapshot(snap, { fitAfter: true, clearFiles: true, refreshList });
+    await this._applySnapshot(snap, {
+      fitAfter: true,
+      clearFiles: true,
+      refreshList: refreshList && !isStaticViewer,
+      skipGitRefresh: isStaticViewer,
+    });
   }
 
   async createWorkspace({ title = '', environmentId = '' } = {}) {
@@ -1059,7 +1136,11 @@ export class WorkspaceController {
       await this.flushPendingSave();
     }
     const data = await api.deleteWorkspace(wsId);
-    this.workspaces = data.workspaces || [];
+    if (Array.isArray(data?.workspaces) && data?.ownedTotal !== undefined) {
+      this._applyListPayload(data);
+    } else {
+      await this.refreshWorkspaceList().catch(() => {});
+    }
     if (deletingCurrent) {
       this.clearBrowserDraft();
       this.current.id = '';
@@ -1111,12 +1192,17 @@ export class WorkspaceController {
   }
 
   _recomputeDirty(rec) {
+    if (!this.session.canExecute) {
+      rec.dirty = false;
+      return;
+    }
     const srcDiff = rec.source !== rec.savedSource;
     const layoutDiff = canonicalLayoutSig(rec.layout) !== rec.savedLayoutSig;
     rec.dirty = srcDiff || layoutDiff;
   }
 
   markEditorEdited(nextSource, currentLayout) {
+    if (!this.session.canExecute) return;
     const cur = this.activeFile;
     if (!cur) return;
     cur.source = nextSource;
@@ -1135,6 +1221,9 @@ export class WorkspaceController {
     const cur = this.activeFile;
     if (!cur) return;
     cur.layout = normalizeLayout(layout);
+    if (!this.session.canExecute) {
+      return;
+    }
     this._recomputeDirty(cur);
     this.cb.onSyncStatusChanged?.();
 
@@ -1424,6 +1513,41 @@ export class WorkspaceController {
 
     if (canReuseCached) {
       this.cb.onActivateFile(next, { fitAfter: !next.camera });
+      return;
+    }
+
+    if (!this.session.canExecute) {
+      if (!this.current.id) {
+        this.cb.onActivateFile(next, { fitAfter: false, elaborationSkipped: 'static-readonly' });
+        return;
+      }
+      this.cb.onActivateFile(next, { fitAfter: false, verifying: true });
+      const targetWsId = this.current.id;
+      try {
+        const snap = await api.openWorkspace(targetWsId, targetPath, {
+          elaborate: true,
+          touchRecent: false,
+        });
+        if (this.current.id !== targetWsId) return;
+        if (snap.forest) {
+          next.forest = snap.forest;
+          next.elaboratedSource = next.source;
+          next.elaboratedAtRev = this.current.sourceRev;
+        }
+        if (this.current.activePath === targetPath) {
+          this.cb.onActivateFile(next, {
+            fitAfter: !next.camera && Boolean(next.forest),
+            elaborationSkipped: next.forest ? '' : (snap.elaborationSkipped || 'static-readonly'),
+          });
+        }
+      } catch (err) {
+        if (this.current.id === targetWsId && this.current.activePath === targetPath) {
+          this.cb.onActivateFile(next, {
+            fitAfter: false,
+            elaborationSkipped: err?.message || 'static-readonly',
+          });
+        }
+      }
       return;
     }
 

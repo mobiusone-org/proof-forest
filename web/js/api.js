@@ -124,11 +124,27 @@ export const api = {
       method: 'POST',
       body: payload,
     }),
-  listWorkspaces: () => requestJSON('/api/workspaces'),
-  openWorkspace: (wsId, preferredFile = '', { elaborate = true } = {}) => {
+  listWorkspaces: ({ scope = '', q = '', env = '', sort = '', limit = 0, offset = 0 } = {}) => {
+    const params = new URLSearchParams();
+    if (scope) params.set('scope', scope);
+    if (q) params.set('q', q);
+    if (env) params.set('env', env);
+    if (sort) params.set('sort', sort);
+    if (limit > 0) params.set('limit', String(limit));
+    if (offset > 0) params.set('offset', String(offset));
+    const qs = params.size > 0 ? `?${params.toString()}` : '';
+    return requestJSON(`/api/workspaces${qs}`);
+  },
+  updateUserWorkspacePrefs: (payload) =>
+    requestJSON('/api/user/workspace-prefs', {
+      method: 'PUT',
+      body: payload,
+    }),
+  openWorkspace: (wsId, preferredFile = '', { elaborate = true, touchRecent = true } = {}) => {
     const params = new URLSearchParams();
     if (preferredFile) params.set('file', preferredFile);
     if (!elaborate) params.set('elaborate', 'false');
+    if (!touchRecent) params.set('touchRecent', 'false');
     const qs = params.size > 0 ? `?${params.toString()}` : '';
     return requestJSON(`/api/workspaces/${encodeURIComponent(wsId)}${qs}`, {
       timeoutMs: elaborate ? ELABORATE_TIMEOUT_MS : DEFAULT_TIMEOUT_MS,

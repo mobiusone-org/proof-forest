@@ -178,6 +178,7 @@ func (s *Server) handleCloneWorkspace(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	AnnotateSnapshotForPrincipal(snap, p)
+	s.touchUserRecentWorkspace(p, snap.ID)
 	s.elaborateActiveSnapshot(r, snap)
 	gitStatus = s.decorateGitStatusForPrincipal(snap.ID, p.UserID, snap.CanWrite, gitStatus)
 	writeJSON(w, http.StatusCreated, map[string]any{
@@ -381,7 +382,11 @@ func (s *Server) handleWorkspaceGitBranch(w http.ResponseWriter, r *http.Request
 		return
 	}
 	AnnotateSnapshotForPrincipal(snap, p)
+	s.touchUserRecentWorkspace(p, snap.ID)
 	s.elaborateActiveSnapshot(r, snap)
+	if snap.Visibility == VisibilityPublic {
+		s.warmPublicWorkspaceCache(r, snap)
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"workspace": snap,
 		"git":       s.decorateGitStatusForPrincipal(wsID, p.UserID, true, st),
@@ -508,6 +513,9 @@ func (s *Server) handleWorkspaceGitSync(w http.ResponseWriter, r *http.Request) 
 	AnnotateSnapshotForPrincipal(snap, p)
 	if needsReload {
 		s.elaborateActiveSnapshot(r, snap)
+		if snap.Visibility == VisibilityPublic {
+			s.warmPublicWorkspaceCache(r, snap)
+		}
 	}
 	st = s.decorateGitStatusForPrincipal(wsID, p.UserID, true, st)
 	resp := map[string]any{
@@ -545,7 +553,11 @@ func (s *Server) handleWorkspaceGitDiscard(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	AnnotateSnapshotForPrincipal(snap, p)
+	s.touchUserRecentWorkspace(p, snap.ID)
 	s.elaborateActiveSnapshot(r, snap)
+	if snap.Visibility == VisibilityPublic {
+		s.warmPublicWorkspaceCache(r, snap)
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"workspace": snap,
 		"git":       s.decorateGitStatusForPrincipal(wsID, p.UserID, true, st),

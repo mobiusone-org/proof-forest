@@ -80,7 +80,7 @@ Open `http://127.0.0.1:8420` in your browser.
 
 ### Shared & Reverse-Proxy Deployments (`AUTH_MODE=public` / `proxy`)
 
-For non-loopback deployments behind TLS, set `PROOF_FOREST_ALLOWED_HOSTS` (e.g., `"proof.example.edu"`) with either `AUTH_MODE=public` (stateless playground with zero server disk writes and browser-side draft persistence) or `AUTH_MODE=proxy` + `TRUSTED_PROXY_CIDRS` (authenticated per-user workspaces, `unlisted` link sharing, server-wide `public` gallery sharing, and 1-click Fork behind an auth proxy; add `PROOF_FOREST_ALLOW_PUBLIC_PLAYGROUND=true` and optional `PROOF_FOREST_AUTH_LOGIN_URL` / `PROOF_FOREST_AUTH_LOGOUT_URL` to also let guests use the playground and sign in smoothly without losing drafts).
+For non-loopback deployments behind TLS, set `PROOF_FOREST_ALLOWED_HOSTS` (e.g., `"proof.example.edu"`) with either `AUTH_MODE=public` (stateless playground with zero server disk writes and browser-side draft persistence) or `AUTH_MODE=proxy` + `TRUSTED_PROXY_CIDRS` (authenticated per-user workspaces, 3-tier visibility with `private`, `members` for signed-in Server Portal search & Quick Switcher pinning, and `public` for zero-compute unauthenticated static link viewing, plus 1-click Fork behind an auth proxy; add optional `PROOF_FOREST_AUTH_LOGIN_URL` / `PROOF_FOREST_AUTH_LOGOUT_URL` and `PROOF_FOREST_ALLOW_PUBLIC_PLAYGROUND=true` to also let guests run the playground and sign in smoothly without losing drafts).
 
 When running `AUTH_MODE=proxy`, **both** conditions below must hold so clients cannot forge identity headers:
 
@@ -98,14 +98,14 @@ docker compose -f deploy/proxy-auth/compose.yaml up -d --build
 
 | Variable | Default | Purpose |
 | :--- | :--- | :--- |
-| `AUTH_MODE` | `none` | `none` (local single-user), `public` (stateless playground), or `proxy` (authenticated workspaces + `unlisted`/`public` sharing + Fork) |
+| `AUTH_MODE` | `none` | `none` (local single-user), `public` (stateless playground), or `proxy` (authenticated workspaces + `private`/`members`/`public` sharing + Portal & Pins + Fork) |
 | `PROOF_FOREST_BIND_ADDR` / `PROOF_FOREST_PORT` | `127.0.0.1` / `8080` | Host bind IP and published HTTP port in `compose.yaml`; `AUTH_MODE=none` and `full` mode refuse accidental non-loopback exposure |
 | `PROOF_FOREST_ALLOWED_HOSTS` | loopback only | Comma-separated allowed `Host` headers or `.domain` suffixes (e.g., `proof.example.edu`) |
 | `TRUSTED_PROXY_CIDRS` | `127.0.0.0/8,::1/128` | Proxy peer IP/CIDR allowlist trusted to supply `X-Forwarded-*` headers |
 | `PROOF_FOREST_PROXY_USER_HEADER` | `X-Forwarded-User` | Header carrying the authenticated user ID in `proxy` mode |
 | `PROOF_FOREST_AUTH_LOGIN_URL` / `PROOF_FOREST_AUTH_LOGOUT_URL` | *(empty)* | Optional sign-in / sign-out navigation URLs in `proxy` mode (`/path` or `https://...`, e.g., `/oauth2/sign_in`) |
-| `PROOF_FOREST_ALLOW_PUBLIC_PLAYGROUND` | `false` | Allow unauthenticated visitors in `proxy` mode to use the stateless playground and view `unlisted`/`public` workspaces |
-| `PROOF_FOREST_ALLOW_PUBLIC_LISTING` / `PROOF_FOREST_MAX_PUBLIC_LISTED` | `true` / `100` | Allow `Server Public` (`public` visibility) gallery listing in shared modes (`false` restricts to `private`/`unlisted` for courses/exams) and cap listed public workspaces |
+| `PROOF_FOREST_ALLOW_PUBLIC_PLAYGROUND` | `false` | Allow unauthenticated visitors in `proxy` mode to run the stateless playground on built-in samples and `public` links (`false` still permits zero-compute static viewing of `public` links) |
+| `PROOF_FOREST_ALLOW_PUBLIC_LISTING` / `PROOF_FOREST_MAX_PUBLIC_LISTED` | `true` / `100` | Allow Server Portal sharing (`members` and `public` visibility) in shared modes (`false` restricts to `private` for courses/exams) and cap listed portal workspaces |
 | `PROOF_FOREST_ALLOW_INSECURE_NONE` / `PROOF_FOREST_ALLOW_INSECURE_HTTP` | `false` | Explicit opt-ins for `AUTH_MODE=none` on non-loopback bindings or plain HTTP on non-loopback `proxy` requests |
 | `PROOF_FOREST_WORKSPACES_DIR` | `./workspaces` | Persistent workspace directory (`250` files / `32 MiB` max per standard workspace) |
 | `PROOF_FOREST_MAX_WORKSPACES_PER_USER` / `PROOF_FOREST_LEGACY_OWNER` | `64` / *(empty)* | Per-user workspace cap in shared modes / User ID to claim pre-existing unowned workspaces on startup |

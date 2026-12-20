@@ -85,7 +85,7 @@ go build -o proof-forest .
 `AUTH_MODE=proxy` を使用する際は、ヘッダ偽装によるなりすましを防ぐため以下の **2 条件** を必ず満たしてください。
 
 1. **ポート `8420` へはリバースプロキシ経由でのみ到達可能にすること。** 同一ホスト上のプロキシからは `PROOF_FOREST_BIND_ADDR=127.0.0.1` を維持し、コンテナ間接続では `8420` を外部公開せず内部ネットワークで接続してください（`0.0.0.0:8420` を公開したまま Docker ブリッジサブネットを `TRUSTED_PROXY_CIDRS` に含めないでください）。
-2. **プロキシ側で外部からの認証・転送ヘッダを破棄・上書きすること。** クライアントが送信した `X-Forwarded-User`（または `PROOF_FOREST_PROXY_USER_HEADER`）・`X-Forwarded-For`・`X-Forwarded-Proto` を未認証リクエストを含め必ず除去／上書きしてください。
+2. **プロキシ側で外部からの認証・転送ヘッダを破棄・上書きすること。** クライアントが送信した `X-Forwarded-User`（または `PROOF_FOREST_PROXY_USER_HEADER`・`PROOF_FOREST_PROXY_DISPLAY_HEADER`）・`X-Forwarded-For`・`X-Forwarded-Proto` を未認証リクエストを含め必ず除去／上書きしてください。
 
 手元で `AUTH_MODE=proxy`（`Caddy` 内部 TLS + `Authelia` SSO、検証用アカウント `prof` / `alice` / `bob`・パスワード共通 `proof-forest-lab` ※実運用時はシークレット等を差し替え）を試す場合は、[`deploy/proxy-auth/`](deploy/proxy-auth/compose.yaml) の最小サンプルを起動して `https://127.0.0.1:8443` を開いてください（認証なしの `http://127.0.0.1:8080` と同時に常時起動でき、`make verify-up` / `make verify-up-multi` / `make verify-status` / `make verify-down` で両環境を一括操作できます。`verify-up-multi` は [`compose.multi.yaml`](compose.multi.yaml) を重ねて複数バージョン・`proof-only` / `full`・`Mathlib` ワーカーを同時公開します）。
 
@@ -103,6 +103,7 @@ docker compose -f deploy/proxy-auth/compose.yaml up -d --build
 | `PROOF_FOREST_ALLOWED_HOSTS` | ループバックのみ | 許可する `Host` ヘッダまたは `.domain` サフィックスのカンマ区切り（例：`proof.example.edu`） |
 | `TRUSTED_PROXY_CIDRS` | `127.0.0.0/8,::1/128` | `X-Forwarded-*` ヘッダを信頼するプロキシ送信元 IP / CIDR リスト |
 | `PROOF_FOREST_PROXY_USER_HEADER` | `X-Forwarded-User` | `proxy` モードで認証済みユーザ ID を受け取るヘッダ名 |
+| `PROOF_FOREST_PROXY_DISPLAY_HEADER` | *(空)* | `proxy` モードでポータル共有時の公開表示名（`ownerLabel`）を受け取る任意のヘッダ名（例：`X-Forwarded-Preferred-Username`） |
 | `PROOF_FOREST_AUTH_LOGIN_URL` / `PROOF_FOREST_AUTH_LOGOUT_URL` | *(空)* | `proxy` モードでのサインイン／サインアウト遷移先 URL（`/path` または `https://...`、例：`/oauth2/sign_in`） |
 | `PROOF_FOREST_ALLOW_PUBLIC_PLAYGROUND` | `false` | `proxy` モードで未ログイン訪問者にも組み込みサンプルのプレイグラウンド試用と `public` リンク上での一時検証を許可（`false` でも `public` リンクのワーカー起動ゼロ静的閲覧は可能） |
 | `PROOF_FOREST_ALLOW_PUBLIC_LISTING` / `PROOF_FOREST_MAX_PUBLIC_LISTED` | `true` / `100` | 共有モードでのサーバ内ポータル共有（`members` / `public`）の許可（講義・試験等で `false` にすると `private` のみに制限）とポータル掲載上限 |

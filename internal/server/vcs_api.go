@@ -177,7 +177,7 @@ func (s *Server) handleCloneWorkspace(w http.ResponseWriter, r *http.Request) {
 		writeVCSError(w, err)
 		return
 	}
-	AnnotateSnapshotForPrincipal(snap, p)
+	s.annotateWriteSnapshot(snap, p)
 	s.touchUserRecentWorkspace(p, snap.ID)
 	s.elaborateActiveSnapshot(r, snap)
 	gitStatus = s.decorateGitStatusForPrincipal(snap.ID, p.UserID, snap.CanWrite, gitStatus)
@@ -262,7 +262,7 @@ func (s *Server) handleWorkspaceGitInit(w http.ResponseWriter, r *http.Request) 
 		writeVCSError(w, err)
 		return
 	}
-	AnnotateSnapshotForPrincipal(snap, p)
+	s.annotateWriteSnapshot(snap, p)
 	st = s.decorateGitStatusForPrincipal(wsID, p.UserID, true, st)
 	if deployPub != "" && st != nil {
 		st.DeployPublicKey = deployPub
@@ -319,7 +319,7 @@ func (s *Server) handleWorkspaceGitConfig(w http.ResponseWriter, r *http.Request
 		writeVCSError(w, err)
 		return
 	}
-	AnnotateSnapshotForPrincipal(snap, p)
+	s.annotateWriteSnapshot(snap, p)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"git":       s.decorateGitStatusForPrincipal(wsID, p.UserID, true, st),
 		"workspace": snap.WorkspaceMeta,
@@ -381,7 +381,7 @@ func (s *Server) handleWorkspaceGitBranch(w http.ResponseWriter, r *http.Request
 		writeVCSError(w, err)
 		return
 	}
-	AnnotateSnapshotForPrincipal(snap, p)
+	s.annotateWriteSnapshot(snap, p)
 	s.touchUserRecentWorkspace(p, snap.ID)
 	s.elaborateActiveSnapshot(r, snap)
 	if snap.Visibility == VisibilityPublic {
@@ -436,7 +436,7 @@ func (s *Server) handleWorkspaceGitCommit(w http.ResponseWriter, r *http.Request
 		writeVCSError(w, err)
 		return
 	}
-	AnnotateSnapshotForPrincipal(snap, p)
+	s.annotateWriteSnapshot(snap, p)
 	st = s.decorateGitStatusForPrincipal(wsID, p.UserID, true, st)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"commitHash": res.CommitHash,
@@ -510,7 +510,7 @@ func (s *Server) handleWorkspaceGitSync(w http.ResponseWriter, r *http.Request) 
 		writeVCSError(w, err)
 		return
 	}
-	AnnotateSnapshotForPrincipal(snap, p)
+	s.annotateWriteSnapshot(snap, p)
 	if needsReload {
 		s.elaborateActiveSnapshot(r, snap)
 		if snap.Visibility == VisibilityPublic {
@@ -552,7 +552,7 @@ func (s *Server) handleWorkspaceGitDiscard(w http.ResponseWriter, r *http.Reques
 		writeVCSError(w, err)
 		return
 	}
-	AnnotateSnapshotForPrincipal(snap, p)
+	s.annotateWriteSnapshot(snap, p)
 	s.touchUserRecentWorkspace(p, snap.ID)
 	s.elaborateActiveSnapshot(r, snap)
 	if snap.Visibility == VisibilityPublic {

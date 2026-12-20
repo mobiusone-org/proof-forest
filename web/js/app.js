@@ -494,12 +494,10 @@ function findFirstOpenGoalNode() {
 
 const ws = new WorkspaceController({
   onActivateFile(rec, { fitAfter = false, elaborationSkipped = '', verifying = false, stage2 = false } = {}) {
+    const resetLoadingTimer = !stage2 && ws.isBootstrapped;
     if (!stage2) {
       flushActiveNoteEdit({ save: false });
-      if (liveElabAbort) {
-        liveElabAbort.abort();
-        liveElabAbort = null;
-      }
+      cancelInFlightEditorElaboration();
       if (restoreElabAbort) {
         restoreElabAbort.abort();
         restoreElabAbort = null;
@@ -533,7 +531,7 @@ const ws = new WorkspaceController({
     }
 
     if (verifying) {
-      applyVerifyingSource(rec.path, rec.source);
+      applyVerifyingSource(rec.path, rec.source, { resetTimer: resetLoadingTimer });
     } else if (rec.forest) {
       applyForest(rec.forest, fitAfter, rec.selectedNodeId);
     } else {
@@ -3018,13 +3016,14 @@ function syncAuthSessionUI(statusRes = ws.session) {
       note: 'Stateless playground — edits auto-save as a draft in this browser.',
     });
   } else if (mode === 'proxy' && authenticated && userId) {
+    const displayUser = statusRes?.displayLabel || userId;
     applySessionView({
       dotTone: 'mint',
-      btnTitle: `Signed in as ${userId}`,
+      btnTitle: `Signed in as ${displayUser}`,
       title: 'Account',
       badge: 'SIGNED IN',
       badgeTone: 'mint',
-      user: userId,
+      user: displayUser,
       note: gitDetected
         ? 'Workspaces and Git credentials persist to your account.'
         : 'Workspaces persist to your account on this server.',
@@ -3905,7 +3904,6 @@ function wireFileExplorerAndCloudMenu() {
     }
     const snap = await ws.createWorkspace({
       title: 'Untitled Proof',
-      environmentId: ws.current.environmentId || '',
     }).catch((err) => {
       announceStatus(err.message);
       return null;
@@ -3920,19 +3918,14 @@ function wireFileExplorerAndCloudMenu() {
     const item = e.target.closest('[data-prover-env]');
     if (!item || item.disabled) return;
     const nextEnvId = item.dataset.proverEnv || '';
+    if (!nextEnvId) return;
     hidePopoverSafe(proverPopover);
     try {
-      await ws.setEnvironment(nextEnvId);
+      const changed = await ws.setEnvironment(nextEnvId);
       syncEngineBadge(state.forest || {});
-      const chosen = nextEnvId ? ws.getEnvironmentById(nextEnvId) : ws.resolveAutoEnvironment();
-      const targetName = chosen ? formatCleanProverName(chosen) : '';
-      const hasMathlib = isMathlibEnvironment(chosen);
-      const policySuffix = hasMathlib
-        ? (/\bmathlib\b/i.test(targetName) ? '' : ' + Mathlib')
-        : (chosen?.executionPolicy === 'unrestricted' ? ' · Full' : '');
-      const label = nextEnvId
-        ? (targetName ? `${targetName}${policySuffix}` : nextEnvId)
-        : (targetName ? `Auto · ${targetName}${policySuffix}` : 'Auto');
+      if (changed === null) return;
+      const chosen = ws.getEnvironmentById(nextEnvId) || ws.resolveEffectiveEnvironment();
+      const label = chosen ? describeProverEnvironmentDisplay(chosen).label : nextEnvId;
       announceStatus(`Switched prover environment to ${label}`);
     } catch (err) {
       announceStatus(`Failed to switch environment: ${err.message}`);
@@ -4196,34 +4189,91 @@ function syncBoardStaleState() {
 }
 
 const STAGE_LOADING_REVEAL_DELAY_MS = 160;
-const STAGE_LOADING_SLOW_HINT_MS = 3500;
+const STAGE_REVERIFY_REVEAL_DELAY_MS = 1500;
+const STAGE_LOADING_ELAPSED_START_MS = 2000;
+const STAGE_LOADING_SLOW_HINT_MS = 4000;
 let stageLoadingRevealTimer = 0;
-let stageLoadingSlowTimer = 0;
+let stageLoadingTickTimer = 0;
 let stageLoadingStartedAt = 0;
+let stageLoadingBaseLabel = '';
 
 function clearStageLoadingTimers() {
   if (stageLoadingRevealTimer) {
     clearTimeout(stageLoadingRevealTimer);
     stageLoadingRevealTimer = 0;
   }
-  if (stageLoadingSlowTimer) {
-    clearTimeout(stageLoadingSlowTimer);
-    stageLoadingSlowTimer = 0;
+  if (stageLoadingTickTimer) {
+    clearInterval(stageLoadingTickTimer);
+    stageLoadingTickTimer = 0;
   }
 }
 
-function setStageEmptyStatus(mode, label = '') {
+function syncElaborateButtonProgressLabel(elapsedMs = 0) {
+  const btnElaborate = document.getElementById('btn-elaborate');
+  const btnLabel = document.getElementById('btn-elaborate-label');
+  if (!btnLabel) return;
+  const isBusy = Boolean(btnElaborate?.classList.contains('is-busy'));
+  const sec = Math.floor(elapsedMs / 1000);
+  const nextText = isBusy && elapsedMs >= STAGE_LOADING_ELAPSED_START_MS && sec >= 2
+    ? `Elaborate (${sec}s)`
+    : 'Elaborate';
+  if (btnLabel.textContent !== nextText) {
+    btnLabel.textContent = nextText;
+  }
+}
+
+function formatStageLoadingLabel(baseLabel, elapsedMs) {
+  const effectiveBase = elapsedMs >= STAGE_LOADING_SLOW_HINT_MS
+    ? `Waiting for ${activeWorkspaceProfile().displayName} kernel…`
+    : (baseLabel || 'Verifying proof…');
+  const sec = Math.floor(elapsedMs / 1000);
+  if (elapsedMs >= STAGE_LOADING_ELAPSED_START_MS && sec >= 2) {
+    return `${effectiveBase} (${sec}s)`;
+  }
+  return effectiveBase;
+}
+
+function renderStageLoadingTick() {
+  if (!stageEmptyStatus || stageEmptyStatus.dataset.mode !== 'loading' || !stageLoadingStartedAt) {
+    clearStageLoadingTimers();
+    syncElaborateButtonProgressLabel(0);
+    return;
+  }
+  const elapsedMs = Math.max(0, performance.now() - stageLoadingStartedAt);
+  if (state.scene !== null) {
+    stageEmptyStatus.dataset.placement = 'floating';
+  } else {
+    delete stageEmptyStatus.dataset.placement;
+  }
+  if (stageStatusLabel) {
+    stageStatusLabel.textContent = formatStageLoadingLabel(stageLoadingBaseLabel, elapsedMs);
+  }
+  syncElaborateButtonProgressLabel(elapsedMs);
+}
+
+function setStageEmptyStatus(mode, label = '', { resetTimer = false } = {}) {
   clearStageLoadingTimers();
   if (!stageEmptyStatus) return;
 
-  if (mode === 'hidden' || state.scene !== null) {
+  if (mode === 'hidden') {
     stageLoadingStartedAt = 0;
+    stageLoadingBaseLabel = '';
+    delete stageEmptyStatus.dataset.placement;
     stageEmptyStatus.hidden = true;
+    syncElaborateButtonProgressLabel(0);
     return;
   }
 
   if (mode === 'unverified') {
     stageLoadingStartedAt = 0;
+    stageLoadingBaseLabel = '';
+    syncElaborateButtonProgressLabel(0);
+    if (state.scene !== null) {
+      delete stageEmptyStatus.dataset.placement;
+      stageEmptyStatus.hidden = true;
+      return;
+    }
+    delete stageEmptyStatus.dataset.placement;
     stageEmptyStatus.dataset.mode = 'unverified';
     if (stageStatusSpinner) stageStatusSpinner.hidden = true;
     if (stageStatusLabel) stageStatusLabel.textContent = label || 'Verification pending';
@@ -4233,54 +4283,52 @@ function setStageEmptyStatus(mode, label = '') {
   }
 
   const now = performance.now();
-  if (!stageLoadingStartedAt) {
+  if (resetTimer || !stageLoadingStartedAt) {
     stageLoadingStartedAt = now;
   }
+  stageLoadingBaseLabel = label || 'Verifying proof…';
   const elapsedMs = Math.max(0, now - stageLoadingStartedAt);
+  const hasExistingScene = state.scene !== null;
+  const revealThresholdMs = hasExistingScene
+    ? STAGE_REVERIFY_REVEAL_DELAY_MS
+    : STAGE_LOADING_REVEAL_DELAY_MS;
 
   stageEmptyStatus.dataset.mode = 'loading';
+  if (hasExistingScene) {
+    stageEmptyStatus.dataset.placement = 'floating';
+  } else {
+    delete stageEmptyStatus.dataset.placement;
+  }
   if (stageStatusSpinner) stageStatusSpinner.hidden = false;
   if (btnStageRetryElaborate) btnStageRetryElaborate.hidden = true;
   if (stageStatusLabel) {
-    stageStatusLabel.textContent = elapsedMs >= STAGE_LOADING_SLOW_HINT_MS
-      ? 'Waiting for Lean 4 kernel…'
-      : (label || 'Verifying proof…');
+    stageStatusLabel.textContent = formatStageLoadingLabel(stageLoadingBaseLabel, elapsedMs);
   }
+  syncElaborateButtonProgressLabel(elapsedMs);
 
-  if (stageEmptyStatus.hidden) {
-    const revealWaitMs = Math.max(0, STAGE_LOADING_REVEAL_DELAY_MS - elapsedMs);
-    if (revealWaitMs === 0) {
-      stageEmptyStatus.hidden = false;
-    } else {
-      stageLoadingRevealTimer = window.setTimeout(() => {
-        stageLoadingRevealTimer = 0;
-        if (!state.scene && stageEmptyStatus.dataset.mode === 'loading') {
-          stageEmptyStatus.hidden = false;
-        }
-      }, revealWaitMs);
-    }
-  }
-
-  if (elapsedMs < STAGE_LOADING_SLOW_HINT_MS) {
-    stageLoadingSlowTimer = window.setTimeout(() => {
-      stageLoadingSlowTimer = 0;
-      if (!state.scene && stageEmptyStatus.dataset.mode === 'loading') {
+  const revealWaitMs = Math.max(0, revealThresholdMs - elapsedMs);
+  if (revealWaitMs === 0) {
+    stageEmptyStatus.hidden = false;
+  } else if (hasExistingScene || stageEmptyStatus.hidden) {
+    stageEmptyStatus.hidden = true;
+    stageLoadingRevealTimer = window.setTimeout(() => {
+      stageLoadingRevealTimer = 0;
+      if (stageEmptyStatus.dataset.mode === 'loading') {
+        renderStageLoadingTick();
         stageEmptyStatus.hidden = false;
-        if (stageStatusLabel) {
-          stageStatusLabel.textContent = `Waiting for ${activeWorkspaceProfile().displayName} kernel…`;
-        }
       }
-    }, STAGE_LOADING_SLOW_HINT_MS - elapsedMs);
+    }, revealWaitMs);
   }
+
+  stageLoadingTickTimer = window.setInterval(renderStageLoadingTick, 1000);
 }
 
 function resolveActiveProverEnvironment(forestLike = state.forest) {
-  const envId = forestLike?.environmentId || ws.current.environmentId || '';
-  if (envId) {
-    const byId = ws.getEnvironmentById(envId);
+  const fname = forestLike?.filename || ws.current.activePath || '';
+  if (forestLike?.environmentId) {
+    const byId = ws.getEnvironmentById(forestLike.environmentId);
     if (byId) return byId;
   }
-  const fname = forestLike?.filename || ws.current.activePath || '';
   return ws.resolveEffectiveEnvironment(fname);
 }
 
@@ -4317,12 +4365,12 @@ function isMathlibEnvironment(env) {
   return /\bmathlib\b/i.test(String(env?.id || '')) || /\bmathlib\b/i.test(String(env?.displayName || ''));
 }
 
-function describeProverEnvironmentDisplay(env, { includeProofOnlySuffix = false } = {}) {
+function describeProverEnvironmentDisplay(env, { includeProofOnlySuffix = false, fallbackVersion = '' } = {}) {
   const rawId = String(env?.id || env?.displayName || '');
-  const baseLabel = formatCleanProverName(env) || rawId;
+  const baseLabel = formatCleanProverName(env, fallbackVersion) || rawId;
   if (isMathlibEnvironment(env)) {
     return {
-      label: /\bmathlib\b/i.test(baseLabel) ? baseLabel : `${baseLabel} + Mathlib`,
+      label: /\bmathlib\b/i.test(baseLabel) ? baseLabel : `${baseLabel} · Mathlib`,
       tone: 'violet',
     };
   }
@@ -4369,8 +4417,8 @@ function describeEnvironmentPolicyBadge(env, { canExecute = true, missingSelecte
 function formatCleanProverName(env, fallbackVersion = '') {
   const stripPolicy = (raw) =>
     String(raw || '')
-      .replace(/\s*\((?:proof[- ]only|full(?:\s+kernel)?)\)\s*$/i, '')
-      .replace(/\s*·\s*(?:proof[- ]only|full(?:\s+kernel)?)\s*$/i, '')
+      .replace(/\s*\((?:proof[- ]only|full(?:\s+kernel)?|mathlib)\)\s*$/i, '')
+      .replace(/\s*[·+]\s*(?:proof[- ]only|full(?:\s+kernel)?|mathlib)\s*$/i, '')
       .trim();
   const normalizeVer = (raw) => {
     const cleaned = stripPolicy(raw);
@@ -4391,7 +4439,6 @@ function syncProverPopoverUI(forestLike = null) {
   const canExecute = ws.session.canExecute !== false;
   const envs = ws.session.environments || [];
   const curEnvId = ws.current.environmentId || '';
-  const isAutoSelected = curEnvId === '';
   const hasMissingSelectedEnv = Boolean(curEnvId && !envs.some((e) => e.id === curEnvId));
   const showEnvPicker = canExecute && (envs.length > 1 || hasMissingSelectedEnv);
 
@@ -4408,20 +4455,13 @@ function syncProverPopoverUI(forestLike = null) {
   const activeFilename = forestLike?.filename || state.forest?.filename || ws.current.activePath || '';
 
   if (proverEnvList && showEnvPicker) {
-    const autoEnv = ws.resolveAutoEnvironment(activeFilename);
-    const autoPolicy = describeEnvironmentPolicyBadge(autoEnv, { canExecute });
-    const autoName = autoEnv
-      ? `Auto · ${formatCleanProverName(autoEnv)}`
-      : 'Auto (by file extension)';
-    const autoTagTone = autoPolicy.tone && autoPolicy.tone !== 'neutral' ? ` data-tone="${autoPolicy.tone}"` : '';
-    const rows = [
-      `<button type="button" class="prover-env-item" data-prover-env="" data-tone="${autoPolicy.tone}" aria-current="${isAutoSelected ? 'true' : 'false'}">` +
-        `<span class="prover-env-name">${escapeHTML(autoName)}</span>` +
-        `<span class="prover-env-tag"${autoTagTone}>${escapeHTML(autoPolicy.label)}</span>` +
-      `</button>`,
-    ];
+    const effectiveEnv = hasMissingSelectedEnv
+      ? null
+      : ws.resolveEffectiveEnvironment(activeFilename);
+    const activeEnvId = hasMissingSelectedEnv ? curEnvId : (effectiveEnv?.id || '');
+    const rows = [];
     for (const env of envs) {
-      const isCurrent = curEnvId === env.id;
+      const isCurrent = activeEnvId === env.id;
       const pol = describeEnvironmentPolicyBadge(env, { canExecute });
       const tagTone = pol.tone && pol.tone !== 'neutral' ? ` data-tone="${pol.tone}"` : '';
       const cleanName = formatCleanProverName(env);
@@ -4457,7 +4497,6 @@ function syncEngineBadge({
   syncBoardMutationControls();
   syncProverPopoverUI({ environmentId, engineMode, engineVersion, leanVersion, language, filename });
   const curEnvId = ws.current.environmentId || '';
-  const isAutoSelected = curEnvId === '';
   const hasMissingSelectedEnv = Boolean(
     curEnvId &&
     Array.isArray(ws.session.environments) &&
@@ -4499,18 +4538,15 @@ function syncEngineBadge({
     const baseName = formatCleanProverName(matchedEnv, ver);
     const isMathlib = pol.label === 'MATHLIB';
     const isFull = pol.label === 'FULL';
-    const topbarText = isMathlib
-      ? (/\bmathlib\b/i.test(baseName) ? baseName : `${baseName} + Mathlib`)
-      : isFull
-        ? `${baseName} · Full`
-        : baseName;
+    const topbarText = matchedEnv
+      ? describeProverEnvironmentDisplay(matchedEnv, { fallbackVersion: ver }).label
+      : (isFull ? `${baseName} · Full` : baseName);
     const modeDesc = isMathlib
       ? 'Mathlib full kernel mode'
       : isFull
         ? 'Full kernel mode'
         : 'Proof-only kernel mode';
-    const autoNote = isAutoSelected && (ws.session.environments?.length || 0) > 1 ? ', Auto' : '';
-    setStatusLabels(topbarText, `${topbarText} (${modeDesc}${autoNote})`);
+    setStatusLabels(topbarText, `${topbarText} (${modeDesc})`);
     setDotTone(pol.dotTone);
     return;
   }
@@ -4531,6 +4567,7 @@ function resetUnrenderedBoardState({
   boardStale = false,
   stageMode = 'hidden',
   stageLabel = '',
+  resetStageTimer = false,
   openGoalBadge = '',
 } = {}) {
   hidePopoverSafe(nodeContextMenu);
@@ -4547,7 +4584,7 @@ function resetUnrenderedBoardState({
   state.ui.selectedNodeId = null;
   state.ui.pendingParamAction = null;
   state.ui.boardStale = boardStale;
-  setStageEmptyStatus(stageMode, stageLabel);
+  setStageEmptyStatus(stageMode, stageLabel, { resetTimer: resetStageTimer });
 
   sourceStudio.setForest(
     { filename, source, trees: [], diagnostics: [] },
@@ -4576,13 +4613,14 @@ function applyEmptyWorkspaceState() {
   }
 }
 
-function applyVerifyingSource(filename, source) {
+function applyVerifyingSource(filename, source, { resetTimer = false } = {}) {
   resetUnrenderedBoardState({
     filename,
     source,
     boardStale: true,
     stageMode: 'loading',
     stageLabel: 'Verifying proof…',
+    resetStageTimer: resetTimer,
     openGoalBadge: 'VERIFYING',
   });
   inspectorBody.innerHTML = '<p class="empty-hint">Verifying proof in Lean 4 kernel…</p>';
@@ -8004,6 +8042,13 @@ function cancelInFlightEditorElaboration() {
     liveElabAbort.abort();
     liveElabAbort = null;
   }
+  const btnElaborate = document.getElementById('btn-elaborate');
+  btnElaborate?.removeAttribute('aria-busy');
+  btnElaborate?.classList.remove('is-busy');
+  syncElaborateButtonProgressLabel(0);
+  if (state.scene !== null && stageEmptyStatus?.dataset.mode === 'loading') {
+    setStageEmptyStatus('hidden');
+  }
 }
 
 const copyFeedbackTimers = new WeakMap();
@@ -8136,9 +8181,7 @@ async function elaborateEditorSource(announceSaved = false) {
   const btnElaborate = document.getElementById('btn-elaborate');
   btnElaborate?.setAttribute('aria-busy', 'true');
   btnElaborate?.classList.add('is-busy');
-  if (!state.scene) {
-    setStageEmptyStatus('loading', 'Verifying proof…');
-  }
+  setStageEmptyStatus('loading', 'Verifying proof…', { resetTimer: true });
 
   try {
     active.source = leanEditor.value;
@@ -8206,6 +8249,10 @@ async function elaborateEditorSource(announceSaved = false) {
       liveElabAbort = null;
       btnElaborate?.removeAttribute('aria-busy');
       btnElaborate?.classList.remove('is-busy');
+      syncElaborateButtonProgressLabel(0);
+      if (stageEmptyStatus?.dataset.mode === 'loading') {
+        setStageEmptyStatus('hidden');
+      }
     }
   }
 }
@@ -8330,6 +8377,7 @@ async function restoreSnapshot(snap) {
 
   const ctl = new AbortController();
   restoreElabAbort = ctl;
+  setStageEmptyStatus('loading', 'Verifying proof…', { resetTimer: true });
 
   let res;
   try {
@@ -8348,6 +8396,9 @@ async function restoreSnapshot(snap) {
       restoreElabAbort = null;
       if (inFlightRestoreSnap === snap) {
         inFlightRestoreSnap = null;
+      }
+      if (stageEmptyStatus?.dataset.mode === 'loading') {
+        setStageEmptyStatus('hidden');
       }
     }
   }
@@ -8669,6 +8720,7 @@ async function mutateProof(payload) {
   cancelInFlightEditorElaboration();
   state.mutating = true;
   hidePopoverSafe(nodeContextMenu);
+  setStageEmptyStatus('loading', 'Verifying proof…', { resetTimer: true });
 
   const desiredPosition = payload.position || null;
   if (payload.operation === 'add_theorem' || payload.operation === 'extract_lemma') {
@@ -8822,6 +8874,9 @@ async function mutateProof(payload) {
     throw err;
   } finally {
     state.mutating = false;
+    if (stageEmptyStatus?.dataset.mode === 'loading') {
+      setStageEmptyStatus('hidden');
+    }
   }
 }
 

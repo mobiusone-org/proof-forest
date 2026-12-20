@@ -68,6 +68,7 @@ type WorkspaceMeta struct {
 	TemplateID     string `json:"templateId,omitempty"`
 	EnvironmentID  string `json:"environmentId,omitempty"`
 	OwnerID        string `json:"ownerId,omitempty"`
+	OwnerDisplay   string `json:"ownerDisplay,omitempty"`
 	OwnerLabel     string `json:"ownerLabel,omitempty"`
 	Visibility     string `json:"visibility,omitempty"`
 	CanWrite       bool   `json:"canWrite"`
@@ -81,15 +82,15 @@ type WorkspaceMeta struct {
 }
 
 type WorkspaceFileEntry struct {
-	Path   string              `json:"path"`
-	Source string              `json:"source"`
+	Path   string                `json:"path"`
+	Source string                `json:"source"`
 	Layout *prover.SidecarLayout `json:"layout,omitempty"`
 }
 
 type WorkspaceSnapshot struct {
 	WorkspaceMeta
 	Files              []WorkspaceFileEntry `json:"files"`
-	Forest             *prover.ProofForest    `json:"forest,omitempty"`
+	Forest             *prover.ProofForest  `json:"forest,omitempty"`
 	ElaborationSkipped string               `json:"elaborationSkipped,omitempty"`
 }
 
@@ -100,10 +101,10 @@ type RawUploadFile struct {
 
 // BatchFileUpdate describes one workspace file update inside an atomic multi-file save (`SaveFiles`).
 type BatchFileUpdate struct {
-	Path         string              `json:"path"`
-	Source       string              `json:"source"`
+	Path         string                `json:"path"`
+	Source       string                `json:"source"`
 	Layout       *prover.SidecarLayout `json:"layout,omitempty"`
-	UpdateLayout bool                `json:"updateLayout,omitempty"`
+	UpdateLayout bool                  `json:"updateLayout,omitempty"`
 }
 
 // StoreConfig configures multi-user isolation, virtual system samples, and per-user limits on `WorkspaceStore`.
@@ -137,6 +138,7 @@ type Store interface {
 	UpdateUserWorkspacePrefs(userID string, upd UserWorkspacePrefsUpdate) (UserWorkspacePrefs, error)
 	ReadCachedWorkspaceForest(wsID, relPath string) (json.RawMessage, bool)
 	WriteCachedWorkspaceForest(wsID, requestedEnvID, relPath, inputSignature string, forest *prover.ProofForest) error
+	SyncWorkspaceOwnerDisplay(wsID, ownerID, displayLabel string) string
 	CreateWorkspace(ownerID, title string) (*WorkspaceSnapshot, error)
 	CreateWorkspaceWithEnvironment(ownerID, title, envID, starterPath, starterSource string) (*WorkspaceSnapshot, error)
 	ForkWorkspace(sourceWsID, newOwnerID, customTitle, activeFile string, overrides []BatchFileUpdate) (*WorkspaceSnapshot, error)
@@ -432,10 +434,14 @@ func derivePublicOwnerLabel(ownerID string) string {
 	if at := strings.IndexByte(u, '@'); at > 0 {
 		u = u[:at]
 	}
-	if len(u) > 32 {
-		u = u[:32]
+	return truncateUTF8Runes(u, 32)
+}
+
+func resolvePublicOwnerLabel(meta WorkspaceMeta) string {
+	if disp := SanitizeDisplayLabel(meta.OwnerDisplay); disp != "" {
+		return disp
 	}
-	return u
+	return derivePublicOwnerLabel(meta.OwnerID)
 }
 
 // AnnotateMetaForPrincipal computes `CanWrite` for `p`, redacts other users' raw `OwnerID` PII,
@@ -456,11 +462,12 @@ func AnnotateMetaForPrincipal(meta WorkspaceMeta, p Principal) WorkspaceMeta {
 	}
 	if meta.OwnerID != OwnerSystem && meta.OwnerID != OwnerLocal && !meta.CanWrite {
 		if (meta.Visibility == VisibilityMembers || meta.Visibility == VisibilityPublic) && p.Authenticated {
-			meta.OwnerLabel = derivePublicOwnerLabel(meta.OwnerID)
+			meta.OwnerLabel = resolvePublicOwnerLabel(meta)
 		}
 		meta.OwnerID = ""
 		meta.GitRemoteURL = ""
 	}
+	meta.OwnerDisplay = ""
 	return meta
 }
 
@@ -487,6 +494,56 @@ func (s *WorkspaceStore) GetWorkspaceMeta(wsID string) (WorkspaceMeta, bool) {
 	meta, ok := s.metaIndex[wsID]
 	s.indexMu.RUnlock()
 	return meta, ok
+}
+
+// SyncWorkspaceOwnerDisplay persists the owner's latest sanitized proxy display label onto `wsID`
+// whenever it differs from the stored value, returning the effective stored `OwnerDisplay`.
+func (s *WorkspaceStore) SyncWorkspaceOwnerDisplay(wsID, ownerID, displayLabel string) string {
+	if s == nil || s.readOnlyDisk {
+		return ""
+	}
+	cleanOwner := strings.TrimSpace(ownerID)
+	cleanLabel := SanitizeDisplayLabel(displayLabel)
+	if cleanOwner == "" || cleanOwner == OwnerSystem || cleanOwner == OwnerLocal || cleanLabel == "" {
+		return ""
+	}
+	if err := ValidateWorkspaceID(wsID); err != nil {
+		return ""
+	}
+
+	s.indexMu.RLock()
+	cur, ok := s.metaIndex[wsID]
+	s.indexMu.RUnlock()
+	if !ok || cur.OwnerID != cleanOwner {
+		return ""
+	}
+	if cur.OwnerDisplay == cleanLabel {
+		return cleanLabel
+	}
+
+	wsDir, unlock, err := s.acquireExistingWorkspaceLock(wsID, true)
+	if err != nil {
+		return ""
+	}
+	defer unlock()
+
+	meta := readProjectMetaFile(wsDir, wsID)
+	if meta.OwnerID != cleanOwner {
+		return ""
+	}
+	if meta.OwnerDisplay != cleanLabel {
+		meta.OwnerDisplay = cleanLabel
+		if err := writeProjectMetaFile(wsDir, meta); err != nil {
+			return ""
+		}
+	}
+	s.indexMu.Lock()
+	if idxMeta, exists := s.metaIndex[wsID]; exists && idxMeta.OwnerID == cleanOwner {
+		idxMeta.OwnerDisplay = cleanLabel
+		s.metaIndex[wsID] = idxMeta
+	}
+	s.indexMu.Unlock()
+	return cleanLabel
 }
 
 func (s *WorkspaceStore) setMetaIndex(wsID string, meta WorkspaceMeta) {
@@ -636,7 +693,7 @@ func (s *WorkspaceStore) reserveNewWorkspaceLock(preferred, ownerID string) (str
 	abort := func() {
 		_ = os.RemoveAll(wsDir)
 		_ = removeExternalProjectMetaFile(wsDir, wsID)
-	_ = s.removeWorkspaceForestCacheDir(wsID)
+		_ = s.removeWorkspaceForestCacheDir(wsID)
 		s.indexMu.Lock()
 		delete(s.reservedOwners, wsID)
 		delete(s.wsLocks, wsID)
@@ -1096,6 +1153,7 @@ func readProjectMetaFile(wsDir, wsID string) WorkspaceMeta {
 		raw.Title = wsID
 	}
 	raw.OwnerID = strings.TrimSpace(raw.OwnerID)
+	raw.OwnerDisplay = SanitizeDisplayLabel(raw.OwnerDisplay)
 	if raw.Visibility == "" {
 		raw.Visibility = VisibilityPrivate
 	}
@@ -1113,6 +1171,7 @@ func writeProjectMetaFile(wsDir string, meta WorkspaceMeta) error {
 		vis = VisibilityPrivate
 	}
 	meta.OwnerID = strings.TrimSpace(meta.OwnerID)
+	meta.OwnerDisplay = SanitizeDisplayLabel(meta.OwnerDisplay)
 	meta.OwnerLabel = ""
 	meta.Visibility = vis
 	meta.CanWrite = false
@@ -1432,10 +1491,10 @@ func (s *WorkspaceStore) ForkWorkspace(sourceWsID, newOwnerID, customTitle, acti
 		TemplateID:    srcSnap.TemplateID,
 		EnvironmentID: srcSnap.EnvironmentID,
 		OwnerID:       newOwnerID,
-		Visibility:  VisibilityPrivate,
-		ActiveFile:  chosenActive,
-		FileCount:   len(order),
-		UpdatedAt:   time.Now().UTC().Format(time.RFC3339),
+		Visibility:    VisibilityPrivate,
+		ActiveFile:    chosenActive,
+		FileCount:     len(order),
+		UpdatedAt:     time.Now().UTC().Format(time.RFC3339),
 	}
 	if err := writeProjectMetaFile(wsDir, meta); err != nil {
 		abort()

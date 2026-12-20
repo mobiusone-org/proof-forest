@@ -1373,3 +1373,164 @@ func TestParserImportHeaderLogicalOpsAndPatcherEdgeCases(t *testing.T) {
 		t.Fatalf("expected single `helper` placed before `consumer`, got:\n%s", reordered)
 	}
 }
+
+func TestLeanSyntaxOwnRawTacticBranchLabelsAndScopedLemmaRefs(t *testing.T) {
+	src := strings.Join([]string{
+		"theorem helper_lem : True := by trivial",
+		"",
+		"theorem demo (h : Bool) (p : True ∧ True) : True := by",
+		"  cases (match h with | true => true | false => false) with",
+		"  | true =>",
+		"    have hcut : True := by",
+		"      exact helper_lem",
+		"    cases p with",
+		"    | intro",
+		"        a b =>",
+		"      exact hcut",
+		"  | false =>",
+		"    exact helper_lem",
+		"",
+		"theorem cuts_and_cases (b : Bool) (p : True ∧ True) : True := by",
+		"  have ⟨x, y⟩ : True ∧ True := by",
+		"    exact p",
+		"  have : True := by",
+		"    exact x",
+		"  suffices True → True by",
+		"    exact this y",
+		"  intro htrue",
+		"  cases b with | true => exact htrue | false => exact htrue",
+		"",
+		"theorem standalone_case (b : Bool) (P Q : Prop) (hor : P ∨ Q) : P ∨ Q := by",
+		"  cases b",
+		"  case true =>",
+		"    cases hor",
+		"    case inr hq =>",
+		"      right",
+		"      exact hq",
+		"    case inl hp =>",
+		"      left",
+		"      exact hp",
+		"  case false =>",
+		"    exact hor",
+		"",
+		"theorem empty_case_arm (P Q : Prop) (hor : P ∨ Q) : P ∨ Q := by",
+		"  cases hor",
+		"  case inl hp =>",
+		"    left",
+		"    exact hp",
+		"  case inr hq =>",
+		"    skip",
+		"",
+	}, "\n")
+
+	forest, err := ElaborateLeanSource(context.Background(), DispatchContext{}, nil, "SyntaxSteps.lean", src, nil)
+	if err != nil {
+		t.Fatalf("ElaborateLeanSource failed: %v", err)
+	}
+	for _, d := range forest.Diagnostics {
+		if d.Severity == "error" {
+			t.Fatalf("unexpected kernel error in SyntaxSteps.lean: %+v", d)
+		}
+	}
+
+	_, nRoot := forest.FindNode("tree_demo_r")
+	if nRoot == nil || nRoot.RawTactic != "cases (match h with | true => true | false => false)" || len(nRoot.PremiseIDs) != 2 {
+		t.Fatalf("unexpected tree_demo root node: %+v", nRoot)
+	}
+	_, nHave := forest.FindNode(nRoot.PremiseIDs[0])
+	_, nFalse := forest.FindNode(nRoot.PremiseIDs[1])
+	if nHave.BranchLabel != "| true" || nFalse.BranchLabel != "| false" {
+		t.Fatalf("unexpected root branch labels: %q / %q", nHave.BranchLabel, nFalse.BranchLabel)
+	}
+	if nHave.RawTactic != "have hcut : True := by" || len(nHave.PremiseIDs) != 2 {
+		t.Fatalf("unexpected have node: %+v", nHave)
+	}
+	_, nEx1 := forest.FindNode(nHave.PremiseIDs[0])
+	_, nCasesP := forest.FindNode(nHave.PremiseIDs[1])
+	if nEx1.BranchLabel != "prove hcut" || nCasesP.BranchLabel != "with hcut" {
+		t.Fatalf("unexpected have branch labels: %q / %q", nEx1.BranchLabel, nCasesP.BranchLabel)
+	}
+	if nCasesP.RawTactic != "cases p with | intro a b" {
+		t.Fatalf("1-arm multiline pattern destructuring RawTactic = %q, want %q", nCasesP.RawTactic, "cases p with | intro a b")
+	}
+	if len(nRoot.LemmaRefs) != 0 || len(nHave.LemmaRefs) != 0 {
+		t.Fatalf("compound nodes leaked descendant LemmaRefs: root=%+v have=%+v", nRoot.LemmaRefs, nHave.LemmaRefs)
+	}
+	if len(nEx1.LemmaRefs) != 1 || len(nFalse.LemmaRefs) != 1 {
+		t.Fatalf("expected leaf exact nodes to retain LemmaRefs to helper_lem: ex1=%+v false=%+v", nEx1.LemmaRefs, nFalse.LemmaRefs)
+	}
+	if len(forest.LemmaLinks) != 2 {
+		t.Fatalf("expected exactly 2 LemmaLinks (only leaf exact nodes), got %d: %+v", len(forest.LemmaLinks), forest.LemmaLinks)
+	}
+
+	_, patHave := forest.FindNode("tree_cuts_and_cases_r")
+	if patHave == nil || patHave.RawTactic != "have ⟨x, y⟩ : True ∧ True := by" || len(patHave.PremiseIDs) != 2 {
+		t.Fatalf("unexpected pattern have node: %+v", patHave)
+	}
+	_, patProve := forest.FindNode(patHave.PremiseIDs[0])
+	_, anonHave := forest.FindNode(patHave.PremiseIDs[1])
+	if patProve.BranchLabel != "prove ⟨x, y⟩" || anonHave.BranchLabel != "with ⟨x, y⟩" {
+		t.Fatalf("pattern have branch labels = %q / %q", patProve.BranchLabel, anonHave.BranchLabel)
+	}
+	_, anonProve := forest.FindNode(anonHave.PremiseIDs[0])
+	_, anonSuf := forest.FindNode(anonHave.PremiseIDs[1])
+	if anonProve.BranchLabel != "prove this" || anonSuf.BranchLabel != "with this" {
+		t.Fatalf("anonymous have branch labels = %q / %q", anonProve.BranchLabel, anonSuf.BranchLabel)
+	}
+	if anonSuf.RawTactic != "suffices True → True by" || len(anonSuf.PremiseIDs) != 2 {
+		t.Fatalf("unexpected anonymous suffices node: %+v", anonSuf)
+	}
+	_, sufUse := forest.FindNode(anonSuf.PremiseIDs[0])
+	_, sufProve := forest.FindNode(anonSuf.PremiseIDs[1])
+	if sufUse.BranchLabel != "with this" || sufProve.BranchLabel != "prove this" {
+		t.Fatalf("anonymous suffices branch labels = %q / %q", sufUse.BranchLabel, sufProve.BranchLabel)
+	}
+	_, inlineCases := forest.FindNode(sufProve.PremiseIDs[0])
+	if inlineCases == nil || inlineCases.RawTactic != "cases b" || len(inlineCases.PremiseIDs) != 2 {
+		t.Fatalf("unexpected inline cases node: %+v", inlineCases)
+	}
+	_, ic0 := forest.FindNode(inlineCases.PremiseIDs[0])
+	_, ic1 := forest.FindNode(inlineCases.PremiseIDs[1])
+	if ic0.BranchLabel != "| true" || ic1.BranchLabel != "| false" {
+		t.Fatalf("inline cases branch labels = %q / %q", ic0.BranchLabel, ic1.BranchLabel)
+	}
+
+	_, scRoot := forest.FindNode("tree_standalone_case_r")
+	if scRoot == nil || scRoot.RawTactic != "cases b" || len(scRoot.PremiseIDs) != 2 {
+		t.Fatalf("unexpected standalone_case root: %+v", scRoot)
+	}
+	_, sc0 := forest.FindNode(scRoot.PremiseIDs[0])
+	_, sc1 := forest.FindNode(scRoot.PremiseIDs[1])
+	// `Bool` constructors are ordered `false` then `true`; out-of-order `case true =>` / `case false =>`
+	// labels each premise directly without inserting dummy wrapper steps, and preserves renamed `case` binders.
+	if sc0.BranchLabel != "case false" || sc1.BranchLabel != "case true" || sc0.RawTactic != "exact hor" || sc1.RawTactic != "cases hor" {
+		t.Fatalf("standalone case labels/rawTactic = %+v / %+v", sc0, sc1)
+	}
+	if len(sc1.PremiseIDs) != 2 {
+		t.Fatalf("expected 2 premises under nested `cases hor`, got %+v", sc1)
+	}
+	_, orInl := forest.FindNode(sc1.PremiseIDs[0])
+	_, orInr := forest.FindNode(sc1.PremiseIDs[1])
+	if orInl.BranchLabel != "case inl hp" || orInr.BranchLabel != "case inr hq" {
+		t.Fatalf("expected binder-renaming case branch labels 'case inl hp' / 'case inr hq', got %q / %q", orInl.BranchLabel, orInr.BranchLabel)
+	}
+	hasRenamedHp := false
+	for _, hyp := range orInl.Hypotheses {
+		if hyp.Name == "hp" && hyp.IsNew {
+			hasRenamedHp = true
+			break
+		}
+	}
+	if !hasRenamedHp {
+		t.Fatalf("expected renamed hypothesis `hp` (not `h✝`) in `case inl hp` context, got %+v", orInl.Hypotheses)
+	}
+
+	emptyCaseTree, ecRoot := forest.FindNode("tree_empty_case_arm_r")
+	if emptyCaseTree == nil || ecRoot == nil || emptyCaseTree.Verdict != "incomplete" || len(ecRoot.PremiseIDs) != 2 {
+		t.Fatalf("expected empty_case_arm to remain incomplete with 2 premises, got tree=%+v root=%+v", emptyCaseTree, ecRoot)
+	}
+	_, ecInr := forest.FindNode(ecRoot.PremiseIDs[1])
+	if ecInr == nil || ecInr.BranchLabel != "case inr hq" {
+		t.Fatalf("expected empty `case inr hq =>` arm to carry branchLabel 'case inr hq', got %+v", ecInr)
+	}
+}

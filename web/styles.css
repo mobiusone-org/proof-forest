@@ -2754,15 +2754,223 @@ summary:focus-visible,
   overflow-wrap: anywhere;
 }
 
-.insp-code {
-  font-family: var(--font-mono);
-  font-size: var(--fs-md);
-  color: var(--text-primary);
-  background: var(--bg-elevated);
-  padding: 5px 8px;
-  border-radius: 6px;
+.insp-rule-card {
+  display: flex;
+  flex-direction: column;
+  border-radius: 7px;
   border: 1px solid var(--border-subtle);
-  overflow-x: auto;
+  background: var(--bg-elevated);
+  overflow: clip;
+}
+
+.insp-rule-step {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 6px 9px;
+  min-inline-size: 0;
+}
+
+.insp-rule-badge {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  margin-block-start: 1px;
+  border-radius: 4px;
+  border: 1px solid color-mix(in oklab, var(--mint) 28%, var(--border-subtle));
+  background: var(--mint-tint);
+  color: var(--mint);
+  font-family: var(--font-sans);
+  font-size: var(--fs-2xs);
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  line-height: 1.45;
+  white-space: nowrap;
+}
+
+.insp-rule-badge[data-tone="tone-open"] {
+  border-color: color-mix(in oklab, var(--amber) 34%, var(--border-subtle));
+  background: var(--amber-tint);
+  color: var(--amber);
+}
+
+.insp-rule-badge[data-tone="tone-error"] {
+  border-color: var(--danger-border);
+  background: var(--danger-tint);
+  color: var(--danger);
+}
+
+.insp-rule-badge[data-tone="tone-muted"] {
+  border-color: var(--border-subtle);
+  background: var(--bg-surface);
+  color: var(--text-secondary);
+}
+
+.insp-rule-pre {
+  flex: 1 1 0%;
+  min-inline-size: 0;
+  margin: 0;
+  font-family: var(--font-mono);
+  font-size: var(--fs-sm);
+  line-height: 1.5;
+  color: var(--text-primary);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-block-size: calc(8.5rem * var(--ui-scale));
+  overflow-y: auto;
+  overscroll-behavior: contain;
+
+  &:focus-visible {
+    outline: 2px solid var(--mint);
+    outline-offset: 2px;
+    border-radius: 3px;
+  }
+}
+
+.insp-rule-code {
+  font-family: inherit;
+  font-size: inherit;
+  color: inherit;
+}
+
+.insp-branch-list {
+  margin: 0;
+  padding: 3px;
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  border-block-start: 1px solid var(--border-subtle);
+  background: color-mix(in oklab, var(--bg-surface) 56%, var(--bg-elevated));
+  max-block-size: calc(9.75rem * var(--ui-scale));
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+.insp-branch-item {
+  margin: 0;
+  min-inline-size: 0;
+}
+
+.insp-branch-btn {
+  display: flex;
+  align-items: safe center;
+  gap: 6px;
+  inline-size: 100%;
+  min-inline-size: 0;
+  min-block-size: max(24px, calc(1.7rem * var(--ui-scale)));
+  padding: 2px 6px;
+  border-radius: 5px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-primary);
+  text-align: left;
+  cursor: pointer;
+
+  @media (hover: hover) {
+    &:hover {
+      border-color: var(--border-subtle);
+      background: var(--bg-hover);
+    }
+  }
+
+  &:active {
+    border-color: var(--border-mid);
+    background: var(--mint-tint);
+  }
+
+  &:focus-visible {
+    outline: 2px solid var(--mint);
+    outline-offset: -2px;
+  }
+
+  @media (pointer: coarse) {
+    min-block-size: max(32px, calc(2rem * var(--ui-scale)));
+    padding-block: 4px;
+  }
+}
+
+.insp-branch-icon {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  inline-size: 13px;
+  block-size: 13px;
+  font-family: var(--font-mono);
+  font-size: var(--fs-2xs);
+  font-weight: 700;
+  color: var(--mint);
+}
+
+.insp-branch-icon.tone-open {
+  color: var(--amber);
+}
+
+.insp-branch-icon.tone-error {
+  color: var(--danger);
+}
+
+.insp-branch-label {
+  flex: 0 1 auto;
+  max-inline-size: 46%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--font-mono);
+  font-size: var(--fs-xs);
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.insp-branch-sep {
+  flex: 0 0 auto;
+  font-size: var(--fs-2xs);
+  color: var(--text-muted);
+}
+
+.insp-branch-goal {
+  flex: 1 1 0%;
+  min-inline-size: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--font-math);
+  font-size: var(--fs-sm);
+  line-height: 1.35;
+  color: var(--text-secondary);
+}
+
+.insp-branch-pill {
+  flex: 0 0 auto;
+  padding: 0 5px;
+  border-radius: 4px;
+  font-family: var(--font-mono);
+  font-size: calc(0.6875rem * var(--ui-scale));
+  font-weight: 600;
+  line-height: 1.45;
+  white-space: nowrap;
+}
+
+.insp-branch-pill.tone-open {
+  border: 1px solid color-mix(in oklab, var(--amber) 34%, var(--border-subtle));
+  background: var(--amber-tint);
+  color: var(--amber);
+}
+
+.insp-branch-pill.tone-error {
+  border: 1px solid var(--danger-border);
+  background: var(--danger-tint);
+  color: var(--danger);
+}
+
+.insp-branch-loc {
+  flex: 0 0 auto;
+  margin-inline-start: auto;
+  font-family: var(--font-mono);
+  font-size: var(--fs-2xs);
+  color: var(--text-muted);
 }
 
 .insp-lemma-refs {
@@ -3853,22 +4061,22 @@ hr.popover-sep {
   text-decoration: wavy underline var(--danger);
 }
 
-/* DOM Span / Mark Fallback when CSS.highlights is unavailable */
-.editor-highlight-layer .syn-comment { color: var(--syn-comment); }
-.editor-highlight-layer .syn-string { color: var(--syn-string); }
-.editor-highlight-layer .syn-attribute { color: var(--syn-attr); }
-.editor-highlight-layer .syn-keyword { color: var(--syn-keyword); font-weight: 600; }
-.editor-highlight-layer .syn-decl-name { color: var(--syn-decl); font-weight: 600; }
-.editor-highlight-layer .syn-tactic { color: var(--syn-tactic); }
-.editor-highlight-layer .syn-hole {
+/* DOM Span / Mark Fallback when CSS.highlights is unavailable (also shared by Inspector code cards) */
+:is(.editor-highlight-layer, .insp-rule-code) .syn-comment { color: var(--syn-comment); }
+:is(.editor-highlight-layer, .insp-rule-code) .syn-string { color: var(--syn-string); }
+:is(.editor-highlight-layer, .insp-rule-code) .syn-attribute { color: var(--syn-attr); }
+:is(.editor-highlight-layer, .insp-rule-code) .syn-keyword { color: var(--syn-keyword); font-weight: 600; }
+:is(.editor-highlight-layer, .insp-rule-code) .syn-decl-name { color: var(--syn-decl); font-weight: 600; }
+:is(.editor-highlight-layer, .insp-rule-code) .syn-tactic { color: var(--syn-tactic); }
+:is(.editor-highlight-layer, .insp-rule-code) .syn-hole {
   color: var(--amber);
   background: var(--amber-tint);
   border-radius: 3px;
   font-weight: 600;
 }
-.editor-highlight-layer .syn-type { color: var(--syn-type); }
-.editor-highlight-layer .syn-operator { color: var(--syn-operator); }
-.editor-highlight-layer .syn-number { color: var(--syn-number); }
+:is(.editor-highlight-layer, .insp-rule-code) .syn-type { color: var(--syn-type); }
+:is(.editor-highlight-layer, .insp-rule-code) .syn-operator { color: var(--syn-operator); }
+:is(.editor-highlight-layer, .insp-rule-code) .syn-number { color: var(--syn-number); }
 .editor-highlight-layer .syn-import-link { text-decoration: underline dotted var(--sky); }
 .editor-highlight-layer .syn-occurrence {
   background: var(--sky-tint);
@@ -6298,6 +6506,7 @@ dialog::backdrop {
     .stage-corner-btn,
     .rule-chip,
     .lemma-ref-chip,
+    .insp-branch-btn,
     .popover-undo-btn,
     .ws-tmpl-btn,
     .ws-pop-icon-btn,
@@ -6543,6 +6752,8 @@ dialog::backdrop {
 @media (forced-colors: active) {
   .flat-btn,
   .rule-chip,
+  .insp-rule-card,
+  .insp-rule-badge,
   .popover-undo-btn,
   .ws-tmpl-btn,
   .ws-pop-row,

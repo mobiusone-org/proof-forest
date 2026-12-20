@@ -13,7 +13,7 @@ import (
 )
 
 const (
-	forestCacheSchemaVersion = "pf-forest-v1"
+	forestCacheSchemaVersion = "pf-forest-v3"
 	maxCachedForestFileBytes = 8 << 20  // 8 MiB per single file ProofForest JSON
 	maxCachedForestWsBytes   = 32 << 20 // 32 MiB total cached forests per workspace
 )

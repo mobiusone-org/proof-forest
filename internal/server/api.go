@@ -712,6 +712,7 @@ type StatusResponse struct {
 	AuthMode             string                   `json:"authMode"`
 	Authenticated        bool                     `json:"authenticated"`
 	UserID               string                   `json:"userId,omitempty"`
+	DisplayLabel         string                   `json:"displayLabel,omitempty"`
 	CanPersist           bool                     `json:"canPersist"`
 	CanExecute           bool                     `json:"canExecute"`
 	AllowPublicListing   bool                     `json:"allowPublicListing"`
@@ -726,13 +727,17 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		mode = s.auth.Mode()
 	}
 	userID := p.UserID
+	displayLabel := ""
 	if mode == AuthModeNone {
 		userID = ""
+	} else if mode == AuthModeProxy && p.Authenticated {
+		displayLabel = p.DisplayLabel
 	}
 	st := StatusResponse{
 		AuthMode:           mode,
 		Authenticated:      p.Authenticated,
 		UserID:             userID,
+		DisplayLabel:       displayLabel,
 		CanPersist:         p.CanPersist,
 		CanExecute:         p.CanExecute,
 		AllowPublicListing: s.store == nil || s.store.AllowPublicListing(),
@@ -837,10 +842,21 @@ func decodeOptionalJSONBody(w http.ResponseWriter, r *http.Request, dst any, inv
 }
 
 func decodeJSONBodyMode(w http.ResponseWriter, r *http.Request, dst any, invalidMsg string, allowEOF bool) bool {
-	if err := json.NewDecoder(r.Body).Decode(dst); err != nil {
+	dec := json.NewDecoder(r.Body)
+	if err := dec.Decode(dst); err != nil {
 		if allowEOF && errors.Is(err, io.EOF) {
 			return true
 		}
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			writeError(w, http.StatusRequestEntityTooLarge, "request body exceeds size limit")
+			return false
+		}
+		writeError(w, http.StatusBadRequest, invalidMsg)
+		return false
+	}
+	var trailing any
+	if err := dec.Decode(&trailing); !errors.Is(err, io.EOF) {
 		var maxErr *http.MaxBytesError
 		if errors.As(err, &maxErr) {
 			writeError(w, http.StatusRequestEntityTooLarge, "request body exceeds size limit")
@@ -1074,7 +1090,7 @@ func (s *Server) elaborateSource(ctx context.Context, meta prover.DispatchContex
 	}
 
 	cacheKey := ""
-	if s.useCache && s.cache != nil && env.Available {
+	if s.useCache && s.cache != nil && env.Available && env.ExecutionPolicy != prover.PolicyUnrestricted {
 		cacheKey = prover.BuildWorkspaceForestCacheKey(env.ID+":"+env.EngineMode, filename, clean, workspaceFiles)
 		if cached := s.cache.Get(cacheKey); cached != nil {
 			return cached, true, nil
@@ -1164,7 +1180,7 @@ func (s *Server) mutateSource(ctx context.Context, meta prover.DispatchContext, 
 	if res.Forest.EnvironmentID == "" && env.ID != "" {
 		res.Forest.EnvironmentID = env.ID
 	}
-	if s.useCache && s.cache != nil && env.Available {
+	if s.useCache && s.cache != nil && env.Available && env.ExecutionPolicy != prover.PolicyUnrestricted {
 		cacheKey := prover.BuildWorkspaceForestCacheKey(env.ID+":"+env.EngineMode, req.Filename, res.Forest.Source, workspaceFiles)
 		s.cache.Put(cacheKey, res.Forest)
 	}
@@ -1300,6 +1316,7 @@ func (s *Server) handleMutate(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		res.Persisted = true
+		s.syncOwnerDisplay(wsID, p, nil)
 		if postMeta, ok := s.store.GetWorkspaceMeta(wsID); ok && strings.TrimSpace(envID) == strings.TrimSpace(postMeta.EnvironmentID) {
 			postFiles := s.readDiskSources(wsID)
 			if diskSrc, exists := postFiles[req.Filename]; exists && prover.StripEmbeddedLayout(req.Filename, res.Forest.Source) == diskSrc {
@@ -1430,6 +1447,26 @@ func (s *Server) warmPublicWorkspaceCache(r *http.Request, snap *WorkspaceSnapsh
 	}
 }
 
+func (s *Server) syncOwnerDisplay(wsID string, p Principal, snap *WorkspaceSnapshot) {
+	if s == nil || s.store == nil || wsID == "" || !p.Authenticated || !p.CanPersist || p.UserID == "" || p.DisplayLabel == "" {
+		return
+	}
+	if snap != nil && !CanWriteWorkspace(snap.WorkspaceMeta, p) {
+		return
+	}
+	if lbl := s.store.SyncWorkspaceOwnerDisplay(wsID, p.UserID, p.DisplayLabel); lbl != "" && snap != nil {
+		snap.OwnerDisplay = lbl
+	}
+}
+
+func (s *Server) annotateWriteSnapshot(snap *WorkspaceSnapshot, p Principal) {
+	if snap == nil {
+		return
+	}
+	s.syncOwnerDisplay(snap.ID, p, snap)
+	AnnotateSnapshotForPrincipal(snap, p)
+}
+
 func (s *Server) touchUserRecentWorkspace(p Principal, wsID string) {
 	if !p.Authenticated || !p.CanPersist || p.UserID == "" || s.store == nil || wsID == "" || wsID == OwnerSystem {
 		return
@@ -1549,7 +1586,7 @@ func (s *Server) handleCreateWorkspace(w http.ResponseWriter, r *http.Request) {
 		writeStoreError(w, err)
 		return
 	}
-	AnnotateSnapshotForPrincipal(snap, p)
+	s.annotateWriteSnapshot(snap, p)
 	s.touchUserRecentWorkspace(p, snap.ID)
 	s.elaborateActiveSnapshot(r, snap)
 	writeJSON(w, http.StatusCreated, snap)
@@ -1577,7 +1614,7 @@ func (s *Server) handleForkWorkspace(w http.ResponseWriter, r *http.Request) {
 			snap = updated
 		}
 	}
-	AnnotateSnapshotForPrincipal(snap, p)
+	s.annotateWriteSnapshot(snap, p)
 	s.touchUserRecentWorkspace(p, snap.ID)
 	s.elaborateActiveSnapshot(r, snap)
 	writeJSON(w, http.StatusCreated, snap)
@@ -1656,7 +1693,7 @@ func (s *Server) handleUpdateWorkspace(w http.ResponseWriter, r *http.Request) {
 		writeStoreError(w, err)
 		return
 	}
-	AnnotateSnapshotForPrincipal(snap, p)
+	s.annotateWriteSnapshot(snap, p)
 	if req.Elaborate {
 		s.elaborateActiveSnapshot(r, snap)
 	}
@@ -1696,7 +1733,7 @@ func (s *Server) saveBatchAndElaborate(r *http.Request, wsID string, updates []B
 	if err != nil {
 		return nil, nil, nil, err
 	}
-	AnnotateSnapshotForPrincipal(snap, p)
+	s.annotateWriteSnapshot(snap, p)
 	var forest *prover.ProofForest
 	if elaborate && len(snap.Files) > 0 {
 		targetPath := snap.ActiveFile
@@ -1755,7 +1792,7 @@ func (s *Server) handleRenameWorkspaceEntry(w http.ResponseWriter, r *http.Reque
 		writeStoreError(w, err)
 		return
 	}
-	AnnotateSnapshotForPrincipal(snap, p)
+	s.annotateWriteSnapshot(snap, p)
 	s.elaborateActiveSnapshot(r, snap)
 	if snap.Visibility == VisibilityPublic {
 		s.warmPublicWorkspaceCache(r, snap)
@@ -1779,7 +1816,7 @@ func (s *Server) handleDeleteWorkspaceEntry(w http.ResponseWriter, r *http.Reque
 		writeStoreError(w, err)
 		return
 	}
-	AnnotateSnapshotForPrincipal(snap, p)
+	s.annotateWriteSnapshot(snap, p)
 	s.elaborateActiveSnapshot(r, snap)
 	if snap.Visibility == VisibilityPublic {
 		s.warmPublicWorkspaceCache(r, snap)
@@ -1816,7 +1853,7 @@ func (s *Server) finalizeWorkspaceImport(w http.ResponseWriter, r *http.Request,
 			snap = updated
 		}
 	}
-	AnnotateSnapshotForPrincipal(snap, p)
+	s.annotateWriteSnapshot(snap, p)
 	if cleanTarget == "" {
 		s.touchUserRecentWorkspace(p, snap.ID)
 	}

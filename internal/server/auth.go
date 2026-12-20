@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"proof-forest/internal/prover"
 )
@@ -44,6 +45,7 @@ var (
 // Principal represents the resolved caller identity and coarse capabilities for a single HTTP request.
 type Principal struct {
 	UserID        string `json:"userId,omitempty"`
+	DisplayLabel  string `json:"displayLabel,omitempty"`
 	Authenticated bool   `json:"authenticated"`
 	CanPersist    bool   `json:"canPersist"`
 	CanExecute    bool   `json:"canExecute"`
@@ -72,6 +74,7 @@ type AuthConfig struct {
 	AllowUnrestrictedWorkers bool
 	TrustedProxyCIDRs        string
 	ProxyUserHeader          string
+	ProxyDisplayHeader       string
 	LoginURL                 string
 	LogoutURL                string
 }
@@ -187,6 +190,19 @@ func localOwnerPrincipal() Principal {
 	}
 }
 
+func validateHTTPHeaderToken(rawName, envLabel string) (string, error) {
+	trimmed := strings.TrimSpace(rawName)
+	if trimmed == "" {
+		return "", nil
+	}
+	for _, r := range trimmed {
+		if r <= 0x20 || r >= 0x7f || strings.ContainsRune("()<>@,;:\\\"/[]?={}", r) {
+			return "", fmt.Errorf("invalid %s header name %q", envLabel, rawName)
+		}
+	}
+	return trimmed, nil
+}
+
 func normalizeAndValidateAuthConfig(cfg AuthConfig) (AuthConfig, []*net.IPNet, error) {
 	normAuth, err := NormalizeAuthMode(cfg.Mode)
 	if err != nil {
@@ -205,8 +221,17 @@ func normalizeAndValidateAuthConfig(cfg AuthConfig) (AuthConfig, []*net.IPNet, e
 	if strings.TrimSpace(cfg.ProxyUserHeader) == "" {
 		cfg.ProxyUserHeader = defaultProxyUserHeader
 	} else {
-		cfg.ProxyUserHeader = strings.TrimSpace(cfg.ProxyUserHeader)
+		userHdr, hErr := validateHTTPHeaderToken(cfg.ProxyUserHeader, "PROOF_FOREST_PROXY_USER_HEADER")
+		if hErr != nil {
+			return AuthConfig{}, nil, hErr
+		}
+		cfg.ProxyUserHeader = userHdr
 	}
+	dispHdr, dErr := validateHTTPHeaderToken(cfg.ProxyDisplayHeader, "PROOF_FOREST_PROXY_DISPLAY_HEADER")
+	if dErr != nil {
+		return AuthConfig{}, nil, dErr
+	}
+	cfg.ProxyDisplayHeader = dispHdr
 	loginURL, lErr := ValidateAuthNavigationURL(cfg.LoginURL, cfg.AllowInsecureHTTP)
 	if lErr != nil {
 		return AuthConfig{}, nil, fmt.Errorf("PROOF_FOREST_AUTH_LOGIN_URL: %w", lErr)
@@ -289,6 +314,7 @@ func NewAuthenticator(cfg AuthConfig) (Authenticator, error) {
 		return &proxyAuthenticator{
 			trustedNets:           nets,
 			userHeader:            normCfg.ProxyUserHeader,
+			displayHeader:         normCfg.ProxyDisplayHeader,
 			allowInsecureHTTP:     normCfg.AllowInsecureHTTP,
 			allowPublicPlayground: normCfg.AllowPublicPlayground,
 			loginURL:              normCfg.LoginURL,
@@ -395,6 +421,44 @@ func isHTTPSRequest(r *http.Request, fromTrustedProxy bool) bool {
 	return false
 }
 
+func truncateUTF8Runes(s string, maxRunes int) string {
+	if maxRunes <= 0 || utf8.RuneCountInString(s) <= maxRunes {
+		return s
+	}
+	count := 0
+	for idx := range s {
+		if count == maxRunes {
+			return s[:idx]
+		}
+		count++
+	}
+	return s
+}
+
+// SanitizeDisplayLabel normalizes an optional human-readable display label (e.g. from
+// `PROOF_FOREST_PROXY_DISPLAY_HEADER`), stripping email domains, leading `@` prefixes, and
+// rejecting control characters or reserved owner names so PII redaction invariants hold.
+func SanitizeDisplayLabel(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" || !utf8.ValidString(s) {
+		return ""
+	}
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f {
+			return ""
+		}
+	}
+	s = strings.TrimSpace(strings.TrimLeft(s, "@"))
+	if at := strings.IndexByte(s, '@'); at > 0 {
+		s = strings.TrimSpace(s[:at])
+	}
+	s = strings.TrimSpace(truncateUTF8Runes(s, 32))
+	if s == "" || strings.EqualFold(s, OwnerSystem) || strings.EqualFold(s, OwnerLocal) {
+		return ""
+	}
+	return s
+}
+
 func sanitizePrincipalUserID(raw string) (string, error) {
 	u := strings.TrimSpace(raw)
 	if u == "" || len(u) > 128 {
@@ -444,15 +508,16 @@ func (*publicAuthenticator) ResolvePrincipal(_ *http.Request) (Principal, error)
 type proxyAuthenticator struct {
 	trustedNets           []*net.IPNet
 	userHeader            string
+	displayHeader         string
 	allowInsecureHTTP     bool
 	allowPublicPlayground bool
 	loginURL              string
 	logoutURL             string
 }
 
-func (*proxyAuthenticator) Mode() string           { return AuthModeProxy }
-func (a *proxyAuthenticator) LoginURL() string     { return a.loginURL }
-func (a *proxyAuthenticator) LogoutURL() string    { return a.logoutURL }
+func (*proxyAuthenticator) Mode() string        { return AuthModeProxy }
+func (a *proxyAuthenticator) LoginURL() string  { return a.loginURL }
+func (a *proxyAuthenticator) LogoutURL() string { return a.logoutURL }
 
 func (a *proxyAuthenticator) ResolvePrincipal(r *http.Request) (Principal, error) {
 	trustedPeer := r != nil && isTrustedProxyPeer(r.RemoteAddr, a.trustedNets)
@@ -498,8 +563,16 @@ func (a *proxyAuthenticator) ResolvePrincipal(r *http.Request) (Principal, error
 	if err != nil {
 		return Principal{}, err
 	}
+	displayLabel := ""
+	if a.displayHeader != "" && r != nil {
+		dVals := r.Header.Values(a.displayHeader)
+		if len(dVals) == 1 {
+			displayLabel = SanitizeDisplayLabel(dVals[0])
+		}
+	}
 	return Principal{
 		UserID:        uid,
+		DisplayLabel:  displayLabel,
 		Authenticated: true,
 		CanPersist:    true,
 		CanExecute:    true,

@@ -3,6 +3,8 @@ package prover
 import (
 	"context"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 )
@@ -209,5 +211,222 @@ func TestLayoutCommentCodecsAndModulePrefixDetection(t *testing.T) {
 	}
 	if strings.Count(wrapped.Error(), ErrWorkerMemoryLimit.Error()) != 1 {
 		t.Fatalf("expected single sentinel prefix without duplication, got %q", wrapped.Error())
+	}
+}
+
+type recordingDispatchAdapter struct {
+	env      EnvironmentInfo
+	lastMeta DispatchContext
+	lastAff  string
+}
+
+func (r *recordingDispatchAdapter) Info(_ context.Context) WorkerInfoResponse {
+	return WorkerInfoResponse{
+		OK:              true,
+		ProtocolVersion: ProtocolVersion,
+		Environment:     r.env,
+		WorkerActive:    true,
+		WorkerSlots:     2,
+	}
+}
+
+func (r *recordingDispatchAdapter) Elaborate(_ context.Context, meta DispatchContext, in ElaborateInput) (*ProofForest, error) {
+	r.lastMeta = meta
+	r.lastAff = in.AffinityKey
+	return &ProofForest{
+		EnvironmentID: r.env.ID,
+		Language:      "lean4",
+		FileExt:       ".lean",
+		Filename:      in.Filename,
+		Source:        in.Source,
+		SourceHash:    ComputeSourceHash(in.Source),
+		EngineMode:    r.env.EngineMode,
+	}, nil
+}
+
+func (r *recordingDispatchAdapter) Mutate(ctx context.Context, meta DispatchContext, in MutateInput) (*MutateResponse, error) {
+	f, err := r.Elaborate(ctx, meta, ElaborateInput{
+		AffinityKey: in.AffinityKey,
+		Filename:    in.Request.Filename,
+		Source:      in.Request.Source,
+	})
+	if err != nil {
+		return nil, err
+	}
+	return &MutateResponse{Forest: f, Summary: "ok"}, nil
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (fn roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {
+	return fn(r)
+}
+
+func TestWorkerHTTPActorHeaderPropagationAndTrailingJSONRejection(t *testing.T) {
+	env := EnvironmentInfo{
+		ID:              "lean4-std",
+		Language:        "lean4",
+		DisplayName:     "Lean 4",
+		EngineMode:      "lean4-proof-only",
+		Extensions:      []string{".lean"},
+		ExecutionPolicy: PolicyProofOnly,
+		Capabilities:    Capabilities{Diagnostics: true, Forest: true, Mutate: true},
+		Available:       true,
+	}
+	recAd0 := &recordingDispatchAdapter{env: env}
+	recAd1 := &recordingDispatchAdapter{env: env}
+	handler0 := NewWorkerHTTPHandler(recAd0)
+	handler1 := NewWorkerHTTPHandler(recAd1)
+
+	prevTransport := defaultWorkerHTTPClient.Transport
+	defaultWorkerHTTPClient.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		rec := httptest.NewRecorder()
+		if r.URL.Host == "worker-1:8421" {
+			handler1.ServeHTTP(rec, r)
+		} else {
+			handler0.ServeHTTP(rec, r)
+		}
+		return rec.Result(), nil
+	})
+	defer func() { defaultWorkerHTTPClient.Transport = prevTransport }()
+
+	pool := NewRemotePoolAdapter([]string{"http://worker-0:8421", "http://worker-1:8421"}, env, nil)
+
+	// 1. End-to-end `RemotePoolAdapter` -> `NewWorkerHTTPHandler` round-trips `ActorKey` on `Elaborate` and `Mutate`
+	// while distributing empty-`WorkspaceID` playground requests across replicas via `HashAffinityIndex(ActorKey)`.
+	hitReplicas := map[int]bool{}
+	for _, actor := range []string{"user:alice", "user:bob", "user:carol", "user:dave"} {
+		_, err := pool.Elaborate(context.Background(), DispatchContext{ActorKey: actor}, ElaborateInput{
+			Filename: "Main.lean",
+			Source:   "theorem t : True := trivial\n",
+		})
+		if err != nil {
+			t.Fatalf("RemotePoolAdapter.Elaborate(%s): %v", actor, err)
+		}
+		idx := HashAffinityIndex(actor, 2)
+		hitReplicas[idx] = true
+		gotAd := recAd0
+		if idx == 1 {
+			gotAd = recAd1
+		}
+		if gotAd.lastMeta.ActorKey != actor || gotAd.lastMeta.WorkspaceID != "" || gotAd.lastAff != "" {
+			t.Fatalf("expected replica %d to receive ActorKey=%q and empty WorkspaceID, got meta=%+v aff=%q",
+				idx, actor, gotAd.lastMeta, gotAd.lastAff)
+		}
+	}
+	if len(hitReplicas) != 2 {
+		t.Fatalf("expected empty-WorkspaceID playground actors to distribute across both replicas, got %v", hitReplicas)
+	}
+
+	_, mErr := pool.Mutate(context.Background(), DispatchContext{
+		ActorKey:    "user:alice",
+		WorkspaceID: "ws-proof-1",
+	}, MutateInput{
+		Request: MutateRequest{
+			Filename:  "Main.lean",
+			Source:    "theorem t : True := trivial\n",
+			Operation: "reset_sorry",
+		},
+	})
+	if mErr != nil {
+		t.Fatalf("RemotePoolAdapter.Mutate: %v", mErr)
+	}
+	mutReplica := recAd0
+	if HashAffinityIndex("ws-proof-1", 2) == 1 {
+		mutReplica = recAd1
+	}
+	if mutReplica.lastMeta.ActorKey != "user:alice" || mutReplica.lastMeta.WorkspaceID != "ws-proof-1" {
+		t.Fatalf("expected Mutate to round-trip ActorKey and WorkspaceID, got %+v", mutReplica.lastMeta)
+	}
+
+	// 2. Trailing JSON tokens are rejected by `NewWorkerHTTPHandler` with HTTP 400 (both elaborate and mutate).
+	for _, path := range []string{"/v1/elaborate", "/v1/mutate"} {
+		badReq := httptest.NewRequest(http.MethodPost, path, strings.NewReader(`{"filename":"Main.lean"} {"trailing":1}`))
+		badReq.Header.Set("Content-Type", "application/json")
+		badRec := httptest.NewRecorder()
+		handler0.ServeHTTP(badRec, badReq)
+		if badRec.Code != http.StatusBadRequest {
+			t.Fatalf("expected 400 Bad Request for trailing JSON tokens on %s, got %d (%s)", path, badRec.Code, badRec.Body.String())
+		}
+	}
+
+	// 3. Header sanitization drops CR/LF control characters.
+	if got := sanitizeDispatchHeaderToken("user:alice\r\nInjected: 1"); got != "" {
+		t.Fatalf("expected control-character actor token to be rejected, got %q", got)
+	}
+}
+
+func TestRegistryCanonicalVersionAndProfileOrdering(t *testing.T) {
+	reg := NewRegistry()
+	reg.probeClientOverride = func(u string) (WorkerInfoResponse, bool) {
+		mk := func(id, lang, ver, mode, policy, ext string) (WorkerInfoResponse, bool) {
+			return WorkerInfoResponse{
+				OK:              true,
+				ProtocolVersion: ProtocolVersion,
+				WorkerActive:    true,
+				WorkerSlots:     1,
+				Environment: EnvironmentInfo{
+					ID:              id,
+					Language:        lang,
+					DisplayName:     ver,
+					EngineVersion:   ver,
+					EngineMode:      mode,
+					Extensions:      []string{ext},
+					ExecutionPolicy: policy,
+					Capabilities:    Capabilities{Diagnostics: true, Forest: true, Mutate: true},
+				},
+			}, true
+		}
+		switch u {
+		case "http://w-436:8421":
+			return mk("lean4-4.36.0-proof-only", "lean4", "Lean 4.36.0", "lean4-proof-only", PolicyProofOnly, ".lean")
+		case "http://w-mathlib:8421":
+			return mk("lean4-4.37.1-mathlib", "lean4", "Lean 4.37.1", "lean4-kernel", PolicyUnrestricted, ".lean")
+		case "http://w-rocq:8421":
+			return mk("rocq-9.0", "rocq", "Rocq 9.0", "rocq-kernel", PolicyUnrestricted, ".v")
+		case "http://w-full:8421":
+			return mk("lean4-4.37.1-full", "lean4", "Lean 4.37.1", "lean4-kernel", PolicyUnrestricted, ".lean")
+		case "http://w-437:8421":
+			return mk("lean4-4.37.1-proof-only", "lean4", "Lean 4.37.1", "lean4-proof-only", PolicyProofOnly, ".lean")
+		default:
+			return WorkerInfoResponse{}, false
+		}
+	}
+
+	// Register in deliberately scrambled URL order without explicit SetDefaultEnvironmentID.
+	reg.SetRemoteWorkerURLs("http://w-436:8421, http://w-mathlib:8421, http://w-rocq:8421, http://w-full:8421, http://w-437:8421")
+	snap := reg.Snapshot(context.Background())
+
+	wantOrder := []string{
+		"lean4-4.37.1-proof-only",
+		"lean4-4.37.1-full",
+		"lean4-4.37.1-mathlib",
+		"lean4-4.36.0-proof-only",
+		"rocq-9.0",
+	}
+	if len(snap.Environments) != len(wantOrder) {
+		t.Fatalf("expected %d environments, got %+v", len(wantOrder), snap.Environments)
+	}
+	for i, wantID := range wantOrder {
+		if snap.Environments[i].ID != wantID {
+			t.Fatalf("index %d: got %q, want %q (full=%+v)", i, snap.Environments[i].ID, wantID, snap.Environments)
+		}
+	}
+	if snap.DefaultEnvID != "lean4-4.37.1-proof-only" {
+		t.Fatalf("expected newest proof-only environment as default, got %q", snap.DefaultEnvID)
+	}
+
+	// Mixed-language workspace fallback: explicit Lean environmentId falls back to Rocq on `.v` files.
+	_, resolvedRocq, err := reg.Resolve(context.Background(), "lean4-4.37.1-proof-only", "Demo.v")
+	if err != nil || resolvedRocq.ID != "rocq-9.0" {
+		t.Fatalf("expected mixed-language .v fallback to rocq-9.0, got env=%+v err=%v", resolvedRocq, err)
+	}
+
+	// Multi-digit version segments (e.g. `rocq10.1.0` > `9.0` and `4.100.0` > `4.37.1`) parse numerically.
+	if segs := parseFirstNumericVersion("rocq10.1.0"); len(segs) != 3 || segs[0] != 10 || segs[1] != 1 || segs[2] != 0 {
+		t.Fatalf("expected [10 1 0] for rocq10.1.0, got %v", segs)
+	}
+	if cmp := compareVersionSegmentsDesc(parseFirstNumericVersion("lean4-4.100.0"), parseFirstNumericVersion("lean4-4.37.1")); cmp >= 0 {
+		t.Fatalf("expected 4.100.0 to sort before 4.37.1, got cmp=%d", cmp)
 	}
 }

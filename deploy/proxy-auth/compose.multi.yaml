@@ -1,12 +1,12 @@
 # Multi-worker override for proxy-auth stack (layers onto deploy/proxy-auth/compose.yaml)
 # Anonymous public-playground visitors receive the two Proof-Only environments (4.37.1 & 4.36.0);
-# signing in via Authelia unlocks both isolated Full workers (`Lean 4.37.1` & `Lean 4.37.1 + Mathlib`).
+# signing in via Authelia unlocks both isolated Full workers (`Lean 4.37.1 · Full` & `Lean 4.37.1 · Mathlib`).
 # Usage: docker compose -f deploy/proxy-auth/compose.yaml -f deploy/proxy-auth/compose.multi.yaml up -d --build
 
 services:
   proof-forest:
     environment:
-      - PROOF_FOREST_WORKERS=http://lean-worker:8421,http://lean-worker-436:8421,http://lean-worker-full:8421,http://lean-worker-mathlib:8421
+      - PROOF_FOREST_WORKERS=http://lean-worker:8421,http://lean-worker-full:8421,http://lean-worker-mathlib:8421,http://lean-worker-436:8421
       - PROOF_FOREST_DEFAULT_ENV=lean4-4.37.1-proof-only
       - PROOF_FOREST_ALLOW_UNRESTRICTED_WORKERS=true
     depends_on:
@@ -105,7 +105,7 @@ services:
     environment:
       - PROOF_FOREST_LEAN_MODE=full
       - PROOF_FOREST_ENV_ID=lean4-4.37.1-mathlib
-      - PROOF_FOREST_ENV_LABEL=Lean 4.37.1 + Mathlib
+      - PROOF_FOREST_ENV_LABEL=Lean 4.37.1
       - LEAN_WORKER_PROCS=${LEAN_MATHLIB_WORKER_PROCS:-1}
       - LEAN_WORKER_TIMEOUT=${LEAN_MATHLIB_WORKER_TIMEOUT:-55s}
       - LEAN_SUBPROCESS_MAX_RSS_MB=${LEAN_MATHLIB_MAX_RSS_MB:-2560}

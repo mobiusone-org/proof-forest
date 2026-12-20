@@ -74,6 +74,7 @@ func main() {
 	authModeFlag := flag.String("auth-mode", "", "Authentication mode: none (default on loopback) | public (stateless playground) | proxy (or set AUTH_MODE)")
 	trustedProxyCIDRs := flag.String("trusted-proxy-cidrs", "", "Comma-separated trusted reverse proxy CIDRs for proxy auth / X-Forwarded-* (or set TRUSTED_PROXY_CIDRS)")
 	proxyUserHeader := flag.String("proxy-user-header", "", "Authenticated user header trusted in proxy mode (default X-Forwarded-User, or set PROOF_FOREST_PROXY_USER_HEADER)")
+	proxyDisplayHeader := flag.String("proxy-display-header", "", "Optional display-name header trusted in proxy mode for owner labels, e.g. X-Forwarded-Preferred-Username (or set PROOF_FOREST_PROXY_DISPLAY_HEADER)")
 	authLoginURLFlag := flag.String("auth-login-url", "", "Optional sign-in navigation URL in proxy mode (e.g. /oauth2/sign_in, or set PROOF_FOREST_AUTH_LOGIN_URL)")
 	authLogoutURLFlag := flag.String("auth-logout-url", "", "Optional sign-out navigation URL in proxy mode (e.g. /oauth2/sign_out, or set PROOF_FOREST_AUTH_LOGOUT_URL)")
 	allowPublicPlayground := flag.Bool("allow-public-playground", false, "Allow unauthenticated stateless playground access in proxy mode (or set PROOF_FOREST_ALLOW_PUBLIC_PLAYGROUND=1)")
@@ -114,6 +115,7 @@ func main() {
 		Mode:                     firstNonEmpty(*authModeFlag, "AUTH_MODE"),
 		TrustedProxyCIDRs:        firstNonEmpty(*trustedProxyCIDRs, "TRUSTED_PROXY_CIDRS"),
 		ProxyUserHeader:          firstNonEmpty(*proxyUserHeader, "PROOF_FOREST_PROXY_USER_HEADER"),
+		ProxyDisplayHeader:       firstNonEmpty(*proxyDisplayHeader, "PROOF_FOREST_PROXY_DISPLAY_HEADER"),
 		LoginURL:                 firstNonEmpty(*authLoginURLFlag, "PROOF_FOREST_AUTH_LOGIN_URL"),
 		LogoutURL:                firstNonEmpty(*authLogoutURLFlag, "PROOF_FOREST_AUTH_LOGOUT_URL"),
 		AllowPublicPlayground:    *allowPublicPlayground || prover.EnvBool("PROOF_FOREST_ALLOW_PUBLIC_PLAYGROUND"),

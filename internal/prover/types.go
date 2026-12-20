@@ -179,6 +179,7 @@ type DerivationNode struct {
 	NonPropGoal bool               `json:"nonPropGoal,omitempty"`
 	Tactic      string             `json:"tactic"`
 	RawTactic   string             `json:"rawTactic"`
+	BranchLabel string             `json:"branchLabel,omitempty"`
 	RuleName    string             `json:"ruleName"`
 	RuleKind    string             `json:"ruleKind"` // intro | structural | rewrite | apply | macro | axiom | open
 	Status      string             `json:"status"`   // closed | open | error

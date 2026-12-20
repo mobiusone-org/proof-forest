@@ -66,6 +66,7 @@ structure NodeOut where
   nonPropGoal : Bool := false
   tactic      : String
   rawTactic   : String
+  branchLabel : String := ""
   ruleName    : String
   ruleKind    : String
   status      : String
@@ -146,18 +147,21 @@ structure RespOut where
   deriving ToJson
 
 structure StepRecord where
-  goalMVar     : MVarId
-  spawnedMVars : List MVarId
-  tacticLabel  : String
-  rawTactic    : String
-  ruleName     : String
-  ruleKind     : String
-  isSorry      : Bool
-  sourceLine   : Nat
-  range        : Option SyntaxRangeOut
-  ctxBefore    : ContextInfo
-  mctxBefore   : MetavarContext
-  mctxAfter    : MetavarContext
+  goalMVar          : MVarId
+  displayMVar       : Option MVarId := none
+  spawnedMVars      : List MVarId
+  tacticLabel       : String
+  rawTactic         : String
+  selfBranchLabel   : String := ""
+  childBranchLabels : List (MVarId × String) := []
+  ruleName          : String
+  ruleKind          : String
+  isSorry           : Bool
+  sourceLine        : Nat
+  range             : Option SyntaxRangeOut
+  ctxBefore         : ContextInfo
+  mctxBefore        : MetavarContext
+  mctxAfter         : MetavarContext
 
 structure DepMod where
   module   : String := ""
@@ -297,6 +301,8 @@ def classifyTactic (kind : Name) (raw : String) : String × String × Bool :=
     (if v.isEmpty then "Cases" else s!"Cases ({v})", "structural", false)
   else if head == "obtain" then
     ("Obtain", "structural", false)
+  else if head == "match" then
+    ("Match", "structural", false)
   else if head == "by_cases" then
     ("Cases", "structural", false)
   else if head == "by_contra" || head == "by_contra!" || head == "contrapose" || head == "contrapose!" then
@@ -361,11 +367,16 @@ def isWrapperKind (kind : Name) : Bool :=
 def isCompoundKind (kind : Name) (head : String) : Bool :=
   let s := kind.toString
   s.endsWith "tacticHave__" ||
+  s.endsWith "tacticHave'" ||
+  s.endsWith "tacticHaveI__" ||
   s.endsWith "tacticLet__" ||
+  s.endsWith "tacticLet'__" ||
+  s.endsWith "tacticLetI__" ||
   s.endsWith "tacticSuffices_" ||
-  s.endsWith "induction" ||
-  s.endsWith "cases" ||
-  s.endsWith "rcases" ||
+  s.endsWith ".induction" ||
+  s.endsWith ".cases" ||
+  s.endsWith ".rcases" ||
+  s.endsWith ".match" ||
   head == "have" || head == "suffices" || head == "induction" || head == "cases" || head == "rcases"
 
 def dedupMVars (xs : List MVarId) : List MVarId :=
@@ -469,6 +480,261 @@ partial def collectBlockHoles
     | _ => pure ()
 
 -- Collects user-level tactic transitions from an InfoTree subtree.
+partial def dropLeadingIndentCols (cs : List Char) (rem : Nat) : List Char :=
+  match cs, rem with
+  | _, 0 => cs
+  | ' ' :: rest, r + 1 => dropLeadingIndentCols rest r
+  | '\t' :: rest, r + 1 => dropLeadingIndentCols rest (r - 1)
+  | _, _ => cs
+
+def trimRightHorizontalWs (s : String) : String :=
+  String.ofList <| (s.toList.reverse.dropWhile (fun c => c == ' ' || c == '\t' || c == '\r')).reverse
+
+def dedentSourceSlice (fileMap : FileMap) (sp ep : String.Pos.Raw) (baseIndent : Nat) : String :=
+  if ep.byteIdx <= sp.byteIdx then ""
+  else
+    let raw := String.Pos.Raw.extract fileMap.source sp ep
+    let lines := raw.splitOn "\n"
+    match lines with
+    | [] => ""
+    | [single] => single.trimAscii.toString
+    | first :: tail =>
+      let headClean := first.trimAscii.toString
+      let tailClean := tail.map fun ln =>
+        let rtrimmed := trimRightHorizontalWs ln
+        if rtrimmed.trimAscii.isEmpty then ""
+        else String.ofList (dropLeadingIndentCols rtrimmed.toList baseIndent)
+      (String.intercalate "\n" (headClean :: tailClean)).trimAscii.toString
+
+partial def stripLeanCommentsChars (cs : List Char) (blockDepth : Nat) (inStr : Bool) (acc : List Char) : List Char :=
+  match cs with
+  | [] => acc.reverse
+  | c :: rest =>
+    if blockDepth > 0 then
+      match c, rest with
+      | '/', '-' :: r2 => stripLeanCommentsChars r2 (blockDepth + 1) false acc
+      | '-', '/' :: r2 =>
+        let nextAcc := if blockDepth == 1 then ' ' :: acc else acc
+        stripLeanCommentsChars r2 (blockDepth - 1) false nextAcc
+      | _, _ => stripLeanCommentsChars rest blockDepth false acc
+    else if inStr then
+      match c, rest with
+      | '\\', c2 :: r2 => stripLeanCommentsChars r2 0 true (c2 :: '\\' :: acc)
+      | '"', _ => stripLeanCommentsChars rest 0 false ('"' :: acc)
+      | _, _ => stripLeanCommentsChars rest 0 true (c :: acc)
+    else
+      match c, rest with
+      | '/', '-' :: r2 => stripLeanCommentsChars r2 1 false acc
+      | '-', '-' :: r2 =>
+        let afterLine := r2.dropWhile (· != '\n')
+        stripLeanCommentsChars afterLine 0 false acc
+      | '"', _ => stripLeanCommentsChars rest 0 true ('"' :: acc)
+      | _, _ => stripLeanCommentsChars rest 0 false (c :: acc)
+
+partial def collapseCharsWs (cs : List Char) (pendingSpace : Bool) (acc : List Char) : List Char :=
+  match cs with
+  | [] => acc.reverse
+  | c :: rest =>
+    if c == ' ' || c == '\t' || c == '\n' || c == '\r' then
+      collapseCharsWs rest (!acc.isEmpty) acc
+    else if pendingSpace then
+      collapseCharsWs rest false (c :: ' ' :: acc)
+    else
+      collapseCharsWs rest false (c :: acc)
+
+def collapseWsLabel (s : String) : String :=
+  let noComments := stripLeanCommentsChars s.toList 0 false []
+  let joined := String.ofList (collapseCharsWs noComments false [])
+  if joined.startsWith "|" && joined.length > 1 && !(joined.startsWith "| ") && !(joined.startsWith "||") then
+    "| " ++ (joined.drop 1).trimAscii.toString
+  else
+    joined
+
+def extractSyntaxCleanLabel (fileMap : FileMap) (stx : Syntax) : String :=
+  match stx.getPos? true, stx.getTailPos? true with
+  | some sp, some ep => collapseWsLabel (String.Pos.Raw.extract fileMap.source sp ep)
+  | _, _ => ""
+
+def findDirectOrNullChildByKind (stx : Syntax) (targetKind : Name) : Option Syntax := Id.run do
+  for a in stx.getArgs do
+    if a.getKind == targetKind then
+      return some a
+    if a.getKind == `null then
+      for b in a.getArgs do
+        if b.getKind == targetKind then
+          return some b
+  return none
+
+partial def collectEntryGoalsInSpan
+    (startB endB : Nat)
+    (g0 : MVarId)
+    (restBefore : List MVarId)
+    (tree : InfoTree)
+    : List MVarId :=
+  match tree with
+  | .context _ ch => collectEntryGoalsInSpan startB endB g0 restBefore ch
+  | .hole _ => []
+  | .node info children =>
+    let here : List MVarId := match info with
+      | .ofTacticInfo ti =>
+        match ti.stx.getPos? true, ti.goalsBefore.head? with
+        | some sp, some g =>
+          if sp.byteIdx >= startB && sp.byteIdx <= endB && g != g0 && !restBefore.contains g then [g]
+          else []
+        | _, _ => []
+      | _ => []
+    dedupMVars (here ++ children.toList.flatMap (collectEntryGoalsInSpan startB endB g0 restBefore))
+
+def matchAltArmsToGoals
+    (arms : List (Syntax × String))
+    (children : PersistentArray InfoTree)
+    (g0 : MVarId)
+    (restBefore allSpawned : List MVarId)
+    (childSteps : List StepRecord)
+    : List (MVarId × String) := Id.run do
+  let mut labels : List (MVarId × String) := []
+  for (armStx, lbl) in arms do
+    if !lbl.isEmpty then
+      if let (some sp, some ep) := (armStx.getPos? true, armStx.getTailPos? true) then
+        let sB := sp.byteIdx
+        let eB := ep.byteIdx
+        for st in childSteps do
+          if allSpawned.contains st.goalMVar && !(labels.any (·.1 == st.goalMVar)) then
+            if let some r := st.range then
+              if r.startByte >= sB && r.startByte <= eB then
+                labels := labels ++ [(st.goalMVar, lbl)]
+        for ch in children.toList do
+          for g in collectEntryGoalsInSpan sB eB g0 restBefore ch do
+            if allSpawned.contains g && !(labels.any (·.1 == g)) then
+              labels := labels ++ [(g, lbl)]
+  if arms.length == allSpawned.length then
+    let mut idx := 0
+    for g in allSpawned do
+      if !(labels.any (·.1 == g)) then
+        let lbl := arms[idx]!.2
+        if !lbl.isEmpty then
+          labels := labels ++ [(g, lbl)]
+      idx := idx + 1
+  return labels
+
+def decomposeCompoundStepSyntax
+    (fileMap : FileMap)
+    (stx : Syntax)
+    (baseIndent : Nat)
+    (defaultOwn cleanTac : String)
+    (children : PersistentArray InfoTree)
+    (g0 : MVarId)
+    (restBefore entryGoals allSpawned : List MVarId)
+    (childSteps : List StepRecord)
+    : String × String × List (MVarId × String) := Id.run do
+  let kind := stx.getKind
+  let kStr := kind.toString
+
+  -- 1. `cases` / `induction` with `inductionAlts` (`with | ... => ...`)
+  if let some altsStx := findDirectOrNullChildByKind stx ``Lean.Parser.Tactic.inductionAlts then
+    let baseHeader := match stx.getPos? true, altsStx.getPos? true with
+      | some sp, some wp =>
+        let h := dedentSourceSlice fileMap sp wp baseIndent
+        if h.isEmpty then cleanTac else h
+      | _, _ => cleanTac
+    let altNodes := altsStx[2].getArgs.toList
+    let arms := altNodes.map fun alt => (alt, extractSyntaxCleanLabel fileMap alt[0])
+    let labels := matchAltArmsToGoals arms children g0 restBefore allSpawned childSteps
+    let ownRaw :=
+      if allSpawned.length == 1 then
+        let g1 := allSpawned[0]!
+        let lbl0 := (labels.find? (·.1 == g1)).map (·.2) |>.getD (arms.head?.map (·.2) |>.getD "")
+        if lbl0.isEmpty then baseHeader else s!"{baseHeader} with {lbl0}"
+      else
+        baseHeader
+    return (ownRaw, "", labels)
+
+  -- 2. Tactic `match ... with | pat => seq`
+  if kind == ``Lean.Parser.Tactic.match && stx.getNumArgs >= 6 then
+    let withAtom := stx[4]
+    let matchAlts := stx[5]
+    let baseHeader := match stx.getPos? true, withAtom.getPos? true with
+      | some sp, some wp =>
+        let h := dedentSourceSlice fileMap sp wp baseIndent
+        if h.isEmpty then cleanTac else h
+      | _, _ => cleanTac
+    let altNodes := if matchAlts.getNumArgs > 0 then matchAlts[0].getArgs.toList else []
+    let arms := altNodes.map fun mAlt =>
+      let lbl := match mAlt[0].getPos? true, mAlt[1].getTailPos? true with
+        | some sp, some ep => collapseWsLabel (String.Pos.Raw.extract fileMap.source sp ep)
+        | _, _ => ""
+      (mAlt, lbl)
+    let labels := matchAltArmsToGoals arms children g0 restBefore allSpawned childSteps
+    let ownRaw :=
+      if allSpawned.length == 1 then
+        let g1 := allSpawned[0]!
+        let lbl0 := (labels.find? (·.1 == g1)).map (·.2) |>.getD (arms.head?.map (·.2) |>.getD "")
+        if lbl0.isEmpty then baseHeader else s!"{baseHeader} with {lbl0}"
+      else
+        baseHeader
+    return (ownRaw, "", labels)
+
+  -- 3. `have` / `let` with `letDecl`
+  if let some letDecl := findDirectOrNullChildByKind stx ``Lean.Parser.Term.letDecl then
+    if letDecl.getNumArgs > 0 then
+      let declBody := letDecl[0]
+      if declBody.getNumArgs >= 2 then
+        let rawBinder := extractSyntaxCleanLabel fileMap declBody[0]
+        let binder := if rawBinder.isEmpty then "this" else truncateChars rawBinder 22
+        let valStx := declBody[declBody.getNumArgs - 1]!
+        let valKind := valStx.getKind
+        if (valKind == ``Lean.Parser.Term.byTactic || valKind == ``Lean.Parser.Term.byTactic') && valStx.getNumArgs >= 1 then
+          let byAtom := valStx[0]
+          let ownRaw := match stx.getPos? true, byAtom.getTailPos? true with
+            | some sp, some bp =>
+              let h := dedentSourceSlice fileMap sp bp baseIndent
+              if h.isEmpty then cleanTac else h
+            | _, _ => cleanTac
+          let labels :=
+            if allSpawned.length >= 2 then
+              allSpawned.map fun g =>
+                let isInner := entryGoals.contains g || (entryGoals.isEmpty && some g == allSpawned.head?)
+                (g, if isInner then s!"prove {binder}" else s!"with {binder}")
+            else []
+          return (ownRaw, "", labels)
+
+  -- 4. `suffices` (`Lean.Parser.Tactic.tacticSuffices_`)
+  if kStr.endsWith "tacticSuffices_" && stx.getNumArgs >= 2 then
+    let suffDecl := stx[1]
+    if suffDecl.getNumArgs >= 3 then
+      let optBinder := suffDecl[0]
+      let binder :=
+        if (optBinder.getPos? true).isSome then
+          let bNode := if optBinder.getNumArgs > 0 then optBinder[0] else optBinder
+          let rawB := extractSyntaxCleanLabel fileMap bNode
+          if rawB.isEmpty then "this" else truncateChars rawB 22
+        else "this"
+      let bodyStx := suffDecl[2]
+      let bodyKind := bodyStx.getKind
+      if (bodyKind == ``Lean.Parser.Term.byTactic' || bodyKind == ``Lean.Parser.Term.byTactic) && bodyStx.getNumArgs >= 1 then
+        let byAtom := bodyStx[0]
+        let ownRaw := match stx.getPos? true, byAtom.getTailPos? true with
+          | some sp, some bp =>
+            let h := dedentSourceSlice fileMap sp bp baseIndent
+            if h.isEmpty then cleanTac else h
+          | _, _ => cleanTac
+        let labels :=
+          if allSpawned.length >= 2 then
+            allSpawned.map fun g =>
+              let isInner := entryGoals.contains g || (entryGoals.isEmpty && some g == allSpawned.head?)
+              (g, if isInner then s!"with {binder}" else s!"prove {binder}")
+          else []
+        return (ownRaw, "", labels)
+
+  return (defaultOwn, "", [])
+
+partial def findDirectChildTacticGoal (children : PersistentArray InfoTree) : Option MVarId :=
+  children.toList.findSome? fun ch =>
+    match ch with
+    | .context _ sub => findDirectChildTacticGoal (PersistentArray.empty.push sub)
+    | .node (.ofTacticInfo cti) _ => cti.goalsBefore.head?
+    | _ => none
+
 partial def collectSteps
     (fileMap : FileMap)
     (ctxOpt : Option ContextInfo)
@@ -487,6 +753,7 @@ partial def collectSteps
       let posOpt := ti.stx.getPos? true
       let rawReprint := (ti.stx.reprint.getD "").trimAscii.toString
 
+      let kStr := kind.toString
       if posOpt.isNone || isWrapperKind kind then
         let mut acc : List StepRecord := []
         for ch in children.toList do
@@ -494,11 +761,76 @@ partial def collectSteps
           acc := acc ++ sub
         return acc
 
+      -- Transparent `case tag x => seq` block: resolves the focused goal in `ti.goalsBefore`
+      -- (even when `case` arms are written out of constructor order or rename binders) and
+      -- attaches `case tag x` directly as the branch label of the arm's entry step.
+      if (kStr.endsWith ".case" || kStr.endsWith ".case'") && ti.stx.getNumArgs >= 3 then
+        let mut childSteps : List StepRecord := []
+        for ch in children.toList do
+          let sub ← collectSteps fileMap (some ctx) ch
+          childSteps := childSteps ++ sub
+        let hdrEnd := ti.stx[1].getTailPos? true <|> ti.stx[2].getPos? true
+        let caseLbl := match ti.stx.getPos? true, hdrEnd with
+          | some sp, some ep => collapseWsLabel (String.Pos.Raw.extract fileMap.source sp ep)
+          | _, _ => ""
+        let innerGoalOpt := (childSteps.head?.map (·.goalMVar)) <|> findDirectChildTacticGoal children
+        let consumedGoalOpt := (ti.goalsBefore.filter (!ti.goalsAfter.contains ·)).head?
+        let targetGoalOpt := match innerGoalOpt with
+          | some ig => if ti.goalsBefore.contains ig then some ig else (consumedGoalOpt <|> ti.goalsBefore.head?)
+          | none => consumedGoalOpt <|> ti.goalsBefore.head?
+        if !childSteps.isEmpty then
+          match innerGoalOpt, targetGoalOpt with
+          | some ig, some tg =>
+            let mut taggedFirst := false
+            let mut remapped : List StepRecord := []
+            for st in childSteps do
+              if !taggedFirst && st.goalMVar == ig then
+                taggedFirst := true
+                let nextLbl := if st.selfBranchLabel.isEmpty then caseLbl else st.selfBranchLabel
+                let dispOpt := st.displayMVar <|> (if ig != tg then some ig else none)
+                remapped := remapped ++ [{ st with goalMVar := tg, displayMVar := dispOpt, selfBranchLabel := nextLbl }]
+              else
+                remapped := remapped ++ [st]
+            return remapped
+          | _, _ =>
+            return childSteps
+        else if let some tg := targetGoalOpt then
+          let rngCase := syntaxRangeOf fileMap ti.stx true
+          let lnCase := rngCase.map (·.startLine) |>.getD 0
+          let otherBefore := ti.goalsBefore.filter (· != tg)
+          let spawnedAfter := dedupMVars (ti.goalsAfter.filter (fun g => !otherBefore.contains g && g != tg))
+          let cleanCase := if caseLbl.isEmpty then firstLineClean rawReprint else caseLbl
+          return [{
+            goalMVar          := tg
+            displayMVar       := innerGoalOpt.filter (· != tg)
+            spawnedMVars      := spawnedAfter
+            tacticLabel       := cleanCase
+            rawTactic         := cleanCase
+            selfBranchLabel   := caseLbl
+            childBranchLabels := []
+            ruleName          := truncateChars cleanCase 20
+            ruleKind          := "structural"
+            isSorry           := false
+            sourceLine        := lnCase
+            range             := rngCase
+            ctxBefore         := ctx
+            mctxBefore        := ti.mctxBefore
+            mctxAfter         := ti.mctxAfter
+          }]
+
       let rngOpt := syntaxRangeOf fileMap ti.stx true
       let line := match rngOpt with
         | some r => r.startLine
         | none => 0
-      let cleanTac := firstLineClean rawReprint
+      let baseIndent := match rngOpt with
+        | some r => r.startCol - 1
+        | none => 0
+      let defaultOwn := match ti.stx.getPos? true, ti.stx.getTailPos? true with
+        | some sp, some ep =>
+          let s := dedentSourceSlice fileMap sp ep baseIndent
+          if s.isEmpty then (if rawReprint.isEmpty then "" else rawReprint) else s
+        | _, _ => rawReprint
+      let cleanTac := firstLineClean (if defaultOwn.isEmpty then rawReprint else defaultOwn)
       let head := (cleanTac.splitOn " ").headD cleanTac
 
       match ti.goalsBefore with
@@ -506,19 +838,21 @@ partial def collectSteps
       | g0 :: restBefore =>
         let (ruleName, ruleKind, isSorry) := classifyTactic kind cleanTac
         let directAfter := ti.goalsAfter.filter (fun g => !restBefore.contains g && g != g0)
-        let mkStep (spawned : List MVarId) : StepRecord := {
-          goalMVar     := g0
-          spawnedMVars := spawned
-          tacticLabel  := cleanTac
-          rawTactic    := if rawReprint.isEmpty then cleanTac else rawReprint
-          ruleName     := ruleName
-          ruleKind     := ruleKind
-          isSorry      := isSorry
-          sourceLine   := line
-          range        := rngOpt
-          ctxBefore    := ctx
-          mctxBefore   := ti.mctxBefore
-          mctxAfter    := ti.mctxAfter
+        let mkStep (spawned : List MVarId) (ownRaw selfLbl : String) (childLbls : List (MVarId × String)) : StepRecord := {
+          goalMVar          := g0
+          spawnedMVars      := spawned
+          tacticLabel       := cleanTac
+          rawTactic         := if ownRaw.isEmpty then cleanTac else ownRaw
+          selfBranchLabel   := selfLbl
+          childBranchLabels := childLbls
+          ruleName          := ruleName
+          ruleKind          := ruleKind
+          isSorry           := isSorry
+          sourceLine        := line
+          range             := rngOpt
+          ctxBefore         := ctx
+          mctxBefore        := ti.mctxBefore
+          mctxAfter         := ti.mctxAfter
         }
 
         if isCompoundKind kind head then
@@ -533,10 +867,12 @@ partial def collectSteps
               g != g0 && !restBefore.contains g && !producedInside.contains g)
 
           let allSpawned := dedupMVars (entryGoals ++ directAfter)
-          return mkStep allSpawned :: childSteps
+          let (ownRaw, selfLbl, childLbls) :=
+            decomposeCompoundStepSyntax fileMap ti.stx baseIndent defaultOwn cleanTac children g0 restBefore entryGoals allSpawned childSteps
+          return mkStep allSpawned ownRaw selfLbl childLbls :: childSteps
         else
           -- Atomic / Macro leaf tactic: do NOT descend into internal macro expansions (`rw`, `simp`, `omega`)
-          return [mkStep (dedupMVars directAfter)]
+          return [mkStep (dedupMVars directAfter) defaultOwn "" []]
     | _, _ =>
       let mut acc : List StepRecord := []
       for ch in children.toList do
@@ -2075,7 +2411,7 @@ unsafe def elaborateToJson
                 (premiseIds : List String)
                 (goalStr goalHead : String)
                 (nonPropGoal : Bool)
-                (tactic rawTactic ruleName ruleKind statusStr : String)
+                (tactic rawTactic branchLabel ruleName ruleKind statusStr : String)
                 (rng : Option SyntaxRangeOut)
                 (hole : Option GoalHoleOut)
                 (hyps typeParams : List HypOut)
@@ -2092,6 +2428,7 @@ unsafe def elaborateToJson
                 nonPropGoal := nonPropGoal
                 tactic      := tactic
                 rawTactic   := rawTactic
+                branchLabel := branchLabel
                 ruleName    := ruleName
                 ruleKind    := ruleKind
                 status      := statusStr
@@ -2109,6 +2446,7 @@ unsafe def elaborateToJson
                 (mvar : MVarId)
                 (parentId : String)
                 (path : String)
+                (incomingBranchLabel : String)
                 (fallbackLine : Nat)
                 (fallbackCtx : ContextInfo)
                 (fallbackMCtx : MetavarContext)
@@ -2118,12 +2456,13 @@ unsafe def elaborateToJson
               if fuel == 0 then
                 let (hyps, tParams, goalStr, gHead, _, mvars, nonProp) ← formatGoalState fallbackCtx fallbackMCtx mvar baseFVars
                 appendNode nodeId parentId [] goalStr gHead nonProp
-                  "…" "-- depth limit reached" "…" "macro" "closed" none none hyps tParams mvars depth fallbackLine
+                  "…" "-- depth limit reached" incomingBranchLabel "…" "macro" "closed" none none hyps tParams mvars depth fallbackLine
                 return nodeId
 
               match stepMap.find? (fun (k, _) => k == mvar) with
               | some (_, st) =>
-                let (hyps, tParams, goalStr, gHead, _, mvars, nonProp) ← formatGoalState st.ctxBefore st.mctxBefore mvar baseFVars
+                let fmtMVar := st.displayMVar.getD mvar
+                let (hyps, tParams, goalStr, gHead, _, mvars, nonProp) ← formatGoalState st.ctxBefore st.mctxBefore fmtMVar baseFVars
 
                 for mv in mvars do
                   metaOwnersRef.modify fun cur =>
@@ -2135,7 +2474,8 @@ unsafe def elaborateToJson
                 let mut childNodeIds : List String := []
                 let mut childIdx := 0
                 for childMVar in st.spawnedMVars do
-                  let cid ← buildNode (fuel - 1) childMVar nodeId s!"{path}_{childIdx}" st.sourceLine st.ctxBefore st.mctxAfter (depth + 1)
+                  let chLbl := (st.childBranchLabels.find? (·.1 == childMVar)).map (·.2) |>.getD ""
+                  let cid ← buildNode (fuel - 1) childMVar nodeId s!"{path}_{childIdx}" chLbl st.sourceLine st.ctxBefore st.mctxAfter (depth + 1)
                   childNodeIds := childNodeIds ++ [cid]
                   childIdx := childIdx + 1
 
@@ -2153,7 +2493,8 @@ unsafe def elaborateToJson
                   else none
 
                 let statusStr := if isOpenSelf then "open" else "closed"
-                appendNode nodeId parentId childNodeIds goalStr gHead nonProp st.tacticLabel st.rawTactic
+                let effBranchLabel := if incomingBranchLabel.isEmpty then st.selfBranchLabel else incomingBranchLabel
+                appendNode nodeId parentId childNodeIds goalStr gHead nonProp st.tacticLabel st.rawTactic effBranchLabel
                   st.ruleName st.ruleKind statusStr st.range holeOpt hyps tParams mvars depth st.sourceLine
                 pure nodeId
 
@@ -2163,11 +2504,11 @@ unsafe def elaborateToJson
                 let emitUnsolved : IO String := do
                   treeHasOpenRef.set true
                   appendNode nodeId parentId [] goalStr gHead nonProp
-                    "unsolved" "-- unsolved goal" "open" "open" "open" none unsolvedHole hyps tParams mvars depth fallbackLine
+                    "unsolved" "-- unsolved goal" incomingBranchLabel "open" "open" "open" none unsolvedHole hyps tParams mvars depth fallbackLine
                   pure nodeId
                 match finalMCtx.eAssignment.find? mvar with
                 | some assignedExpr =>
-                  if !assignedExpr.hasSorry then
+                  if !assignedExpr.hasSorry && (collectUnassignedExprMVars finalMCtx assignedExpr).isEmpty then
                     let ctxFinal := { fallbackCtx with mctx := finalMCtx }
                     let valPretty ← match finalMCtx.findDecl? mvar with
                       | some d =>
@@ -2177,7 +2518,7 @@ unsafe def elaborateToJson
                       | none => pure "term"
                     let shortVal := truncateChars valPretty 16
                     appendNode nodeId parentId [] goalStr gHead nonProp
-                      s!"unified := {valPretty}" s!"-- unified metavariable := {valPretty}"
+                      s!"unified := {valPretty}" s!"-- unified metavariable := {valPretty}" incomingBranchLabel
                       s!"unify ({shortVal})" "axiom" "closed" none none hyps tParams mvars depth fallbackLine
                     pure nodeId
                   else
@@ -2185,7 +2526,7 @@ unsafe def elaborateToJson
                 | none =>
                   emitUnsolved
 
-            let rootNodeId ← buildNode 512 rootMVar "" "r" startLine rootCtx rootMCtx 0
+            let rootNodeId ← buildNode 512 rootMVar "" "r" "" startLine rootCtx rootMCtx 0
             let builtNodes ← nodesRef.get
             let treeHasOpen ← treeHasOpenRef.get
             let (_, _, rootGoalStr, _, rootConclusionHead, _, _) ← formatGoalState rootCtx rootMCtx rootMVar baseFVars

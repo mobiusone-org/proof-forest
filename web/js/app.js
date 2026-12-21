@@ -75,7 +75,7 @@ import {
   positionDropdownPopoverFallback,
   showAnchoredPopoverAtPoint,
 } from './editor.js';
-import { findBestElaboratedNodeForLine } from './ide.js';
+import { findBestElaboratedNodeForLine, offsetToLine } from './ide.js';
 import {
   resolveLanguageProfile,
   matchesTheoremName,
@@ -391,6 +391,10 @@ const btnUndo = document.getElementById('btn-undo');
 const btnRedo = document.getElementById('btn-redo');
 const menuCursorAnchor = document.getElementById('menu-cursor-anchor');
 const nodeContextMenu = document.getElementById('node-context-menu');
+const codeMenuCursorAnchor = document.getElementById('code-menu-cursor-anchor');
+const codeContextMenu = document.getElementById('code-context-menu');
+let activeCodeMenuCtx = null;
+let restoreEditorFocusOnCodeMenuClose = false;
 
 const theoremDialog = document.getElementById('theorem-dialog');
 const theoremDialogTitle = document.getElementById('theorem-dialog-title');
@@ -793,6 +797,17 @@ const sourceStudio = new SourceStudio({
 
   onIdeStatus(msg) {
     if (msg) announceStatus(msg);
+  },
+
+  onContextMenu(ctx) {
+    openCodeContextMenu(ctx);
+  },
+
+  onDismissContextMenu() {
+    if (isPopoverElementOpen(codeContextMenu)) {
+      restoreEditorFocusOnCodeMenuClose = false;
+      hidePopoverSafe(codeContextMenu);
+    }
   },
 });
 
@@ -2272,17 +2287,38 @@ function installModernWebFallbacks() {
   });
 
   // Dismiss manual fallback popovers (or touch long-press manual context menu) on outside pointerdown or Escape
-  const isManualContextMenuOpen = () =>
-    (nodeContextMenu.classList.contains('is-manual-open') || nodeContextMenu.getAttribute('popover') === 'manual') &&
-    isPopoverElementOpen(nodeContextMenu);
-  nodeContextMenu.addEventListener('toggle', (e) => {
-    if (e.newState === 'closed' && nodeContextMenu.getAttribute('popover') === 'manual') {
-      nodeContextMenu.setAttribute('popover', '');
-    }
-  });
+  const isManualPopOpen = (popEl) =>
+    Boolean(popEl) &&
+    (popEl.classList.contains('is-manual-open') || popEl.getAttribute('popover') === 'manual') &&
+    isPopoverElementOpen(popEl);
+  for (const ctxMenuEl of [nodeContextMenu, codeContextMenu]) {
+    ctxMenuEl?.addEventListener('toggle', (e) => {
+      if (e.newState === 'closed') {
+        if (isPopoverElementOpen(ctxMenuEl)) return;
+        if (ctxMenuEl.getAttribute('popover') === 'manual') {
+          ctxMenuEl.setAttribute('popover', '');
+        }
+        if (ctxMenuEl === codeContextMenu) {
+          const shouldRestore = restoreEditorFocusOnCodeMenuClose;
+          restoreEditorFocusOnCodeMenuClose = false;
+          if (
+            shouldRestore &&
+            leanEditor &&
+            (document.activeElement === document.body || codeContextMenu.contains(document.activeElement))
+          ) {
+            leanEditor.focus({ preventScroll: true });
+          }
+        }
+      }
+    });
+  }
   document.addEventListener('pointerdown', (e) => {
-    if (isManualContextMenuOpen() && !nodeContextMenu.contains(e.target)) {
+    if (isManualPopOpen(nodeContextMenu) && !nodeContextMenu.contains(e.target)) {
       hidePopoverSafe(nodeContextMenu);
+    }
+    if (isManualPopOpen(codeContextMenu) && !codeContextMenu.contains(e.target)) {
+      restoreEditorFocusOnCodeMenuClose = false;
+      hidePopoverSafe(codeContextMenu);
     }
     for (const [popEl, triggerEl] of manualFallbackPopovers) {
       if (
@@ -2296,8 +2332,11 @@ function installModernWebFallbacks() {
   });
   document.addEventListener('keydown', (e) => {
     if (e.key !== 'Escape' || isImeComposingEvent(e)) return;
-    if (isManualContextMenuOpen()) {
+    if (isManualPopOpen(nodeContextMenu)) {
       hidePopoverSafe(nodeContextMenu);
+    }
+    if (isManualPopOpen(codeContextMenu)) {
+      hidePopoverSafe(codeContextMenu);
     }
     for (const popEl of manualFallbackPopovers.keys()) {
       if (popEl.classList.contains('is-manual-open')) {
@@ -2394,13 +2433,19 @@ function wirePopoverFallback(triggerEl, popEl, fallbackOpts = null) {
 function hidePopoverSafe(popEl) {
   if (!popEl) return;
   hidePopoverElement(popEl);
-  if (popEl === nodeContextMenu && popEl.getAttribute('popover') === 'manual') {
+  if ((popEl === nodeContextMenu || popEl === codeContextMenu) && popEl.getAttribute('popover') === 'manual') {
     popEl.setAttribute('popover', '');
   }
   const trig = manualFallbackPopovers.get(popEl);
   if (trig?.hasAttribute('aria-expanded')) {
     trig.setAttribute('aria-expanded', 'false');
   }
+}
+
+function hideAllContextMenus() {
+  restoreEditorFocusOnCodeMenuClose = false;
+  hidePopoverSafe(nodeContextMenu);
+  hidePopoverSafe(codeContextMenu);
 }
 
 function closeAllOpenPopovers() {
@@ -2600,7 +2645,7 @@ function setLayoutMode(mode, { persist = true } = {}) {
   }
 
   syncPaneLayoutControls();
-  hidePopoverSafe(nodeContextMenu);
+  hideAllContextMenus();
   sourceStudio.refreshAfterLayoutChange();
   syncCanvasViewport();
   tutorialCtl?.notifyLayoutModeChanged();
@@ -2739,7 +2784,7 @@ function setPaneVisibility({ filesOpen, inspectorOpen, persist = true, animate =
       }
     }
     syncPaneLayoutControls();
-    hidePopoverSafe(nodeContextMenu);
+    hideAllContextMenus();
     const resized = syncCanvasViewport();
     if (resized && state.scene && renderer?.stageVisible) {
       if (
@@ -4571,7 +4616,7 @@ function resetUnrenderedBoardState({
   resetStageTimer = false,
   openGoalBadge = '',
 } = {}) {
-  hidePopoverSafe(nodeContextMenu);
+  hideAllContextMenus();
   clearNoteSprings();
   clearBoardSelection();
   pendingSceneRebuild = false;
@@ -7146,11 +7191,8 @@ function wireInspectorActions() {
   });
 }
 
-function focusInspectorBranchNode(targetNodeId) {
-  if (!targetNodeId || !state.forest) return;
-  const hadInspectorFocus = Boolean(
-    inspectorBody && document.activeElement && inspectorBody.contains(document.activeElement),
-  );
+function unfoldAncestorsOfNode(targetNodeId) {
+  if (!targetNodeId || !state.forest) return false;
   let unfoldedAny = false;
   for (const rawTree of state.forest.trees || []) {
     if (!Array.isArray(rawTree.nodes)) continue;
@@ -7177,6 +7219,15 @@ function focusInspectorBranchNode(targetNodeId) {
     rebuildScene();
     ws.scheduleLayoutAutoSave(state.layout);
   }
+  return unfoldedAny;
+}
+
+function focusInspectorBranchNode(targetNodeId) {
+  if (!targetNodeId || !state.forest) return;
+  const hadInspectorFocus = Boolean(
+    inspectorBody && document.activeElement && inspectorBody.contains(document.activeElement),
+  );
+  unfoldAncestorsOfNode(targetNodeId);
   selectNode(targetNodeId, false, true);
   const placed = state.scene?.nodesById.get(targetNodeId);
   if (placed) {
@@ -7816,6 +7867,9 @@ function syncPlatformShortcutLabels() {
         break;
       case 'shift-tab':
         kbd.textContent = `${SHORTCUTS.shiftPrefix}Tab`;
+        break;
+      case 'shift-right-click':
+        kbd.textContent = `${SHORTCUTS.shiftPrefix}Right-Click`;
         break;
     }
   });
@@ -9156,7 +9210,7 @@ async function mutateProof(payload) {
   }
   cancelInFlightEditorElaboration();
   state.mutating = true;
-  hidePopoverSafe(nodeContextMenu);
+  hideAllContextMenus();
   setStageEmptyStatus('loading', 'Verifying proof…', { resetTimer: true });
 
   const desiredPosition = payload.position || null;
@@ -9620,21 +9674,236 @@ function wireTheoremModalAndContextMenu() {
     }
   });
 
-  // Keyboard navigation (`ArrowDown`/`ArrowUp`/`Home`/`End`) inside context menu
+  // Contextual Code / Source Studio Popover click actions
+  codeContextMenu?.addEventListener('click', async (e) => {
+    const btn = e.target.closest('[data-code-ctx-op]');
+    if (!btn || btn.disabled) return;
+    const op = btn.dataset.codeCtxOp;
+    const ctx = activeCodeMenuCtx;
+    activeCodeMenuCtx = null;
+    restoreEditorFocusOnCodeMenuClose = false;
+
+    // Synchronously start any clipboard promise within the transient user gesture before awaiting
+    let pendingPastePromise = null;
+    if (op === 'paste' && navigator.clipboard && typeof navigator.clipboard.readText === 'function') {
+      try {
+        pendingPastePromise = navigator.clipboard.readText();
+      } catch (err) {
+        pendingPastePromise = Promise.reject(err);
+      }
+    }
+
+    hidePopoverSafe(codeContextMenu);
+    if (!ctx || !leanEditor) return;
+
+    const ensureBoardVisibleFromCode = () => {
+      if (isCompactViewport() && state.ui.layoutMode === 'code') {
+        selectLayoutMode('board');
+      } else if (state.ui.layoutMode === 'code' && workspaceLayout?.classList.contains('drawer-collapsed')) {
+        setPaneVisibility({ inspectorOpen: true });
+      }
+    };
+
+    if (op === 'goto-def') {
+      if (ctx.defTarget?.kind === 'import' && ctx.defTarget.path) {
+        try {
+          await ws.switchFile(ctx.defTarget.path);
+          announceStatus(`Opened imported module ${ctx.defTarget.path}`);
+        } catch (err) {
+          announceStatus(err.message);
+        }
+      } else if (ctx.defTarget?.kind === 'symbol' && ctx.defTarget.ref) {
+        await jumpToTheoremDefinition(ctx.defTarget.ref);
+      }
+      return;
+    }
+
+    if (op === 'rename') {
+      leanEditor.focus({ preventScroll: true });
+      leanEditor.setSelectionRange(ctx.caretOffset, ctx.caretOffset);
+      sourceStudio.openRenameAtCaret();
+      return;
+    }
+
+    if (op === 'focus-board') {
+      ensureBoardVisibleFromCode();
+      if (ctx.rawNodeId) {
+        unfoldAncestorsOfNode(ctx.rawNodeId);
+      }
+      const placed =
+        (ctx.rawNodeId && state.scene?.nodesById.get(ctx.rawNodeId)) ||
+        (ctx.nodeId && state.scene?.nodesById.get(ctx.nodeId)) ||
+        (ctx.treeId ? state.scene?.treesById.get(ctx.treeId)?.rootPlaced : null);
+      if (placed) {
+        selectNode(placed.id, false, false);
+        const layoutTree = state.scene?.treesById.get(placed.treeId);
+        const onDeclHeader = Boolean(layoutTree && ctx.line <= (layoutTree.startLine || 0));
+        focusTheoremTreeOnBoard(placed.treeId, placed, { preferStep: !onDeclHeader });
+        announceStatus(`Focused ⊢ ${placed.goal} on whiteboard`);
+      } else if (ctx.treeId) {
+        focusTheoremTreeOnBoard(ctx.treeId);
+        announceStatus('Focused theorem on whiteboard');
+      }
+      return;
+    }
+
+    if (op === 'complete') {
+      leanEditor.focus({ preventScroll: true });
+      leanEditor.setSelectionRange(ctx.caretOffset, ctx.caretOffset);
+      sourceStudio.triggerCompletions();
+      return;
+    }
+
+    if (op === 'toggle-comment') {
+      sourceStudio.toggleCommentSelection({ selStart: ctx.selStart, selEnd: ctx.selEnd });
+      return;
+    }
+
+    if (op === 'next-issue') {
+      sourceStudio.stepToIssue(1);
+      return;
+    }
+
+    if (op === 'elaborate') {
+      await elaborateEditorSource();
+      return;
+    }
+
+    if (op === 'extract-lemma') {
+      const nid = btn.dataset.nodeId || ctx.rawNodeId || ctx.nodeId;
+      if (nid) {
+        unfoldAncestorsOfNode(nid);
+        const targetNode = state.scene?.nodesById.get(nid);
+        if (targetNode) {
+          openExtractLemmaModal(targetNode);
+        }
+      }
+      return;
+    }
+
+    if (op === 'add-note') {
+      const nid = btn.dataset.nodeId || ctx.rawNodeId || ctx.nodeId;
+      if (nid) {
+        ensureBoardVisibleFromCode();
+        unfoldAncestorsOfNode(nid);
+        if (state.scene?.nodesById.has(nid)) {
+          selectNode(nid, false, false);
+          addNoteForNode(nid, { autoZoom: true });
+        }
+      }
+      return;
+    }
+
+    if (op === 'copy') {
+      const text = leanEditor.value.slice(ctx.selStart, ctx.selEnd);
+      leanEditor.focus({ preventScroll: true });
+      leanEditor.setSelectionRange(ctx.selStart, ctx.selEnd);
+      if (!text) return;
+      let copied = false;
+      if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+        try {
+          await navigator.clipboard.writeText(text);
+          copied = true;
+        } catch {}
+      }
+      if (!copied) {
+        try {
+          copied = document.execCommand('copy');
+        } catch {}
+      }
+      if (!copied) {
+        copied = legacyClipboardCopy(text);
+      }
+      announceStatus(copied ? 'Copied selection to clipboard' : 'Copy failed');
+      return;
+    }
+
+    if (op === 'cut') {
+      if (leanEditor.readOnly || leanEditor.disabled || ctx.selEnd <= ctx.selStart) return;
+      const text = leanEditor.value.slice(ctx.selStart, ctx.selEnd);
+      leanEditor.focus({ preventScroll: true });
+      leanEditor.setSelectionRange(ctx.selStart, ctx.selEnd);
+      let copied = false;
+      if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+        try {
+          await navigator.clipboard.writeText(text);
+          copied = true;
+        } catch {}
+      }
+      if (!copied) {
+        copied = legacyClipboardCopy(text);
+      }
+      if (!copied) {
+        announceStatus(`Clipboard access denied — press ${SHORTCUTS.mod}X to cut`);
+        return;
+      }
+      sourceStudio.replaceRangeUndoable(ctx.selStart, ctx.selEnd, '', ctx.selStart, ctx.selStart);
+      announceStatus('Cut selection to clipboard');
+      return;
+    }
+
+    if (op === 'paste') {
+      if (leanEditor.readOnly || leanEditor.disabled) return;
+      leanEditor.focus({ preventScroll: true });
+      leanEditor.setSelectionRange(ctx.selStart, ctx.selEnd);
+      if (!pendingPastePromise) {
+        announceStatus(`Clipboard read unavailable — press ${SHORTCUTS.mod}V (or ${SHORTCUTS.shiftPrefix}Right-Click) to paste`);
+        return;
+      }
+      try {
+        const rawClip = await pendingPastePromise;
+        const normalized = String(rawClip ?? '').replace(/\r\n?/g, '\n');
+        sourceStudio.replaceRangeUndoable(ctx.selStart, ctx.selEnd, normalized);
+      } catch {
+        leanEditor.focus({ preventScroll: true });
+        leanEditor.setSelectionRange(ctx.selStart, ctx.selEnd);
+        announceStatus(`Browser blocked clipboard read — press ${SHORTCUTS.mod}V (or ${SHORTCUTS.shiftPrefix}Right-Click) to paste`);
+      }
+      return;
+    }
+
+    if (op === 'select-all') {
+      const prevTop = leanEditor.scrollTop;
+      const prevLeft = leanEditor.scrollLeft;
+      leanEditor.focus({ preventScroll: true });
+      leanEditor.setSelectionRange(0, leanEditor.value.length);
+      leanEditor.scrollTop = prevTop;
+      leanEditor.scrollLeft = prevLeft;
+    }
+  });
+
+  // Keyboard navigation (`ArrowDown`/`ArrowUp`/`Home`/`End`/`Tab`) inside context menu
   // without synchronous `focus()` churn on pointer hover!
   window.addEventListener('keydown', (e) => {
-    if (!isContextMenuOpen()) return;
+    const openMenu = getOpenContextMenu();
+    if (!openMenu) return;
+    if (e.key === 'Tab' && openMenu.contains(document.activeElement)) {
+      restoreEditorFocusOnCodeMenuClose = false;
+      hidePopoverSafe(openMenu);
+      if (openMenu === codeContextMenu && leanEditor) {
+        e.preventDefault();
+        leanEditor.focus({ preventScroll: true });
+      }
+      return;
+    }
     if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(e.key)) return;
-    const group = nodeContextMenu.querySelector('.popover-menu-list');
+    const group = openMenu.querySelector('.popover-menu-list');
     if (!group) return;
     const items = [...group.querySelectorAll('button')].filter((b) => !b.disabled);
     if (items.length === 0) return;
 
     const cur = items.indexOf(document.activeElement);
     if (cur < 0) {
-      if (document.activeElement?.matches?.('input, textarea, select, [contenteditable="true"]')) return;
+      const inOtherField =
+        document.activeElement?.matches?.('input, textarea, select, [contenteditable="true"]') &&
+        !(openMenu === codeContextMenu && document.activeElement === leanEditor);
+      if (inOtherField) return;
       // Enter menu on first ArrowDown/ArrowUp after a pointer click open
       e.preventDefault();
+      e.stopPropagation();
+      if (openMenu === codeContextMenu) {
+        restoreEditorFocusOnCodeMenuClose = true;
+      }
       const entry = (e.key === 'ArrowUp' || e.key === 'End') ? items[items.length - 1] : items[0];
       entry?.focus({ preventScroll: true });
       return;
@@ -9648,6 +9917,7 @@ function wireTheoremModalAndContextMenu() {
         ? items.length - 1
         : (cur + (e.key === 'ArrowUp' ? -1 : 1) + items.length) % items.length;
     e.preventDefault();
+    e.stopPropagation();
     items[next]?.focus({ preventScroll: true });
   }, true);
 }
@@ -10457,41 +10727,352 @@ function openNodeContextMenu(nodeId, clientX, clientY, fromStub = false, { focus
   });
 }
 
+function openCodeContextMenu({
+  clientX,
+  clientY,
+  fromKeyboard = false,
+  caretOffset = 0,
+  selStart = 0,
+  selEnd = 0,
+  line = 1,
+  span = null,
+} = {}) {
+  if (!codeContextMenu || !codeMenuCursorAnchor || !leanEditor) return;
+  hidePopoverSafe(nodeContextMenu);
+
+  const src = leanEditor.value || '';
+  const isReadOnly = Boolean(leanEditor.readOnly || leanEditor.disabled);
+  const hasSelection = selEnd > selStart;
+  const stale = isBoardStale();
+  const canExec = Boolean(ws.session.canExecute);
+  const canMut = canMutateCurrentEnvironment();
+
+  const rawElabNode = state.forest
+    ? findBestElaboratedNodeForLine(
+        state.forest,
+        span ? { treeId: span.id, qualifiedName: span.qualifiedName, shortName: span.name } : null,
+        line,
+      )
+    : null;
+  const rawElabTree = rawElabNode
+    ? (state.forest?.trees?.find((t) => t.nodes?.includes(rawElabNode)) || null)
+    : null;
+  const exactPlacedNode = rawElabNode ? (state.scene?.nodesById.get(rawElabNode.id) || null) : null;
+  const visibleNode = exactPlacedNode || resolveVisibleNodeForSourceLine(line, rawElabTree?.id || span?.id || null);
+  const seqNode = exactPlacedNode || rawElabNode || visibleNode || null;
+  const targetTreeId =
+    exactPlacedNode?.treeId ||
+    rawElabTree?.id ||
+    visibleNode?.treeId ||
+    (span && state.scene?.treesById.has(span.id) ? span.id : '');
+  const canFocusBoard = Boolean(state.scene && (seqNode || targetTreeId));
+
+  const defTarget = !hasSelection ? sourceStudio.resolveDefinitionAtOffset(caretOffset) : null;
+  const showGoToDef = Boolean(defTarget && !(defTarget.kind === 'symbol' && defTarget.isSelfDeclLine));
+  const renamePlan = (!hasSelection && !isReadOnly && canExec)
+    ? sourceStudio.peekRenamePlanAtOffset(caretOffset)
+    : { canRename: false };
+  const canRenameNow = Boolean(renamePlan?.canRename && canExec && !state.mutating && !isReadOnly);
+  const issues = sourceStudio.getIssueSummary();
+
+  activeCodeMenuCtx = {
+    caretOffset,
+    selStart,
+    selEnd,
+    line,
+    treeId: targetTreeId,
+    nodeId: (exactPlacedNode || visibleNode)?.id || '',
+    rawNodeId: rawElabNode?.id || '',
+    defTarget,
+  };
+  restoreEditorFocusOnCodeMenuClose = Boolean(fromKeyboard);
+
+  let headHtml = '';
+  if (hasSelection) {
+    const startLn = offsetToLine(sourceStudio.lineStarts, selStart);
+    const endLn = offsetToLine(sourceStudio.lineStarts, Math.max(selStart, selEnd - 1));
+    const spanCount = Math.max(1, endLn - startLn + 1);
+    headHtml = `<div class="popover-head is-sans">${spanCount > 1 ? `${spanCount} Lines Selected · L${startLn}–${endLn}` : `Selection · L${startLn}`}</div>`;
+  } else if (defTarget?.kind === 'import') {
+    headHtml = `<div class="popover-head is-sans">import · ${escapeHTML(defTarget.path)}</div>`;
+  } else if (!stale && seqNode?.goal) {
+    headHtml = `<div class="popover-head">⊢ ${formatFormulaHTML(seqNode.goal)}</div>`;
+  } else if (span) {
+    headHtml = `<div class="popover-head is-sans">${escapeHTML(span.declKind)} ${escapeHTML(span.name)} · L${line}</div>`;
+  } else {
+    const activeFileLabel = ws.current.activePath || sourceStudio.filename || 'Source';
+    headHtml = `<div class="popover-head is-sans">${escapeHTML(activeFileLabel)} · L${line}</div>`;
+  }
+
+  const sections = [];
+
+  // Section 1: Symbol / Module / Board Navigation (& Rename when editable)
+  let navSection = '';
+  if (showGoToDef) {
+    if (defTarget.kind === 'import') {
+      navSection += `
+        <button type="button" class="popover-item is-recommended" data-code-ctx-op="goto-def">
+          <span class="popover-item-main">
+            <svg class="ui-icon popover-item-icon" width="13" height="13" aria-hidden="true"><use href="#ico-file"></use></svg>
+            <span class="popover-item-label">Open ${escapeHTML(defTarget.path)}</span>
+          </span>
+          <span class="popover-item-code" aria-hidden="true">F12</span>
+        </button>
+      `;
+    } else if (defTarget.kind === 'symbol' && defTarget.ref) {
+      const extBase = defTarget.ref.filePath ? defTarget.ref.filePath.split('/').pop() : '';
+      const goLabel = extBase
+        ? `Go to ${escapeHTML(defTarget.ref.name)} (${escapeHTML(extBase)})`
+        : `Go to ${escapeHTML(defTarget.ref.name)}`;
+      navSection += `
+        <button type="button" class="popover-item" data-code-ctx-op="goto-def">
+          <span class="popover-item-main">
+            <svg class="ui-icon popover-item-icon" width="13" height="13" aria-hidden="true"><use href="#ico-goto"></use></svg>
+            <span class="popover-item-label">${goLabel}</span>
+          </span>
+          <span class="popover-item-code" aria-hidden="true">F12</span>
+        </button>
+      `;
+    }
+  }
+  if (!isReadOnly && !hasSelection) {
+    const renameLabel = canRenameNow && renamePlan.oldName
+      ? `Rename ${escapeHTML(renamePlan.oldName)}…`
+      : 'Rename Symbol…';
+    navSection += `
+      <button type="button" class="popover-item" data-code-ctx-op="rename" ${canRenameNow ? '' : 'disabled'}>
+        <span class="popover-item-main">
+          <svg class="ui-icon popover-item-icon" width="13" height="13" aria-hidden="true"><use href="#ico-edit"></use></svg>
+          <span class="popover-item-label">${renameLabel}</span>
+        </span>
+        <span class="popover-item-code" aria-hidden="true">F2</span>
+      </button>
+    `;
+  }
+  if (canFocusBoard || (!hasSelection && !isReadOnly)) {
+    navSection += `
+      <button type="button" class="popover-item" data-code-ctx-op="focus-board" ${canFocusBoard ? '' : 'disabled'}>
+        <span class="popover-item-main">
+          <svg class="ui-icon popover-item-icon" width="13" height="13" aria-hidden="true"><use href="#ico-board"></use></svg>
+          <span class="popover-item-label">Focus on Board</span>
+        </span>
+      </button>
+    `;
+  }
+  if (isReadOnly && issues.total > 0) {
+    const issueLabel = issues.errorCount > 0
+      ? (issues.holeCount > 0 ? 'Next Diagnostic / Goal' : 'Next Diagnostic')
+      : 'Next Open Goal';
+    navSection += `
+      <button type="button" class="popover-item" data-code-ctx-op="next-issue">
+        <span class="popover-item-main">
+          <svg class="ui-icon popover-item-icon" width="13" height="13" aria-hidden="true"><use href="#ico-open-goal"></use></svg>
+          <span class="popover-item-label">${issueLabel}</span>
+        </span>
+        <span class="popover-item-code" aria-hidden="true">${SHORTCUTS.altKey}↓</span>
+      </button>
+    `;
+  }
+  if (navSection) {
+    sections.push(navSection);
+  }
+
+  // Section 2: IDE Editing & Prover Verification (omitted in static read-only viewer)
+  if (!isReadOnly) {
+    let editSection = '';
+    if (!hasSelection) {
+      editSection += `
+        <button type="button" class="popover-item" data-code-ctx-op="complete">
+          <span class="popover-item-main">
+            <svg class="ui-icon popover-item-icon" width="13" height="13" aria-hidden="true"><use href="#ico-wand"></use></svg>
+            <span class="popover-item-label">Code Completion</span>
+          </span>
+          <span class="popover-item-code" aria-hidden="true">Ctrl+Space</span>
+        </button>
+      `;
+    }
+    editSection += `
+      <button type="button" class="popover-item" data-code-ctx-op="toggle-comment" ${!src.length ? 'disabled' : ''}>
+        <span class="popover-item-main">
+          <svg class="ui-icon popover-item-icon" width="13" height="13" aria-hidden="true"><use href="#ico-code"></use></svg>
+          <span class="popover-item-label">Toggle Comment</span>
+        </span>
+        <span class="popover-item-code" aria-hidden="true">${SHORTCUTS.mod}/</span>
+      </button>
+    `;
+    if (issues.total > 0) {
+      const issueLabel = issues.errorCount > 0
+        ? (issues.holeCount > 0 ? 'Next Diagnostic / Goal' : 'Next Diagnostic')
+        : 'Next Open Goal';
+      editSection += `
+        <button type="button" class="popover-item" data-code-ctx-op="next-issue">
+          <span class="popover-item-main">
+            <svg class="ui-icon popover-item-icon" width="13" height="13" aria-hidden="true"><use href="#ico-open-goal"></use></svg>
+            <span class="popover-item-label">${issueLabel}</span>
+          </span>
+          <span class="popover-item-code" aria-hidden="true">${SHORTCUTS.altKey}↓</span>
+        </button>
+      `;
+    }
+    editSection += `
+      <button type="button" class="popover-item${stale && canExec ? ' is-recommended' : ''}" data-code-ctx-op="elaborate" ${canExec ? '' : 'disabled'}>
+        <span class="popover-item-main">
+          <svg class="ui-icon popover-item-icon" width="13" height="13" aria-hidden="true"><use href="#ico-play"></use></svg>
+          <span class="popover-item-label">${stale ? 'Elaborate Changes' : 'Elaborate'}</span>
+        </span>
+        <span class="popover-item-code" aria-hidden="true">${SHORTCUTS.elaborate}</span>
+      </button>
+    `;
+    sections.push(editSection);
+  }
+
+  // Section 3: Lightweight Proof Assistance on Elaborated Sequents / Open Goals
+  const canExtractHere = Boolean(!isReadOnly && !stale && canMut && seqNode?.canEdit && !seqNode?.hasError);
+  const canNoteHere = Boolean(!isReadOnly && !stale && canExec && seqNode?.id);
+  if (canExtractHere || canNoteHere) {
+    let proofSection = '';
+    if (canExtractHere) {
+      proofSection += `
+        <button type="button" class="popover-item" data-code-ctx-op="extract-lemma" data-node-id="${escapeHTML(seqNode.id)}">
+          <span class="popover-item-main">
+            <svg class="ui-icon popover-item-icon" width="13" height="13" aria-hidden="true"><use href="#ico-extract"></use></svg>
+            <span class="popover-item-label">Extract as Standalone Theorem…</span>
+          </span>
+        </button>
+      `;
+    }
+    if (canNoteHere) {
+      proofSection += `
+        <button type="button" class="popover-item" data-code-ctx-op="add-note" data-node-id="${escapeHTML(seqNode.id)}">
+          <span class="popover-item-main">
+            <svg class="ui-icon popover-item-icon" width="13" height="13" aria-hidden="true"><use href="#ico-note"></use></svg>
+            <span class="popover-item-label">Add Note</span>
+          </span>
+          <span class="popover-item-code" aria-hidden="true">${SHORTCUTS.shiftPrefix}N</span>
+        </button>
+      `;
+    }
+    sections.push(proofSection);
+  }
+
+  // Section 4: Clipboard
+  let clipSection = '';
+  if (!isReadOnly) {
+    clipSection += `
+      <button type="button" class="popover-item" data-code-ctx-op="cut" ${!hasSelection ? 'disabled' : ''}>
+        <span class="popover-item-main">
+          <svg class="ui-icon popover-item-icon" width="13" height="13" aria-hidden="true"><use href="#ico-cut"></use></svg>
+          <span class="popover-item-label">Cut</span>
+        </span>
+        <span class="popover-item-code" aria-hidden="true">${SHORTCUTS.mod}X</span>
+      </button>
+    `;
+  }
+  clipSection += `
+    <button type="button" class="popover-item" data-code-ctx-op="copy" ${hasSelection ? '' : 'disabled'}>
+      <span class="popover-item-main">
+        <svg class="ui-icon popover-item-icon" width="13" height="13" aria-hidden="true"><use href="#ico-copy"></use></svg>
+        <span class="popover-item-label">Copy</span>
+      </span>
+      <span class="popover-item-code" aria-hidden="true">${SHORTCUTS.mod}C</span>
+    </button>
+  `;
+  if (!isReadOnly) {
+    clipSection += `
+      <button type="button" class="popover-item" data-code-ctx-op="paste">
+        <span class="popover-item-main">
+          <svg class="ui-icon popover-item-icon" width="13" height="13" aria-hidden="true"><use href="#ico-paste"></use></svg>
+          <span class="popover-item-label">Paste</span>
+        </span>
+        <span class="popover-item-code" aria-hidden="true">${SHORTCUTS.mod}V</span>
+      </button>
+    `;
+  } else if (src.length > 0 && !(selStart === 0 && selEnd === src.length)) {
+    clipSection += `
+      <button type="button" class="popover-item" data-code-ctx-op="select-all">
+        <span class="popover-item-main">
+          <svg class="ui-icon popover-item-icon" width="13" height="13" aria-hidden="true"><use href="#ico-file"></use></svg>
+          <span class="popover-item-label">Select All</span>
+        </span>
+        <span class="popover-item-code" aria-hidden="true">${SHORTCUTS.mod}A</span>
+      </button>
+    `;
+  }
+  sections.push(clipSection);
+
+  const listHtml = sections.filter(Boolean).join('<hr class="popover-sep" aria-hidden="true">');
+
+  const html = `
+    ${headHtml}
+    <div focusgroup="menu nomemory" class="popover-menu-list" aria-label="Source actions">${listHtml}</div>
+  `;
+
+  presentPopoverMenuAt(codeContextMenu, codeMenuCursorAnchor, '--code-menu-cursor-anchor', html, clientX, clientY, {
+    focusFirst: fromKeyboard,
+    menuLabel: 'Source actions',
+    fallbackHeight: 310,
+  });
+}
+
 function presentContextMenuAt(
   html,
   clientX,
   clientY,
   { focusFirst = false, menuLabel = 'Proof actions' } = {},
 ) {
-  nodeContextMenu.setAttribute('aria-label', menuLabel);
-  nodeContextMenu.innerHTML = html;
+  hidePopoverSafe(codeContextMenu);
+  presentPopoverMenuAt(nodeContextMenu, menuCursorAnchor, '--menu-cursor-anchor', html, clientX, clientY, {
+    focusFirst,
+    menuLabel,
+    fallbackHeight: 260,
+  });
+}
 
-  const group = nodeContextMenu.querySelector('.popover-menu-list');
-  if (group) {
+function presentPopoverMenuAt(
+  menuEl,
+  anchorEl,
+  anchorCssName,
+  html,
+  clientX,
+  clientY,
+  { focusFirst = false, menuLabel = 'Actions', fallbackHeight = 260 } = {},
+) {
+  if (!menuEl || !anchorEl) return;
+  menuEl.setAttribute('aria-label', menuLabel);
+  menuEl.innerHTML = html;
+
+  const group = menuEl.querySelector('.popover-menu-list');
+  if (group && !('focusGroup' in HTMLElement.prototype)) {
     group.setAttribute('role', 'menu');
     group.querySelectorAll('button:not([role])').forEach((item) => {
       item.setAttribute('role', 'menuitem');
     });
   }
 
-  showAnchoredPopoverAtPoint(nodeContextMenu, menuCursorAnchor, '--menu-cursor-anchor', {
+  showAnchoredPopoverAtPoint(menuEl, anchorEl, anchorCssName, {
     x: clientX,
     y: clientY,
     blockSize: 1,
     gap: 0,
     fallbackWidth: 256,
-    fallbackHeight: 260,
+    fallbackHeight,
     reopenIfOpen: true,
   });
 
   if (focusFirst) {
-    const firstItem = nodeContextMenu.querySelector('.popover-menu-list button:not(:disabled)');
+    const firstItem = menuEl.querySelector('.popover-menu-list button:not(:disabled)');
     firstItem?.focus({ preventScroll: true });
   }
 }
 
+function getOpenContextMenu() {
+  if (isPopoverElementOpen(codeContextMenu)) return codeContextMenu;
+  if (isPopoverElementOpen(nodeContextMenu)) return nodeContextMenu;
+  return null;
+}
+
 function isContextMenuOpen() {
-  return isPopoverElementOpen(nodeContextMenu);
+  return Boolean(getOpenContextMenu());
 }
 
 function installValidationAriaSync() {

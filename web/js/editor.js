@@ -58,6 +58,8 @@ const SUPPORTS_CUSTOM_HIGHLIGHTS =
 
 const VIRTUAL_OVERSCAN_LINES = 32;
 const VIRTUAL_MARGIN_LINES = 10;
+const DEFAULT_EDITOR_PAD_BLOCK = 12;
+const DEFAULT_EDITOR_PAD_LEFT = 3;
 
 function lowerBoundTokenEnd(tokens, targetOffset) {
   let lo = 0;
@@ -674,9 +676,9 @@ export class SourceStudio {
     this._pointerDownInTextarea = false;
     this._issueCursor = -1;
     this._cachedLineHeight = 0;
-    this._cachedPadTop = 12;
-    this._cachedPadBottom = 12;
-    this._cachedPadLeft = 14;
+    this._cachedPadTop = DEFAULT_EDITOR_PAD_BLOCK;
+    this._cachedPadBottom = DEFAULT_EDITOR_PAD_BLOCK;
+    this._cachedPadLeft = DEFAULT_EDITOR_PAD_LEFT;
     this._cachedCharWidth = 9.6;
     this._cachedClientH = 240;
     this._cachedScrollH = 240;
@@ -766,7 +768,7 @@ export class SourceStudio {
             }
             return {
               lineHeight: this._cachedLineHeight || 24,
-              padTop: this._cachedPadTop || 12,
+              padTop: this._cachedPadTop ?? DEFAULT_EDITOR_PAD_BLOCK,
               clientHeight: this._cachedClientH || 240,
               scrollHeight: this._cachedScrollH || 240,
               scrollTop: this.textarea?.scrollTop || 0,
@@ -859,13 +861,21 @@ export class SourceStudio {
 
   _measureMetrics() {
     if (!this.textarea || typeof getComputedStyle !== 'function') {
-      return { lineHeight: 24, padTop: 12, padLeft: 14, charWidth: 9.6 };
+      return {
+        lineHeight: 24,
+        padTop: DEFAULT_EDITOR_PAD_BLOCK,
+        padLeft: DEFAULT_EDITOR_PAD_LEFT,
+        charWidth: 9.6,
+      };
     }
     const cs = getComputedStyle(this.textarea);
     const cssLh = parseFloat(cs.lineHeight) || 24;
-    const pt = parseFloat(cs.paddingTop) || 12;
-    const pb = parseFloat(cs.paddingBottom) || pt;
-    const pl = parseFloat(cs.paddingLeft) || 14;
+    const parsedPt = parseFloat(cs.paddingTop);
+    const pt = Number.isFinite(parsedPt) ? parsedPt : DEFAULT_EDITOR_PAD_BLOCK;
+    const parsedPb = parseFloat(cs.paddingBottom);
+    const pb = Number.isFinite(parsedPb) ? parsedPb : pt;
+    const parsedPl = parseFloat(cs.paddingLeft);
+    const pl = Number.isFinite(parsedPl) ? parsedPl : DEFAULT_EDITOR_PAD_LEFT;
     const fs = parseFloat(cs.fontSize) || 16;
     const totalLines = Math.max(1, this.lineStarts.length);
     const clientH = this.textarea.clientHeight || 240;
@@ -896,7 +906,7 @@ export class SourceStudio {
   _computeWindowBounds(scrollTop = this.textarea?.scrollTop || 0) {
     const totalLines = Math.max(1, this.lineStarts.length);
     const lh = this._cachedLineHeight || 24;
-    const pt = this._cachedPadTop || 12;
+    const pt = this._cachedPadTop ?? DEFAULT_EDITOR_PAD_BLOCK;
     const viewH = this._cachedClientH || 480;
     const firstVis = clamp(Math.floor(Math.max(0, scrollTop - pt) / lh) + 1, 1, totalLines);
     const visSpan = Math.max(16, Math.ceil(viewH / lh) + 2);
@@ -1795,8 +1805,8 @@ export class SourceStudio {
       this.minimap?.syncViewportSize();
     } else {
       const lh = this._cachedLineHeight || 24;
-      const pt = this._cachedPadTop || 12;
-      const pb = this._cachedPadBottom || pt;
+      const pt = this._cachedPadTop ?? DEFAULT_EDITOR_PAD_BLOCK;
+      const pb = this._cachedPadBottom ?? pt;
       this._cachedScrollH = Math.max(
         this._cachedClientH || 240,
         Math.round(Math.max(1, this.lineStarts.length) * lh + pt + pb),
@@ -2770,10 +2780,28 @@ export class SourceStudio {
       }
     }
 
-    // Lock deterministic column width by digit count so virtualized gutter never jitters on scroll
+    // Lock deterministic column width by digit count via CSS custom properties so virtualized gutter never jitters on scroll
     const digits = Math.max(2, String(totalLines).length);
-    const hasImports = this._gutterImports.size > 0;
-    this.gutterEl.style.minInlineSize = `calc(${digits}ch + ${hasImports ? '2.45rem' : '1.4rem'})`;
+    let maxImportDigits = 0;
+    for (const impLine of this._gutterImports.keys()) {
+      const d = String(impLine).length;
+      if (d > maxImportDigits) maxImportDigits = d;
+    }
+    if (typeof this.gutterEl.style?.setProperty === 'function') {
+      this.gutterEl.style.setProperty('--gutter-digits', String(digits));
+      if (maxImportDigits > 0) {
+        this.gutterEl.style.setProperty('--gutter-import-digits', String(maxImportDigits));
+      } else {
+        this.gutterEl.style.removeProperty?.('--gutter-import-digits');
+      }
+    }
+    if (this.gutterEl.dataset) {
+      if (maxImportDigits > 0) {
+        this.gutterEl.dataset.hasImports = 'true';
+      } else {
+        delete this.gutterEl.dataset.hasImports;
+      }
+    }
 
     this._gutterStructureDirty = false;
     this._renderedGutterLineCount = totalLines;
@@ -3269,7 +3297,8 @@ export class SourceStudio {
       y = taRect.top + padTop + (pos.line - 1) * lineHeight - this.textarea.scrollTop;
     }
 
-    const clampedX = clamp(Math.round(x), Math.round(taRect.left + 8), Math.round(taRect.right - 16));
+    const minAnchorPad = Math.max(2, Math.min(8, Math.round(padLeft)));
+    const clampedX = clamp(Math.round(x), Math.round(taRect.left + minAnchorPad), Math.round(taRect.right - 16));
     const clampedY = clamp(Math.round(y), Math.round(taRect.top + 4), Math.round(taRect.bottom - lineHeight));
     return { x: clampedX, y: clampedY, lineHeight };
   }

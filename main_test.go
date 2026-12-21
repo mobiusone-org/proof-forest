@@ -1065,3 +1065,48 @@ func TestUIExtensibilityFrontendContracts(t *testing.T) {
 		}
 	}
 }
+
+func TestSourceStudioGutterAndColumnZeroSpacingContracts(t *testing.T) {
+	stylesCSS, err := fs.ReadFile(embeddedAssets, "web/styles.css")
+	if err != nil {
+		t.Fatalf("read embedded styles.css: %v", err)
+	}
+	cssStr := string(stylesCSS)
+	for _, snippet := range []string{
+		"--editor-pad-block: 12px;",
+		"--editor-pad-inline-start: 3px;",
+		"--editor-pad-inline-end: 14px;",
+		"grid-template-columns: auto 1fr auto;",
+		"--gutter-digits: 2;",
+		"--gutter-import-digits: 0;",
+		`.line-gutter[data-has-imports="true"]`,
+		"padding-inline: var(--editor-pad-inline-start) var(--editor-pad-inline-end);",
+	} {
+		if !strings.Contains(cssStr, snippet) {
+			t.Fatalf("expected web/styles.css to contain %s", snippet)
+		}
+	}
+	if strings.Contains(cssStr, "grid-template-columns: minmax(3rem, auto) 1fr auto;") {
+		t.Fatalf("expected legacy 3rem minimum gutter grid track to be removed from web/styles.css")
+	}
+
+	editorJS, err := fs.ReadFile(embeddedAssets, "web/js/editor.js")
+	if err != nil {
+		t.Fatalf("read embedded editor.js: %v", err)
+	}
+	eStr := string(editorJS)
+	for _, token := range []string{
+		"const DEFAULT_EDITOR_PAD_BLOCK = 12;",
+		"const DEFAULT_EDITOR_PAD_LEFT = 3;",
+		"'--gutter-digits'",
+		"'--gutter-import-digits'",
+		"dataset.hasImports = 'true'",
+	} {
+		if !strings.Contains(eStr, token) {
+			t.Fatalf("expected web/js/editor.js to contain %s", token)
+		}
+	}
+	if strings.Contains(eStr, "2.45rem") || strings.Contains(eStr, "1.4rem") {
+		t.Fatalf("expected hardcoded gutter rem widths to be removed from web/js/editor.js")
+	}
+}

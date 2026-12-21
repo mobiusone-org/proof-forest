@@ -3257,6 +3257,12 @@ hr.popover-sep {
   &:active:not(:disabled, .is-danger, .is-recommended) {
     background: var(--bg-hover);
   }
+
+  &:focus-visible {
+    background: var(--bg-elevated);
+    outline: 2px solid var(--mint);
+    outline-offset: -2px;
+  }
 }
 
 .popover-item-main {
@@ -3264,6 +3270,14 @@ hr.popover-sep {
   align-items: center;
   gap: 7px;
   min-inline-size: 0;
+}
+
+.popover-item-label,
+.popover-item-main > span:not(.ui-icon) {
+  min-inline-size: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .popover-item-icon {

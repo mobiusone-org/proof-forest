@@ -3743,8 +3743,11 @@ hr.popover-sep {
 }
 
 .editor-wrap {
+  --editor-pad-block: 12px;
+  --editor-pad-inline-start: 3px;
+  --editor-pad-inline-end: 14px;
   display: grid;
-  grid-template-columns: minmax(3rem, auto) 1fr auto;
+  grid-template-columns: auto 1fr auto;
   flex: 1;
   min-height: 0;
   overflow: hidden;
@@ -3754,19 +3757,39 @@ hr.popover-sep {
 }
 
 .line-gutter {
+  --gutter-digits: 2;
+  --gutter-import-digits: 0;
+  --gutter-import-btn-size: calc(0.95rem * var(--ui-scale));
+  --gutter-row-gap: 3px;
+  --gutter-pad-start: 7px;
+  --gutter-pad-end: 5px;
+  --gutter-diag-border: 2px;
+  --gutter-chrome: calc(var(--gutter-pad-start) + var(--gutter-pad-end) + var(--gutter-diag-border) + 2px);
   position: relative;
+  min-inline-size: calc(var(--gutter-digits) * 1ch + var(--gutter-chrome));
   text-align: right;
   font-family: var(--font-mono);
   font-size: var(--fs-md);
+  font-variant-numeric: tabular-nums;
   line-height: 1.5;
   color: var(--text-muted);
-  border-inline-end: 1px solid var(--border-subtle);
+  border-inline-end: 1px solid color-mix(in oklab, var(--border-mid) 48%, var(--border-subtle));
   overflow: hidden;
   user-select: none;
 }
 
+.line-gutter[data-has-imports="true"] {
+  min-inline-size: calc(
+    max(
+      var(--gutter-digits) * 1ch,
+      var(--gutter-import-digits) * 1ch + var(--gutter-import-btn-size) + var(--gutter-row-gap)
+    ) + var(--gutter-chrome)
+  );
+}
+
 .line-gutter-track {
-  padding: 12px 0;
+  padding-block: var(--editor-pad-block);
+  padding-inline: 0;
   contain: layout style;
 }
 
@@ -3775,9 +3798,9 @@ hr.popover-sep {
   display: flex;
   align-items: center;
   justify-content: flex-end;
-  gap: 3px;
-  padding-inline: 10px 6px;
-  border-inline-end: 2px solid transparent;
+  gap: var(--gutter-row-gap);
+  padding-inline: var(--gutter-pad-start) var(--gutter-pad-end);
+  border-inline-end: var(--gutter-diag-border) solid transparent;
   cursor: pointer;
 }
 
@@ -3839,6 +3862,9 @@ hr.popover-sep {
 }
 
 @media (forced-colors: active) {
+  .line-gutter {
+    border-inline-end-color: CanvasText;
+  }
   .gutter-line.in-focused-span::before {
     border-inline-start: 3px solid Highlight;
   }
@@ -3850,8 +3876,9 @@ hr.popover-sep {
 
 .gutter-import-btn {
   position: relative;
-  min-inline-size: calc(0.95rem * var(--ui-scale));
-  min-block-size: calc(0.95rem * var(--ui-scale));
+  flex: none;
+  min-inline-size: var(--gutter-import-btn-size);
+  min-block-size: var(--gutter-import-btn-size);
   padding: 0;
   border: 0;
   border-radius: 3px;
@@ -3947,7 +3974,8 @@ hr.popover-sep {
 .editor-highlight-layer,
 .lean-editor {
   margin: 0;
-  padding: 12px 14px;
+  padding-block: var(--editor-pad-block);
+  padding-inline: var(--editor-pad-inline-start) var(--editor-pad-inline-end);
   font-family: var(--font-mono);
   font-size: var(--fs-md);
   line-height: 1.5;

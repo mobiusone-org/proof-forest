@@ -8187,3 +8187,109 @@ select.flat-input.compact-input.ws-browser-select {
     }
   }
 }
+
+/* ==========================================================================
+   Actionable Error Banners & Same-Origin UI Extension Slots
+   ========================================================================== */
+
+.server-error-banner.has-action,
+.explorer-inline-error.has-action {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.error-banner-text {
+  min-inline-size: 0;
+  flex: 1 1 12rem;
+  overflow-wrap: anywhere;
+}
+
+.error-banner-action {
+  flex: none;
+  text-decoration: none;
+}
+
+.global-error-banner {
+  position: fixed;
+  inset-block-start: calc(var(--topbar-h, 2.75rem) + 10px);
+  inset-inline: 0;
+  margin-inline: auto;
+  inline-size: fit-content;
+  max-inline-size: min(38rem, calc(100vw - 2rem));
+  z-index: 60;
+  box-shadow: var(--shadow-float);
+}
+
+.prover-env-item[data-restricted="true"] {
+  opacity: 0.78;
+}
+
+.prover-restriction-note {
+  margin: 2px 0 0;
+  padding: 6px 8px;
+  border-radius: 6px;
+  border: 1px solid color-mix(in oklab, var(--amber) 38%, var(--border-subtle));
+  background: var(--amber-tint);
+  color: var(--amber);
+}
+
+.ext-slot {
+  min-inline-size: 0;
+}
+
+.ext-slot-topbar {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-inline-size: 16rem;
+  overflow: hidden;
+}
+
+@media (max-width: 42em) {
+  .ext-slot-topbar {
+    max-inline-size: 8.5rem;
+  }
+}
+
+.ext-slot-block {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.ext-slot-prover-footer {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-block-start: 6px;
+  border-block-start: 1px solid var(--border-subtle);
+}
+
+.ext-slot-inspector-footer {
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-block-size: 42%;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 10px 14px;
+  border-block-start: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
+}
+
+.ext-slot-help-footer {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-block-start: 12px;
+  padding-block-start: 12px;
+  border-block-start: 1px solid var(--border-subtle);
+  font-size: var(--fs-xs);
+  color: var(--text-muted);
+}

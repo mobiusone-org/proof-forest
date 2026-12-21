@@ -147,6 +147,34 @@ func ValidateAuthNavigationURL(raw string, allowInsecureHTTP bool) (string, erro
 	}
 }
 
+// ValidateUIExtensionURL validates an optional UI extension ES module path, enforcing a strict
+// same-origin relative path (`^/(?!/)`, e.g. `/ext/integration.js`) with no scheme, host,
+// protocol-relative `//`, backslashes, control characters, or `..` traversal segments so `script-src 'self'` holds.
+func ValidateUIExtensionURL(raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", nil
+	}
+	for _, r := range trimmed {
+		if r <= 0x20 || r == 0x7f || r == '\\' {
+			return "", fmt.Errorf("invalid UI extension URL %q: control characters and backslashes are disallowed", raw)
+		}
+	}
+	if !strings.HasPrefix(trimmed, "/") || strings.HasPrefix(trimmed, "//") {
+		return "", fmt.Errorf("invalid UI extension URL %q: must be a same-origin relative path starting with a single '/'", raw)
+	}
+	u, err := url.ParseRequestURI(trimmed)
+	if err != nil || u.Scheme != "" || u.Host != "" || u.Opaque != "" || strings.ContainsRune(u.Path, '\\') {
+		return "", fmt.Errorf("invalid UI extension URL %q: external origins and schemes are disallowed", raw)
+	}
+	for _, seg := range strings.Split(u.Path, "/") {
+		if seg == ".." {
+			return "", fmt.Errorf("invalid UI extension URL %q: '..' path traversal segments are disallowed", raw)
+		}
+	}
+	return trimmed, nil
+}
+
 func parseCIDRList(rawCSV string) ([]*net.IPNet, error) {
 	trimmed := strings.TrimSpace(rawCSV)
 	if trimmed == "" {

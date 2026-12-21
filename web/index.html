@@ -239,6 +239,19 @@
     <symbol id="ico-arrow-down" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
       <path d="M8 3.5v9M4.5 9L8 12.5 11.5 9"></path>
     </symbol>
+    <symbol id="ico-goto" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M2.5 8h8.5M7.75 4.75L11 8l-3.25 3.25"></path>
+      <line x1="13.25" y1="3.25" x2="13.25" y2="12.75"></line>
+    </symbol>
+    <symbol id="ico-cut" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
+      <circle cx="4.25" cy="4.25" r="1.75"></circle>
+      <circle cx="4.25" cy="11.75" r="1.75"></circle>
+      <path d="M5.6 5.4l7.65 6.85M13.25 3.75L5.6 10.6"></path>
+    </symbol>
+    <symbol id="ico-paste" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M5.5 3.25H4a1 1 0 0 0-1 1v8.5a1 1 0 0 0 1 1h8a1 1 0 0 0 1-1v-8.5a1 1 0 0 0-1-1h-1.5"></path>
+      <rect x="5.5" y="2" width="5" height="2.5" rx="0.8"></rect>
+    </symbol>
   </svg>
 
   <div class="app-shell">
@@ -1074,9 +1087,11 @@
     </div>
   </dialog>
 
-  <!-- Cursor-Anchored Contextual Proof Action Menu Popover -->
+  <!-- Cursor-Anchored Contextual Proof & Source Action Menu Popovers -->
   <span id="menu-cursor-anchor" class="menu-anchor" aria-hidden="true"></span>
   <div popover id="node-context-menu" class="proof-popover" role="region" aria-label="Proof actions"></div>
+  <span id="code-menu-cursor-anchor" class="menu-anchor" aria-hidden="true"></span>
+  <div popover id="code-context-menu" class="proof-popover" role="region" aria-label="Source actions"></div>
 
   <!-- Native Modal Dialog for Creating / Extracting Theorems on the Whiteboard -->
   <dialog id="theorem-dialog" class="dialog-compact" closedby="any" aria-labelledby="theorem-dialog-title">
@@ -1237,6 +1252,7 @@
             <div class="shortcut-row"><dt><kbd>Ctrl</kbd> + <kbd>Space</kbd></dt><dd>Sequent-aware code completion</dd></div>
             <div class="shortcut-row"><dt><kbd>F2</kbd></dt><dd>Rename hypothesis or workspace theorem</dd></div>
             <div class="shortcut-row"><dt><kbd>F12</kbd> / <kbd data-mod-kbd="mod-click">⌘+Click</kbd></dt><dd>Go to theorem definition or imported file</dd></div>
+            <div class="shortcut-row"><dt><kbd>Right-Click</kbd></dt><dd>Open source &amp; proof action menu (<kbd data-mod-kbd="shift-right-click">⇧Right-Click</kbd> browser menu)</dd></div>
             <div class="shortcut-row"><dt><kbd>Tab</kbd> / <kbd data-mod-kbd="shift-tab">⇧Tab</kbd></dt><dd>Indent / outdent lines (<kbd>Esc</kbd> unlocks focus Tab)</dd></div>
           </dl>
         </div>

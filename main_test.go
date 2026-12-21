@@ -905,3 +905,76 @@ func TestMultiArchMathlibDockerfileAndElapsedProgressContracts(t *testing.T) {
 		}
 	}
 }
+
+func TestSourceStudioContextMenuFrontendContracts(t *testing.T) {
+	indexHTML, err := fs.ReadFile(embeddedAssets, "web/index.html")
+	if err != nil {
+		t.Fatalf("read embedded index.html: %v", err)
+	}
+	htmlStr := string(indexHTML)
+	for _, snippet := range []string{
+		`id="code-menu-cursor-anchor"`,
+		`id="code-context-menu"`,
+		`id="ico-goto"`,
+		`id="ico-cut"`,
+		`id="ico-paste"`,
+		`data-mod-kbd="shift-right-click"`,
+	} {
+		if !strings.Contains(htmlStr, snippet) {
+			t.Fatalf("expected web/index.html to contain %s", snippet)
+		}
+	}
+
+	stylesCSS, err := fs.ReadFile(embeddedAssets, "web/styles.css")
+	if err != nil {
+		t.Fatalf("read embedded styles.css: %v", err)
+	}
+	cssStr := string(stylesCSS)
+	for _, snippet := range []string{
+		`.popover-item-label`,
+		`outline-offset: -2px;`,
+	} {
+		if !strings.Contains(cssStr, snippet) {
+			t.Fatalf("expected web/styles.css to contain %s", snippet)
+		}
+	}
+
+	editorJS, err := fs.ReadFile(embeddedAssets, "web/js/editor.js")
+	if err != nil {
+		t.Fatalf("read embedded editor.js: %v", err)
+	}
+	eStr := string(editorJS)
+	for _, token := range []string{
+		"this.onContextMenu",
+		"this.onDismissContextMenu",
+		"offsetFromClientPoint(",
+		"resolveDefinitionAtOffset(",
+		"peekRenamePlanAtOffset(",
+		"getIssueSummary(",
+		"triggerCompletions(",
+		"toggleCommentSelection(",
+		"replaceRangeUndoable(",
+	} {
+		if !strings.Contains(eStr, token) {
+			t.Fatalf("expected web/js/editor.js to contain %s", token)
+		}
+	}
+
+	appJS, err := fs.ReadFile(embeddedAssets, "web/js/app.js")
+	if err != nil {
+		t.Fatalf("read embedded app.js: %v", err)
+	}
+	aStr := string(appJS)
+	for _, token := range []string{
+		"openCodeContextMenu(",
+		"presentPopoverMenuAt(",
+		"getOpenContextMenu(",
+		"hideAllContextMenus(",
+		"unfoldAncestorsOfNode(",
+		"data-code-ctx-op",
+	} {
+		if !strings.Contains(aStr, token) {
+			t.Fatalf("expected web/js/app.js to contain %s", token)
+		}
+	}
+}

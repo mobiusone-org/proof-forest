@@ -37,14 +37,15 @@ const (
 type ServerOption func(*serverBuildOptions)
 
 type serverBuildOptions struct {
-	store       Store
-	storeCfg    *StoreConfig
-	auth        Authenticator
-	registry    *prover.Registry
-	adapter     prover.Adapter
-	enableCache *bool
-	queueCfg    *QueueConfig
-	vcsCfg      *VCSConfig
+	store          Store
+	storeCfg       *StoreConfig
+	auth           Authenticator
+	registry       *prover.Registry
+	adapter        prover.Adapter
+	enableCache    *bool
+	queueCfg       *QueueConfig
+	vcsCfg         *VCSConfig
+	uiExtensionURL string
 }
 
 // WithStore overrides the backing workspace `Store` implementation.
@@ -88,6 +89,11 @@ func WithQueueConfig(cfg QueueConfig) ServerOption {
 	return func(o *serverBuildOptions) { o.queueCfg = &cfg }
 }
 
+// WithUIExtensionURL configures an optional same-origin ES module path exposed in `/api/status` (`uiExtensionUrl`).
+func WithUIExtensionURL(rawURL string) ServerOption {
+	return func(o *serverBuildOptions) { o.uiExtensionURL = rawURL }
+}
+
 // RouteAuthPolicy declares the coarse authorization class enforced on an `/api/*` route.
 type RouteAuthPolicy string
 
@@ -115,6 +121,7 @@ type Server struct {
 	useCache         bool
 	vcsEngine        *vcs.Engine
 	vcsBroker        *vcs.CredentialBroker
+	uiExtensionURL   string
 	allowedHosts     []string
 	registeredRoutes []apiRouteSpec
 	unauthReadMu     sync.Mutex
@@ -172,6 +179,11 @@ func NewWithWorkspaces(examplesFS fs.FS, workspacesDir string, opts ...ServerOpt
 		return nil, vErr
 	}
 
+	uiExtURL, uErr := ValidateUIExtensionURL(cfg.uiExtensionURL)
+	if uErr != nil {
+		return nil, uErr
+	}
+
 	qCfg := QueueConfig{}
 	if cfg.queueCfg != nil {
 		qCfg = *cfg.queueCfg
@@ -182,14 +194,15 @@ func NewWithWorkspaces(examplesFS fs.FS, workspacesDir string, opts ...ServerOpt
 	queue := NewFairQueueScheduler(qCfg)
 
 	return &Server{
-		store:     store,
-		auth:      auth,
-		registry:  reg,
-		queue:     queue,
-		cache:     prover.NewForestCache(prover.DefaultForestCacheMaxEntries, prover.DefaultForestCacheMaxBytes),
-		useCache:  useCache,
-		vcsEngine: vcsEngine,
-		vcsBroker: vcsBroker,
+		store:          store,
+		auth:           auth,
+		registry:       reg,
+		queue:          queue,
+		cache:          prover.NewForestCache(prover.DefaultForestCacheMaxEntries, prover.DefaultForestCacheMaxBytes),
+		useCache:       useCache,
+		vcsEngine:      vcsEngine,
+		vcsBroker:      vcsBroker,
+		uiExtensionURL: uiExtURL,
 	}, nil
 }
 
@@ -698,6 +711,15 @@ func (s *Server) isAllowedRequestHost(rawHost string) bool {
 	return false
 }
 
+// UIPolicy carries optional declarative UI capability flags in `/api/status`.
+// Omitted fields default to `true` on the client so unconfigured deployments behave identically.
+type UIPolicy struct {
+	AllowPrivateVisibility    *bool `json:"allowPrivateVisibility,omitempty"`
+	AllowMembersVisibility    *bool `json:"allowMembersVisibility,omitempty"`
+	AllowPublicVisibility     *bool `json:"allowPublicVisibility,omitempty"`
+	AllowManualGitCredentials *bool `json:"allowManualGitCredentials,omitempty"`
+}
+
 // StatusResponse exposes only UI-visible engine, environment catalog, and session capabilities without
 // internal worker URLs, host filesystem paths, CPU architecture, or worker slot counts.
 type StatusResponse struct {
@@ -713,6 +735,10 @@ type StatusResponse struct {
 	Authenticated        bool                     `json:"authenticated"`
 	UserID               string                   `json:"userId,omitempty"`
 	DisplayLabel         string                   `json:"displayLabel,omitempty"`
+	SessionBadge         string                   `json:"sessionBadge,omitempty"`
+	SessionNote          string                   `json:"sessionNote,omitempty"`
+	UIExtensionURL       string                   `json:"uiExtensionUrl,omitempty"`
+	Policy               *UIPolicy                `json:"policy,omitempty"`
 	CanPersist           bool                     `json:"canPersist"`
 	CanExecute           bool                     `json:"canExecute"`
 	AllowPublicListing   bool                     `json:"allowPublicListing"`
@@ -738,6 +764,7 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		Authenticated:      p.Authenticated,
 		UserID:             userID,
 		DisplayLabel:       displayLabel,
+		UIExtensionURL:     s.uiExtensionURL,
 		CanPersist:         p.CanPersist,
 		CanExecute:         p.CanExecute,
 		AllowPublicListing: s.store == nil || s.store.AllowPublicListing(),
@@ -1948,6 +1975,15 @@ func (s *Server) handleExportWorkspaceZip(w http.ResponseWriter, r *http.Request
 	_, _ = w.Write(zipBytes)
 }
 
+// APIErrorResponse is the JSON wire format for non-2xx API responses, optionally carrying
+// a machine-readable `code` and a remediation navigation action (`actionLabel` + `actionUrl`).
+type APIErrorResponse struct {
+	Error       string `json:"error"`
+	Code        string `json:"code,omitempty"`
+	ActionLabel string `json:"actionLabel,omitempty"`
+	ActionURL   string `json:"actionUrl,omitempty"`
+}
+
 func writeJSON(w http.ResponseWriter, status int, payload any) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.WriteHeader(status)
@@ -1955,5 +1991,5 @@ func writeJSON(w http.ResponseWriter, status int, payload any) {
 }
 
 func writeError(w http.ResponseWriter, status int, msg string) {
-	writeJSON(w, status, map[string]string{"error": msg})
+	writeJSON(w, status, APIErrorResponse{Error: msg})
 }

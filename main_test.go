@@ -115,7 +115,7 @@ func TestEmbeddedAssetsAndSeededWorkspaces(t *testing.T) {
 	// 1. Verify embedded web assets exist, serve ETag/CSP cleanly, and `web/index.html` contains zero inline `<script>` tags
 	scriptTagRe := regexp.MustCompile(`(?i)<script\b[^>]*>`)
 	for _, path := range []string{
-		"/", "/styles.css", "/js/theme-init.js", "/js/app.js", "/js/api.js", "/js/history.js",
+		"/", "/styles.css", "/js/theme-init.js", "/js/app.js", "/js/api.js", "/js/extension.js", "/js/history.js",
 		"/js/editor.js", "/js/code-minimap.js", "/js/ide.js", "/js/workspace.js", "/js/git.js", "/js/tutorial.js", "/js/math.js",
 		"/js/rtree.js", "/js/layout.js", "/js/renderer.js",
 	} {
@@ -974,6 +974,93 @@ func TestSourceStudioContextMenuFrontendContracts(t *testing.T) {
 		"data-code-ctx-op",
 	} {
 		if !strings.Contains(aStr, token) {
+			t.Fatalf("expected web/js/app.js to contain %s", token)
+		}
+	}
+}
+
+func TestUIExtensibilityFrontendContracts(t *testing.T) {
+	indexHTML, err := fs.ReadFile(embeddedAssets, "web/index.html")
+	if err != nil {
+		t.Fatalf("read embedded index.html: %v", err)
+	}
+	htmlStr := string(indexHTML)
+	for _, slot := range []string{
+		`data-ext-slot="topbar:status"`,
+		`data-ext-slot="workspace:banner"`,
+		`data-ext-slot="session:body"`,
+		`data-ext-slot="prover:footer"`,
+		`data-ext-slot="git-clone:header"`,
+		`data-ext-slot="git-settings:header"`,
+		`data-ext-slot="inspector:footer"`,
+		`data-ext-slot="help:footer"`,
+		`id="prover-pop-note"`,
+		`id="global-error-banner"`,
+		`id="git-clone-auth-callout"`,
+		`id="git-deploy-key-box"`,
+		`id="git-host-creds-section"`,
+	} {
+		if !strings.Contains(htmlStr, slot) {
+			t.Fatalf("expected web/index.html to contain %s", slot)
+		}
+	}
+
+	extJS, err := fs.ReadFile(embeddedAssets, "web/js/extension.js")
+	if err != nil {
+		t.Fatalf("read embedded extension.js: %v", err)
+	}
+	eStr := string(extJS)
+	for _, token := range []string{
+		"export const EXTENSION_SLOTS",
+		"export const EXTENSION_EVENTS",
+		"export class ExtensionHost",
+		"validateSameOriginRelativePath",
+		"getStatus:",
+		"getWorkspace:",
+		"getSelection:",
+		"getGitStatus:",
+		"fillGitCloneForm:",
+		"applyTactic:",
+		"insertSourceText:",
+	} {
+		if !strings.Contains(eStr, token) {
+			t.Fatalf("expected web/js/extension.js to contain %s", token)
+		}
+	}
+
+	apiJS, err := fs.ReadFile(embeddedAssets, "web/js/api.js")
+	if err != nil {
+		t.Fatalf("read embedded api.js: %v", err)
+	}
+	apiStr := string(apiJS)
+	for _, token := range []string{
+		"export function validateSameOriginRelativePath(",
+		"export function sanitizeActionUrl(",
+		"export function renderActionableErrorBanner(",
+		"this.actionLabel =",
+		"this.actionUrl =",
+		"this.details =",
+	} {
+		if !strings.Contains(apiStr, token) {
+			t.Fatalf("expected web/js/api.js to contain %s", token)
+		}
+	}
+
+	appJS, err := fs.ReadFile(embeddedAssets, "web/js/app.js")
+	if err != nil {
+		t.Fatalf("read embedded app.js: %v", err)
+	}
+	appStr := string(appJS)
+	for _, token := range []string{
+		"new ExtensionHost(",
+		"document.querySelector('dialog[open]')",
+		"environment:restricted",
+		"allowManualGitCredentials",
+		"allowPrivateVisibility",
+		"allowMembersVisibility",
+		"allowPublicVisibility",
+	} {
+		if !strings.Contains(appStr, token) {
 			t.Fatalf("expected web/js/app.js to contain %s", token)
 		}
 	}

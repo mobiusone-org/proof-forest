@@ -1,7 +1,7 @@
 // Proof Forest — Multi-File Workspace & File Tree Controller
 // Disk is the single source of truth for workspace files; layout lives strictly in SidecarLayout.
 
-import { api, isAbortError } from './api.js';
+import { api, isAbortError, validateSameOriginRelativePath } from './api.js';
 import { normalizeLayout, normalizeNoteColor } from './history.js';
 import {
   resolveLanguageProfile,
@@ -133,6 +133,15 @@ export class WorkspaceController {
       authenticated: true,
       userId: '',
       displayLabel: '',
+      sessionBadge: '',
+      sessionNote: '',
+      uiExtensionUrl: '',
+      policy: {
+        allowPrivateVisibility: true,
+        allowMembersVisibility: true,
+        allowPublicVisibility: true,
+        allowManualGitCredentials: true,
+      },
       canPersist: true,
       canExecute: true,
       allowPublicListing: true,
@@ -177,14 +186,38 @@ export class WorkspaceController {
 
   setSessionStatus(status = {}) {
     this._signingOut = false;
+    const allowPublicListing = status.allowPublicListing !== undefined ? Boolean(status.allowPublicListing) : true;
+    const rawPolicy = status.policy && typeof status.policy === 'object' ? status.policy : null;
+    const policy = {
+      allowPrivateVisibility: rawPolicy?.allowPrivateVisibility !== undefined
+        ? Boolean(rawPolicy.allowPrivateVisibility)
+        : true,
+      allowMembersVisibility: allowPublicListing && (
+        rawPolicy?.allowMembersVisibility !== undefined
+          ? Boolean(rawPolicy.allowMembersVisibility)
+          : true
+      ),
+      allowPublicVisibility: allowPublicListing && (
+        rawPolicy?.allowPublicVisibility !== undefined
+          ? Boolean(rawPolicy.allowPublicVisibility)
+          : true
+      ),
+      allowManualGitCredentials: rawPolicy?.allowManualGitCredentials !== undefined
+        ? Boolean(rawPolicy.allowManualGitCredentials)
+        : true,
+    };
     this.session = {
       authMode: status.authMode || 'none',
       authenticated: status.authenticated !== undefined ? Boolean(status.authenticated) : true,
       userId: status.userId || '',
       displayLabel: status.displayLabel || '',
+      sessionBadge: typeof status.sessionBadge === 'string' ? status.sessionBadge.trim() : '',
+      sessionNote: typeof status.sessionNote === 'string' ? status.sessionNote.trim() : '',
+      uiExtensionUrl: validateSameOriginRelativePath(status.uiExtensionUrl),
+      policy,
       canPersist: status.canPersist !== undefined ? Boolean(status.canPersist) : true,
       canExecute: status.canExecute !== undefined ? Boolean(status.canExecute) : true,
-      allowPublicListing: status.allowPublicListing !== undefined ? Boolean(status.allowPublicListing) : true,
+      allowPublicListing,
       gitDetected: Boolean(status.gitDetected),
       gitAmbientEnabled: Boolean(status.gitAmbientEnabled),
       authLoginUrl: status.authLoginUrl || '',
@@ -217,6 +250,10 @@ export class WorkspaceController {
     } catch {}
   }
 
+  isEnvironmentSelectable(env) {
+    return Boolean(env && env.available !== false && !env.restricted);
+  }
+
   resolvePreferredNewWorkspaceEnvironment() {
     let stored = '';
     try {
@@ -225,7 +262,7 @@ export class WorkspaceController {
     for (const candId of [stored, this.current.environmentId]) {
       if (!candId) continue;
       const env = this.getEnvironmentById(candId);
-      if (env && env.available !== false) {
+      if (this.isEnvironmentSelectable(env)) {
         return env.id;
       }
     }
@@ -239,13 +276,13 @@ export class WorkspaceController {
     const ext = dotIdx >= 0 ? lower.slice(dotIdx) : '.lean';
     if (this.session.defaultEnvironmentId) {
       const def = this.getEnvironmentById(this.session.defaultEnvironmentId);
-      if (def && def.available !== false && Array.isArray(def.extensions) && def.extensions.some((x) => String(x).toLowerCase() === ext)) {
+      if (this.isEnvironmentSelectable(def) && Array.isArray(def.extensions) && def.extensions.some((x) => String(x).toLowerCase() === ext)) {
         return def;
       }
     }
     return (
-      envs.find((e) => e.available !== false && Array.isArray(e.extensions) && e.extensions.some((x) => String(x).toLowerCase() === ext)) ||
-      envs.find((e) => Array.isArray(e.extensions) && e.extensions.some((x) => String(x).toLowerCase() === ext)) ||
+      envs.find((e) => this.isEnvironmentSelectable(e) && Array.isArray(e.extensions) && e.extensions.some((x) => String(x).toLowerCase() === ext)) ||
+      envs.find((e) => !e.restricted && Array.isArray(e.extensions) && e.extensions.some((x) => String(x).toLowerCase() === ext)) ||
       null
     );
   }
@@ -1110,6 +1147,12 @@ export class WorkspaceController {
 
   async setEnvironment(nextEnvironmentId) {
     const cleanEnvId = String(nextEnvironmentId || '').trim();
+    if (cleanEnvId) {
+      const targetEnv = this.getEnvironmentById(cleanEnvId);
+      if (targetEnv?.restricted) {
+        throw new Error(targetEnv.restrictionMessage || 'Selected prover environment is restricted.');
+      }
+    }
     const curEffectiveId = this.resolveEffectiveEnvironment()?.id || this.current.environmentId || '';
     if (cleanEnvId === curEffectiveId) {
       if (cleanEnvId) this.rememberPreferredEnvironment(cleanEnvId);

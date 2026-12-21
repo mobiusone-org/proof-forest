@@ -2,7 +2,8 @@
 // Supports resizable left/right Inspector panel, resizable & collapsible Overview minimap,
 // R-Tree spatial culling, and round-trip .lean elaboration.
 
-import { api, isAbortError } from './api.js';
+import { api, isAbortError, renderActionableErrorBanner, setApiErrorObserver } from './api.js';
+import { ExtensionHost, buildGitSnapshot, buildSelectionSnapshot } from './extension.js';
 import {
   HistoryController,
   createEmptyLayout,
@@ -245,10 +246,13 @@ const wsOwnerShareBox = document.getElementById('ws-owner-share-box');
 const btnNewTheorem = document.getElementById('btn-new-theorem');
 const btnAddNote = document.getElementById('btn-add-note');
 const wsVisRadios = Array.from(document.querySelectorAll('input[name="ws-visibility"]'));
+const wsVisPrivateInput = document.getElementById('ws-vis-private');
+const wsVisPrivatePill = document.getElementById('ws-vis-private-pill');
 const wsVisMembersInput = document.getElementById('ws-vis-members');
 const wsVisMembersPill = document.getElementById('ws-vis-members-pill');
 const wsVisPublicInput = document.getElementById('ws-vis-public');
 const wsVisPublicPill = document.getElementById('ws-vis-public-pill');
+const globalErrorBanner = document.getElementById('global-error-banner');
 const wsShareLinkRow = document.getElementById('ws-share-link-row');
 const wsShareUrlInput = document.getElementById('ws-share-url-input');
 const wsPinnedSection = document.getElementById('ws-pinned-section');
@@ -287,6 +291,7 @@ const proverBtnLabel = document.getElementById('prover-btn-label');
 const proverPickerCaret = document.getElementById('prover-picker-caret');
 const proverPopover = document.getElementById('prover-popover');
 const proverEnvList = document.getElementById('prover-env-list');
+const proverPopNote = document.getElementById('prover-pop-note');
 const engineBadge = document.getElementById('engine-badge');
 const engineStatusDot = document.getElementById('engine-status-dot');
 const stageEmptyStatus = document.getElementById('stage-empty-status');
@@ -480,6 +485,122 @@ let savedBoardCamera = null;
 let gitCtl = null;
 let dashboardCtl = null;
 let tutorialCtl = null;
+let extensionHost = null;
+
+function prepareForSignInNav() {
+  ws.flushBrowserDraftSync();
+  const pendingWs = new URLSearchParams(window.location.search).get('ws') || ws.current.id || '';
+  if (pendingWs) {
+    try {
+      localStorage.setItem(STORAGE_KEYS.lastWorkspaceId, pendingWs);
+    } catch {}
+  }
+}
+
+function dismissGlobalErrorBanner() {
+  if (globalErrorBanner && !globalErrorBanner.hidden) {
+    globalErrorBanner.hidden = true;
+    globalErrorBanner.classList.remove('is-success', 'has-action');
+    globalErrorBanner.replaceChildren();
+  }
+}
+
+function reportClientError(err, fallbackPrefix = '') {
+  if (err && typeof err === 'object' && err.handled) return;
+  const rawMsg = err?.message || String(err || 'Request failed');
+  const msg = fallbackPrefix ? `${fallbackPrefix}: ${rawMsg}` : rawMsg;
+  announceStatus(msg);
+
+  if (globalErrorBanner && err && typeof err === 'object' && err.actionUrl && err.actionLabel) {
+    renderActionableErrorBanner(
+      globalErrorBanner,
+      {
+        message: msg,
+        actionUrl: err.actionUrl,
+        actionLabel: err.actionLabel,
+        actionExternal: err.actionExternal,
+      },
+      {
+        onBeforeNavigate: prepareForSignInNav,
+        onActionClick: dismissGlobalErrorBanner,
+      },
+    );
+    const closeBtn = document.createElement('button');
+    closeBtn.type = 'button';
+    closeBtn.className = 'flat-btn compact';
+    closeBtn.setAttribute('aria-label', 'Dismiss notice');
+    closeBtn.textContent = 'Dismiss';
+    closeBtn.addEventListener('click', dismissGlobalErrorBanner);
+    globalErrorBanner.appendChild(closeBtn);
+  }
+}
+
+function buildExtensionWorkspaceSnapshot() {
+  return {
+    id: ws.current.id || '',
+    title: ws.current.title || '',
+    visibility: ws.current.visibility || 'private',
+    environmentId: ws.resolveEffectiveEnvironment()?.id || ws.current.environmentId || '',
+    activeFile: ws.current.activePath || '',
+    canWrite: ws.canWriteCurrent,
+    dirty: ws.hasAnyUnsaved(),
+  };
+}
+
+function currentExtensionSelectionSnapshot() {
+  const nodeId = state.ui.selectedNodeId || '';
+  const node = nodeId ? state.scene?.nodesById.get(nodeId) : null;
+  return buildSelectionSnapshot(node, {
+    activeFile: ws.current.activePath || state.forest?.filename || '',
+    boardStale: isBoardStale(),
+  });
+}
+
+function notifyExtensionWorkspaceChanged() {
+  extensionHost?.emitState('workspace:changed', buildExtensionWorkspaceSnapshot());
+}
+
+function notifyExtensionSelectionChanged() {
+  extensionHost?.emitState('selection:changed', currentExtensionSelectionSnapshot());
+}
+
+function applySessionStatus(statusRes, { syncTopbar = true } = {}) {
+  ws.setSessionStatus(statusRes);
+  gitCtl?.syncTopbarAvailability();
+  syncAuthSessionUI(statusRes);
+  syncEngineBadge(statusRes);
+  if (syncTopbar) {
+    syncCloudTopbarUI();
+  }
+  extensionHost?.emitState('status:changed', ws.session);
+  if (ws.session.uiExtensionUrl) {
+    void extensionHost?.loadModule(ws.session.uiExtensionUrl);
+  }
+}
+
+async function openWorkspaceWithDraftGuard(id) {
+  const cleanId = String(id || '').trim();
+  if (!cleanId) return false;
+  const hasPlaygroundDraft = !ws.canWriteCurrent && ws.hasUnsavedPlaygroundEdits();
+  if (cleanId === ws.current.id && !hasPlaygroundDraft) return true;
+  if (hasPlaygroundDraft) {
+    const isResetSame = cleanId === ws.current.id;
+    const ok = await askConfirmation({
+      title: isResetSame ? 'Discard Local Draft?' : 'Discard Unsaved Playground Draft?',
+      desc: isResetSame
+        ? `Reload "${ws.current.title}" from the server and discard your unsaved browser edits?`
+        : `Switching workspaces will discard your unsaved browser edits in "${ws.current.title}".`,
+      note: ws.session.canPersist
+        ? 'Use Fork / Save Copy first if you want to keep your edits on the server.'
+        : 'Use Export (.zip / .lean) first if you want to keep a copy.',
+      confirmLabel: isResetSame ? 'Discard Draft' : 'Discard & Switch',
+    });
+    if (!ok) return false;
+  }
+  await ws.openWorkspace(cleanId);
+  syncBrowserWorkspaceQueryParam();
+  return true;
+}
 
 function findFirstOpenGoalNode() {
   if (!state.scene) return null;
@@ -501,6 +622,7 @@ const ws = new WorkspaceController({
   onActivateFile(rec, { fitAfter = false, elaborationSkipped = '', verifying = false, stage2 = false } = {}) {
     const resetLoadingTimer = !stage2 && ws.isBootstrapped;
     if (!stage2) {
+      dismissGlobalErrorBanner();
       flushActiveNoteEdit({ save: false });
       cancelInFlightEditorElaboration();
       if (restoreElabAbort) {
@@ -543,10 +665,11 @@ const ws = new WorkspaceController({
       applyUnverifiedSource(rec.path, rec.source, elaborationSkipped);
     }
     syncCloudTopbarUI();
+    notifyExtensionWorkspaceChanged();
   },
 
   onUrlWorkspaceRejected(rejectedId, err) {
-    announceStatus(`Shared workspace "${rejectedId}" could not be opened: ${err.message}`);
+    reportClientError(err, `Shared workspace "${rejectedId}" could not be opened`);
   },
 
   readLiveEditorAndBoardState() {
@@ -570,6 +693,7 @@ const ws = new WorkspaceController({
     renderFileExplorerTree();
     syncCloudTopbarUI();
     sourceStudio?.refreshImports();
+    notifyExtensionWorkspaceChanged();
   },
 
   onWorkspaceGitChanged() {
@@ -589,9 +713,11 @@ const ws = new WorkspaceController({
     syncCloudTopbarUI();
     syncExplorerDirtyIndicators();
     gitCtl?.syncLiveEditorDirtyState();
+    notifyExtensionWorkspaceChanged();
   },
 
   onWorkspaceCleared() {
+    dismissGlobalErrorBanner();
     flushActiveNoteEdit({ save: false });
     if (liveElabAbort) {
       liveElabAbort.abort();
@@ -610,6 +736,7 @@ const ws = new WorkspaceController({
     syncBrowserWorkspaceQueryParam();
     applyEmptyWorkspaceState();
     gitCtl?.refreshStatus();
+    notifyExtensionWorkspaceChanged();
   },
 
   onDraftRestored({ baseWorkspaceId, canPersist, ownedDirty }) {
@@ -644,7 +771,7 @@ const ws = new WorkspaceController({
       announceStatus('Save failed (session expired) — unsaved edits are backed up in this browser; sign in again to save.');
       return;
     }
-    announceStatus(`Save failed: ${err.message}`);
+    reportClientError(err, 'Save failed');
   },
 });
 
@@ -931,6 +1058,8 @@ async function init() {
     askConfirmation,
     hideWorkspacePopover: () => hidePopoverSafe(workspacePopover),
     onFileBadgesChanged: () => renderFileExplorerTree(),
+    onGitStatusChanged: (st) => extensionHost?.emitState('git:changed', buildGitSnapshot(st)),
+    onBeforeNavigate: prepareForSignInNav,
   });
 
   dashboardCtl = new WorkspaceDashboardController({
@@ -939,29 +1068,13 @@ async function init() {
     announceStatus,
     describeEnv: (env, opts) => describeProverEnvironmentDisplay(env, opts),
     onOpenWorkspace: async (id) => {
-      if (!id) return;
-      const hasPlaygroundDraft = !ws.canWriteCurrent && ws.hasUnsavedPlaygroundEdits();
-      if (id === ws.current.id && !hasPlaygroundDraft) return;
-      if (hasPlaygroundDraft) {
-        const isResetSame = id === ws.current.id;
-        const ok = await askConfirmation({
-          title: isResetSame ? 'Discard Local Draft?' : 'Discard Unsaved Playground Draft?',
-          desc: isResetSame
-            ? `Reload "${ws.current.title}" from the server and discard your unsaved browser edits?`
-            : `Switching workspaces will discard your unsaved browser edits in "${ws.current.title}".`,
-          note: ws.session.canPersist
-            ? 'Use Fork / Save Copy first if you want to keep your edits on the server.'
-            : 'Use Export (.zip / .lean) first if you want to keep a copy.',
-          confirmLabel: isResetSame ? 'Discard Draft' : 'Discard & Switch',
-        });
-        if (!ok) return;
-      }
       try {
-        await ws.openWorkspace(id);
-        syncBrowserWorkspaceQueryParam();
-        announceStatus(`Opened workspace ${ws.current.title}`);
+        const opened = await openWorkspaceWithDraftGuard(id);
+        if (opened) {
+          announceStatus(`Opened workspace ${ws.current.title}`);
+        }
       } catch (err) {
-        announceStatus(err.message);
+        reportClientError(err);
       }
     },
     onForkWorkspace: async (id) => {
@@ -981,7 +1094,7 @@ async function init() {
         syncBrowserWorkspaceQueryParam();
         announceStatus(`Forked workspace "${forked.title}"`);
       } catch (err) {
-        announceStatus(`Fork failed: ${err.message}`);
+        reportClientError(err, 'Fork failed');
       }
     },
     onDeleteWorkspace: async (id, title) => {
@@ -998,7 +1111,7 @@ async function init() {
         announceStatus(`Deleted workspace ${title}`);
         return true;
       } catch (err) {
-        announceStatus(err.message);
+        reportClientError(err);
         return false;
       }
     },
@@ -1012,6 +1125,78 @@ async function init() {
     onCloneGit: () => {
       gitCtl?.openCloneDialog();
     },
+  });
+
+  extensionHost = new ExtensionHost({
+    getStatus: () => ws.session,
+    getWorkspace: buildExtensionWorkspaceSnapshot,
+    getSelection: currentExtensionSelectionSnapshot,
+    getGitStatus: () => buildGitSnapshot(gitCtl?.status),
+    onSlotChanged: (slotName) => {
+      if (slotName === 'prover:footer') {
+        syncProverPopoverUI(state.forest || {});
+      }
+    },
+    actions: {
+      announce: (msg) => announceStatus(String(msg || '')),
+      refreshStatus: async () => {
+        const nextStatus = await api.fetchStatus();
+        applySessionStatus(nextStatus, { syncTopbar: true });
+        return extensionHost.facade.getStatus();
+      },
+      refreshWorkspaces: async () => {
+        await ws.refreshWorkspaceList();
+      },
+      openWorkspace: async (workspaceId) => {
+        const opened = await openWorkspaceWithDraftGuard(workspaceId);
+        return opened ? extensionHost.facade.getWorkspace() : null;
+      },
+      fillGitCloneForm: (fields = {}) => gitCtl?.fillCloneForm(fields),
+      applyTactic: async (nodeId, tactic) => {
+        const cleanNodeId = String(nodeId || '').trim();
+        const cleanTactic = String(tactic || '').trim();
+        if (!cleanNodeId || !cleanTactic) return null;
+        if (!state.scene?.nodesById.has(cleanNodeId)) {
+          announceStatus(`Target sequent "${cleanNodeId}" is not available on the active board`);
+          return null;
+        }
+        return mutateProof({
+          operation: 'apply_tactic',
+          nodeId: cleanNodeId,
+          actionId: 'custom_tactic',
+          tactic: cleanTactic,
+        });
+      },
+      insertSourceText: (text) => {
+        if (!ws.session.canExecute || !leanEditor || leanEditor.readOnly) return false;
+        const str = String(text ?? '');
+        if (!str) return false;
+        const selStart = Number.isFinite(leanEditor.selectionStart)
+          ? leanEditor.selectionStart
+          : leanEditor.value.length;
+        const selEnd = Number.isFinite(leanEditor.selectionEnd)
+          ? leanEditor.selectionEnd
+          : selStart;
+        sourceStudio.replaceRangeUndoable(selStart, selEnd, str);
+        return true;
+      },
+    },
+  });
+
+  setApiErrorObserver((apiErr, meta) => {
+    const res = extensionHost?.emit('api:error', {
+      message: apiErr.message,
+      status: apiErr.status,
+      code: apiErr.code || '',
+      actionLabel: apiErr.actionLabel || '',
+      actionUrl: apiErr.actionUrl || '',
+      details: apiErr.details || null,
+      url: meta?.url || '',
+      method: meta?.method || 'GET',
+    });
+    if (res?.handled) {
+      apiErr.handled = true;
+    }
   });
 
   tutorialCtl = new TutorialController({
@@ -1064,10 +1249,7 @@ async function init() {
     const urlWsId = new URLSearchParams(window.location.search).get('ws') || '';
 
     const statusRes = await api.fetchStatus();
-    ws.setSessionStatus(statusRes);
-    gitCtl?.syncTopbarAvailability();
-    syncAuthSessionUI(statusRes);
-    syncEngineBadge(statusRes);
+    applySessionStatus(statusRes, { syncTopbar: false });
     await ws.bootstrap(savedWsId, { urlWsId });
     if (!statusRes.canExecute) {
       if (ws.current.id) {
@@ -2263,17 +2445,23 @@ function wireMinimapDisclosure() {
 
 function installModernWebFallbacks() {
   if (!('closedBy' in HTMLDialogElement.prototype)) {
-    const outside = (e, dialog) => {
+    let pressedBackdropDialog = null;
+    const isOutsideDialogBox = (e, dialog) => {
+      if (e.target !== dialog) return false;
       const r = dialog.getBoundingClientRect();
       return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
     };
-    for (const dialog of document.querySelectorAll('dialog[closedby="any"]')) {
-      let pressedOutside = false;
-      dialog.addEventListener('pointerdown', (e) => { pressedOutside = outside(e, dialog); });
-      dialog.addEventListener('pointerup', (e) => {
-        if (pressedOutside && outside(e, dialog)) dialog.close();
-      });
-    }
+    document.addEventListener('pointerdown', (e) => {
+      const dialog = e.target?.closest?.('dialog[closedby="any"]');
+      pressedBackdropDialog = dialog && dialog.open && isOutsideDialogBox(e, dialog) ? dialog : null;
+    });
+    document.addEventListener('pointerup', (e) => {
+      const dialog = pressedBackdropDialog;
+      pressedBackdropDialog = null;
+      if (dialog && dialog.open && isOutsideDialogBox(e, dialog)) {
+        dialog.close();
+      }
+    });
   }
 
   exportDialog.addEventListener('close', () => {
@@ -2470,8 +2658,7 @@ let pendingWsRenameId = '';
 
 function openExplorerInlineForm(op, { initialValue = '', oldPath = '' } = {}) {
   explorerFormMode = { op, oldPath };
-  explorerInlineError.hidden = true;
-  explorerInlineError.textContent = '';
+  renderActionableErrorBanner(explorerInlineError, '');
 
   const ext = activeWorkspaceProfile().extensions?.[0] || '.lean';
   if (op === 'new-file') {
@@ -2497,8 +2684,7 @@ function openExplorerInlineForm(op, { initialValue = '', oldPath = '' } = {}) {
 function closeExplorerInlineForm() {
   explorerFormMode = null;
   explorerInlineForm.hidden = true;
-  explorerInlineError.hidden = true;
-  explorerInlineError.textContent = '';
+  renderActionableErrorBanner(explorerInlineError, '');
 }
 
 function openWorkspaceRenameForm(wsId, currentTitle) {
@@ -2978,8 +3164,11 @@ function syncAuthSessionUI(statusRes = ws.session) {
   const gitDetected = Boolean(statusRes?.gitDetected);
   const loginUrl = statusRes?.authLoginUrl || '';
   const logoutUrl = statusRes?.authLogoutUrl || '';
+  const allowManualGitCreds = statusRes?.policy?.allowManualGitCredentials !== false;
+  const customSessionBadge = typeof statusRes?.sessionBadge === 'string' ? statusRes.sessionBadge.trim() : '';
+  const customSessionNote = typeof statusRes?.sessionNote === 'string' ? statusRes.sessionNote.trim() : '';
 
-  const showGitCreds = Boolean(!isOffline && canPersist && gitDetected);
+  const showGitCreds = Boolean(!isOffline && canPersist && gitDetected && allowManualGitCreds);
   if (btnSessionGitCreds) {
     btnSessionGitCreds.hidden = !showGitCreds;
   }
@@ -2994,6 +3183,8 @@ function syncAuthSessionUI(statusRes = ws.session) {
     note = '',
     action = null,
   }) => {
+    const effectiveBadge = !isOffline && customSessionBadge ? customSessionBadge : badge;
+    const effectiveNote = !isOffline && customSessionNote ? customSessionNote : note;
     btnSession.title = btnTitle;
     btnSession.setAttribute('aria-label', `Account and session (${btnTitle})`);
 
@@ -3009,7 +3200,7 @@ function syncAuthSessionUI(statusRes = ws.session) {
       sessionPopTitle.textContent = title;
     }
     if (sessionPopBadge) {
-      sessionPopBadge.textContent = badge;
+      sessionPopBadge.textContent = effectiveBadge;
       if (badgeTone) {
         sessionPopBadge.dataset.tone = badgeTone;
       } else {
@@ -3021,7 +3212,7 @@ function syncAuthSessionUI(statusRes = ws.session) {
       sessionUserBox.hidden = !user;
     }
     if (sessionPopNote) {
-      sessionPopNote.textContent = note;
+      sessionPopNote.textContent = effectiveNote;
     }
     if (sessionActionLink) {
       if (action?.href) {
@@ -3070,7 +3261,7 @@ function syncAuthSessionUI(statusRes = ws.session) {
       badge: 'SIGNED IN',
       badgeTone: 'mint',
       user: displayUser,
-      note: gitDetected
+      note: (gitDetected && allowManualGitCreds)
         ? 'Workspaces and Git credentials persist to your account.'
         : 'Workspaces persist to your account on this server.',
       action: logoutUrl
@@ -3374,7 +3565,10 @@ function syncCloudTopbarUI() {
       wsOwnerShareBox.hidden = !showOwnerShare;
       if (showOwnerShare) {
         const curVis = ws.current.visibility || 'private';
-        const allowPublic = ws.session.allowPublicListing !== false;
+        const allowListing = ws.session.allowPublicListing !== false;
+        const allowPrivate = ws.session.policy?.allowPrivateVisibility !== false;
+        const allowMembers = allowListing && ws.session.policy?.allowMembersVisibility !== false;
+        const allowPublic = allowListing && ws.session.policy?.allowPublicVisibility !== false;
         if (btnWsOwnerPin) {
           const showOwnerPin = Boolean(canPersist && ws.current.id);
           btnWsOwnerPin.hidden = !showOwnerPin;
@@ -3385,17 +3579,23 @@ function syncCloudTopbarUI() {
             btnWsOwnerPin.title = pinned ? 'Unpin from Quick Switcher' : 'Pin to Quick Switcher';
           }
         }
+        if (wsVisPrivateInput && wsVisPrivatePill) {
+          wsVisPrivateInput.disabled = !allowPrivate;
+          wsVisPrivatePill.title = !allowPrivate ? 'Disabled by server policy' : '';
+        }
         if (wsVisMembersInput && wsVisMembersPill) {
-          const hideMembersOption = !allowPublic && curVis !== 'members';
+          const hideMembersOption = !allowListing && curVis !== 'members';
           wsVisMembersInput.hidden = hideMembersOption;
           wsVisMembersPill.hidden = hideMembersOption;
-          wsVisMembersInput.disabled = !allowPublic;
+          wsVisMembersInput.disabled = !allowMembers;
+          wsVisMembersPill.title = !allowMembers ? 'Disabled by server policy' : '';
         }
         if (wsVisPublicInput && wsVisPublicPill) {
-          const hidePublicOption = !allowPublic && curVis !== 'public';
+          const hidePublicOption = !allowListing && curVis !== 'public';
           wsVisPublicInput.hidden = hidePublicOption;
           wsVisPublicPill.hidden = hidePublicOption;
           wsVisPublicInput.disabled = !allowPublic;
+          wsVisPublicPill.title = !allowPublic ? 'Disabled by server policy' : '';
         }
         for (const r of wsVisRadios) {
           r.checked = r.value === curVis;
@@ -3951,7 +4151,7 @@ function wireFileExplorerAndCloudMenu() {
     const snap = await ws.createWorkspace({
       title: 'Untitled Proof',
     }).catch((err) => {
-      announceStatus(err.message);
+      reportClientError(err);
       return null;
     });
     if (snap) {
@@ -3960,11 +4160,39 @@ function wireFileExplorerAndCloudMenu() {
     }
   });
 
+  proverPopover?.addEventListener('toggle', (e) => {
+    if (e.newState === 'closed' && proverPopNote) {
+      proverPopNote.hidden = true;
+      proverPopNote.textContent = '';
+    }
+  });
+
   proverEnvList?.addEventListener('click', async (e) => {
     const item = e.target.closest('[data-prover-env]');
     if (!item || item.disabled) return;
     const nextEnvId = item.dataset.proverEnv || '';
     if (!nextEnvId) return;
+    const candidateEnv = ws.getEnvironmentById(nextEnvId);
+    if (candidateEnv?.restricted) {
+      const restrictionMsg =
+        (typeof candidateEnv.restrictionMessage === 'string' && candidateEnv.restrictionMessage.trim()) ||
+        `${formatCleanProverName(candidateEnv)} is restricted for this session.`;
+      const res = extensionHost?.emit('environment:restricted', { environment: candidateEnv });
+      if (res?.handled) {
+        hidePopoverSafe(proverPopover);
+        return;
+      }
+      if (proverPopNote) {
+        proverPopNote.textContent = restrictionMsg;
+        proverPopNote.hidden = false;
+      }
+      announceStatus(restrictionMsg);
+      return;
+    }
+    if (proverPopNote) {
+      proverPopNote.hidden = true;
+      proverPopNote.textContent = '';
+    }
     hidePopoverSafe(proverPopover);
     try {
       const changed = await ws.setEnvironment(nextEnvId);
@@ -3974,7 +4202,7 @@ function wireFileExplorerAndCloudMenu() {
       const label = chosen ? describeProverEnvironmentDisplay(chosen).label : nextEnvId;
       announceStatus(`Switched prover environment to ${label}`);
     } catch (err) {
-      announceStatus(`Failed to switch environment: ${err.message}`);
+      reportClientError(err, 'Failed to switch environment');
       syncEngineBadge(state.forest || {});
     }
   });
@@ -3991,21 +4219,12 @@ function wireFileExplorerAndCloudMenu() {
           : `Forked workspace "${forked.title}"`,
       );
     } catch (err) {
-      announceStatus(`${wasLocalScratch ? 'Save' : 'Fork'} failed: ${err.message}`);
+      reportClientError(err, `${wasLocalScratch ? 'Save' : 'Fork'} failed`);
     }
   };
   btnStageFork?.addEventListener('click', handleForkCurrent);
   btnWsPopFork?.addEventListener('click', handleForkCurrent);
 
-  const prepareForSignInNav = () => {
-    ws.flushBrowserDraftSync();
-    const pendingWs = new URLSearchParams(window.location.search).get('ws') || ws.current.id || '';
-    if (pendingWs) {
-      try {
-        localStorage.setItem(STORAGE_KEYS.lastWorkspaceId, pendingWs);
-      } catch {}
-    }
-  };
   btnSessionGitCreds?.addEventListener('click', () => {
     hidePopoverSafe(sessionPopover);
     gitCtl?.openSettingsDialog();
@@ -4075,7 +4294,7 @@ function wireFileExplorerAndCloudMenu() {
         for (const r of wsVisRadios) {
           r.checked = r.value === curVis;
         }
-        announceStatus(`Visibility update failed: ${err.message}`);
+        reportClientError(err, 'Visibility update failed');
       }
     });
   }
@@ -4120,7 +4339,7 @@ function wireFileExplorerAndCloudMenu() {
     e.preventDefault();
     if (!explorerFormMode) return;
     const rawVal = explorerInlineInput.value.trim();
-    explorerInlineError.hidden = true;
+    renderActionableErrorBanner(explorerInlineError, '');
     explorerInlineSubmit.disabled = true;
 
     try {
@@ -4134,8 +4353,7 @@ function wireFileExplorerAndCloudMenu() {
         announceStatus(`Renamed to ${renamed}`);
       }
     } catch (err) {
-      explorerInlineError.textContent = err.message;
-      explorerInlineError.hidden = false;
+      renderActionableErrorBanner(explorerInlineError, err, { onBeforeNavigate: prepareForSignInNav });
     } finally {
       explorerInlineSubmit.disabled = false;
     }
@@ -4232,6 +4450,7 @@ function syncBoardStaleState() {
     const curNode = state.scene?.nodesById.get(state.ui.selectedNodeId);
     if (curNode) renderInspector(curNode);
   }
+  notifyExtensionSelectionChanged();
 }
 
 const STAGE_LOADING_REVEAL_DELAY_MS = 160;
@@ -4448,6 +4667,11 @@ function describeEnvironmentPolicyBadge(env, { canExecute = true, missingSelecte
     }
     return { label: 'SOURCE-ONLY', tone: 'neutral', dotTone: 'pending' };
   }
+  if (env.restricted) {
+    const badgeLabel =
+      (typeof env.restrictionBadge === 'string' && env.restrictionBadge.trim()) || 'RESTRICTED';
+    return { label: badgeLabel, tone: 'amber', dotTone: 'warn' };
+  }
   if (env.available === false || engineMode === 'no-kernel') {
     return { label: 'OFFLINE', tone: 'danger', dotTone: 'offline' };
   }
@@ -4486,7 +4710,8 @@ function syncProverPopoverUI(forestLike = null) {
   const envs = ws.session.environments || [];
   const curEnvId = ws.current.environmentId || '';
   const hasMissingSelectedEnv = Boolean(curEnvId && !envs.some((e) => e.id === curEnvId));
-  const showEnvPicker = canExecute && (envs.length > 1 || hasMissingSelectedEnv);
+  const hasProverSlot = Boolean(extensionHost?.isSlotMounted('prover:footer'));
+  const showEnvPicker = canExecute && (envs.length > 1 || hasMissingSelectedEnv || hasProverSlot);
 
   if (!showEnvPicker) {
     hidePopoverSafe(proverPopover);
@@ -4508,11 +4733,15 @@ function syncProverPopoverUI(forestLike = null) {
     const rows = [];
     for (const env of envs) {
       const isCurrent = activeEnvId === env.id;
+      const isRestricted = Boolean(env.restricted);
       const pol = describeEnvironmentPolicyBadge(env, { canExecute });
       const tagTone = pol.tone && pol.tone !== 'neutral' ? ` data-tone="${pol.tone}"` : '';
       const cleanName = formatCleanProverName(env);
+      const restrictedAttrs = isRestricted
+        ? ` data-restricted="true" aria-disabled="true"${env.restrictionMessage ? ` title="${escapeHTML(env.restrictionMessage)}"` : ''}`
+        : '';
       rows.push(
-        `<button type="button" class="prover-env-item" data-prover-env="${escapeHTML(env.id)}" data-tone="${pol.tone}" aria-current="${isCurrent ? 'true' : 'false'}">` +
+        `<button type="button" class="prover-env-item" data-prover-env="${escapeHTML(env.id)}" data-tone="${pol.tone}" aria-current="${isCurrent ? 'true' : 'false'}"${restrictedAttrs}>` +
           `<span class="prover-env-name">${escapeHTML(cleanName)}</span>` +
           `<span class="prover-env-tag"${tagTone}>${escapeHTML(pol.label)}</span>` +
         `</button>`,
@@ -4630,6 +4859,7 @@ function resetUnrenderedBoardState({
   state.ui.selectedNodeId = null;
   state.ui.pendingParamAction = null;
   state.ui.boardStale = boardStale;
+  notifyExtensionSelectionChanged();
   setStageEmptyStatus(stageMode, stageLabel, { resetTimer: resetStageTimer });
 
   sourceStudio.setForest(
@@ -4770,6 +5000,7 @@ function applyForest(forest, fitAfter = false, preferredNodeId = null) {
     inspRuleKind.textContent = '—';
     inspectorBody.innerHTML = '<p class="empty-hint">No declarations found. Write a theorem in Source or press "New Theorem" (T) on the board.</p>';
     tutorialCtl?.notifyForestApplied();
+    notifyExtensionSelectionChanged();
   }
 }
 
@@ -7045,6 +7276,7 @@ function selectNode(nodeId, fly = false, syncSource = true) {
   }
   renderInspector(node);
   tutorialCtl?.notifyNodeSelected(node);
+  notifyExtensionSelectionChanged();
 
   if (fly) {
     flyToWorld(node.cx, node.cy, 0.95);
@@ -8045,15 +8277,7 @@ function wireToolbarAndShortcuts() {
     openHelpDialog();
   });
 
-  const isAnyDialogOpen = () =>
-    Boolean(
-      exportDialog.open ||
-      theoremDialog.open ||
-      confirmDialog.open ||
-      helpDialog?.open ||
-      gitCloneDialog?.open ||
-      gitSettingsDialog?.open,
-    );
+  const isAnyDialogOpen = () => Boolean(document.querySelector('dialog[open]'));
 
   window.addEventListener('keydown', (e) => {
     if (isImeComposingEvent(e)) return;
@@ -8077,7 +8301,9 @@ function wireToolbarAndShortcuts() {
       const modLetter = !e.altKey ? resolveModLetterKey(e) : '';
       if (modLetter === 's') {
         e.preventDefault();
-        saveAndElaborateCloud();
+        if (!isAnyDialogOpen()) {
+          saveAndElaborateCloud();
+        }
         return;
       }
       if (modLetter === 'z') {
@@ -8118,9 +8344,11 @@ function wireToolbarAndShortcuts() {
         }
       }
       if (e.key === 'Enter') {
-        e.preventDefault();
-        elaborateEditorSource();
-        return;
+        if (!isAnyDialogOpen()) {
+          e.preventDefault();
+          elaborateEditorSource();
+          return;
+        }
       }
       if (isModBackslashShortcut(e)) {
         if (!isAnyDialogOpen()) {
@@ -8134,6 +8362,11 @@ function wireToolbarAndShortcuts() {
     if (isEditingText(e.target) || isAnyDialogOpen() || isContextMenuOpen()) return;
 
     if (e.key === 'Escape') {
+      if (globalErrorBanner && !globalErrorBanner.hidden) {
+        e.preventDefault();
+        dismissGlobalErrorBanner();
+        return;
+      }
       if (state.drag) {
         e.preventDefault();
         canvasStage.dispatchEvent(new PointerEvent('pointercancel', { pointerId: state.drag.pointerId }));
@@ -8734,7 +8967,7 @@ async function elaborateEditorSource(announceSaved = false) {
     if (!state.scene) {
       setStageEmptyStatus('unverified', 'Verification failed');
     }
-    announceStatus(`Elaborate/save failed: ${err.message}`);
+    reportClientError(err, 'Elaborate/save failed');
   } finally {
     if (reqId === elabReqSeq) {
       liveElabAbort = null;
@@ -9360,7 +9593,7 @@ async function mutateProof(payload) {
     if (err?.status === 404 && targetWsId) {
       await maybeRecoverMissingWorkspace(targetWsId);
     } else {
-      announceStatus(`Proof edit error: ${err.message}`);
+      reportClientError(err, 'Proof edit error');
     }
     throw err;
   } finally {
@@ -9417,8 +9650,7 @@ function wireTheoremModalAndContextMenu() {
 
   theoremForm.addEventListener('submit', async (e) => {
     e.preventDefault();
-    thmServerError.hidden = true;
-    thmServerError.textContent = '';
+    renderActionableErrorBanner(thmServerError, '');
     syncThmNameCustomValidity();
 
     if (!theoremForm.checkValidity()) {
@@ -9459,8 +9691,7 @@ function wireTheoremModalAndContextMenu() {
       }
       theoremDialog.close('submitted');
     } catch (err) {
-      thmServerError.textContent = err.message;
-      thmServerError.hidden = false;
+      renderActionableErrorBanner(thmServerError, err, { onBeforeNavigate: prepareForSignInNav });
     } finally {
       btnSubmitThm.disabled = false;
     }
@@ -10227,7 +10458,7 @@ function openNewTheoremModal(customPos = null) {
   }
   state.ui.pendingTheoremPos = customPos;
   theoremForm.reset();
-  thmServerError.hidden = true;
+  renderActionableErrorBanner(thmServerError, '');
   thmModeInput.value = 'add_theorem';
   thmSourceNodeInput.value = '';
   theoremDialogTitle.textContent = 'New Theorem on Whiteboard';
@@ -10260,7 +10491,7 @@ function openNewTheoremModal(customPos = null) {
 function openExtractLemmaModal(node) {
   state.ui.pendingTheoremPos = null;
   theoremForm.reset();
-  thmServerError.hidden = true;
+  renderActionableErrorBanner(thmServerError, '');
   thmModeInput.value = 'extract_lemma';
   thmSourceNodeInput.value = node.id;
   theoremDialogTitle.textContent = 'Extract Subgoal as Standalone Theorem';

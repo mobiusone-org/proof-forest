@@ -605,6 +605,8 @@ export class SourceStudio {
     onJumpDiagnostic,
     onRenameSymbol,
     onIdeStatus,
+    onContextMenu,
+    onDismissContextMenu,
   }) {
     this.textarea = textarea;
     this.highlightPre = highlightPre;
@@ -648,6 +650,8 @@ export class SourceStudio {
     this.onJumpDiagnostic = onJumpDiagnostic || (() => {});
     this.onRenameSymbol = onRenameSymbol || (async () => {});
     this.onIdeStatus = onIdeStatus || (() => {});
+    this.onContextMenu = onContextMenu || null;
+    this.onDismissContextMenu = onDismissContextMenu || (() => {});
 
     this.symbolIndex = new WorkspaceSymbolIndex();
     this.profile = resolveLanguageProfile({ language: 'lean4', filename: 'Main.lean' });
@@ -727,6 +731,10 @@ export class SourceStudio {
     this._pendingProgrammaticScroll = false;
     this._lastProgrammaticScrollTop = 0;
     this._lastSyncedScrollLeft = 0;
+    this._rightClickState = null;
+    this._lastContextMenuTs = 0;
+    this._contextMenuScrollTop = 0;
+    this._contextMenuScrollLeft = 0;
 
     this.minimap = minimapCanvasEl
       ? new CodeMinimap({
@@ -952,6 +960,12 @@ export class SourceStudio {
       if (this._isSuggestOpen()) {
         this._closeSuggestPopover();
       }
+      if (
+        Math.abs(st - this._contextMenuScrollTop) >= 2 ||
+        Math.abs(sl - this._contextMenuScrollLeft) >= 2
+      ) {
+        this.onDismissContextMenu();
+      }
       if (this._isRenameOpen() && this._activeRenamePlan) {
         this._positionIdePopoverAtOffset(this.renamePopover, this._activeRenamePlan.activeTokenRange.start);
       }
@@ -962,6 +976,7 @@ export class SourceStudio {
     }, { passive: true });
 
     this.textarea.addEventListener('input', (e) => {
+      this.onDismissContextMenu();
       this._handleLiveInput(e);
       this.onSourceEdited(this.textarea.value);
     });
@@ -1174,10 +1189,17 @@ export class SourceStudio {
 
     const CARET_REASON_PRIORITY = { input: 1, keyboard: 2, click: 3 };
     const scheduleCaretSync = (e, reason = 'keyboard') => {
-      if (e?.type === 'click' && (e.metaKey || e.ctrlKey)) {
-        if (this._triggerDefinitionJumpAtCaret()) {
-          e.preventDefault();
-          return;
+      if (e?.type === 'click') {
+        const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
+        const recentCtx = this._lastContextMenuTs > 0 && now - this._lastContextMenuTs < 400;
+        const isModClick = detectApplePlatform()
+          ? Boolean(e.metaKey && !e.ctrlKey)
+          : Boolean(e.metaKey || e.ctrlKey);
+        if (!recentCtx && isModClick) {
+          if (this._triggerDefinitionJumpAtCaret()) {
+            e.preventDefault();
+            return;
+          }
         }
       }
       if (
@@ -1199,12 +1221,103 @@ export class SourceStudio {
     const clearPointerFlag = () => {
       this._pointerDownInTextarea = false;
     };
-    this.textarea.addEventListener('pointerdown', () => {
+    this.textarea.addEventListener('pointerdown', (e) => {
       this._cancelScrollAnim();
       this._pointerDownInTextarea = true;
+      if (e.button === 2 || (e.button === 0 && e.ctrlKey && detectApplePlatform())) {
+        this._rightClickState = {
+          shiftKey: Boolean(e.shiftKey),
+          selStart: this.textarea.selectionStart ?? 0,
+          selEnd: this.textarea.selectionEnd ?? 0,
+          ts: typeof performance !== 'undefined' ? performance.now() : Date.now(),
+        };
+      } else {
+        this._rightClickState = null;
+      }
     });
     window.addEventListener('pointerup', clearPointerFlag);
     window.addEventListener('pointercancel', clearPointerFlag);
+
+    this.textarea.addEventListener('contextmenu', (e) => {
+      if (!this.onContextMenu) return;
+      if ((this.textarea.readOnly || this.textarea.disabled) && !this.textarea.value.length) {
+        return;
+      }
+      const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
+      const recentPtr = this._rightClickState && (now - this._rightClickState.ts < 1200)
+        ? this._rightClickState
+        : null;
+      this._rightClickState = null;
+      const isKeyboard = !recentPtr && e.button === 0 && !e.ctrlKey;
+      // Preserve Shift + Right-Click for the browser/OS native `<textarea>` context menu
+      // while allowing keyboard Shift + F10 (`isKeyboard === true`) to open our IDE menu.
+      if (!isKeyboard && (e.shiftKey || recentPtr?.shiftKey)) {
+        return;
+      }
+
+      e.preventDefault();
+      this._lastContextMenuTs = now;
+      this._closeSuggestPopover();
+      if (this._isRenameOpen()) {
+        this._closeRenamePopover({ restoreFocus: false });
+      }
+
+      let caretOffset;
+      let selStart;
+      let selEnd;
+      let clientX = e.clientX;
+      let clientY = e.clientY;
+
+      if (isKeyboard) {
+        selStart = this.textarea.selectionStart ?? 0;
+        selEnd = this.textarea.selectionEnd ?? selStart;
+        caretOffset = selStart;
+        const anchor = this._measureCaretViewportAnchor(caretOffset);
+        clientX = anchor.x;
+        clientY = Math.round(anchor.y + anchor.lineHeight);
+      } else {
+        const preStart = recentPtr ? recentPtr.selStart : (this.textarea.selectionStart ?? 0);
+        const preEnd = recentPtr ? recentPtr.selEnd : (this.textarea.selectionEnd ?? preStart);
+        const hitOffset = this.offsetFromClientPoint(e.clientX, e.clientY);
+        if (preEnd > preStart && hitOffset >= preStart && hitOffset <= preEnd) {
+          const prevTop = this.textarea.scrollTop;
+          const prevLeft = this.textarea.scrollLeft;
+          this.textarea.focus({ preventScroll: true });
+          this.textarea.setSelectionRange(preStart, preEnd);
+          this.textarea.scrollTop = prevTop;
+          this.textarea.scrollLeft = prevLeft;
+          selStart = preStart;
+          selEnd = preEnd;
+          caretOffset = hitOffset;
+        } else {
+          const prevTop = this.textarea.scrollTop;
+          const prevLeft = this.textarea.scrollLeft;
+          this.textarea.focus({ preventScroll: true });
+          this.textarea.setSelectionRange(hitOffset, hitOffset);
+          this.textarea.scrollTop = prevTop;
+          this.textarea.scrollLeft = prevLeft;
+          this._syncFromCaret({ reason: 'click', panCanvas: false });
+          selStart = hitOffset;
+          selEnd = hitOffset;
+          caretOffset = hitOffset;
+        }
+      }
+
+      this._contextMenuScrollTop = this.textarea.scrollTop;
+      this._contextMenuScrollLeft = this.textarea.scrollLeft;
+      const line1 = offsetToLine(this.lineStarts, caretOffset);
+      this.onContextMenu({
+        clientX,
+        clientY,
+        fromKeyboard: isKeyboard,
+        caretOffset,
+        selStart,
+        selEnd,
+        line: line1,
+        span: this._findSpanForLine(line1),
+        source: 'editor',
+      });
+    });
 
     this.textarea.addEventListener('focus', (e) => {
       if (!this._pointerDownInTextarea) {
@@ -1251,6 +1364,97 @@ export class SourceStudio {
         this.focusLineColumn(line, 1, { scroll: false });
         this._syncFromCaret({ reason: 'click' });
       }
+    });
+
+    this.gutterEl?.addEventListener('contextmenu', (e) => {
+      if (!this.onContextMenu || !this.textarea) return;
+      if ((this.textarea.readOnly || this.textarea.disabled) && !this.textarea.value.length) {
+        return;
+      }
+      if (e.shiftKey && (e.button === 2 || e.ctrlKey)) {
+        return;
+      }
+      e.preventDefault();
+      this._lastContextMenuTs = typeof performance !== 'undefined' ? performance.now() : Date.now();
+      this._closeSuggestPopover();
+      if (this._isRenameOpen()) {
+        this._closeRenamePopover({ restoreFocus: false });
+      }
+
+      const src = this.textarea.value || '';
+      if (!this.lineStarts || this.lineStarts.length === 0) {
+        this.lineStarts = buildLineStartOffsets(src);
+      }
+      const totalLines = Math.max(1, this.lineStarts.length);
+      const row = e.target.closest('[data-line]');
+      let line1 = row ? (Number(row.dataset.line) || 0) : 0;
+      if (!line1) {
+        const { lineHeight, padTop } = this._measureMetrics();
+        const taRect = this.textarea.getBoundingClientRect();
+        const relY = e.clientY - taRect.top + this.textarea.scrollTop - padTop;
+        line1 = clamp(Math.floor(Math.max(0, relY) / (lineHeight || 24)) + 1, 1, totalLines);
+      } else {
+        line1 = clamp(line1, 1, totalLines);
+      }
+
+      const curStart = this.textarea.selectionStart ?? 0;
+      const curEnd = this.textarea.selectionEnd ?? curStart;
+      let selStart = curStart;
+      let selEnd = curEnd;
+      let caretOffset = curStart;
+
+      let keepSelection = false;
+      if (curEnd > curStart) {
+        const sLn = offsetToLine(this.lineStarts, curStart);
+        const eLn = offsetToLine(this.lineStarts, Math.max(curStart, curEnd - 1));
+        if (line1 >= sLn && line1 <= eLn) {
+          keepSelection = true;
+        }
+      }
+
+      if (keepSelection) {
+        this.textarea.focus({ preventScroll: true });
+      } else {
+        const lineIdx = line1 - 1;
+        const ls = this.lineStarts[lineIdx] ?? 0;
+        let le = lineIdx + 1 < this.lineStarts.length ? this.lineStarts[lineIdx + 1] - 1 : src.length;
+        if (le > ls && src.charCodeAt(le - 1) === 13) le -= 1;
+
+        let targetOffset = ls;
+        const analysis = this.symbolIndex.getFileAnalysis(this.filename, src, this.profile);
+        const headerDecl = analysis.declarations.find((d) => d.declKeywordLine === line1 && d.nameToken);
+        if (headerDecl?.nameToken) {
+          targetOffset = clamp(headerDecl.nameToken.start, ls, le);
+        } else {
+          const nonWs = src.slice(ls, le).search(/\S/);
+          if (nonWs > 0) targetOffset = ls + nonWs;
+        }
+
+        const prevTop = this.textarea.scrollTop;
+        const prevLeft = this.textarea.scrollLeft;
+        this.textarea.focus({ preventScroll: true });
+        this.textarea.setSelectionRange(targetOffset, targetOffset);
+        this.textarea.scrollTop = prevTop;
+        this.textarea.scrollLeft = prevLeft;
+        this._syncFromCaret({ reason: 'click', panCanvas: false });
+        selStart = targetOffset;
+        selEnd = targetOffset;
+        caretOffset = targetOffset;
+      }
+
+      this._contextMenuScrollTop = this.textarea.scrollTop;
+      this._contextMenuScrollLeft = this.textarea.scrollLeft;
+      this.onContextMenu({
+        clientX: e.clientX,
+        clientY: e.clientY,
+        fromKeyboard: false,
+        caretOffset,
+        selStart,
+        selEnd,
+        line: line1,
+        span: this._findSpanForLine(line1),
+        source: 'gutter',
+      });
     });
 
     // Outline popover item selection & fallback anchor positioning
@@ -1940,9 +2144,105 @@ export class SourceStudio {
     return null;
   }
 
-  _triggerDefinitionJumpAtCaret() {
-    if (!this.textarea) return false;
-    const caret = this.textarea.selectionStart ?? 0;
+  offsetFromClientPoint(clientX, clientY) {
+    if (!this.textarea) return 0;
+    const src = this.textarea.value || '';
+    if (!src.length) return 0;
+    if (!this.lineStarts || this.lineStarts.length === 0) {
+      this.lineStarts = buildLineStartOffsets(src);
+    }
+    const { lineHeight, padTop, padLeft, charWidth } = this._measureMetrics();
+    const taRect = this.textarea.getBoundingClientRect();
+    const relY = clientY - taRect.top + this.textarea.scrollTop - padTop;
+    const lineIdx = clamp(Math.floor(Math.max(0, relY) / (lineHeight || 24)), 0, this.lineStarts.length - 1);
+    const lineStart = this.lineStarts[lineIdx] ?? 0;
+    let lineEnd = lineIdx + 1 < this.lineStarts.length ? this.lineStarts[lineIdx + 1] - 1 : src.length;
+    if (lineEnd > lineStart && src.charCodeAt(lineEnd - 1) === 13) {
+      lineEnd -= 1;
+    }
+    if (lineEnd <= lineStart) return lineStart;
+
+    if (
+      this._mirrorTextNode &&
+      this._mirrorTextNode.length > 0 &&
+      typeof Range === 'function' &&
+      lineStart >= this._winStartOffset &&
+      lineEnd <= this._winEndOffset
+    ) {
+      try {
+        const winStart = this._winStartOffset;
+        const textLen = this._mirrorTextNode.length;
+        const rng = new Range();
+        let lo = lineStart;
+        let hi = lineEnd;
+        let measuredAny = false;
+        while (lo < hi) {
+          const mid = (lo + hi) >>> 1;
+          const code = src.charCodeAt(mid);
+          const charSpan = (code >= 0xd800 && code <= 0xdbff && mid + 1 < lineEnd) ? 2 : 1;
+          const rStart = clamp(mid - winStart, 0, textLen);
+          const rEnd = clamp(mid + charSpan - winStart, rStart, textLen);
+          if (rEnd <= rStart) break;
+          rng.setStart(this._mirrorTextNode, rStart);
+          rng.setEnd(this._mirrorTextNode, rEnd);
+          const rect = rng.getBoundingClientRect();
+          if (rect.width === 0 && rect.height === 0 && rect.left === 0 && rect.top === 0) {
+            measuredAny = false;
+            break;
+          }
+          measuredAny = true;
+          const midX = (rect.left + rect.right) * 0.5;
+          if (clientX < midX) {
+            hi = mid;
+          } else {
+            lo = Math.min(lineEnd, mid + charSpan);
+          }
+        }
+        if (measuredAny) {
+          if (lo > lineStart && lo < lineEnd) {
+            const loCode = src.charCodeAt(lo);
+            if (loCode >= 0xdc00 && loCode <= 0xdfff) lo -= 1;
+          }
+          return clamp(lo, lineStart, lineEnd);
+        }
+      } catch {
+        // Fall back to monospace column calculation below
+      }
+    }
+
+    const targetCol = Math.max(0, (clientX - taRect.left + this.textarea.scrollLeft - padLeft) / (charWidth || 9.6));
+    let col = 0;
+    let pos = lineStart;
+    while (pos < lineEnd) {
+      const cp = src.codePointAt(pos);
+      const step = cp > 0xffff ? 2 : 1;
+      let w = 1;
+      if (cp === 9) {
+        w = 2 - (col % 2);
+      } else if (
+        (cp >= 0x1100 && cp <= 0x115f) ||
+        (cp >= 0x2e80 && cp <= 0xa4cf && cp !== 0x303f) ||
+        (cp >= 0xac00 && cp <= 0xd7a3) ||
+        (cp >= 0xf900 && cp <= 0xfaff) ||
+        (cp >= 0xfe10 && cp <= 0xfe6f) ||
+        (cp >= 0xff00 && cp <= 0xff60) ||
+        (cp >= 0xffe0 && cp <= 0xffe6)
+      ) {
+        w = 2;
+      }
+      if (targetCol < col + w * 0.5) {
+        return pos;
+      }
+      col += w;
+      pos += step;
+    }
+    return lineEnd;
+  }
+
+  resolveDefinitionAtOffset(caretOffset = this.textarea?.selectionStart ?? 0) {
+    if (!this.textarea) return null;
+    const src = this.textarea.value || '';
+    const caret = clamp(caretOffset, 0, src.length);
     const pos = offsetToLineCol(this.lineStarts, caret);
 
     const imp =
@@ -1950,13 +2250,110 @@ export class SourceStudio {
         (it) => it.resolvedPath && caret >= it.startOffset && caret <= it.endOffset,
       ) || this.resolvedImports.find((it) => it.line === pos.line && it.resolvedPath);
     if (imp) {
-      this.onOpenImportPath(imp.resolvedPath);
-      return true;
+      return {
+        kind: 'import',
+        path: imp.resolvedPath,
+        line: imp.line,
+      };
     }
 
-    const symRef = this._resolveSymbolAtOffset(this.textarea.value, caret);
+    const symRef = this._resolveSymbolAtOffset(src, caret);
     if (symRef) {
-      this.onJumpTheoremRef(symRef);
+      let isSelfDeclLine = Boolean(!symRef.filePath && symRef.startLine === pos.line);
+      if (!isSelfDeclLine && !symRef.filePath) {
+        const analysis = this.symbolIndex.getFileAnalysis(this.filename, src, this.profile);
+        isSelfDeclLine = analysis.declarations.some(
+          (d) =>
+            d.nameToken &&
+            caret >= d.nameToken.start &&
+            caret <= d.nameToken.end &&
+            matchesTheoremName(d.shortName, symRef.name),
+        );
+      }
+      return {
+        kind: 'symbol',
+        ref: symRef,
+        isSelfDeclLine,
+      };
+    }
+    return null;
+  }
+
+  peekRenamePlanAtOffset(caretOffset = this.textarea?.selectionStart ?? 0) {
+    if (!this.textarea) return { canRename: false, reason: '' };
+    return planSymbolRename({
+      source: this.textarea.value,
+      caretOffset: clamp(caretOffset, 0, this.textarea.value.length),
+      filePath: this.filename,
+      profile: this.profile,
+      forest: this.getForest(),
+      workspaceFiles: this.getWorkspaceFiles(),
+      symbolIndex: this.symbolIndex,
+    });
+  }
+
+  getIssueSummary() {
+    const issues = this._collectIssues();
+    let errorCount = 0;
+    let holeCount = 0;
+    let warningCount = 0;
+    for (const it of issues) {
+      if (it.kind === 'error') errorCount++;
+      else if (it.kind === 'hole') holeCount++;
+      else warningCount++;
+    }
+    return {
+      total: issues.length,
+      errorCount,
+      holeCount,
+      warningCount,
+    };
+  }
+
+  triggerCompletions() {
+    if (!this.textarea || this.textarea.readOnly || this.textarea.disabled) return;
+    this.textarea.focus({ preventScroll: true });
+    this._openCompletions({ manual: true });
+  }
+
+  toggleCommentSelection(rangeOverride = null) {
+    if (!this.textarea || this.textarea.readOnly || this.textarea.disabled) return;
+    this._closeSuggestPopover();
+    const val = this.textarea.value;
+    const selStart = rangeOverride && typeof rangeOverride.selStart === 'number'
+      ? clamp(rangeOverride.selStart, 0, val.length)
+      : this.textarea.selectionStart;
+    const selEnd = rangeOverride && typeof rangeOverride.selEnd === 'number'
+      ? clamp(Math.max(selStart, rangeOverride.selEnd), 0, val.length)
+      : this.textarea.selectionEnd;
+    this.textarea.focus({ preventScroll: true });
+    const res = toggleSourceComments(val, selStart, selEnd, this.profile);
+    if (res.text !== val) {
+      this._applyProgrammaticEdit(
+        res.replaceStart,
+        res.replaceEnd,
+        res.insertText,
+        res.selectionStart,
+        res.selectionEnd,
+      );
+    }
+  }
+
+  replaceRangeUndoable(replaceStart, replaceEnd, insertText, finalSelStart = replaceStart + insertText.length, finalSelEnd = finalSelStart) {
+    if (!this.textarea || this.textarea.readOnly || this.textarea.disabled) return;
+    this.textarea.focus({ preventScroll: true });
+    this._applyProgrammaticEdit(replaceStart, replaceEnd, insertText, finalSelStart, finalSelEnd);
+  }
+
+  _triggerDefinitionJumpAtCaret() {
+    const target = this.resolveDefinitionAtOffset(this.textarea?.selectionStart ?? 0);
+    if (!target) return false;
+    if (target.kind === 'import') {
+      this.onOpenImportPath(target.path);
+      return true;
+    }
+    if (target.kind === 'symbol' && target.ref) {
+      this.onJumpTheoremRef(target.ref);
       return true;
     }
     return false;

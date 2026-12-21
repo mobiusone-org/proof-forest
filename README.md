@@ -106,6 +106,7 @@ docker compose -f deploy/proxy-auth/compose.yaml up -d --build
 | `PROOF_FOREST_PROXY_USER_HEADER` | `X-Forwarded-User` | Header carrying the authenticated user ID in `proxy` mode |
 | `PROOF_FOREST_PROXY_DISPLAY_HEADER` | *(empty)* | Optional header carrying a human-readable display handle (`ownerLabel`) in `proxy` mode (e.g., `X-Forwarded-Preferred-Username`) |
 | `PROOF_FOREST_AUTH_LOGIN_URL` / `PROOF_FOREST_AUTH_LOGOUT_URL` | *(empty)* | Optional sign-in / sign-out navigation URLs in `proxy` mode (`/path` or `https://...`, e.g., `/oauth2/sign_in`) |
+| `PROOF_FOREST_UI_EXTENSION_URL` | *(empty)* | Optional same-origin UI extension ES module path exposed in `/api/status` (e.g., `/ext/integration.js`, preserving `script-src 'self'`) |
 | `PROOF_FOREST_ALLOW_PUBLIC_PLAYGROUND` | `false` | Allow unauthenticated visitors in `proxy` mode to run the stateless playground on built-in samples and `public` links (`false` still permits zero-compute static viewing of `public` links) |
 | `PROOF_FOREST_ALLOW_PUBLIC_LISTING` / `PROOF_FOREST_MAX_PUBLIC_LISTED` | `true` / `100` | Allow Server Portal sharing (`members` and `public` visibility) in shared modes (`false` restricts to `private` for courses/exams) and cap listed portal workspaces |
 | `PROOF_FOREST_ALLOW_INSECURE_NONE` / `PROOF_FOREST_ALLOW_INSECURE_HTTP` | `false` | Explicit opt-ins for `AUTH_MODE=none` on non-loopback bindings or plain HTTP on non-loopback `proxy` requests |

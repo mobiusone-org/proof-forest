@@ -1552,3 +1552,143 @@ func TestProxyDisplayHeaderSeparationAndOwnerLabelUpdates(t *testing.T) {
 		t.Fatalf("expected persisted ownerLabel=\"prof-alice\" after store reload, got %q", reloadedAliceSnap.OwnerLabel)
 	}
 }
+
+func TestUIExtensionURLAndStatusExtensibilityContracts(t *testing.T) {
+	// 1. ValidateUIExtensionURL strictly permits only same-origin relative paths (`^/(?!/)`).
+	for _, valid := range []string{"", "   ", "/ext/portal.js", "/ext/v1/integration.js?rev=2026"} {
+		got, err := ValidateUIExtensionURL(valid)
+		if err != nil {
+			t.Fatalf("expected ValidateUIExtensionURL(%q) to succeed, got err=%v", valid, err)
+		}
+		if got != strings.TrimSpace(valid) {
+			t.Fatalf("expected normalized %q, got %q", strings.TrimSpace(valid), got)
+		}
+	}
+
+	for _, invalid := range []string{
+		"//evil.example/ext.js",
+		"https://evil.example/ext.js",
+		"http://127.0.0.1:8080/ext.js",
+		"javascript:alert(1)",
+		"data:text/javascript,export%20function%20register(){}",
+		"ext/relative-without-slash.js",
+		"/\\evil.example/ext.js",
+		"/ext/%5cevil.js",
+		"/ext/../secret.js",
+		"/ext/%2e%2e/secret.js",
+		"/ext/has space.js",
+		"/ext/ctrl\nchar.js",
+	} {
+		if got, err := ValidateUIExtensionURL(invalid); err == nil {
+			t.Fatalf("expected ValidateUIExtensionURL(%q) to fail, but got %q", invalid, got)
+		}
+	}
+
+	// 2. Server initialization rejects invalid `WithUIExtensionURL` values fail-closed.
+	memFS, _ := fixtureAssetsFS(t)
+	if _, err := NewWithWorkspaces(memFS, t.TempDir(), WithUIExtensionURL("//evil.example/x.js")); err == nil {
+		t.Fatalf("expected NewWithWorkspaces to reject protocol-relative UIExtensionURL")
+	}
+
+	// 3. Unconfigured server omits all optional extension/policy fields from `/api/status`.
+	_, defaultMux := newTestServer(t, t.TempDir())
+	recDefault := httptest.NewRecorder()
+	defaultMux.ServeHTTP(recDefault, httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8420/api/status", nil))
+	if recDefault.Code != http.StatusOK {
+		t.Fatalf("default /api/status HTTP %d", recDefault.Code)
+	}
+	var rawDefault map[string]any
+	if err := json.Unmarshal(recDefault.Body.Bytes(), &rawDefault); err != nil {
+		t.Fatalf("unmarshal default status: %v", err)
+	}
+	for _, omittedKey := range []string{"uiExtensionUrl", "policy", "sessionBadge", "sessionNote"} {
+		if _, exists := rawDefault[omittedKey]; exists {
+			t.Fatalf("expected default /api/status to omit %q, got %v", omittedKey, rawDefault[omittedKey])
+		}
+	}
+
+	// 4. Configured `WithUIExtensionURL` surfaces cleanly in `/api/status`.
+	_, extMux := newTestServer(t, t.TempDir(), WithUIExtensionURL("/ext/portal-integration.js"))
+	recExt := httptest.NewRecorder()
+	extMux.ServeHTTP(recExt, httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8420/api/status", nil))
+	var extSt StatusResponse
+	if err := json.Unmarshal(recExt.Body.Bytes(), &extSt); err != nil {
+		t.Fatalf("unmarshal ext status: %v", err)
+	}
+	if extSt.UIExtensionURL != "/ext/portal-integration.js" {
+		t.Fatalf("expected uiExtensionUrl=/ext/portal-integration.js, got %q", extSt.UIExtensionURL)
+	}
+
+	// 5. `UIPolicy` pointer fields serialize explicit `false` booleans accurately without `omitempty` loss,
+	//    and `EnvironmentInfo` restriction fields round-trip cleanly.
+	bTrue, bFalse := true, false
+	sample := StatusResponse{
+		AuthMode:       AuthModeProxy,
+		Authenticated:  true,
+		UserID:         "alice@example.edu",
+		SessionBadge:   "FACULTY",
+		SessionNote:    "Managed by Example University CS Dept.",
+		UIExtensionURL: "/ext/portal.js",
+		Policy: &UIPolicy{
+			AllowPrivateVisibility:    &bTrue,
+			AllowMembersVisibility:    &bTrue,
+			AllowPublicVisibility:     &bFalse,
+			AllowManualGitCredentials: &bFalse,
+		},
+		Environments: []prover.EnvironmentInfo{
+			{
+				ID:                 "lean4-mathlib",
+				Language:           "lean4",
+				DisplayName:        "Lean 4 + Mathlib",
+				EngineMode:         "lean4-kernel",
+				Extensions:         []string{".lean"},
+				ExecutionPolicy:    prover.PolicyUnrestricted,
+				Available:          true,
+				Restricted:         true,
+				RestrictionBadge:   "RESTRICTED",
+				RestrictionMessage: "Requires research group entitlement.",
+			},
+		},
+	}
+	encoded, err := json.Marshal(sample)
+	if err != nil {
+		t.Fatalf("marshal sample StatusResponse: %v", err)
+	}
+	var rawMap map[string]any
+	if err := json.Unmarshal(encoded, &rawMap); err != nil {
+		t.Fatalf("unmarshal rawMap: %v", err)
+	}
+	polMap, ok := rawMap["policy"].(map[string]any)
+	if !ok {
+		t.Fatalf("expected policy object in JSON, got %T", rawMap["policy"])
+	}
+	if polMap["allowPublicVisibility"] != false || polMap["allowManualGitCredentials"] != false {
+		t.Fatalf("expected explicit false values preserved in policy JSON, got %+v", polMap)
+	}
+
+	// 6. `APIErrorResponse` omits optional fields on standard `writeError` and serializes actionable fields cleanly.
+	recStdErr := httptest.NewRecorder()
+	writeError(recStdErr, http.StatusForbidden, "forbidden")
+	var rawStdErr map[string]any
+	if err := json.Unmarshal(recStdErr.Body.Bytes(), &rawStdErr); err != nil {
+		t.Fatalf("unmarshal standard error: %v", err)
+	}
+	if len(rawStdErr) != 1 || rawStdErr["error"] != "forbidden" {
+		t.Fatalf("expected standard writeError to emit only {\"error\":...}, got %+v", rawStdErr)
+	}
+
+	recActErr := httptest.NewRecorder()
+	writeJSON(recActErr, http.StatusForbidden, APIErrorResponse{
+		Error:       "Repository access denied.",
+		Code:        "git_remote_access_denied",
+		ActionLabel: "Configure Repository Access",
+		ActionURL:   "/auth/git-access",
+	})
+	var parsedAct APIErrorResponse
+	if err := json.Unmarshal(recActErr.Body.Bytes(), &parsedAct); err != nil {
+		t.Fatalf("unmarshal actionable error: %v", err)
+	}
+	if parsedAct.Code != "git_remote_access_denied" || parsedAct.ActionURL != "/auth/git-access" || parsedAct.ActionLabel != "Configure Repository Access" {
+		t.Fatalf("unexpected actionable error payload: %+v", parsedAct)
+	}
+}

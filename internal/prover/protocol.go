@@ -70,16 +70,20 @@ type Capabilities struct {
 
 // EnvironmentInfo describes a selectable prover runtime environment (engine, version, variant, policy, capabilities).
 // Safe to expose directly in `/api/status` (contains no internal URLs, filesystem paths, or slot counts).
+// `Restricted`, `RestrictionBadge`, and `RestrictionMessage` are optional session/gateway-decorated fields for `/api/status`.
 type EnvironmentInfo struct {
-	ID              string       `json:"id"`
-	Language        string       `json:"language"`
-	DisplayName     string       `json:"displayName"`
-	EngineVersion   string       `json:"engineVersion,omitempty"`
-	EngineMode      string       `json:"engineMode"`
-	Extensions      []string     `json:"extensions"`
-	ExecutionPolicy string       `json:"executionPolicy"` // "proof-only" | "unrestricted"
-	Capabilities    Capabilities `json:"capabilities"`
-	Available       bool         `json:"available"`
+	ID                 string       `json:"id"`
+	Language           string       `json:"language"`
+	DisplayName        string       `json:"displayName"`
+	EngineVersion      string       `json:"engineVersion,omitempty"`
+	EngineMode         string       `json:"engineMode"`
+	Extensions         []string     `json:"extensions"`
+	ExecutionPolicy    string       `json:"executionPolicy"` // "proof-only" | "unrestricted"
+	Capabilities       Capabilities `json:"capabilities"`
+	Available          bool         `json:"available"`
+	Restricted         bool         `json:"restricted,omitempty"`
+	RestrictionBadge   string       `json:"restrictionBadge,omitempty"`
+	RestrictionMessage string       `json:"restrictionMessage,omitempty"`
 }
 
 // WorkerInfoResponse is the wire payload returned by `GET /v1/info` and `GET /healthz`.

@@ -106,6 +106,7 @@ docker compose -f deploy/proxy-auth/compose.yaml up -d --build
 | `PROOF_FOREST_PROXY_USER_HEADER` | `X-Forwarded-User` | `proxy` モードで認証済みユーザ ID を受け取るヘッダ名 |
 | `PROOF_FOREST_PROXY_DISPLAY_HEADER` | *(空)* | `proxy` モードでポータル共有時の公開表示名（`ownerLabel`）を受け取る任意のヘッダ名（例：`X-Forwarded-Preferred-Username`） |
 | `PROOF_FOREST_AUTH_LOGIN_URL` / `PROOF_FOREST_AUTH_LOGOUT_URL` | *(空)* | `proxy` モードでのサインイン／サインアウト遷移先 URL（`/path` または `https://...`、例：`/oauth2/sign_in`） |
+| `PROOF_FOREST_UI_EXTENSION_URL` | *(空)* | `/api/status` で公開する任意の同一オリジン UI 拡張 ES モジュール相対パス（例：`/ext/integration.js`、`script-src 'self'` を維持） |
 | `PROOF_FOREST_ALLOW_PUBLIC_PLAYGROUND` | `false` | `proxy` モードで未ログイン訪問者にも組み込みサンプルのプレイグラウンド試用と `public` リンク上での一時検証を許可（`false` でも `public` リンクのワーカー起動ゼロ静的閲覧は可能） |
 | `PROOF_FOREST_ALLOW_PUBLIC_LISTING` / `PROOF_FOREST_MAX_PUBLIC_LISTED` | `true` / `100` | 共有モードでのサーバ内ポータル共有（`members` / `public`）の許可（講義・試験等で `false` にすると `private` のみに制限）とポータル掲載上限 |
 | `PROOF_FOREST_ALLOW_INSECURE_NONE` / `PROOF_FOREST_ALLOW_INSECURE_HTTP` | `false` | 非ループバックでの `AUTH_MODE=none` 許可 ／ 非ループバック `proxy` での平文 HTTP 許可 |

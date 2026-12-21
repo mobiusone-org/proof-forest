@@ -77,6 +77,7 @@ func main() {
 	proxyDisplayHeader := flag.String("proxy-display-header", "", "Optional display-name header trusted in proxy mode for owner labels, e.g. X-Forwarded-Preferred-Username (or set PROOF_FOREST_PROXY_DISPLAY_HEADER)")
 	authLoginURLFlag := flag.String("auth-login-url", "", "Optional sign-in navigation URL in proxy mode (e.g. /oauth2/sign_in, or set PROOF_FOREST_AUTH_LOGIN_URL)")
 	authLogoutURLFlag := flag.String("auth-logout-url", "", "Optional sign-out navigation URL in proxy mode (e.g. /oauth2/sign_out, or set PROOF_FOREST_AUTH_LOGOUT_URL)")
+	uiExtensionURLFlag := flag.String("ui-extension-url", "", "Optional same-origin UI extension ES module path, e.g. /ext/integration.js (or set PROOF_FOREST_UI_EXTENSION_URL)")
 	allowPublicPlayground := flag.Bool("allow-public-playground", false, "Allow unauthenticated stateless playground access in proxy mode (or set PROOF_FOREST_ALLOW_PUBLIC_PLAYGROUND=1)")
 	allowPublicListingFlag := flag.String("allow-public-listing", "", "Allow server-wide public workspace listing in shared auth modes (true|false, default true, or set PROOF_FOREST_ALLOW_PUBLIC_LISTING)")
 	allowUnrestrictedWorkers := flag.Bool("allow-unrestricted-workers", false, "Allow isolated unrestricted prover workers (e.g. Mathlib, Rocq) in self-hosted proxy or local mode (or set PROOF_FOREST_ALLOW_UNRESTRICTED_WORKERS=1)")
@@ -127,6 +128,10 @@ func main() {
 	validatedMode, validatedAuthCfg, mErr := server.ValidateStartupConfig(rawMode, effectiveBindAddr, rawAllowedHosts, authCfg)
 	if mErr != nil {
 		log.Fatalf("invalid server configuration: %v", mErr)
+	}
+	uiExtensionURL, uiExtErr := server.ValidateUIExtensionURL(firstNonEmpty(*uiExtensionURLFlag, "PROOF_FOREST_UI_EXTENSION_URL"))
+	if uiExtErr != nil {
+		log.Fatalf("invalid PROOF_FOREST_UI_EXTENSION_URL / -ui-extension-url: %v", uiExtErr)
 	}
 	authenticator, aErr := server.NewAuthenticator(validatedAuthCfg)
 	if aErr != nil {
@@ -225,6 +230,7 @@ func main() {
 		server.WithProverRegistry(reg),
 		server.WithQueueConfig(queueCfg),
 		server.WithVCSConfig(vcsCfg),
+		server.WithUIExtensionURL(uiExtensionURL),
 	)
 	if err != nil {
 		log.Fatalf("failed to initialize workspaces directory %q: %v", wsRoot, err)

@@ -4,11 +4,196 @@
 const DEFAULT_TIMEOUT_MS = 30_000;
 const ELABORATE_TIMEOUT_MS = 65_000;
 
+let apiErrorObserver = null;
+
+export function setApiErrorObserver(fn) {
+  apiErrorObserver = typeof fn === 'function' ? fn : null;
+}
+
+export function isLoopbackHostname(hostname = '') {
+  const clean = String(hostname || '').trim().toLowerCase().replace(/^\[|\]$/g, '');
+  return clean === 'localhost' || clean === '127.0.0.1' || clean === '::1' || clean.startsWith('127.');
+}
+
+function hasControlOrBackslash(str) {
+  for (let i = 0; i < str.length; i++) {
+    const c = str.charCodeAt(i);
+    if (c <= 0x20 || c === 0x7f || c === 0x5c) return true;
+  }
+  return false;
+}
+
+function isSameTupleOrigin(candidateUrl, trustedOriginStr) {
+  if (!trustedOriginStr || trustedOriginStr === 'null' || !/^https?:\/\//i.test(trustedOriginStr)) {
+    return false;
+  }
+  if ('Origin' in globalThis) {
+    try {
+      return Origin.from(candidateUrl).isSameOrigin(Origin.from(trustedOriginStr));
+    } catch {
+      return false;
+    }
+  }
+  return candidateUrl.origin !== 'null' && candidateUrl.origin === trustedOriginStr;
+}
+
+/**
+ * Validates that `raw` is a strict same-origin relative path (`^/(?!/)`) with no scheme,
+ * protocol-relative `//`, backslashes (literal or `%5c`), control characters, or `..` segments.
+ */
+export function validateSameOriginRelativePath(raw, loc = globalThis.location) {
+  if (typeof raw !== 'string') return '';
+  const trimmed = raw.trim();
+  if (!trimmed || !trimmed.startsWith('/') || trimmed.startsWith('//')) return '';
+  if (hasControlOrBackslash(trimmed) || /%5c/i.test(trimmed)) return '';
+
+  const baseOrigin =
+    loc?.origin && loc.origin !== 'null' && /^https?:\/\//i.test(loc.origin)
+      ? loc.origin
+      : 'https://proof-forest.internal';
+
+  try {
+    const parsed = new URL(trimmed, baseOrigin);
+    if (!isSameTupleOrigin(parsed, baseOrigin)) return '';
+    if (decodeURIComponent(parsed.pathname).includes('\\')) return '';
+    const qIdx = trimmed.search(/[?#]/);
+    const rawPath = qIdx >= 0 ? trimmed.slice(0, qIdx) : trimmed;
+    if (rawPath.split('/').includes('..') || decodeURIComponent(rawPath).split('/').includes('..')) {
+      return '';
+    }
+    return trimmed;
+  } catch {
+    return '';
+  }
+}
+
+/**
+ * Validates an actionable remediation URL from an error response, permitting only same-origin
+ * relative paths (`^/(?!/)`) or explicit `https://` URLs (plus `http://` strictly on loopback hosts).
+ * Rejects `javascript:`, `data:`, `vbscript:`, protocol-relative `//`, userinfo, and backslashes.
+ */
+export function sanitizeActionUrl(raw, loc = globalThis.location) {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed || hasControlOrBackslash(trimmed)) return null;
+
+  if (trimmed.startsWith('/')) {
+    const rel = validateSameOriginRelativePath(trimmed, loc);
+    return rel ? { href: rel, external: false } : null;
+  }
+
+  try {
+    const parsed = new URL(trimmed);
+    if (!parsed.hostname || parsed.username || parsed.password || parsed.origin === 'null') {
+      return null;
+    }
+    const proto = parsed.protocol.toLowerCase();
+    if (proto !== 'https:' && !(proto === 'http:' && isLoopbackHostname(parsed.hostname))) {
+      return null;
+    }
+    return {
+      href: parsed.toString(),
+      external: !isSameTupleOrigin(parsed, loc?.origin),
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function createActionableErrorLink(
+  err,
+  { className = 'flat-btn compact primary error-banner-action', onBeforeNavigate = null, onClick = null } = {},
+) {
+  if (!err || typeof err !== 'object' || !err.actionUrl || !err.actionLabel) return null;
+  const link = document.createElement('a');
+  link.className = className;
+  link.href = err.actionUrl;
+  link.textContent = err.actionLabel;
+  if (err.actionExternal) {
+    link.target = '_blank';
+    link.rel = 'noopener noreferrer';
+  }
+  if (typeof onBeforeNavigate === 'function' || typeof onClick === 'function') {
+    link.addEventListener('click', () => {
+      if (!err.actionExternal && typeof onBeforeNavigate === 'function') {
+        try { onBeforeNavigate(); } catch {}
+      }
+      if (typeof onClick === 'function') {
+        try { onClick(); } catch {}
+      }
+    });
+  }
+  return link;
+}
+
+/**
+ * Safely populates a `.server-error-banner` (or inline error container) using DOM nodes
+ * (`textContent` + validated `<a>`) without `innerHTML`, optionally rendering an actionable link.
+ */
+export function renderActionableErrorBanner(
+  bannerEl,
+  errOrMessage,
+  {
+    isSuccess = false,
+    onBeforeNavigate = null,
+    onActionClick = null,
+    actionClassName = 'flat-btn compact primary error-banner-action',
+  } = {},
+) {
+  if (!bannerEl) return false;
+  if (!errOrMessage || (typeof errOrMessage === 'object' && errOrMessage.handled)) {
+    bannerEl.hidden = true;
+    bannerEl.classList.remove('is-success', 'has-action');
+    bannerEl.replaceChildren();
+    return false;
+  }
+
+  const msg = typeof errOrMessage === 'string'
+    ? errOrMessage
+    : (errOrMessage.message || 'Request failed');
+  if (!msg) {
+    bannerEl.hidden = true;
+    bannerEl.classList.remove('is-success', 'has-action');
+    bannerEl.replaceChildren();
+    return false;
+  }
+
+  bannerEl.classList.toggle('is-success', Boolean(isSuccess));
+  const link = !isSuccess
+    ? createActionableErrorLink(errOrMessage, {
+        className: actionClassName,
+        onBeforeNavigate,
+        onClick: onActionClick,
+      })
+    : null;
+
+  if (link) {
+    const textSpan = document.createElement('span');
+    textSpan.className = 'error-banner-text';
+    textSpan.textContent = msg;
+    bannerEl.classList.add('has-action');
+    bannerEl.replaceChildren(textSpan, link);
+  } else {
+    bannerEl.classList.remove('has-action');
+    bannerEl.replaceChildren(msg);
+  }
+  bannerEl.hidden = false;
+  return true;
+}
+
 export class ApiError extends Error {
   constructor(message, status = 0, options = undefined) {
-    super(message, options);
+    super(message, options?.cause !== undefined ? { cause: options.cause } : undefined);
     this.name = 'ApiError';
     this.status = status;
+    this.code = typeof options?.code === 'string' ? options.code.trim() : '';
+    const sanitizedAction = sanitizeActionUrl(options?.actionUrl);
+    const rawLabel = typeof options?.actionLabel === 'string' ? options.actionLabel.trim() : '';
+    this.actionUrl = sanitizedAction && rawLabel ? sanitizedAction.href : '';
+    this.actionLabel = this.actionUrl ? rawLabel : '';
+    this.actionExternal = Boolean(this.actionUrl && sanitizedAction?.external);
+    this.details = options?.details && typeof options.details === 'object' ? options.details : null;
+    this.handled = false;
   }
 }
 
@@ -26,12 +211,22 @@ async function sendRequest(
     signal = undefined,
     timeoutMessage = '',
     failureMessage = 'Network request failed',
+    silent = false,
   } = {},
 ) {
   const timeoutSignal = AbortSignal.timeout(timeoutMs);
   const fetchSignal = signal
     ? (typeof AbortSignal.any === 'function' ? AbortSignal.any([signal, timeoutSignal]) : signal)
     : timeoutSignal;
+
+  const notifyError = (apiErr) => {
+    if (!silent && apiErrorObserver && apiErr instanceof ApiError) {
+      try {
+        apiErrorObserver(apiErr, { url, method });
+      } catch {}
+    }
+    return apiErr;
+  };
 
   try {
     const resp = await fetch(url, {
@@ -46,31 +241,38 @@ async function sendRequest(
       data = await resp.json();
     } catch (parseErr) {
       if (!resp.ok) {
-        throw new ApiError(`HTTP ${resp.status} for ${url}`, resp.status, { cause: parseErr });
+        throw notifyError(new ApiError(`HTTP ${resp.status} for ${url}`, resp.status, { cause: parseErr }));
       }
-      throw new ApiError(`Invalid JSON response from ${url}`, resp.status, { cause: parseErr });
+      throw notifyError(new ApiError(`Invalid JSON response from ${url}`, resp.status, { cause: parseErr }));
     }
 
     if (!resp.ok || data?.error) {
-      throw new ApiError(data?.error || `HTTP ${resp.status}`, resp.status);
+      throw notifyError(
+        new ApiError(data?.error || `HTTP ${resp.status}`, resp.status, {
+          code: data?.code,
+          actionLabel: data?.actionLabel,
+          actionUrl: data?.actionUrl,
+          details: data && typeof data === 'object' ? data : null,
+        }),
+      );
     }
     return data;
   } catch (err) {
     if (err instanceof ApiError) throw err;
     if (err?.name === 'TimeoutError') {
       const msg = timeoutMessage || `Request timed out after ${Math.round(timeoutMs / 1000)}s`;
-      throw new ApiError(msg, 504, { cause: err });
+      throw notifyError(new ApiError(msg, 504, { cause: err }));
     }
     if (err?.name === 'AbortError') {
       throw err;
     }
-    throw new ApiError(err?.message || failureMessage, 0, { cause: err });
+    throw notifyError(new ApiError(err?.message || failureMessage, 0, { cause: err }));
   }
 }
 
 export async function requestJSON(
   url,
-  { method = 'GET', body = undefined, timeoutMs = DEFAULT_TIMEOUT_MS, signal = undefined } = {},
+  { method = 'GET', body = undefined, timeoutMs = DEFAULT_TIMEOUT_MS, signal = undefined, silent = false } = {},
 ) {
   const headers = {};
   let serializedBody;
@@ -84,6 +286,7 @@ export async function requestJSON(
     body: serializedBody,
     timeoutMs,
     signal,
+    silent,
   });
 }
 
@@ -208,8 +411,8 @@ export const api = {
       timeoutMs: ELABORATE_TIMEOUT_MS,
       body: payload,
     }),
-  getWorkspaceGitStatus: (wsId) =>
-    requestJSON(`/api/workspaces/${encodeURIComponent(wsId)}/git/status`),
+  getWorkspaceGitStatus: (wsId, { silent = false } = {}) =>
+    requestJSON(`/api/workspaces/${encodeURIComponent(wsId)}/git/status`, { silent }),
   initWorkspaceGit: (wsId, payload = {}) =>
     requestJSON(`/api/workspaces/${encodeURIComponent(wsId)}/git/init`, {
       method: 'POST',
@@ -248,7 +451,8 @@ export const api = {
       timeoutMs: ELABORATE_TIMEOUT_MS,
       body: { paths },
     }),
-  listGitCredentials: () => requestJSON('/api/git/credentials'),
+  listGitCredentials: ({ silent = false } = {}) =>
+    requestJSON('/api/git/credentials', { silent }),
   upsertGitCredential: (payload) =>
     requestJSON('/api/git/credentials', {
       method: 'PUT',

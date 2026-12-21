@@ -277,6 +277,8 @@
             <span class="settings-pop-title">Prover Environment</span>
           </div>
           <div id="prover-env-list" class="prover-env-list" role="group" aria-label="Prover environments"></div>
+          <p id="prover-pop-note" class="settings-pop-note prover-restriction-note" hidden></p>
+          <div data-ext-slot="prover:footer" class="ext-slot ext-slot-prover-footer" hidden></div>
         </div>
       </div>
 
@@ -295,6 +297,8 @@
               <span id="btn-ws-new-blank-label">Blank Project</span>
             </button>
           </div>
+
+          <div data-ext-slot="workspace:banner" class="ext-slot ext-slot-block" hidden></div>
 
           <div id="ws-access-panel" class="ws-access-panel" hidden>
             <div id="ws-readonly-banner" class="ws-readonly-banner" hidden>
@@ -323,7 +327,7 @@
                 </div>
                 <div class="ws-vis-radios">
                   <input type="radio" id="ws-vis-private" name="ws-visibility" value="private" class="sr-only" checked>
-                  <label for="ws-vis-private" class="ws-vis-pill">Private</label>
+                  <label for="ws-vis-private" id="ws-vis-private-pill" class="ws-vis-pill">Private</label>
                   <input type="radio" id="ws-vis-members" name="ws-visibility" value="members" class="sr-only">
                   <label for="ws-vis-members" id="ws-vis-members-pill" class="ws-vis-pill">Members</label>
                   <input type="radio" id="ws-vis-public" name="ws-visibility" value="public" class="sr-only">
@@ -434,6 +438,8 @@
       </div>
 
       <div class="topbar-actions">
+        <div data-ext-slot="topbar:status" class="ext-slot ext-slot-topbar" hidden></div>
+
         <div class="layout-switch" id="layout-switch" role="group" aria-label="Workspace view mode" title="View: Board First · Click for Code (Cmd/Ctrl + \)">
           <button type="button" id="btn-layout-board" class="layout-switch-btn" aria-pressed="true">
             <svg class="ui-icon" width="14" height="14" aria-hidden="true"><use href="#ico-board"></use></svg>
@@ -498,6 +504,7 @@
             <span id="session-user-id" class="session-user-id"></span>
           </div>
           <p id="session-pop-note" class="settings-pop-note">Single-user local mode — workspaces save directly to disk.</p>
+          <div data-ext-slot="session:body" class="ext-slot ext-slot-block" hidden></div>
           <div id="session-pop-actions" class="session-pop-actions" hidden>
             <button type="button" id="btn-session-git-creds" class="flat-btn compact" hidden>
               <svg class="ui-icon" width="12" height="12" aria-hidden="true"><use href="#ico-key"></use></svg>
@@ -508,6 +515,8 @@
         </div>
       </div>
     </header>
+
+    <div id="global-error-banner" class="server-error-banner global-error-banner" role="alert" hidden></div>
 
     <!-- Main 3-Pane Workspace: Slim Left File Explorer + Infinite Canvas + Right Inspector & Editor -->
     <main class="workspace-layout" id="workspace-layout">
@@ -901,6 +910,7 @@
         <div id="inspector-body" class="inspector-body">
           <p class="empty-hint">Loading workspace…</p>
         </div>
+        <div data-ext-slot="inspector:footer" class="ext-slot ext-slot-inspector-footer" hidden></div>
       </section>
 
       <!-- Horizontal Splitter between Inspector and Secondary Pane (Proof Source or Whiteboard) -->
@@ -1263,6 +1273,7 @@
           <div id="help-math-grid" class="math-abbrev-grid"></div>
         </div>
       </div>
+      <div data-ext-slot="help:footer" class="ext-slot ext-slot-help-footer" hidden></div>
     </div>
   </dialog>
 
@@ -1341,6 +1352,8 @@
       </div>
 
       <form id="git-clone-form" class="modal-form">
+        <div data-ext-slot="git-clone:header" class="ext-slot ext-slot-block" hidden></div>
+
         <div class="form-field">
           <label for="git-clone-url" class="field-label">Repository URL <span aria-hidden="true">*</span></label>
           <span id="git-clone-url-hint" class="field-hint">Example: <code>https://github.com/org/proofs.git</code> or <code>git@gitlab.com:group/proofs.git</code></span>
@@ -1387,7 +1400,7 @@
           <span>Track <code>.proof-forest.json</code> derivation layout sidecars in Git (recommended)</span>
         </label>
 
-        <div class="git-auth-callout">
+        <div id="git-clone-auth-callout" class="git-auth-callout">
           <span id="git-clone-auth-hint" class="git-meta-text">Public HTTPS repositories work immediately.</span>
           <button type="button" id="btn-clone-manage-creds" class="flat-btn compact">
             <svg class="ui-icon" width="12" height="12" aria-hidden="true"><use href="#ico-key"></use></svg>
@@ -1398,7 +1411,7 @@
         <div id="git-clone-error" class="server-error-banner" hidden></div>
 
         <div class="dialog-actions">
-          <span class="dialog-note">For repo-scoped SSH Deploy Keys, create a blank workspace and open Git settings.</span>
+          <span id="git-clone-deploy-note" class="dialog-note">For repo-scoped SSH Deploy Keys, create a blank workspace and open Git settings.</span>
           <div class="dialog-btn-row">
             <button type="button" id="btn-git-clone-cancel" class="flat-btn">Cancel</button>
             <button type="submit" id="btn-git-clone-submit" class="flat-btn primary">Clone Workspace</button>
@@ -1427,6 +1440,8 @@
       </div>
 
       <div class="git-settings-stack">
+        <div data-ext-slot="git-settings:header" class="ext-slot ext-slot-block" hidden></div>
+
         <!-- Section 1: Current Workspace Remote, Sidecar Tracking & Deploy Key -->
         <section id="git-ws-config-section" class="git-settings-card" aria-labelledby="git-ws-config-heading">
           <div class="git-card-head">
@@ -1455,7 +1470,7 @@
             <span>Track <code>.proof-forest.json</code> layout sidecars in Git (uncheck to exclude locally via <code>.git/info/exclude</code>)</span>
           </label>
 
-          <div class="git-deploy-key-box">
+          <div id="git-deploy-key-box" class="git-deploy-key-box">
             <div class="git-card-head">
               <span class="field-label">Workspace SSH Deploy Key (Ed25519)</span>
               <div class="git-inline-row">
@@ -1478,7 +1493,7 @@
         </section>
 
         <!-- Section 2: Saved Host Credentials (GitHub / GitLab / Self-Hosted) -->
-        <section class="git-settings-card" aria-labelledby="git-creds-heading">
+        <section id="git-host-creds-section" class="git-settings-card" aria-labelledby="git-creds-heading">
           <div class="git-card-head">
             <h2 id="git-creds-heading" class="git-card-title">Saved Host Credentials</h2>
             <span id="git-ambient-pill" class="ws-pop-badge" hidden>Local OS Git active</span>

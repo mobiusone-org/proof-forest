@@ -1,7 +1,7 @@
 // Proof Forest — Git / VCS Source Control UI Controller
 // Integrates local & remote Git workflows (GitHub, GitLab, Generic SSH/HTTPS) directly below the Files explorer.
 
-import { api } from './api.js';
+import { api, createActionableErrorLink, renderActionableErrorBanner } from './api.js';
 import { escapeHTML } from './math.js';
 import { SIDECAR_EXT, sidecarPathForSource } from './languages/index.js';
 
@@ -15,12 +15,22 @@ const KIND_BADGE = {
 };
 
 export class GitController {
-  constructor({ ws, announceStatus, askConfirmation, hideWorkspacePopover, onFileBadgesChanged }) {
+  constructor({
+    ws,
+    announceStatus,
+    askConfirmation,
+    hideWorkspacePopover,
+    onFileBadgesChanged,
+    onGitStatusChanged,
+    onBeforeNavigate,
+  }) {
     this.ws = ws;
     this.announce = announceStatus || (() => {});
     this.askConfirmation = askConfirmation;
     this.hideWorkspacePopover = hideWorkspacePopover || (() => {});
     this.onFileBadgesChanged = onFileBadgesChanged || (() => {});
+    this.onGitStatusChanged = onGitStatusChanged || (() => {});
+    this.onBeforeNavigate = onBeforeNavigate || null;
 
     this.status = null;
     this.fileStatusByPath = new Map();
@@ -67,6 +77,7 @@ export class GitController {
     this.panelFeedback = document.getElementById('git-panel-feedback');
     this.panelFeedbackText = document.getElementById('git-panel-feedback-text');
     this.btnFeedbackAuth = document.getElementById('btn-git-feedback-auth');
+    this.btnUninitAuth = document.getElementById('btn-git-uninit-auth');
 
     // Modals
     this.cloneDialog = document.getElementById('git-clone-dialog');
@@ -75,21 +86,27 @@ export class GitController {
     this.cloneBranchInput = document.getElementById('git-clone-branch');
     this.cloneTitleInput = document.getElementById('git-clone-title');
     this.cloneTrackSidecar = document.getElementById('git-clone-track-sidecar');
+    this.cloneAuthCallout = document.getElementById('git-clone-auth-callout');
     this.cloneAuthHint = document.getElementById('git-clone-auth-hint');
+    this.cloneDeployNote = document.getElementById('git-clone-deploy-note');
     this.cloneError = document.getElementById('git-clone-error');
     this.btnCloneSubmit = document.getElementById('btn-git-clone-submit');
 
     this.settingsDialog = document.getElementById('git-settings-dialog');
+    this.settingsDesc = document.getElementById('git-settings-desc');
     this.wsConfigSection = document.getElementById('git-ws-config-section');
     this.wsAuthPill = document.getElementById('git-ws-auth-pill');
     this.remoteForm = document.getElementById('git-remote-form');
     this.remoteUrlInput = document.getElementById('git-remote-url-input');
     this.wsTrackSidecar = document.getElementById('git-ws-track-sidecar');
+    this.deployKeyBox = document.getElementById('git-deploy-key-box');
     this.btnUseSSHRemote = document.getElementById('btn-use-ssh-remote');
     this.btnGenDeployKey = document.getElementById('btn-gen-deploy-key');
     this.deployKeyRow = document.getElementById('git-deploy-key-row');
     this.deployKeyOutput = document.getElementById('git-deploy-key-output');
     this.btnCopyDeployKey = document.getElementById('btn-copy-deploy-key');
+
+    this.hostCredsSection = document.getElementById('git-host-creds-section');
 
     this.ambientPill = document.getElementById('git-ambient-pill');
     this.credsList = document.getElementById('git-creds-list');
@@ -318,11 +335,58 @@ export class GitController {
     }
   }
 
+  get allowManualCredentials() {
+    return this.ws.session.policy?.allowManualGitCredentials !== false;
+  }
+
+  syncCredentialPolicyUI() {
+    const allowCreds = this.allowManualCredentials;
+    if (this.btnUninitAuth) this.btnUninitAuth.hidden = !allowCreds;
+    if (this.cloneAuthCallout) this.cloneAuthCallout.hidden = !allowCreds;
+    if (this.cloneDeployNote) this.cloneDeployNote.hidden = !allowCreds;
+    if (this.deployKeyBox) this.deployKeyBox.hidden = !allowCreds;
+    if (this.hostCredsSection) this.hostCredsSection.hidden = !allowCreds;
+    if (this.settingsDesc) {
+      this.settingsDesc.textContent = allowCreds
+        ? 'Configure workspace remote & sidecar tracking, repo-scoped SSH Deploy Keys, or saved GitHub / GitLab tokens.'
+        : 'Configure workspace remote URL and layout sidecar tracking.';
+    }
+    const btnSettings = document.getElementById('btn-git-settings');
+    if (btnSettings) {
+      btnSettings.title = allowCreds
+        ? 'Remote URL, Deploy Key, Sidecar tracking & Credentials'
+        : 'Remote URL & Sidecar tracking';
+    }
+    if (!allowCreds && this.btnFeedbackAuth) {
+      this.btnFeedbackAuth.hidden = true;
+    }
+  }
+
+  async fillCloneForm({ remoteUrl, branch, title, openDialog = false } = {}) {
+    if (openDialog && this.cloneDialog && !this.cloneDialog.open) {
+      await this.openCloneDialog();
+    }
+    renderActionableErrorBanner(this.cloneError, '');
+    if (typeof remoteUrl === 'string' && this.cloneUrlInput) {
+      this.cloneUrlInput.value = remoteUrl;
+      this.cloneUrlInput.dispatchEvent(new Event('input', { bubbles: true }));
+    }
+    if (typeof branch === 'string' && this.cloneBranchInput) {
+      this.cloneBranchInput.value = branch;
+      this.cloneBranchInput.dispatchEvent(new Event('input', { bubbles: true }));
+    }
+    if (typeof title === 'string' && this.cloneTitleInput) {
+      this.cloneTitleInput.value = title;
+      this.cloneTitleInput.dispatchEvent(new Event('input', { bubbles: true }));
+    }
+  }
+
   syncTopbarAvailability() {
     const cloneBtn = document.getElementById('btn-ws-clone-git');
     if (cloneBtn) {
       cloneBtn.hidden = !(this.ws.session.canPersist && this.ws.session.gitDetected);
     }
+    this.syncCredentialPolicyUI();
   }
 
   scheduleStatusRefresh(delayMs = 260) {
@@ -348,12 +412,13 @@ export class GitController {
       this.fileStatusByPath.clear();
       this._renderDrawerPanel();
       this.onFileBadgesChanged();
+      this.onGitStatusChanged(this.status);
       return;
     }
 
     const seq = ++this._refreshSeq;
     try {
-      const st = await api.getWorkspaceGitStatus(wsId);
+      const st = await api.getWorkspaceGitStatus(wsId, { silent: true });
       if (seq !== this._refreshSeq || wsId !== this.ws.current.id) return;
       this._applyStatus(st);
     } catch {
@@ -362,6 +427,7 @@ export class GitController {
       this.fileStatusByPath.clear();
       this._renderDrawerPanel();
       this.onFileBadgesChanged();
+      this.onGitStatusChanged(this.status);
     }
   }
 
@@ -386,10 +452,14 @@ export class GitController {
     }
     this._renderDrawerPanel();
     this.onFileBadgesChanged();
+    this.onGitStatusChanged(this.status);
   }
 
-  _setFeedback(msg = '', { isError = false, offerAuth = false } = {}) {
+  _setFeedback(msgOrErr = '', { isError = false, offerAuth = false } = {}) {
     if (!this.panelFeedback || !this.panelFeedbackText) return;
+    if (msgOrErr && typeof msgOrErr === 'object' && msgOrErr.handled) return;
+    const msg = typeof msgOrErr === 'string' ? msgOrErr : (msgOrErr?.message || '');
+    this.panelFeedback.querySelector('[data-git-feedback-action]')?.remove();
     if (!msg) {
       this.panelFeedback.hidden = true;
       this.panelFeedbackText.textContent = '';
@@ -399,8 +469,19 @@ export class GitController {
     this.panelFeedback.hidden = false;
     this.panelFeedback.classList.toggle('is-error', isError);
     this.panelFeedbackText.textContent = msg;
-    if (this.btnFeedbackAuth) {
-      this.btnFeedbackAuth.hidden = !offerAuth;
+
+    const link = isError
+      ? createActionableErrorLink(msgOrErr, {
+          className: 'git-link-btn',
+          onBeforeNavigate: this.onBeforeNavigate,
+        })
+      : null;
+    if (link) {
+      if (this.btnFeedbackAuth) this.btnFeedbackAuth.hidden = true;
+      link.dataset.gitFeedbackAction = '1';
+      this.panelFeedback.appendChild(link);
+    } else if (this.btnFeedbackAuth) {
+      this.btnFeedbackAuth.hidden = !(offerAuth && this.allowManualCredentials);
     }
   }
 
@@ -587,7 +668,7 @@ export class GitController {
       this._setFeedback('Initialized Git repository (tracking .proof-forest.json sidecars).');
       this.announce('Initialized Git repository');
     } catch (err) {
-      this._setFeedback(err.message, { isError: true });
+      this._setFeedback(err, { isError: true });
     } finally {
       this._setBusy(false);
     }
@@ -603,7 +684,7 @@ export class GitController {
       await this.ws.openWorkspace(this.ws.current.id, this.ws.current.activePath);
       this.announce('Refreshed workspace files and Git status from disk');
     } catch (err) {
-      this._setFeedback(err.message, { isError: true });
+      this._setFeedback(err, { isError: true });
     } finally {
       this._setBusy(false);
     }
@@ -623,7 +704,7 @@ export class GitController {
       this._applyStatus(res.git);
       this.announce(`Switched to branch ${branch}`);
     } catch (err) {
-      this._setFeedback(err.message, { isError: true });
+      this._setFeedback(err, { isError: true });
       if (this.branchSelect && this.status?.branch) {
         this.branchSelect.value = this.status.branch;
       }
@@ -651,7 +732,7 @@ export class GitController {
       this._setFeedback(`Committed ${res.commitHash || ''}: ${res.subject || message}`);
       this.announce(`Committed ${res.commitHash || ''}`);
     } catch (err) {
-      this._setFeedback(err.message, { isError: true });
+      this._setFeedback(err, { isError: true });
     } finally {
       this._setBusy(false);
     }
@@ -678,7 +759,7 @@ export class GitController {
       this.announce(`Git ${res.summary || 'sync completed'}`);
     } catch (err) {
       const isAuthErr = err.status === 502 || /authentication|token|deploy key|permission/i.test(err.message || '');
-      this._setFeedback(err.message, { isError: true, offerAuth: isAuthErr });
+      this._setFeedback(err, { isError: true, offerAuth: isAuthErr });
     } finally {
       this._setBusy(false);
     }
@@ -709,7 +790,7 @@ export class GitController {
       this._applyStatus(res.git);
       this.announce('Discarded uncommitted changes');
     } catch (err) {
-      this._setFeedback(err.message, { isError: true });
+      this._setFeedback(err, { isError: true });
     } finally {
       this._setBusy(false);
     }
@@ -717,10 +798,13 @@ export class GitController {
 
   async openCloneDialog() {
     if (!this.cloneDialog) return;
-    if (this.cloneError) this.cloneError.hidden = true;
+    this.syncCredentialPolicyUI();
+    renderActionableErrorBanner(this.cloneError, '');
     if (this.cloneTrackSidecar) this.cloneTrackSidecar.checked = true;
-    await this._loadCredentialsQuiet();
-    this._updateCloneAuthHint();
+    if (this.allowManualCredentials) {
+      await this._loadCredentialsQuiet();
+      this._updateCloneAuthHint();
+    }
     this.cloneDialog.showModal();
     this.cloneUrlInput?.focus();
   }
@@ -749,7 +833,7 @@ export class GitController {
     const title = this.cloneTitleInput?.value.trim() || '';
     const sidecarTracked = this.cloneTrackSidecar ? this.cloneTrackSidecar.checked : true;
 
-    if (this.cloneError) this.cloneError.hidden = true;
+    renderActionableErrorBanner(this.cloneError, '');
     if (this.btnCloneSubmit) {
       this.btnCloneSubmit.disabled = true;
       this.btnCloneSubmit.textContent = 'Cloning…';
@@ -764,10 +848,7 @@ export class GitController {
       this.cloneDialog?.close();
       this.announce(`Cloned repository into workspace "${res.workspace?.title || ''}"`);
     } catch (err) {
-      if (this.cloneError) {
-        this.cloneError.textContent = err.message;
-        this.cloneError.hidden = false;
-      }
+      renderActionableErrorBanner(this.cloneError, err, { onBeforeNavigate: this.onBeforeNavigate });
     } finally {
       if (this.btnCloneSubmit) {
         this.btnCloneSubmit.disabled = false;
@@ -778,8 +859,13 @@ export class GitController {
 
   async openSettingsDialog({ focusRemote = false } = {}) {
     if (!this.settingsDialog) return;
+    this.syncCredentialPolicyUI();
     this._setSettingsFeedback('');
-    await this._loadCredentialsQuiet();
+    if (this.allowManualCredentials) {
+      await this._loadCredentialsQuiet();
+    } else {
+      this.credentials = [];
+    }
 
     const writableGit = Boolean(this.ws.canWriteCurrent && this.status?.initialized);
     if (this.wsConfigSection) {
@@ -791,13 +877,17 @@ export class GitController {
       if (this.wsAuthPill) {
         this.wsAuthPill.textContent = `auth: ${this.status.authSource || 'none'}`;
       }
-      this._renderDeployKeyState(this.status.deployPublicKey || '');
+      if (this.allowManualCredentials) {
+        this._renderDeployKeyState(this.status.deployPublicKey || '');
+      }
     }
 
     if (this.ambientPill) {
       this.ambientPill.hidden = !(this.ambientEnabled || this.ws.session.gitAmbientEnabled);
     }
-    this._renderCredentialsList();
+    if (this.allowManualCredentials) {
+      this._renderCredentialsList();
+    }
     this.settingsDialog.showModal();
     if (focusRemote && writableGit) {
       this.remoteUrlInput?.focus();
@@ -817,17 +907,11 @@ export class GitController {
     }
   }
 
-  _setSettingsFeedback(msg = '', isError = false) {
-    if (!this.settingsFeedback) return;
-    if (!msg) {
-      this.settingsFeedback.hidden = true;
-      this.settingsFeedback.classList.remove('is-success');
-      this.settingsFeedback.textContent = '';
-      return;
-    }
-    this.settingsFeedback.hidden = false;
-    this.settingsFeedback.classList.toggle('is-success', !isError);
-    this.settingsFeedback.textContent = msg;
+  _setSettingsFeedback(msgOrErr = '', isError = false) {
+    renderActionableErrorBanner(this.settingsFeedback, msgOrErr, {
+      isSuccess: Boolean(msgOrErr && !isError),
+      onBeforeNavigate: this.onBeforeNavigate,
+    });
   }
 
   async handleSaveRemote({ useDeployKey = false } = {}) {
@@ -849,7 +933,7 @@ export class GitController {
       this._renderDeployKeyState(res.git?.deployPublicKey || '');
       this._setSettingsFeedback(remoteUrl ? 'Saved remote origin URL.' : 'Removed remote origin.');
     } catch (err) {
-      this._setSettingsFeedback(err.message, true);
+      this._setSettingsFeedback(err, true);
     }
   }
 
@@ -868,7 +952,7 @@ export class GitController {
       );
     } catch (err) {
       if (this.wsTrackSidecar) this.wsTrackSidecar.checked = !tracked;
-      this._setSettingsFeedback(err.message, true);
+      this._setSettingsFeedback(err, true);
     }
   }
 
@@ -892,14 +976,14 @@ export class GitController {
       }
       this._setSettingsFeedback('Generated workspace Ed25519 SSH deploy key. Copy and add it to your repository Deploy Keys.');
     } catch (err) {
-      this._setSettingsFeedback(err.message, true);
+      this._setSettingsFeedback(err, true);
     }
   }
 
   async _loadCredentialsQuiet() {
-    if (!this.ws.session.canPersist) return;
+    if (!this.ws.session.canPersist || !this.allowManualCredentials) return;
     try {
-      const data = await api.listGitCredentials();
+      const data = await api.listGitCredentials({ silent: true });
       this.credentials = data.credentials || [];
       this.ambientEnabled = Boolean(data.ambientEnabled);
       this.sharedConfigured = Boolean(data.sharedConfigured);
@@ -973,7 +1057,7 @@ export class GitController {
       }
       this._setSettingsFeedback(`Saved ${kind === 'ssh_key' ? 'SSH key' : 'access token'} for ${data.credential?.host || host}.`);
     } catch (err) {
-      this._setSettingsFeedback(err.message, true);
+      this._setSettingsFeedback(err, true);
     } finally {
       if (submitBtn) submitBtn.disabled = false;
     }
@@ -994,7 +1078,7 @@ export class GitController {
       }
       this._setSettingsFeedback(`Removed credential for ${host}.`);
     } catch (err) {
-      this._setSettingsFeedback(err.message, true);
+      this._setSettingsFeedback(err, true);
     }
   }
 }

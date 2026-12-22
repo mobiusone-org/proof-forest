@@ -5,7 +5,7 @@ import (
 	"flag"
 	"fmt"
 	"os"
-	"proof-forest/internal/lean"
+	"github.com/mobiusone-org/proof-forest/internal/lean"
 	"strings"
 )
 

@@ -1,0 +1,380 @@
+package proofforest_test
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"go/parser"
+	"go/token"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strconv"
+	"strings"
+	"testing"
+
+	pf "github.com/mobiusone-org/proof-forest/proofforest"
+)
+
+type stubEmbedAdapter struct{}
+
+func (stubEmbedAdapter) Info(_ context.Context) pf.WorkerInfoResponse {
+	return pf.WorkerInfoResponse{
+		OK:              true,
+		ProtocolVersion: pf.ProtocolVersion,
+		WorkerActive:    true,
+		WorkerSlots:     1,
+		EngineMode:      "lean4-proof-only",
+		LeanMode:        pf.PolicyProofOnly,
+		Environment: pf.EnvironmentInfo{
+			ID:              "lean4-proof-only",
+			Language:        "lean4",
+			DisplayName:     "Lean 4 (Proof-Only)",
+			EngineMode:      "lean4-proof-only",
+			Extensions:      []string{".lean"},
+			ExecutionPolicy: pf.PolicyProofOnly,
+			Capabilities:    pf.Capabilities{Diagnostics: true, Forest: true, Mutate: true},
+			Available:       true,
+		},
+	}
+}
+
+func (stubEmbedAdapter) Elaborate(_ context.Context, _ pf.DispatchContext, in pf.ElaborateInput) (*pf.ProofForest, error) {
+	return &pf.ProofForest{
+		Language:   "lean4",
+		FileExt:    ".lean",
+		Filename:   in.Filename,
+		Source:     in.Source,
+		SourceHash: pf.ComputeSourceHash(in.Source),
+		EngineMode: "lean4-proof-only",
+	}, nil
+}
+
+func (stubEmbedAdapter) Mutate(_ context.Context, _ pf.DispatchContext, _ pf.MutateInput) (*pf.MutateResponse, error) {
+	return nil, pf.ErrMutateUnsupported
+}
+
+func TestPublicPackageNeverImportsLean(t *testing.T) {
+	entries, err := os.ReadDir(".")
+	if err != nil {
+		t.Fatalf("ReadDir: %v", err)
+	}
+	fset := token.NewFileSet()
+	for _, ent := range entries {
+		if ent.IsDir() || !strings.HasSuffix(ent.Name(), ".go") {
+			continue
+		}
+		f, pErr := parser.ParseFile(fset, ent.Name(), nil, parser.ImportsOnly)
+		if pErr != nil {
+			t.Fatalf("ParseFile(%s): %v", ent.Name(), pErr)
+		}
+		for _, imp := range f.Imports {
+			pathVal, _ := strconv.Unquote(imp.Path.Value)
+			if strings.HasSuffix(pathVal, "/internal/lean") || strings.Contains(pathVal, "/internal/lean/") {
+				t.Fatalf("proofforest/%s must remain prover-agnostic and never import %q", ent.Name(), pathVal)
+			}
+		}
+	}
+}
+
+func TestPublicEmbeddingPackageAssetsAndOptions(t *testing.T) {
+	order, snaps, err := pf.BuildSystemSampleSnapshots(pf.ExamplesFS())
+	if err != nil || len(order) != 5 || len(snaps) != 5 {
+		t.Fatalf("expected 5 built-in sample snapshots from ExamplesFS(), got len=%d err=%v", len(order), err)
+	}
+
+	auth, err := pf.NewAuthenticator(pf.AuthConfig{Mode: pf.AuthModeProxy})
+	if err != nil {
+		t.Fatalf("NewAuthenticator: %v", err)
+	}
+
+	srv, err := pf.NewServer(
+		pf.WithWorkspacesDir(t.TempDir()),
+		pf.WithAuthenticator(auth),
+		pf.WithStoreConfig(pf.DefaultStoreConfig(pf.AuthModeProxy)),
+		pf.WithProverAdapter(stubEmbedAdapter{}),
+		pf.WithUIExtensionURL("/ext/host.js"),
+		pf.WithStatusDecorator(func(_ *http.Request, p pf.Principal, st *pf.StatusResponse) {
+			if p.Authenticated {
+				st.SessionBadge = "Embedded"
+			}
+		}),
+	)
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	srv.AddAllowedHosts("embedded.example.test")
+
+	mux := http.NewServeMux()
+	pf.RegisterDefaultRoutes(mux, srv)
+
+	// 1. Embedded frontend assets serve cleanly while `embed.go` stays unexposed (`404`)
+	recIndex := httptest.NewRecorder()
+	reqIndex := httptest.NewRequest(http.MethodGet, "/", nil)
+	reqIndex.Host = "embedded.example.test"
+	mux.ServeHTTP(recIndex, reqIndex)
+	if recIndex.Code != http.StatusOK || !strings.Contains(recIndex.Body.String(), "Proof Forest") {
+		t.Fatalf("expected embedded index.html on GET /, got %d", recIndex.Code)
+	}
+
+	recEmbedGo := httptest.NewRecorder()
+	reqEmbedGo := httptest.NewRequest(http.MethodGet, "/embed.go", nil)
+	reqEmbedGo.Host = "embedded.example.test"
+	mux.ServeHTTP(recEmbedGo, reqEmbedGo)
+	if recEmbedGo.Code != http.StatusNotFound {
+		t.Fatalf("expected GET /embed.go to return 404, got %d", recEmbedGo.Code)
+	}
+
+	// 2. `/api/status` reflects both `WithUIExtensionURL` and `WithStatusDecorator`
+	recSt := httptest.NewRecorder()
+	reqSt := httptest.NewRequest(http.MethodGet, "/api/status", nil)
+	reqSt.Host = "embedded.example.test"
+	reqSt.RemoteAddr = "127.0.0.1:41000"
+	reqSt.Header.Set("X-Forwarded-Proto", "https")
+	reqSt.Header.Set("X-Forwarded-User", "alice")
+	mux.ServeHTTP(recSt, reqSt)
+	if recSt.Code != http.StatusOK {
+		t.Fatalf("GET /api/status failed: %d %s", recSt.Code, recSt.Body.String())
+	}
+	var st pf.StatusResponse
+	if err := json.Unmarshal(recSt.Body.Bytes(), &st); err != nil {
+		t.Fatalf("unmarshal status: %v", err)
+	}
+	if st.UIExtensionURL != "/ext/host.js" || st.SessionBadge != "Embedded" {
+		t.Fatalf("unexpected decorated status: %+v", st)
+	}
+}
+
+// TestExternalGoModuleCanImplementStoreAndVault verifies via `go test` in an independent temporary
+// Go module (`module example.com/downstream`) that zero `internal/` package restrictions block an
+// external Go repository from implementing `proofforest.Store`, `proofforest.Vault`, and
+// `proofforest.Authenticator` from scratch and booting the embedded Proof Forest server.
+func TestExternalGoModuleCanImplementStoreAndVault(t *testing.T) {
+	_, thisFile, _, ok := runtime.Caller(0)
+	if !ok {
+		t.Fatal("runtime.Caller failed")
+	}
+	repoRoot := filepath.Clean(filepath.Join(filepath.Dir(thisFile), ".."))
+
+	extDir := t.TempDir()
+	goMod := "module example.com/downstream\n\ngo 1.25\n\nrequire github.com/mobiusone-org/proof-forest v0.0.0\n\nreplace github.com/mobiusone-org/proof-forest => " + filepath.ToSlash(repoRoot) + "\n"
+	if err := os.WriteFile(filepath.Join(extDir, "go.mod"), []byte(goMod), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	extTestSrc := `package downstream_test
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"testing"
+
+	pf "github.com/mobiusone-org/proof-forest/proofforest"
+)
+
+// Compile-time verification that an external module can implement Store, Vault, and Authenticator
+// from scratch using ONLY exported symbols in github.com/mobiusone-org/proof-forest/proofforest.
+type externalStore struct {
+	samples map[string]pf.WorkspaceSnapshot
+	order   []string
+}
+
+var _ pf.Store = (*externalStore)(nil)
+
+func (s *externalStore) AllowPublicListing() bool { return true }
+func (s *externalStore) GetWorkspaceMeta(_ context.Context, wsID string) (pf.WorkspaceMeta, bool, error) {
+	if snap, ok := s.samples[wsID]; ok {
+		return snap.WorkspaceMeta, true, nil
+	}
+	return pf.WorkspaceMeta{}, false, nil
+}
+func (s *externalStore) ListWorkspaces(ctx context.Context, p pf.Principal) ([]pf.WorkspaceMeta, error) {
+	res, err := s.QueryWorkspaces(ctx, p, pf.WorkspaceQueryOptions{})
+	if err != nil {
+		return nil, err
+	}
+	return res.Workspaces, nil
+}
+func (s *externalStore) QueryWorkspaces(_ context.Context, p pf.Principal, _ pf.WorkspaceQueryOptions) (*pf.WorkspaceQueryResult, error) {
+	out := make([]pf.WorkspaceMeta, 0, len(s.order))
+	for _, id := range s.order {
+		out = append(out, pf.AnnotateMetaForPrincipal(s.samples[id].WorkspaceMeta, p))
+	}
+	return &pf.WorkspaceQueryResult{Workspaces: out, Samples: out, PinnedIDs: []string{}, Total: len(out), SamplesTotal: len(out)}, nil
+}
+func (s *externalStore) GetUserWorkspacePrefs(_ context.Context, _ string) (pf.UserWorkspacePrefs, error) {
+	return pf.UserWorkspacePrefs{PinnedIDs: []string{}, Recent: []pf.RecentWorkspaceRef{}}, nil
+}
+func (s *externalStore) UpdateUserWorkspacePrefs(ctx context.Context, uid string, _ pf.UserWorkspacePrefsUpdate) (pf.UserWorkspacePrefs, error) {
+	return s.GetUserWorkspacePrefs(ctx, uid)
+}
+func (s *externalStore) ReadCachedWorkspaceForest(_ context.Context, _, _ string) (json.RawMessage, bool, error) {
+	return nil, false, nil
+}
+func (s *externalStore) WriteCachedWorkspaceForest(_ context.Context, _, _, _, _ string, _ *pf.ProofForest) error {
+	return nil
+}
+func (s *externalStore) SyncWorkspaceOwnerDisplay(_ context.Context, _, _, lbl string) (string, error) {
+	return lbl, nil
+}
+func (s *externalStore) CreateWorkspace(_ context.Context, _, _ string) (*pf.WorkspaceSnapshot, error) {
+	return nil, &pf.APIError{
+		Status:      http.StatusForbidden,
+		Message:     "Quota exceeded on external cloud store",
+		Code:        "external_quota",
+		ActionLabel: "Manage Plan",
+		ActionURL:   "/account/plan",
+	}
+}
+func (s *externalStore) CreateWorkspaceWithEnvironment(ctx context.Context, ownerID, title, _, _, _ string) (*pf.WorkspaceSnapshot, error) {
+	return s.CreateWorkspace(ctx, ownerID, title)
+}
+func (s *externalStore) ForkWorkspace(_ context.Context, _, _, _, _ string, _ []pf.BatchFileUpdate) (*pf.WorkspaceSnapshot, error) {
+	return nil, pf.ErrWorkspaceConflict
+}
+func (s *externalStore) LoadWorkspace(_ context.Context, wsID string) (*pf.WorkspaceSnapshot, error) {
+	if snap, ok := s.samples[wsID]; ok {
+		cp := snap
+		return &cp, nil
+	}
+	return nil, pf.ErrWorkspaceNotFound
+}
+func (s *externalStore) UpdateWorkspaceMeta(_ context.Context, _, _, _, _ string) (*pf.WorkspaceSnapshot, error) {
+	return nil, pf.ErrStoreUnavailable
+}
+func (s *externalStore) UpdateWorkspaceMetaWithEnvironment(ctx context.Context, wsID, t, a, v string, _ *string) (*pf.WorkspaceSnapshot, error) {
+	return s.UpdateWorkspaceMeta(ctx, wsID, t, a, v)
+}
+func (s *externalStore) DeleteWorkspace(_ context.Context, _ string) error { return nil }
+func (s *externalStore) SaveSourceOnly(_ context.Context, _, _, _ string, _ bool) (*pf.WorkspaceSnapshot, string, error) {
+	return nil, "", pf.ErrWorkspaceConflict
+}
+func (s *externalStore) SaveFiles(_ context.Context, _ string, _ []pf.BatchFileUpdate, _ string, _ bool) (*pf.WorkspaceSnapshot, []string, error) {
+	return nil, nil, pf.ErrWorkspaceConflict
+}
+func (s *externalStore) RenameEntry(_ context.Context, _, _, _ string) (*pf.WorkspaceSnapshot, string, error) {
+	return nil, "", pf.ErrStoreUnavailable
+}
+func (s *externalStore) DeleteEntry(_ context.Context, _, _ string) (*pf.WorkspaceSnapshot, error) {
+	return nil, pf.ErrStoreUnavailable
+}
+func (s *externalStore) ReadSourceMap(_ context.Context, wsID string) (map[string]string, error) {
+	if snap, ok := s.samples[wsID]; ok {
+		return pf.SourceMapFromEntries(snap.Files), nil
+	}
+	return nil, pf.ErrWorkspaceNotFound
+}
+func (s *externalStore) ImportEntries(_ context.Context, _, _, _ string, _ []pf.WorkspaceFileEntry) (*pf.WorkspaceSnapshot, error) {
+	return nil, pf.ErrStoreUnavailable
+}
+func (s *externalStore) CloneGitWorkspace(_ context.Context, _ *pf.VCSEngine, _, _ string, _ pf.CloneOptions) (*pf.WorkspaceSnapshot, *pf.WorktreeStatus, error) {
+	return nil, nil, pf.ErrGitUnavailable
+}
+func (s *externalStore) InspectWorkspaceGit(_ context.Context, _ string, _ func(string, pf.WorkspaceMeta) (*pf.WorktreeStatus, error)) (*pf.WorktreeStatus, error) {
+	return &pf.WorktreeStatus{Initialized: false, Clean: true, SidecarTracked: true}, nil
+}
+func (s *externalStore) MutateWorkspaceGit(_ context.Context, _ string, _ bool, _ func(string, *pf.WorkspaceMeta) (*pf.WorktreeStatus, error)) (*pf.WorkspaceSnapshot, *pf.WorktreeStatus, error) {
+	return nil, nil, pf.ErrGitUnavailable
+}
+
+type externalVault struct {
+	saved []pf.CredentialSummary
+}
+
+var _ pf.Vault = (*externalVault)(nil)
+
+func (v *externalVault) ListUserCredentials(_ context.Context, _ string) ([]pf.CredentialSummary, error) {
+	return v.saved, nil
+}
+func (v *externalVault) ResolveUserCredential(_ context.Context, _, _ string, _ pf.AuthKind) (*pf.StoredUserCredential, error) {
+	return nil, nil
+}
+func (v *externalVault) UpsertUserCredential(_ context.Context, rec pf.StoredUserCredential) (pf.CredentialSummary, error) {
+	v.saved = append(v.saved, rec.CredentialSummary)
+	return rec.CredentialSummary, nil
+}
+func (v *externalVault) DeleteUserCredential(_ context.Context, _, _ string) error { return nil }
+func (v *externalVault) GetDeployKey(_ context.Context, _ string) (*pf.StoredDeployKey, error) {
+	return nil, nil
+}
+func (v *externalVault) PutDeployKey(_ context.Context, k pf.StoredDeployKey, _ bool) (*pf.StoredDeployKey, error) {
+	return &k, nil
+}
+func (v *externalVault) DeleteDeployKey(_ context.Context, _ string) error { return nil }
+
+type externalAuth struct{}
+
+var _ pf.Authenticator = externalAuth{}
+
+func (externalAuth) Mode() string { return pf.AuthModeProxy }
+func (externalAuth) ResolveActor(_ *http.Request) pf.RequestActor {
+	return pf.RequestActor{Key: "user:ext-alice"}
+}
+func (externalAuth) ResolvePrincipal(_ *http.Request) (pf.Principal, error) {
+	return pf.Principal{UserID: "ext-alice", DisplayLabel: "alice", Authenticated: true, CanPersist: true, CanExecute: true}, nil
+}
+
+func TestDownstreamEmbedding(t *testing.T) {
+	order, snaps, err := pf.BuildSystemSampleSnapshots(pf.ExamplesFS())
+	if err != nil {
+		t.Fatal(err)
+	}
+	st := &externalStore{samples: snaps, order: order}
+	vt := &externalVault{}
+
+	srv, err := pf.NewServer(
+		pf.WithAuthenticator(externalAuth{}),
+		pf.WithStore(st),
+		pf.WithVCSVault(vt),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mux := http.NewServeMux()
+	pf.RegisterDefaultRoutes(mux, srv)
+
+	// Verify actionable error propagation from external Store
+	recCreate := httptest.NewRecorder()
+	reqCreate := httptest.NewRequest(http.MethodPost, "/api/workspaces", bytes.NewBufferString("{\"title\":\"Demo\"}"))
+	reqCreate.Host = "127.0.0.1:8420"
+	reqCreate.Header.Set("Content-Type", "application/json")
+	mux.ServeHTTP(recCreate, reqCreate)
+	if recCreate.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 actionable error, got %d: %s", recCreate.Code, recCreate.Body.String())
+	}
+	var apiErr pf.APIErrorResponse
+	_ = json.Unmarshal(recCreate.Body.Bytes(), &apiErr)
+	if apiErr.Code != "external_quota" || apiErr.ActionURL != "/account/plan" {
+		t.Fatalf("unexpected actionable error payload: %+v", apiErr)
+	}
+
+	// Verify custom external Vault via HTTP
+	recCred := httptest.NewRecorder()
+	reqCred := httptest.NewRequest(http.MethodPut, "/api/git/credentials", bytes.NewBufferString("{\"host\":\"github.com\",\"kind\":\"pat\",\"secret\":\"ghp_external_12345678\"}"))
+	reqCred.Host = "127.0.0.1:8420"
+	reqCred.Header.Set("Content-Type", "application/json")
+	mux.ServeHTTP(recCred, reqCred)
+	if recCred.Code != http.StatusOK || len(vt.saved) != 1 {
+		t.Fatalf("expected externalVault upsert 200 OK, got %d: %s", recCred.Code, recCred.Body.String())
+	}
+}
+`
+	if err := os.WriteFile(filepath.Join(extDir, "embed_test.go"), []byte(extTestSrc), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	cmd := exec.Command("go", "test", "-v", ".")
+	cmd.Dir = extDir
+	var out bytes.Buffer
+	cmd.Stdout = &out
+	cmd.Stderr = &out
+	if err := cmd.Run(); err != nil {
+		t.Fatalf("external Go module compilation/test failed: %v\noutput:\n%s", err, out.String())
+	}
+}

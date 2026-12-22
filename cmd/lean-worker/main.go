@@ -11,8 +11,8 @@ import (
 	"strings"
 	"time"
 
-	"proof-forest/internal/lean"
-	"proof-forest/internal/prover"
+	"github.com/mobiusone-org/proof-forest/internal/lean"
+	"github.com/mobiusone-org/proof-forest/internal/prover"
 )
 
 func runHealthcheckProbe(listenAddr string) int {

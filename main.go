@@ -2,10 +2,8 @@ package main
 
 import (
 	"context"
-	"embed"
 	"flag"
 	"fmt"
-	"io/fs"
 	"log"
 	"net"
 	"net/http"
@@ -15,14 +13,13 @@ import (
 	"strings"
 	"time"
 
-	"proof-forest/internal/lean"
-	"proof-forest/internal/prover"
-	"proof-forest/internal/server"
-	"proof-forest/internal/vcs"
+	"github.com/mobiusone-org/proof-forest/examples"
+	"github.com/mobiusone-org/proof-forest/internal/lean"
+	"github.com/mobiusone-org/proof-forest/internal/prover"
+	"github.com/mobiusone-org/proof-forest/internal/server"
+	"github.com/mobiusone-org/proof-forest/internal/vcs"
+	"github.com/mobiusone-org/proof-forest/web"
 )
-
-//go:embed web examples
-var embeddedAssets embed.FS
 
 func firstNonEmpty(flagVal, envName string) string {
 	if v := strings.TrimSpace(flagVal); v != "" {
@@ -174,11 +171,6 @@ func main() {
 		}
 	}
 
-	webSub, err := fs.Sub(embeddedAssets, "web")
-	if err != nil {
-		log.Fatalf("failed to mount embedded web assets: %v", err)
-	}
-
 	storeCfg := server.DefaultStoreConfig(validatedAuthCfg.Mode)
 	storeCfg.LegacyOwner = prover.EnvString("PROOF_FOREST_LEGACY_OWNER")
 	if maxWS := prover.EnvPositiveInt("PROOF_FOREST_MAX_WORKSPACES_PER_USER"); maxWS > 0 {
@@ -223,7 +215,7 @@ func main() {
 	}
 
 	srv, err := server.NewWithWorkspaces(
-		embeddedAssets,
+		examples.FS(),
 		wsRoot,
 		server.WithAuthenticator(authenticator),
 		server.WithStoreConfig(storeCfg),
@@ -238,7 +230,7 @@ func main() {
 	srv.AddAllowedHosts(*addr, effectiveBindAddr)
 	srv.AddAllowedHosts(rawAllowedHosts)
 	mux := http.NewServeMux()
-	srv.RegisterRoutes(mux, webSub)
+	srv.RegisterRoutes(mux, web.FS())
 
 	ln, err := net.Listen("tcp", *addr)
 	if err != nil {

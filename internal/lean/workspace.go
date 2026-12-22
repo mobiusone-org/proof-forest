@@ -7,7 +7,7 @@ import (
 	"sort"
 	"strings"
 
-	"proof-forest/internal/prover"
+	"github.com/mobiusone-org/proof-forest/internal/prover"
 )
 
 // WorkspaceResolution holds the resolved dependency graph, stdlib header imports,

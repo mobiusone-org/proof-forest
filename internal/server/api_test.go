@@ -17,7 +17,7 @@ import (
 	"testing"
 	"time"
 
-	"proof-forest/internal/prover"
+	"github.com/mobiusone-org/proof-forest/internal/prover"
 )
 
 func TestSecurityGuardStaticHeadersHostAllowlistAndWorkerIsolation(t *testing.T) {
@@ -594,7 +594,10 @@ func TestServerPackageNeverImportsLean(t *testing.T) {
 		checked++
 		for _, imp := range f.Imports {
 			pathVal, _ := strconv.Unquote(imp.Path.Value)
-			if pathVal == "proof-forest/internal/lean" || strings.HasPrefix(pathVal, "proof-forest/internal/lean/") {
+			if pathVal == "github.com/mobiusone-org/proof-forest/internal/lean" ||
+				strings.HasPrefix(pathVal, "github.com/mobiusone-org/proof-forest/internal/lean/") ||
+				pathVal == "proof-forest/internal/lean" ||
+				strings.HasPrefix(pathVal, "proof-forest/internal/lean/") {
 				t.Fatalf("internal/server/%s imports engine-specific package %q; server must remain prover-agnostic", ent.Name(), pathVal)
 			}
 		}
@@ -1035,5 +1038,129 @@ func TestUnrestrictedForestCacheBypassAndTrailingJSONRejection(t *testing.T) {
 	}
 	if unrestrictedAd.counter.Load() != hitsBeforeAnon {
 		t.Fatalf("expected zero worker calls on anonymous static public read")
+	}
+}
+
+func TestBackgroundSourceAutoSaveSkipsElaborationEvenWhenPublic(t *testing.T) {
+	ad := &dynamicEvalMockAdapter{
+		env: prover.EnvironmentInfo{
+			ID:              "lean4-proof-only",
+			Language:        "lean4",
+			DisplayName:     "Lean 4 (Proof-Only)",
+			EngineVersion:   "Lean 4.37.1",
+			EngineMode:      "lean4-proof-only",
+			Extensions:      []string{".lean"},
+			ExecutionPolicy: prover.PolicyProofOnly,
+			Capabilities:    prover.Capabilities{Diagnostics: true, Forest: true, Mutate: true},
+			Available:       true,
+		},
+	}
+	reg := prover.NewRegistry()
+	reg.RegisterLocalAdapter(ad)
+
+	auth, err := NewAuthenticator(AuthConfig{
+		Mode:              AuthModeProxy,
+		TrustedProxyCIDRs: "127.0.0.1/32",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rootFS, webSub := fixtureAssetsFS(t)
+	srv, err := NewWithWorkspaces(
+		rootFS,
+		t.TempDir(),
+		WithAuthenticator(auth),
+		WithProverRegistry(reg),
+		WithEnableForestCache(false),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv.AddAllowedHosts("proof.example.edu")
+	mux := http.NewServeMux()
+	srv.RegisterRoutes(mux, webSub)
+
+	recCreate := httptest.NewRecorder()
+	mux.ServeHTTP(recCreate, newProxyReq(t, http.MethodPost, "/api/workspaces", "alice", map[string]string{
+		"title": "Auto-Save Public Workspace",
+	}))
+	if recCreate.Code != http.StatusCreated {
+		t.Fatalf("create workspace: %d %s", recCreate.Code, recCreate.Body.String())
+	}
+	var created WorkspaceSnapshot
+	_ = json.Unmarshal(recCreate.Body.Bytes(), &created)
+
+	recPub := httptest.NewRecorder()
+	mux.ServeHTTP(recPub, newProxyReq(t, http.MethodPatch, "/api/workspaces/"+created.ID, "alice", map[string]any{
+		"visibility": VisibilityPublic,
+	}))
+	if recPub.Code != http.StatusOK {
+		t.Fatalf("publish workspace: %d %s", recPub.Code, recPub.Body.String())
+	}
+
+	callsBeforeAutoSave := ad.counter.Load()
+	autoSavedSrc := "-- mid-typing unverified draft\ntheorem wip_goal (P : Prop) : P := by\n  sorry\n"
+
+	// Background auto-save (`elaborate: false`) persists source immediately with ZERO kernel calls,
+	// even on a `visibility: "public"` workspace.
+	recAutoSave := httptest.NewRecorder()
+	mux.ServeHTTP(recAutoSave, newProxyReq(t, http.MethodPut, "/api/workspaces/"+created.ID+"/files", "alice", map[string]any{
+		"files": []map[string]any{{
+			"path":         "Main.lean",
+			"source":       autoSavedSrc,
+			"updateLayout": true,
+		}},
+		"activeFile": "Main.lean",
+		"elaborate":  false,
+		"setActive":  false,
+	}))
+	if recAutoSave.Code != http.StatusOK {
+		t.Fatalf("background auto-save PUT failed: %d %s", recAutoSave.Code, recAutoSave.Body.String())
+	}
+	if got := ad.counter.Load(); got != callsBeforeAutoSave {
+		t.Fatalf("expected background auto-save (`elaborate: false`) to perform 0 kernel calls, got delta=%d", got-callsBeforeAutoSave)
+	}
+
+	// Re-opening from another browser/device (`elaborate: false`) immediately resumes the auto-saved source.
+	recReload := httptest.NewRecorder()
+	mux.ServeHTTP(recReload, newProxyReq(t, http.MethodGet, "/api/workspaces/"+created.ID+"?elaborate=false", "alice", nil))
+	if recReload.Code != http.StatusOK {
+		t.Fatalf("reload workspace: %d %s", recReload.Code, recReload.Body.String())
+	}
+	var reloaded WorkspaceSnapshot
+	_ = json.Unmarshal(recReload.Body.Bytes(), &reloaded)
+	if len(reloaded.Files) != 1 || reloaded.Files[0].Source != autoSavedSrc {
+		t.Fatalf("expected reloaded source to match auto-saved edit, got %+v", reloaded.Files)
+	}
+
+	// Explicit save & verify (`elaborate: true`) runs the kernel and refreshes the public `.forest-cache`.
+	recVerify := httptest.NewRecorder()
+	mux.ServeHTTP(recVerify, newProxyReq(t, http.MethodPut, "/api/workspaces/"+created.ID+"/files", "alice", map[string]any{
+		"files": []map[string]any{{
+			"path":         "Main.lean",
+			"source":       autoSavedSrc,
+			"updateLayout": false,
+		}},
+		"activeFile": "Main.lean",
+		"elaborate":  true,
+		"setActive":  true,
+	}))
+	if recVerify.Code != http.StatusOK {
+		t.Fatalf("explicit verify PUT failed: %d %s", recVerify.Code, recVerify.Body.String())
+	}
+	if ad.counter.Load() <= callsBeforeAutoSave {
+		t.Fatalf("expected explicit `elaborate: true` save to invoke kernel elaboration")
+	}
+
+	callsBeforeAnon := ad.counter.Load()
+	recAnon := httptest.NewRecorder()
+	mux.ServeHTTP(recAnon, newProxyReq(t, http.MethodGet, "/api/workspaces/"+created.ID, "", nil))
+	if recAnon.Code != http.StatusOK {
+		t.Fatalf("anonymous static read after verify failed: %d %s", recAnon.Code, recAnon.Body.String())
+	}
+	var anonSnap WorkspaceSnapshot
+	_ = json.Unmarshal(recAnon.Body.Bytes(), &anonSnap)
+	if anonSnap.Forest == nil || anonSnap.Files[0].Source != autoSavedSrc || ad.counter.Load() != callsBeforeAnon {
+		t.Fatalf("expected refreshed zero-compute static public cache after explicit verify")
 	}
 }

@@ -17,7 +17,7 @@ import (
 	"sync/atomic"
 	"testing"
 
-	"proof-forest/internal/prover"
+	"github.com/mobiusone-org/proof-forest/internal/prover"
 )
 
 func TestStartupConfigModeGuards(t *testing.T) {
@@ -1459,9 +1459,9 @@ func TestProxyDisplayHeaderSeparationAndOwnerLabelUpdates(t *testing.T) {
 	}
 
 	// Stored internal OwnerID remains the immutable UUID while OwnerDisplay holds the sanitized handle.
-	storedMeta, ok := srv.store.GetWorkspaceMeta(created.ID)
-	if !ok || storedMeta.OwnerID != aliceUUID || storedMeta.OwnerDisplay != "alice.lab" {
-		t.Fatalf("expected stored OwnerID=%q and OwnerDisplay=\"alice.lab\", got %+v", aliceUUID, storedMeta)
+	storedMeta, ok, mErr := srv.store.GetWorkspaceMeta(context.Background(), created.ID)
+	if mErr != nil || !ok || storedMeta.OwnerID != aliceUUID || storedMeta.OwnerDisplay != "alice.lab" {
+		t.Fatalf("expected stored OwnerID=%q and OwnerDisplay=\"alice.lab\", got %+v (err=%v)", aliceUUID, storedMeta, mErr)
 	}
 
 	// 4. Signed-in peer Bob sees `ownerLabel: "alice.lab"` (never raw UUID) and can filter by `@alice.lab`.

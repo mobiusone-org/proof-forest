@@ -52,15 +52,17 @@ func TestNetGuardBlocksUnsafeRemotesAndRefs(t *testing.T) {
 }
 
 func TestCredentialBrokerTenantIsolation(t *testing.T) {
+	ctx := context.Background()
+	vaultDir := t.TempDir()
 	broker, err := NewCredentialBroker(BrokerConfig{
-		VaultDir:     t.TempDir(),
+		VaultDir:     vaultDir,
 		MasterKeyRaw: "test-secret",
 	})
 	if err != nil {
 		t.Fatalf("NewCredentialBroker: %v", err)
 	}
 
-	created, err := broker.UpsertUserCredential("alice", UpsertCredentialInput{
+	created, err := broker.UpsertUserCredential(ctx, "alice", UpsertCredentialInput{
 		Host:   "github.com",
 		Kind:   AuthPAT,
 		Secret: "ghp_secret_alice_token_1234",
@@ -69,14 +71,36 @@ func TestCredentialBrokerTenantIsolation(t *testing.T) {
 		t.Fatalf("UpsertUserCredential: %v", err)
 	}
 
-	if got := broker.ListUserCredentials("bob"); len(got) != 0 {
-		t.Fatalf("expected tenant isolation for bob, got %+v", got)
+	if got, lErr := broker.ListUserCredentials(ctx, "bob"); lErr != nil || len(got) != 0 {
+		t.Fatalf("expected tenant isolation for bob, got %+v (err=%v)", got, lErr)
 	}
-	if err := broker.DeleteUserCredential("bob", created.ID); err == nil {
+	if err := broker.DeleteUserCredential(ctx, "bob", created.ID); err == nil {
 		t.Fatalf("expected bob delete on alice credential to fail")
 	}
-	if res := broker.Resolve("bob", "", "https://github.com/org/repo.git"); res.Token != "" {
-		t.Fatalf("expected bob not to resolve alice token")
+	if res, rErr := broker.Resolve(ctx, "bob", "", "https://github.com/org/repo.git"); rErr != nil || res.Token != "" {
+		t.Fatalf("expected bob not to resolve alice token (res=%+v err=%v)", res, rErr)
+	}
+
+	pubKey, err := broker.EnsureWorkspaceDeployKey(ctx, "ws_alice_1", false)
+	if err != nil || pubKey == "" {
+		t.Fatalf("EnsureWorkspaceDeployKey: pub=%q err=%v", pubKey, err)
+	}
+
+	// Reloading FileVault from disk preserves both encrypted PATs and deploy keys compatibly.
+	reloaded, err := NewCredentialBroker(BrokerConfig{
+		VaultDir:     vaultDir,
+		MasterKeyRaw: "test-secret",
+	})
+	if err != nil {
+		t.Fatalf("reload NewCredentialBroker: %v", err)
+	}
+	aliceRes, err := reloaded.Resolve(ctx, "alice", "", "https://github.com/org/repo.git")
+	if err != nil || aliceRes.Token != "ghp_secret_alice_token_1234" {
+		t.Fatalf("expected reloaded FileVault PAT for alice, got res=%+v err=%v", aliceRes, err)
+	}
+	dkRes, err := reloaded.Resolve(ctx, "alice", "ws_alice_1", "git@github.com:org/repo.git")
+	if err != nil || dkRes.Source != AuthSourceDeployKey || len(dkRes.SSHPrivateKey) == 0 {
+		t.Fatalf("expected reloaded FileVault deploy key for ws_alice_1, got res=%+v err=%v", dkRes, err)
 	}
 }
 

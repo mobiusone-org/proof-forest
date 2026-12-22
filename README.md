@@ -75,7 +75,7 @@ Open `http://127.0.0.1:8420` in your browser.
 
 ### Architecture Summary
 
-- **Zero-dependency runtime**: Go standard library server (`CGO_ENABLED=0`) serving embedded vanilla ES modules.
+- **Zero-dependency runtime & embeddable Go package**: Go standard library server (`CGO_ENABLED=0`) serving embedded vanilla ES modules, embeddable in external Go modules via `github.com/mobiusone-org/proof-forest/proofforest` with pluggable `Store`, VCS `Vault`, and `Authenticator` backends.
 - **Sandboxed Lean 4 verification**: Runs in **`proof-only` mode** by default inside a network-isolated, read-only `lean-worker` container (disallowing `#eval`, IO, and metaprogramming while tracking user `axiom` dependencies). For local single-user use requiring full Lean 4 metaprogramming or Mathlib, start with `LEAN_WORKER_TARGET=worker-full PROOF_FOREST_LEAN_MODE=full docker compose up -d --build` or `LEAN_WORKER_TARGET=worker-mathlib PROOF_FOREST_LEAN_MODE=full docker compose up -d --build` (or `-lean-mode full` on the binary). With Mathlib, prefer `import Mathlib.Tactic` (or specific submodules) or place `module` on line 1 before `import Mathlib` for fast, memory-efficient verification; unprefixed `import Mathlib` (e.g. for `#eval` without `meta import`) is also supported, and hosts with ample RAM can set `LEAN_WORKER_MEM_LIMIT=8g` (or `LEAN_MATHLIB_MEM_LIMIT=8g` in `compose.multi.yaml`).
 - **High-framerate rendering**: 2D R-Tree spatial culling, multi-resolution Canvas2D mip-tile caching, and virtualized source/minimap rendering sustain 60–120 FPS across thousand-node forests and multi-thousand-line files (inspectable under bottom-left `METRICS`).
 
@@ -118,6 +118,7 @@ docker compose -f deploy/proxy-auth/compose.yaml up -d --build
 | `PROOF_FOREST_ENV_ID` / `PROOF_FOREST_ENV_LABEL` | `lean4-<mode>` / *(auto)* | Custom environment ID and display label advertised by a worker container in `/v1/info` |
 | `LEAN_WORKER_URL` / `LEAN_WORKER_PROCS` / `LEAN_WORKER_TIMEOUT` | *(local)* / `2` (`compose`) / `10s` (`25s` full) | Comma-separated `lean-worker` URLs, persistent Lean slots per worker (`1..16`), and per-elaboration timeout |
 | `LEAN_SUBPROCESS_MAX_RSS_MB` / `LEAN_SUBPROCESS_RECYCLE_RSS_MB` / `LEAN_SUBPROCESS_MAX_REQS` | `1536` (`2560` in `worker-mathlib`) / `1024` (`1792`) / `250` | Per-subprocess hard RSS limit, post-request soft RSS recycle threshold, and request recycle count |
+| `LEAN_ISOLATE_ACTORS` | `true` (`full`) / `false` (`proof-only`) | Recycle `full` (`unrestricted`) worker subprocesses and slot-scoped `TMPDIR` across differing or empty `ActorKey`s while preserving same-actor warm `EnvCache` (process/temp-dir hygiene; pair with per-container isolation or `LEAN_WORKER_PROCS=1` for untrusted multi-tenancy) |
 | `PROOF_FOREST_MAX_CONCURRENT_ELAB` / `PROOF_FOREST_MAX_QUEUE_DEPTH` | worker capacity / `32` | Global concurrent elaborations and bounded fair-queue depth |
 | `PROOF_FOREST_MAX_PER_ACTOR_INFLIGHT` / `PROOF_FOREST_MAX_PER_ACTOR_QUEUED` | `1` (`2` if `≥ 4` slots) / `6` | Per-actor in-flight and queued elaboration caps |
 | `PROOF_FOREST_TIMEOUT_STRIKES` / `PROOF_FOREST_TIMEOUT_WINDOW` / `PROOF_FOREST_TIMEOUT_COOLDOWN` | `2` / `60s` / `15s` | Repeated-timeout strike count, window, and actor cooldown duration |

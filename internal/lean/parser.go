@@ -9,7 +9,7 @@ import (
 	"strings"
 	"unicode/utf8"
 
-	"proof-forest/internal/prover"
+	"github.com/mobiusone-org/proof-forest/internal/prover"
 )
 
 // ComputeSourceHash returns the hex SHA-256 digest of normalized clean source.
@@ -73,17 +73,21 @@ func usesKernelBackend(d WorkerDispatcher) bool {
 // (supporting fair queueing, waiting cancellation, and workspace soft affinity).
 // Cache hits and workspace import-cycle diagnostics return immediately without entering the worker queue.
 func ElaborateLeanSource(ctx context.Context, meta DispatchContext, dispatcher WorkerDispatcher, filename, source string, workspaceFiles map[string]string) (*ProofForest, error) {
-	return elaborateLeanSource(ctx, meta, dispatcher, filename, source, workspaceFiles, false)
+	return elaborateLeanSource(ctx, meta, dispatcher, filename, source, workspaceFiles, false, false)
 }
 
 // elaborateLeanSourceStrict elaborates a .lean file for interactive proof mutations, propagating
 // all worker/infrastructure failures (`ErrWorkerTimeout`, `ErrWorkerMemoryLimit`, `ErrLeanToolchainNotFound`,
 // `ErrWorkerUnavailable`) as `err != nil` rather than converting them into a 0-tree diagnostic forest.
 func elaborateLeanSourceStrict(ctx context.Context, meta DispatchContext, dispatcher WorkerDispatcher, filename, source string, workspaceFiles map[string]string) (*ProofForest, error) {
-	return elaborateLeanSource(ctx, meta, dispatcher, filename, source, workspaceFiles, true)
+	return elaborateLeanSource(ctx, meta, dispatcher, filename, source, workspaceFiles, true, false)
 }
 
-func elaborateLeanSource(ctx context.Context, meta DispatchContext, dispatcher WorkerDispatcher, filename, source string, workspaceFiles map[string]string, strict bool) (*ProofForest, error) {
+func elaborateLeanSourceForMutateBase(ctx context.Context, meta DispatchContext, dispatcher WorkerDispatcher, filename, source string, workspaceFiles map[string]string) (*ProofForest, error) {
+	return elaborateLeanSource(ctx, meta, dispatcher, filename, source, workspaceFiles, true, true)
+}
+
+func elaborateLeanSource(ctx context.Context, meta DispatchContext, dispatcher WorkerDispatcher, filename, source string, workspaceFiles map[string]string, strict, allowFullBaseCacheRead bool) (*ProofForest, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -101,9 +105,34 @@ func elaborateLeanSource(ctx context.Context, meta DispatchContext, dispatcher W
 	if workerURL != "" {
 		backendTag = "remote:" + workerURL + ":" + activeMode
 	}
-	useCache := usesKernelBackend(dispatcher)
-	cacheKey := buildForestCacheKey(backendTag, filename, clean, res)
-	if useCache {
+
+	cleanActor := strings.TrimSpace(meta.ActorKey)
+	useCacheRead := usesKernelBackend(dispatcher)
+	useCacheWrite := useCacheRead
+	if activeMode == LeanModeFull {
+		// In `full` (`unrestricted`) mode, never serve cached `#eval` diagnostics across top-level
+		// `Elaborate` calls, and partition any pre-mutation AST cache strictly by non-empty `ActorKey`.
+		if ShouldIsolateActors() {
+			if cleanActor == "" {
+				useCacheRead = false
+				useCacheWrite = false
+			} else {
+				backendTag += ":actor=" + cleanActor
+				useCacheRead = useCacheRead && allowFullBaseCacheRead
+			}
+		} else {
+			if cleanActor != "" {
+				backendTag += ":actor=" + cleanActor
+			}
+			useCacheRead = useCacheRead && allowFullBaseCacheRead
+		}
+	}
+
+	cacheKey := ""
+	if useCacheRead || useCacheWrite {
+		cacheKey = buildForestCacheKey(backendTag, filename, clean, res)
+	}
+	if useCacheRead {
 		if cached := globalForestLRU.Get(cacheKey); cached != nil {
 			return cached, nil
 		}
@@ -152,7 +181,7 @@ func elaborateLeanSource(ctx context.Context, meta DispatchContext, dispatcher W
 		}
 		prover.NormalizePositionsAndDiagnostics(clean, forest)
 		enrichForestForEditing(forest)
-		if useCache && cacheable {
+		if useCacheWrite && cacheable {
 			globalForestLRU.Put(cacheKey, forest)
 		}
 		return forest

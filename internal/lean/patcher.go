@@ -7,7 +7,7 @@ import (
 	"sort"
 	"strings"
 
-	"proof-forest/internal/prover"
+	"github.com/mobiusone-org/proof-forest/internal/prover"
 )
 
 // ErrStaleSourceHash indicates the client attempted to mutate an outdated ProofForest
@@ -42,8 +42,19 @@ func MutateLeanProof(ctx context.Context, meta DispatchContext, dispatcher Worke
 		}
 	}
 
+	firstCall := true
 	elabFn := func(src string) (*ProofForest, error) {
-		forest, err := elaborateLeanSourceStrict(ctx, meta, dispatcher, filename, src, workspaceFiles)
+		useBaseCache := firstCall && src == cleanSource
+		firstCall = false
+		var (
+			forest *ProofForest
+			err    error
+		)
+		if useBaseCache {
+			forest, err = elaborateLeanSourceForMutateBase(ctx, meta, dispatcher, filename, src, workspaceFiles)
+		} else {
+			forest, err = elaborateLeanSourceStrict(ctx, meta, dispatcher, filename, src, workspaceFiles)
+		}
 		if err != nil {
 			return nil, err
 		}

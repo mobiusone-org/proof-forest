@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -9,7 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 
-	"proof-forest/internal/prover"
+	"github.com/mobiusone-org/proof-forest/internal/prover"
 )
 
 const (
@@ -64,67 +65,73 @@ func (s *WorkspaceStore) removeWorkspaceForestCacheDir(wsID string) error {
 
 // ReadCachedWorkspaceForest returns the pre-elaborated ProofForest JSON for `relPath` if and only if
 // an uncorrupted cache entry exists on disk and its signature matches the workspace's current saved files.
-func (s *WorkspaceStore) ReadCachedWorkspaceForest(wsID, relPath string) (json.RawMessage, bool) {
+func (s *WorkspaceStore) ReadCachedWorkspaceForest(ctx context.Context, wsID, relPath string) (json.RawMessage, bool, error) {
+	if err := checkStoreContext(ctx); err != nil {
+		return nil, false, err
+	}
 	if s == nil || s.rootDir == "" {
-		return nil, false
+		return nil, false, nil
 	}
 	if _, isSys := s.systemSnaps[wsID]; isSys {
-		return nil, false
+		return nil, false, nil
 	}
 	normPath, err := prover.NormalizeSourceWorkspacePath(relPath)
 	if err != nil {
-		return nil, false
+		return nil, false, nil
 	}
 	cacheDir, err := s.workspaceForestCacheDir(wsID)
 	if err != nil {
-		return nil, false
+		return nil, false, nil
 	}
 
 	wsDir, unlock, err := s.acquireExistingWorkspaceLock(wsID, false)
 	if err != nil {
-		return nil, false
+		return nil, false, nil
 	}
 	defer unlock()
 
 	meta := readProjectMetaFile(wsDir, wsID)
 	cleanFiles, err := s.readWorkspaceSourcesOnly(wsDir)
 	if err != nil {
-		return nil, false
+		return nil, false, nil
 	}
 	cleanSrc, exists := cleanFiles[normPath]
 	if !exists {
-		return nil, false
+		return nil, false, nil
 	}
 	wantSig := ComputeWorkspaceForestSignature(meta.EnvironmentID, normPath, cleanSrc, cleanFiles)
 
 	entryPath := filepath.Join(cacheDir, forestCacheEntryFilename(normPath))
 	info, err := os.Lstat(entryPath)
 	if err != nil || info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
-		return nil, false
+		return nil, false, nil
 	}
 	if info.Size() <= 0 || info.Size() > maxCachedForestFileBytes+4096 {
-		return nil, false
+		return nil, false, nil
 	}
 	rawBytes, err := os.ReadFile(entryPath)
 	if err != nil {
-		return nil, false
+		return nil, false, nil
 	}
 	var env diskForestCacheEnvelope
 	if err := json.Unmarshal(rawBytes, &env); err != nil {
-		return nil, false
+		return nil, false, nil
 	}
 	if env.Schema != forestCacheSchemaVersion || env.Path != normPath || env.Signature != wantSig {
-		return nil, false
+		return nil, false, nil
 	}
 	if len(env.Forest) == 0 || len(env.Forest) > maxCachedForestFileBytes || !json.Valid(env.Forest) {
-		return nil, false
+		return nil, false, nil
 	}
-	return env.Forest, true
+	return env.Forest, true, nil
 }
 
 // WriteCachedWorkspaceForest atomically persists a kernel-verified ProofForest to `.forest-cache/<wsID>/`
 // only when the elaborated inputs still match the workspace's persisted files and environment on disk.
-func (s *WorkspaceStore) WriteCachedWorkspaceForest(wsID, requestedEnvID, relPath, inputSignature string, forest *prover.ProofForest) error {
+func (s *WorkspaceStore) WriteCachedWorkspaceForest(ctx context.Context, wsID, requestedEnvID, relPath, inputSignature string, forest *prover.ProofForest) error {
+	if err := checkStoreContext(ctx); err != nil {
+		return err
+	}
 	if s == nil || s.rootDir == "" || s.readOnlyDisk || forest == nil {
 		return nil
 	}

@@ -201,6 +201,8 @@ export function isAbortError(err) {
   return Boolean(err && (err.name === 'AbortError' || err.cause?.name === 'AbortError'));
 }
 
+const MAX_KEEPALIVE_BODY_BYTES = 60_000;
+
 async function sendRequest(
   url,
   {
@@ -209,6 +211,7 @@ async function sendRequest(
     body = undefined,
     timeoutMs = DEFAULT_TIMEOUT_MS,
     signal = undefined,
+    keepalive = false,
     timeoutMessage = '',
     failureMessage = 'Network request failed',
     silent = false,
@@ -228,12 +231,19 @@ async function sendRequest(
     return apiErr;
   };
 
+  const useKeepalive = Boolean(
+    keepalive &&
+    (body === undefined ||
+      (typeof body === 'string' && new Blob([body]).size <= MAX_KEEPALIVE_BODY_BYTES)),
+  );
+
   try {
     const resp = await fetch(url, {
       method,
       headers,
       body,
       signal: fetchSignal,
+      keepalive: useKeepalive,
     });
 
     let data = null;
@@ -272,7 +282,14 @@ async function sendRequest(
 
 export async function requestJSON(
   url,
-  { method = 'GET', body = undefined, timeoutMs = DEFAULT_TIMEOUT_MS, signal = undefined, silent = false } = {},
+  {
+    method = 'GET',
+    body = undefined,
+    timeoutMs = DEFAULT_TIMEOUT_MS,
+    signal = undefined,
+    keepalive = false,
+    silent = false,
+  } = {},
 ) {
   const headers = {};
   let serializedBody;
@@ -286,6 +303,7 @@ export async function requestJSON(
     body: serializedBody,
     timeoutMs,
     signal,
+    keepalive,
     silent,
   });
 }
@@ -377,11 +395,13 @@ export const api = {
     requestJSON(`/api/workspaces/${encodeURIComponent(wsId)}`, {
       method: 'DELETE',
     }),
-  saveWorkspaceFiles: (wsId, payload) =>
+  saveWorkspaceFiles: (wsId, payload, { keepalive = false, silent = false } = {}) =>
     requestJSON(`/api/workspaces/${encodeURIComponent(wsId)}/files`, {
       method: 'PUT',
       timeoutMs: payload?.elaborate ? ELABORATE_TIMEOUT_MS : DEFAULT_TIMEOUT_MS,
       body: payload,
+      keepalive,
+      silent,
     }),
   renameWorkspaceEntry: (wsId, { oldPath, newPath }) =>
     requestJSON(`/api/workspaces/${encodeURIComponent(wsId)}/rename`, {

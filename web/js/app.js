@@ -1027,7 +1027,7 @@ async function init() {
   });
 
   window.addEventListener('pagehide', () => {
-    ws.flushBrowserDraftSync();
+    ws.flushAutoSaveOnHide();
   });
 
   window.addEventListener('beforeunload', (e) => {
@@ -3614,15 +3614,18 @@ function syncCloudTopbarUI() {
   const active = ws.activeFile;
   const btnElaborate = document.getElementById('btn-elaborate');
   if (btnElaborate) {
+    const unverified = Boolean(active && isBoardStale());
     btnElaborate.disabled = !canExecute;
-    btnElaborate.classList.toggle('is-dirty', Boolean(canExecute && active?.dirty));
+    btnElaborate.classList.toggle('is-dirty', Boolean(canExecute && (active?.dirty || unverified)));
     btnElaborate.title = !canExecute
       ? 'Sign in to run the prover'
       : !canWrite
         ? `Re-elaborate proof source (${SHORTCUTS.mod}Enter)`
         : active?.saving
-          ? 'Saving & elaborating…'
-          : `Elaborate & save proof source (${SHORTCUTS.mod}Enter / ${SHORTCUTS.mod}S)`;
+          ? (unverified && !state.mutating ? 'Auto-saving…' : 'Saving & elaborating…')
+          : unverified && !active?.dirty
+            ? `Source auto-saved · press ${SHORTCUTS.mod}Enter to re-verify proof board`
+            : `Elaborate & save proof source (${SHORTCUTS.mod}Enter / ${SHORTCUTS.mod}S)`;
   }
 
   syncDocumentTitle(state.forest);
@@ -4446,6 +4449,7 @@ function syncBoardStaleState() {
   const stale = isBoardStale();
   if (state.ui.boardStale === stale) return;
   state.ui.boardStale = stale;
+  syncCloudTopbarUI();
   if (state.ui.selectedNodeId) {
     const curNode = state.scene?.nodesById.get(state.ui.selectedNodeId);
     if (curNode) renderInspector(curNode);
@@ -8440,6 +8444,7 @@ function wireToolbarAndShortcuts() {
     if (document.hidden) {
       state.spaceHeld = false;
       syncCanvasCursorMode();
+      ws.flushAutoSaveOnHide();
     }
   });
 }
@@ -8912,7 +8917,7 @@ async function elaborateEditorSource(announceSaved = false) {
     active.layout = normalizeLayout(state.layout, state.orientation);
     ws._recomputeDirty(active);
 
-    if (!announceSaved && !active.dirty) {
+    if (!announceSaved && !active.dirty && ws.current.visibility !== 'public') {
       const ctl = new AbortController();
       liveElabAbort = ctl;
       const forest = await api.elaborate(

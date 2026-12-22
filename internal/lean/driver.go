@@ -3,7 +3,7 @@ package lean
 import (
 	"context"
 
-	"proof-forest/internal/prover"
+	"github.com/mobiusone-org/proof-forest/internal/prover"
 )
 
 // ProverDriver is retained inside `internal/lean` for backward compatibility with existing lean package tests;

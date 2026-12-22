@@ -15,6 +15,9 @@ const PLAYGROUND_DRAFT_STORAGE_KEY = 'proof-forest.playgroundDraft.v1';
 const PREFERRED_ENV_STORAGE_KEY = 'proof-forest.preferredEnv.v1';
 const MAX_DRAFT_STORAGE_CHARS = 2_400_000;
 const MAX_DRAFT_AGE_MS = 7 * 24 * 60 * 60 * 1000;
+export const LAYOUT_AUTOSAVE_DEBOUNCE_MS = 800;
+export const SOURCE_AUTOSAVE_DEBOUNCE_MS = 1_500;
+export const SOURCE_AUTOSAVE_MAX_WAIT_MS = 10_000;
 const DEFAULT_STARTER_LEAN_SOURCE =
   '-- Lean 4 Proof Forest Workspace\n\ntheorem starter_goal (P Q : Prop) (hp : P) (hpq : P → Q) : Q := by\n  sorry\n';
 
@@ -172,6 +175,9 @@ export class WorkspaceController {
       files: new Map(),
     };
     this._saveTimer = null;
+    this._saveTimerDueAt = 0;
+    this._firstUnsavedEditAt = 0;
+    this._pendingAutoSaveAfterFlight = false;
     this._draftTimer = null;
     this._draftPersistedOk = true;
     this._signingOut = false;
@@ -335,10 +341,23 @@ export class WorkspaceController {
 
   prepareForSignOut() {
     this._signingOut = true;
+    this._clearAutoSaveTimer({ resetWindow: true });
     this.clearBrowserDraft();
     try {
       localStorage.removeItem(PREFERRED_ENV_STORAGE_KEY);
     } catch {}
+  }
+
+  _clearAutoSaveTimer({ resetWindow = false } = {}) {
+    if (this._saveTimer) {
+      clearTimeout(this._saveTimer);
+      this._saveTimer = null;
+    }
+    this._saveTimerDueAt = 0;
+    if (resetWindow) {
+      this._firstUnsavedEditAt = 0;
+      this._pendingAutoSaveAfterFlight = false;
+    }
   }
 
   _hasDormantAuthenticatedDraftInStorage() {
@@ -1121,10 +1140,7 @@ export class WorkspaceController {
   }
 
   async detachMissingServerWorkspace() {
-    if (this._saveTimer) {
-      clearTimeout(this._saveTimer);
-      this._saveTimer = null;
-    }
+    this._clearAutoSaveTimer({ resetWindow: true });
     this.captureOutgoingState();
     this.current.id = '';
     this.current.canWrite = false;
@@ -1231,10 +1247,7 @@ export class WorkspaceController {
 
   async deleteWorkspace(wsId) {
     this._abortPendingElaboration();
-    if (this._saveTimer) {
-      clearTimeout(this._saveTimer);
-      this._saveTimer = null;
-    }
+    this._clearAutoSaveTimer({ resetWindow: true });
     const deletingCurrent = this.current.id === wsId;
     if (this.current.id && !deletingCurrent) {
       await this.flushPendingSave();
@@ -1314,11 +1327,58 @@ export class WorkspaceController {
     const wasDirty = cur.dirty;
     this._recomputeDirty(cur);
     this.scheduleBrowserDraftSave();
+    if (this.canWriteCurrent) {
+      if (cur.dirty) {
+        this.scheduleSourceAutoSave();
+      } else if (!this.hasUnsavedOwnedEdits()) {
+        this._clearAutoSaveTimer({ resetWindow: true });
+      }
+    }
     if (cur.dirty !== wasDirty) {
       this.cb.onTreeChanged?.();
     } else {
       this.cb.onSyncStatusChanged?.();
     }
+  }
+
+  _collectDirtyBatchFiles() {
+    const out = [];
+    for (const rec of this.current.files.values()) {
+      if (!rec.dirty) continue;
+      out.push({
+        path: rec.path,
+        source: rec.source,
+        layout: rec.layout,
+        updateLayout: true,
+      });
+    }
+    return out;
+  }
+
+  _armAutoSaveTimer(delayMs) {
+    if (this._signingOut || !this.session.canExecute || !this.canWriteCurrent) {
+      return;
+    }
+    const now = Date.now();
+    if (!this._firstUnsavedEditAt) {
+      this._firstUnsavedEditAt = now;
+    }
+    const maxDueAt = this._firstUnsavedEditAt + SOURCE_AUTOSAVE_MAX_WAIT_MS;
+    const targetDueAt = Math.max(now, Math.min(now + Math.max(0, delayMs), maxDueAt));
+    this._clearAutoSaveTimer({ resetWindow: false });
+    this._saveTimerDueAt = targetDueAt;
+    this._saveTimer = setTimeout(() => {
+      this._saveTimer = null;
+      this._saveTimerDueAt = 0;
+      void this._runBackgroundAutoSave();
+    }, Math.max(0, targetDueAt - now));
+  }
+
+  scheduleSourceAutoSave(delayMs = SOURCE_AUTOSAVE_DEBOUNCE_MS) {
+    if (!this.session.canExecute || !this.canWriteCurrent) {
+      return;
+    }
+    this._armAutoSaveTimer(delayMs);
   }
 
   scheduleLayoutAutoSave(layout) {
@@ -1335,32 +1395,74 @@ export class WorkspaceController {
     if (!this.canWriteCurrent) {
       return;
     }
+    if (!cur.dirty && !this.hasUnsavedOwnedEdits()) {
+      this._clearAutoSaveTimer({ resetWindow: true });
+      return;
+    }
+    this._armAutoSaveTimer(LAYOUT_AUTOSAVE_DEBOUNCE_MS);
+  }
 
-    if (this._saveTimer) clearTimeout(this._saveTimer);
-    this._saveTimer = setTimeout(() => {
-      this._saveTimer = null;
-      this.persistFileRecord(cur, { elaborate: false }).catch((err) => {
-        this.cb.onSaveError?.(err);
+  async _runBackgroundAutoSave({ keepalive = false } = {}) {
+    if (this._signingOut || !this.session.canExecute || !this.canWriteCurrent) {
+      return null;
+    }
+    if (this._inFlightSaves > 0) {
+      this._pendingAutoSaveAfterFlight = true;
+      return null;
+    }
+    const dirtyFiles = this._collectDirtyBatchFiles();
+    if (dirtyFiles.length === 0) {
+      this._firstUnsavedEditAt = 0;
+      return null;
+    }
+    try {
+      return await this.saveBatchFiles({
+        files: dirtyFiles,
+        activePath: this.current.activePath,
+        elaborate: false,
+        setActive: false,
+        background: true,
+        keepalive,
       });
-    }, 800);
+    } catch (err) {
+      if (keepalive && (isAbortError(err) || err?.status === 0)) {
+        return null;
+      }
+      this.cb.onSaveError?.(err);
+      return null;
+    }
+  }
+
+  flushAutoSaveOnHide() {
+    this.flushBrowserDraftSync({ captureLive: true });
+    if (this._signingOut || !this.session.canExecute || !this.canWriteCurrent) {
+      return;
+    }
+    if (!this.hasUnsavedOwnedEdits()) {
+      return;
+    }
+    this._clearAutoSaveTimer({ resetWindow: false });
+    void this._runBackgroundAutoSave({ keepalive: true });
   }
 
   async flushPendingSave() {
-    if (this._saveTimer) {
-      clearTimeout(this._saveTimer);
-      this._saveTimer = null;
-    }
+    this._clearAutoSaveTimer({ resetWindow: true });
     this.captureOutgoingState();
     if (!this.canWriteCurrent) {
       return;
     }
-    const cur = this.activeFile;
-    if (cur && cur.dirty) {
-      await this.persistFileRecord(cur, { elaborate: false });
+    const dirtyFiles = this._collectDirtyBatchFiles();
+    if (dirtyFiles.length > 0) {
+      await this.saveBatchFiles({
+        files: dirtyFiles,
+        activePath: this.current.activePath,
+        elaborate: false,
+        setActive: false,
+      });
     }
   }
 
-  async persistFileRecord(rec, { elaborate = false, setActive = false } = {}) {
+  async persistFileRecord(rec, { elaborate = false, setActive = false, background = false, keepalive = false } = {}) {
     if (!rec) return null;
     return this.saveBatchFiles({
       files: [{
@@ -1372,20 +1474,26 @@ export class WorkspaceController {
       activePath: rec.path,
       elaborate,
       setActive,
+      background,
+      keepalive,
     });
   }
 
   /**
-   * Atomically persists one or more workspace files (single save, layout auto-save, symbol rename,
-   * or multi-file Undo/Redo) when writable, or updates browser-memory playground state when read-only,
-   * and optionally re-elaborates `activePath` on the server.
+   * Atomically persists one or more workspace files (single save, background source/layout auto-save,
+   * symbol rename, or multi-file Undo/Redo) when writable, or updates browser-memory playground state
+   * when read-only, and optionally re-elaborates `activePath` on the server.
    */
-  async saveBatchFiles({ files, activePath = this.current.activePath, elaborate = true, setActive = false }) {
+  async saveBatchFiles({
+    files,
+    activePath = this.current.activePath,
+    elaborate = true,
+    setActive = false,
+    background = false,
+    keepalive = false,
+  }) {
     if (!Array.isArray(files) || files.length === 0) return null;
-    if (this._saveTimer) {
-      clearTimeout(this._saveTimer);
-      this._saveTimer = null;
-    }
+    this._clearAutoSaveTimer({ resetWindow: !background });
 
     if (!this.canWriteCurrent) {
       let anySourceChanged = false;
@@ -1410,6 +1518,7 @@ export class WorkspaceController {
         }
         savedPaths.push(f.path);
       }
+
       if (anySourceChanged) {
         this.current.sourceRev++;
       }
@@ -1451,6 +1560,7 @@ export class WorkspaceController {
     this._inFlightSaves++;
     this.cb.onSyncStatusChanged?.();
 
+    let saveSucceeded = false;
     try {
       let anySourceChanged = false;
       const sentEntries = files.map((f) => {
@@ -1489,16 +1599,24 @@ export class WorkspaceController {
       const savingWsId = this.current.id;
       let data;
       try {
-        data = await api.saveWorkspaceFiles(savingWsId, {
-          files: payloadFiles,
-          activeFile: activePath || undefined,
-          elaborate,
-          setActive,
-        });
+        data = await api.saveWorkspaceFiles(
+          savingWsId,
+          {
+            files: payloadFiles,
+            activeFile: activePath || undefined,
+            elaborate,
+            setActive,
+          },
+          { keepalive },
+        );
       } catch (err) {
         this.flushBrowserDraftSync({ captureLive: false });
         this._notifyIfWorkspaceMissing(savingWsId, err);
         throw err;
+      }
+
+      if (this.current.id !== savingWsId) {
+        return data;
       }
 
       if (anySourceChanged) {
@@ -1535,19 +1653,40 @@ export class WorkspaceController {
       }
 
       if (!this.hasUnsavedOwnedEdits()) {
+        this._firstUnsavedEditAt = 0;
+        this._pendingAutoSaveAfterFlight = false;
         this.clearBrowserDraft();
       } else {
         this.scheduleBrowserDraftSave(60);
       }
 
+      saveSucceeded = true;
       return data;
     } finally {
       for (const rec of touchedRecs) {
         rec.saving = false;
       }
       this._inFlightSaves = Math.max(0, this._inFlightSaves - 1);
-      this.cb.onTreeChanged?.();
+      const needFollowUpAutoSave =
+        saveSucceeded &&
+        this._inFlightSaves === 0 &&
+        this.canWriteCurrent &&
+        !this._signingOut &&
+        this.hasUnsavedOwnedEdits() &&
+        (this._pendingAutoSaveAfterFlight || (background && this._saveTimer === null));
+      if (this._inFlightSaves === 0) {
+        this._pendingAutoSaveAfterFlight = false;
+      }
+      if (background) {
+        this.cb.onSyncStatusChanged?.();
+      } else {
+        this.cb.onTreeChanged?.();
+      }
       this.cb.onWorkspaceGitDirtyChanged?.();
+      if (needFollowUpAutoSave && this._saveTimer === null) {
+        this._firstUnsavedEditAt = Date.now();
+        this.scheduleSourceAutoSave();
+      }
     }
   }
 

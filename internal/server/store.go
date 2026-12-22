@@ -22,8 +22,8 @@ import (
 	"sync"
 	"time"
 
-	"proof-forest/internal/prover"
-	"proof-forest/internal/vcs"
+	"github.com/mobiusone-org/proof-forest/internal/prover"
+	"github.com/mobiusone-org/proof-forest/internal/vcs"
 )
 
 const (
@@ -45,8 +45,12 @@ var (
 	ErrWorkspaceQuotaExceeded = errors.New("workspace limit reached for current user")
 	// ErrPublicListingDisabled indicates setting `visibility: "public"` is disallowed by server policy (`HTTP 403`).
 	ErrPublicListingDisabled = errors.New("server-wide public workspace listing is disabled on this server")
+	// ErrWorkspaceConflict indicates a concurrent modification or optimistic-concurrency conflict (`HTTP 409`).
+	ErrWorkspaceConflict = errors.New("workspace update conflict")
 	// ErrWorkspaceSizeLimit indicates a workspace exceeded the per-workspace file count or byte cap (`HTTP 413`).
 	ErrWorkspaceSizeLimit = errors.New("workspace size limit exceeded")
+	// ErrStoreUnavailable indicates the backing storage is temporarily unavailable (`HTTP 503`).
+	ErrStoreUnavailable = errors.New("workspace storage temporarily unavailable")
 )
 
 var wsSlugCharsRe = regexp.MustCompile(`[^a-zA-Z0-9._-]+`)
@@ -128,30 +132,37 @@ func DefaultStoreConfig(authMode string) StoreConfig {
 	}
 }
 
+func checkStoreContext(ctx context.Context) error {
+	if ctx != nil {
+		return ctx.Err()
+	}
+	return nil
+}
+
 // Store abstracts workspace persistence so `Server` stays decoupled from concrete filesystem storage.
 type Store interface {
 	AllowPublicListing() bool
-	GetWorkspaceMeta(wsID string) (WorkspaceMeta, bool)
-	ListWorkspaces(p Principal) ([]WorkspaceMeta, error)
-	QueryWorkspaces(p Principal, opts WorkspaceQueryOptions) (*WorkspaceQueryResult, error)
-	GetUserWorkspacePrefs(userID string) UserWorkspacePrefs
-	UpdateUserWorkspacePrefs(userID string, upd UserWorkspacePrefsUpdate) (UserWorkspacePrefs, error)
-	ReadCachedWorkspaceForest(wsID, relPath string) (json.RawMessage, bool)
-	WriteCachedWorkspaceForest(wsID, requestedEnvID, relPath, inputSignature string, forest *prover.ProofForest) error
-	SyncWorkspaceOwnerDisplay(wsID, ownerID, displayLabel string) string
-	CreateWorkspace(ownerID, title string) (*WorkspaceSnapshot, error)
-	CreateWorkspaceWithEnvironment(ownerID, title, envID, starterPath, starterSource string) (*WorkspaceSnapshot, error)
-	ForkWorkspace(sourceWsID, newOwnerID, customTitle, activeFile string, overrides []BatchFileUpdate) (*WorkspaceSnapshot, error)
-	LoadWorkspace(wsID string) (*WorkspaceSnapshot, error)
-	UpdateWorkspaceMeta(wsID, newTitle, activeFile, visibility string) (*WorkspaceSnapshot, error)
-	UpdateWorkspaceMetaWithEnvironment(wsID, newTitle, activeFile, visibility string, envID *string) (*WorkspaceSnapshot, error)
-	DeleteWorkspace(wsID string) error
-	SaveSourceOnly(wsID, relPath, source string, setActive bool) (*WorkspaceSnapshot, string, error)
-	SaveFiles(wsID string, updates []BatchFileUpdate, activeFile string, setActive bool) (*WorkspaceSnapshot, []string, error)
-	RenameEntry(wsID, oldPath, newPath string) (*WorkspaceSnapshot, string, error)
-	DeleteEntry(wsID, targetPath string) (*WorkspaceSnapshot, error)
-	ReadSourceMap(wsID string) (map[string]string, error)
-	ImportEntries(ownerID, title, targetWsID string, entries []WorkspaceFileEntry) (*WorkspaceSnapshot, error)
+	GetWorkspaceMeta(ctx context.Context, wsID string) (WorkspaceMeta, bool, error)
+	ListWorkspaces(ctx context.Context, p Principal) ([]WorkspaceMeta, error)
+	QueryWorkspaces(ctx context.Context, p Principal, opts WorkspaceQueryOptions) (*WorkspaceQueryResult, error)
+	GetUserWorkspacePrefs(ctx context.Context, userID string) (UserWorkspacePrefs, error)
+	UpdateUserWorkspacePrefs(ctx context.Context, userID string, upd UserWorkspacePrefsUpdate) (UserWorkspacePrefs, error)
+	ReadCachedWorkspaceForest(ctx context.Context, wsID, relPath string) (json.RawMessage, bool, error)
+	WriteCachedWorkspaceForest(ctx context.Context, wsID, requestedEnvID, relPath, inputSignature string, forest *prover.ProofForest) error
+	SyncWorkspaceOwnerDisplay(ctx context.Context, wsID, ownerID, displayLabel string) (string, error)
+	CreateWorkspace(ctx context.Context, ownerID, title string) (*WorkspaceSnapshot, error)
+	CreateWorkspaceWithEnvironment(ctx context.Context, ownerID, title, envID, starterPath, starterSource string) (*WorkspaceSnapshot, error)
+	ForkWorkspace(ctx context.Context, sourceWsID, newOwnerID, customTitle, activeFile string, overrides []BatchFileUpdate) (*WorkspaceSnapshot, error)
+	LoadWorkspace(ctx context.Context, wsID string) (*WorkspaceSnapshot, error)
+	UpdateWorkspaceMeta(ctx context.Context, wsID, newTitle, activeFile, visibility string) (*WorkspaceSnapshot, error)
+	UpdateWorkspaceMetaWithEnvironment(ctx context.Context, wsID, newTitle, activeFile, visibility string, envID *string) (*WorkspaceSnapshot, error)
+	DeleteWorkspace(ctx context.Context, wsID string) error
+	SaveSourceOnly(ctx context.Context, wsID, relPath, source string, setActive bool) (*WorkspaceSnapshot, string, error)
+	SaveFiles(ctx context.Context, wsID string, updates []BatchFileUpdate, activeFile string, setActive bool) (*WorkspaceSnapshot, []string, error)
+	RenameEntry(ctx context.Context, wsID, oldPath, newPath string) (*WorkspaceSnapshot, string, error)
+	DeleteEntry(ctx context.Context, wsID, targetPath string) (*WorkspaceSnapshot, error)
+	ReadSourceMap(ctx context.Context, wsID string) (map[string]string, error)
+	ImportEntries(ctx context.Context, ownerID, title, targetWsID string, entries []WorkspaceFileEntry) (*WorkspaceSnapshot, error)
 	CloneGitWorkspace(ctx context.Context, engine *vcs.Engine, ownerID, customTitle string, opts vcs.CloneOptions) (*WorkspaceSnapshot, *vcs.WorktreeStatus, error)
 	InspectWorkspaceGit(ctx context.Context, wsID string, fn func(wsDir string, meta WorkspaceMeta) (*vcs.WorktreeStatus, error)) (*vcs.WorktreeStatus, error)
 	MutateWorkspaceGit(ctx context.Context, wsID string, reloadSnap bool, fn func(wsDir string, meta *WorkspaceMeta) (*vcs.WorktreeStatus, error)) (*WorkspaceSnapshot, *vcs.WorktreeStatus, error)
@@ -162,7 +173,6 @@ var _ Store = (*WorkspaceStore)(nil)
 type WorkspaceStore struct {
 	rootDir               string
 	examplesFS            fs.FS
-	templates             []WorkspaceTemplate
 	sharedMode            bool
 	readOnlyDisk          bool
 	legacyOwner           string
@@ -180,6 +190,17 @@ type WorkspaceStore struct {
 	wsLocks        map[string]*sync.RWMutex
 	reservedOwners map[string]string
 	prefsMu        sync.Mutex
+}
+
+// DefaultTemplates returns the built-in Proof Forest sample workspace definitions (`01-logic` .. `05-scale`).
+func DefaultTemplates() []WorkspaceTemplate {
+	src := defaultTemplates()
+	out := make([]WorkspaceTemplate, len(src))
+	for i, t := range src {
+		t.Files = append([]string(nil), t.Files...)
+		out[i] = t
+	}
+	return out
 }
 
 func defaultTemplates() []WorkspaceTemplate {
@@ -281,7 +302,6 @@ func NewWorkspaceStore(examplesFS fs.FS, rootDir string, cfg StoreConfig) (*Work
 	st := &WorkspaceStore{
 		rootDir:               absRoot,
 		examplesFS:            examplesFS,
-		templates:             defaultTemplates(),
 		sharedMode:            cfg.SharedMode || cfg.ReadOnlyDisk,
 		readOnlyDisk:          cfg.ReadOnlyDisk,
 		legacyOwner:           legacyOwner,
@@ -301,32 +321,39 @@ func NewWorkspaceStore(examplesFS fs.FS, rootDir string, cfg StoreConfig) (*Work
 	return st, nil
 }
 
-func (s *WorkspaceStore) readTemplateFile(relPath string) ([]byte, error) {
-	if s.examplesFS == nil {
-		return nil, fmt.Errorf("missing embedded template %s: examples filesystem is nil", relPath)
+// BuildSystemSampleSnapshots parses the embedded sample templates from `examplesFS` into ordered
+// read-only `OwnerSystem` workspace snapshots (`01-logic` .. `05-scale`). Custom `Store` backends
+// can call this once at startup to serve built-in samples identically to `WorkspaceStore`.
+func BuildSystemSampleSnapshots(examplesFS fs.FS) ([]string, map[string]WorkspaceSnapshot, error) {
+	if examplesFS == nil {
+		return nil, nil, errors.New("examples filesystem is nil")
 	}
-	rawBytes, err := fs.ReadFile(s.examplesFS, "examples/"+relPath)
-	if err != nil {
-		return nil, fmt.Errorf("missing embedded template %s: %w", relPath, err)
-	}
-	return rawBytes, nil
-}
-
-func (s *WorkspaceStore) initVirtualSystemSamples() error {
-	s.systemOrder = make([]string, 0, len(s.templates))
-	s.systemSnaps = make(map[string]WorkspaceSnapshot, len(s.templates))
+	templates := defaultTemplates()
+	order := make([]string, 0, len(templates))
+	snaps := make(map[string]WorkspaceSnapshot, len(templates))
 	nowStr := time.Now().UTC().Format(time.RFC3339)
 
-	for _, tmpl := range s.templates {
+	readTmpl := func(relPath string) ([]byte, error) {
+		rawBytes, err := fs.ReadFile(examplesFS, "examples/"+relPath)
+		if err != nil {
+			if altBytes, altErr := fs.ReadFile(examplesFS, relPath); altErr == nil {
+				return altBytes, nil
+			}
+			return nil, fmt.Errorf("missing embedded template %s: %w", relPath, err)
+		}
+		return rawBytes, nil
+	}
+
+	for _, tmpl := range templates {
 		files := make([]WorkspaceFileEntry, 0, len(tmpl.Files))
 		for _, relPath := range tmpl.Files {
 			normRel, nErr := prover.NormalizeSourceWorkspacePath(relPath)
 			if nErr != nil {
-				return nErr
+				return nil, nil, nErr
 			}
-			rawBytes, readErr := s.readTemplateFile(relPath)
+			rawBytes, readErr := readTmpl(relPath)
 			if readErr != nil {
-				return readErr
+				return nil, nil, readErr
 			}
 			rawStr := string(rawBytes)
 			files = append(files, WorkspaceFileEntry{
@@ -352,12 +379,22 @@ func (s *WorkspaceStore) initVirtualSystemSamples() error {
 			FileCount:   len(files),
 			UpdatedAt:   nowStr,
 		}
-		s.systemOrder = append(s.systemOrder, tmpl.Slug)
-		s.systemSnaps[tmpl.Slug] = WorkspaceSnapshot{
+		order = append(order, tmpl.Slug)
+		snaps[tmpl.Slug] = WorkspaceSnapshot{
 			WorkspaceMeta: meta,
 			Files:         files,
 		}
 	}
+	return order, snaps, nil
+}
+
+func (s *WorkspaceStore) initVirtualSystemSamples() error {
+	order, snaps, err := BuildSystemSampleSnapshots(s.examplesFS)
+	if err != nil {
+		return err
+	}
+	s.systemOrder = order
+	s.systemSnaps = snaps
 	return nil
 }
 
@@ -483,58 +520,64 @@ func (s *WorkspaceStore) AllowPublicListing() bool {
 	return s.allowPublicListing
 }
 
-func (s *WorkspaceStore) GetWorkspaceMeta(wsID string) (WorkspaceMeta, bool) {
+func (s *WorkspaceStore) GetWorkspaceMeta(ctx context.Context, wsID string) (WorkspaceMeta, bool, error) {
+	if err := checkStoreContext(ctx); err != nil {
+		return WorkspaceMeta{}, false, err
+	}
 	if err := ValidateWorkspaceID(wsID); err != nil {
-		return WorkspaceMeta{}, false
+		return WorkspaceMeta{}, false, nil
 	}
 	if sysSnap, ok := s.systemSnaps[wsID]; ok {
-		return sysSnap.WorkspaceMeta, true
+		return sysSnap.WorkspaceMeta, true, nil
 	}
 	s.indexMu.RLock()
 	meta, ok := s.metaIndex[wsID]
 	s.indexMu.RUnlock()
-	return meta, ok
+	return meta, ok, nil
 }
 
 // SyncWorkspaceOwnerDisplay persists the owner's latest sanitized proxy display label onto `wsID`
 // whenever it differs from the stored value, returning the effective stored `OwnerDisplay`.
-func (s *WorkspaceStore) SyncWorkspaceOwnerDisplay(wsID, ownerID, displayLabel string) string {
+func (s *WorkspaceStore) SyncWorkspaceOwnerDisplay(ctx context.Context, wsID, ownerID, displayLabel string) (string, error) {
+	if err := checkStoreContext(ctx); err != nil {
+		return "", err
+	}
 	if s == nil || s.readOnlyDisk {
-		return ""
+		return "", nil
 	}
 	cleanOwner := strings.TrimSpace(ownerID)
 	cleanLabel := SanitizeDisplayLabel(displayLabel)
 	if cleanOwner == "" || cleanOwner == OwnerSystem || cleanOwner == OwnerLocal || cleanLabel == "" {
-		return ""
+		return "", nil
 	}
 	if err := ValidateWorkspaceID(wsID); err != nil {
-		return ""
+		return "", nil
 	}
 
 	s.indexMu.RLock()
 	cur, ok := s.metaIndex[wsID]
 	s.indexMu.RUnlock()
 	if !ok || cur.OwnerID != cleanOwner {
-		return ""
+		return "", nil
 	}
 	if cur.OwnerDisplay == cleanLabel {
-		return cleanLabel
+		return cleanLabel, nil
 	}
 
 	wsDir, unlock, err := s.acquireExistingWorkspaceLock(wsID, true)
 	if err != nil {
-		return ""
+		return "", err
 	}
 	defer unlock()
 
 	meta := readProjectMetaFile(wsDir, wsID)
 	if meta.OwnerID != cleanOwner {
-		return ""
+		return "", nil
 	}
 	if meta.OwnerDisplay != cleanLabel {
 		meta.OwnerDisplay = cleanLabel
 		if err := writeProjectMetaFile(wsDir, meta); err != nil {
-			return ""
+			return "", err
 		}
 	}
 	s.indexMu.Lock()
@@ -543,7 +586,7 @@ func (s *WorkspaceStore) SyncWorkspaceOwnerDisplay(wsID, ownerID, displayLabel s
 		s.metaIndex[wsID] = idxMeta
 	}
 	s.indexMu.Unlock()
-	return cleanLabel
+	return cleanLabel, nil
 }
 
 func (s *WorkspaceStore) setMetaIndex(wsID string, meta WorkspaceMeta) {
@@ -1312,19 +1355,22 @@ func (s *WorkspaceStore) readWorkspaceSourcesOnly(wsDir string) (map[string]stri
 	return out, nil
 }
 
-func (s *WorkspaceStore) ListWorkspaces(p Principal) ([]WorkspaceMeta, error) {
-	res, err := s.QueryWorkspaces(p, WorkspaceQueryOptions{Scope: "quick"})
+func (s *WorkspaceStore) ListWorkspaces(ctx context.Context, p Principal) ([]WorkspaceMeta, error) {
+	res, err := s.QueryWorkspaces(ctx, p, WorkspaceQueryOptions{Scope: "quick"})
 	if err != nil {
 		return nil, err
 	}
 	return res.Workspaces, nil
 }
 
-func (s *WorkspaceStore) CreateWorkspace(ownerID, title string) (*WorkspaceSnapshot, error) {
-	return s.CreateWorkspaceWithEnvironment(ownerID, title, "", "Main.lean", defaultStarterLeanSource)
+func (s *WorkspaceStore) CreateWorkspace(ctx context.Context, ownerID, title string) (*WorkspaceSnapshot, error) {
+	return s.CreateWorkspaceWithEnvironment(ctx, ownerID, title, "", "Main.lean", defaultStarterLeanSource)
 }
 
-func (s *WorkspaceStore) CreateWorkspaceWithEnvironment(ownerID, title, envID, starterPath, starterSource string) (*WorkspaceSnapshot, error) {
+func (s *WorkspaceStore) CreateWorkspaceWithEnvironment(ctx context.Context, ownerID, title, envID, starterPath, starterSource string) (*WorkspaceSnapshot, error) {
+	if err := checkStoreContext(ctx); err != nil {
+		return nil, err
+	}
 	if !s.sharedMode && ownerID == "" {
 		ownerID = OwnerLocal
 	}
@@ -1382,7 +1428,10 @@ func (s *WorkspaceStore) CreateWorkspaceWithEnvironment(ownerID, title, envID, s
 
 // ForkWorkspace duplicates a readable workspace (either an embedded system sample or an existing workspace)
 // into a caller-owned `private` workspace, optionally applying any unsaved playground edits (`overrides`).
-func (s *WorkspaceStore) ForkWorkspace(sourceWsID, newOwnerID, customTitle, activeFile string, overrides []BatchFileUpdate) (*WorkspaceSnapshot, error) {
+func (s *WorkspaceStore) ForkWorkspace(ctx context.Context, sourceWsID, newOwnerID, customTitle, activeFile string, overrides []BatchFileUpdate) (*WorkspaceSnapshot, error) {
+	if err := checkStoreContext(ctx); err != nil {
+		return nil, err
+	}
 	if s.readOnlyDisk {
 		return nil, ErrWorkspaceReadOnly
 	}
@@ -1393,7 +1442,7 @@ func (s *WorkspaceStore) ForkWorkspace(sourceWsID, newOwnerID, customTitle, acti
 		return nil, fmt.Errorf("too many override files in fork payload (max %d)", maxZipEntries)
 	}
 
-	srcSnap, err := s.LoadWorkspace(sourceWsID)
+	srcSnap, err := s.LoadWorkspace(ctx, sourceWsID)
 	if err != nil {
 		return nil, err
 	}
@@ -1509,7 +1558,10 @@ func (s *WorkspaceStore) ForkWorkspace(sourceWsID, newOwnerID, customTitle, acti
 	return snap, nil
 }
 
-func (s *WorkspaceStore) LoadWorkspace(wsID string) (*WorkspaceSnapshot, error) {
+func (s *WorkspaceStore) LoadWorkspace(ctx context.Context, wsID string) (*WorkspaceSnapshot, error) {
+	if err := checkStoreContext(ctx); err != nil {
+		return nil, err
+	}
 	if sysSnap, ok := s.systemSnaps[wsID]; ok {
 		return cloneWorkspaceSnapshot(sysSnap), nil
 	}
@@ -1546,11 +1598,14 @@ func (s *WorkspaceStore) loadWorkspaceFromDir(wsID, wsDir string) (*WorkspaceSna
 	}, nil
 }
 
-func (s *WorkspaceStore) UpdateWorkspaceMeta(wsID, newTitle, activeFile, visibility string) (*WorkspaceSnapshot, error) {
-	return s.UpdateWorkspaceMetaWithEnvironment(wsID, newTitle, activeFile, visibility, nil)
+func (s *WorkspaceStore) UpdateWorkspaceMeta(ctx context.Context, wsID, newTitle, activeFile, visibility string) (*WorkspaceSnapshot, error) {
+	return s.UpdateWorkspaceMetaWithEnvironment(ctx, wsID, newTitle, activeFile, visibility, nil)
 }
 
-func (s *WorkspaceStore) UpdateWorkspaceMetaWithEnvironment(wsID, newTitle, activeFile, visibility string, envID *string) (*WorkspaceSnapshot, error) {
+func (s *WorkspaceStore) UpdateWorkspaceMetaWithEnvironment(ctx context.Context, wsID, newTitle, activeFile, visibility string, envID *string) (*WorkspaceSnapshot, error) {
+	if err := checkStoreContext(ctx); err != nil {
+		return nil, err
+	}
 	wsDir, unlock, err := s.acquireExistingWorkspaceLock(wsID, true)
 	if err != nil {
 		return nil, err
@@ -1600,7 +1655,10 @@ func (s *WorkspaceStore) UpdateWorkspaceMetaWithEnvironment(wsID, newTitle, acti
 	return snap, nil
 }
 
-func (s *WorkspaceStore) DeleteWorkspace(wsID string) error {
+func (s *WorkspaceStore) DeleteWorkspace(ctx context.Context, wsID string) error {
+	if err := checkStoreContext(ctx); err != nil {
+		return err
+	}
 	wsDir, unlock, err := s.acquireExistingWorkspaceLock(wsID, true)
 	if err != nil {
 		return err
@@ -1622,8 +1680,8 @@ func (s *WorkspaceStore) DeleteWorkspace(wsID string) error {
 }
 
 // SaveSourceOnly persists mutated source code without touching or deleting an existing `.proof-forest.json` sidecar.
-func (s *WorkspaceStore) SaveSourceOnly(wsID, relPath, source string, setActive bool) (*WorkspaceSnapshot, string, error) {
-	snap, savedPaths, err := s.SaveFiles(wsID, []BatchFileUpdate{{
+func (s *WorkspaceStore) SaveSourceOnly(ctx context.Context, wsID, relPath, source string, setActive bool) (*WorkspaceSnapshot, string, error) {
+	snap, savedPaths, err := s.SaveFiles(ctx, wsID, []BatchFileUpdate{{
 		Path:         relPath,
 		Source:       source,
 		UpdateLayout: false,
@@ -1636,7 +1694,10 @@ func (s *WorkspaceStore) SaveSourceOnly(wsID, relPath, source string, setActive 
 
 // SaveFiles atomically validates and persists multiple workspace files under that workspace's lock.
 // Files with `UpdateLayout == false && Layout == nil` preserve any existing `.proof-forest.json` sidecar untouched.
-func (s *WorkspaceStore) SaveFiles(wsID string, updates []BatchFileUpdate, activeFile string, setActive bool) (*WorkspaceSnapshot, []string, error) {
+func (s *WorkspaceStore) SaveFiles(ctx context.Context, wsID string, updates []BatchFileUpdate, activeFile string, setActive bool) (*WorkspaceSnapshot, []string, error) {
+	if err := checkStoreContext(ctx); err != nil {
+		return nil, nil, err
+	}
 	if len(updates) == 0 {
 		return nil, nil, errors.New("files batch cannot be empty")
 	}
@@ -1738,7 +1799,10 @@ func (s *WorkspaceStore) SaveFiles(wsID string, updates []BatchFileUpdate, activ
 	return snap, savedPaths, nil
 }
 
-func (s *WorkspaceStore) RenameEntry(wsID, oldPath, newPath string) (*WorkspaceSnapshot, string, error) {
+func (s *WorkspaceStore) RenameEntry(ctx context.Context, wsID, oldPath, newPath string) (*WorkspaceSnapshot, string, error) {
+	if err := checkStoreContext(ctx); err != nil {
+		return nil, "", err
+	}
 	wsDir, unlock, err := s.acquireExistingWorkspaceLock(wsID, true)
 	if err != nil {
 		return nil, "", err
@@ -1868,7 +1932,10 @@ func (s *WorkspaceStore) RenameEntry(wsID, oldPath, newPath string) (*WorkspaceS
 	return snap, resultingPath, nil
 }
 
-func (s *WorkspaceStore) DeleteEntry(wsID, targetPath string) (*WorkspaceSnapshot, error) {
+func (s *WorkspaceStore) DeleteEntry(ctx context.Context, wsID, targetPath string) (*WorkspaceSnapshot, error) {
+	if err := checkStoreContext(ctx); err != nil {
+		return nil, err
+	}
 	wsDir, unlock, err := s.acquireExistingWorkspaceLock(wsID, true)
 	if err != nil {
 		return nil, err
@@ -1928,7 +1995,10 @@ func (s *WorkspaceStore) DeleteEntry(wsID, targetPath string) (*WorkspaceSnapsho
 	return snap, nil
 }
 
-func (s *WorkspaceStore) ReadSourceMap(wsID string) (map[string]string, error) {
+func (s *WorkspaceStore) ReadSourceMap(ctx context.Context, wsID string) (map[string]string, error) {
+	if err := checkStoreContext(ctx); err != nil {
+		return nil, err
+	}
 	if sysSnap, ok := s.systemSnaps[wsID]; ok {
 		return SourceMapFromEntries(sysSnap.Files), nil
 	}
@@ -1941,7 +2011,10 @@ func (s *WorkspaceStore) ReadSourceMap(wsID string) (map[string]string, error) {
 }
 
 // ImportEntries creates a new workspace (when `targetWsID == ""`) or merges files into an existing workspace.
-func (s *WorkspaceStore) ImportEntries(ownerID, title, targetWsID string, entries []WorkspaceFileEntry) (*WorkspaceSnapshot, error) {
+func (s *WorkspaceStore) ImportEntries(ctx context.Context, ownerID, title, targetWsID string, entries []WorkspaceFileEntry) (*WorkspaceSnapshot, error) {
+	if err := checkStoreContext(ctx); err != nil {
+		return nil, err
+	}
 	if len(entries) == 0 {
 		return nil, errors.New("no valid proof source files found to import")
 	}
@@ -2573,6 +2646,9 @@ func applyWorktreeStatusToMeta(st *vcs.WorktreeStatus, meta *WorkspaceMeta) {
 
 // InspectWorkspaceGit runs a read-only Git inspection under `wsID`'s read lock.
 func (s *WorkspaceStore) InspectWorkspaceGit(ctx context.Context, wsID string, fn func(wsDir string, meta WorkspaceMeta) (*vcs.WorktreeStatus, error)) (*vcs.WorktreeStatus, error) {
+	if err := checkStoreContext(ctx); err != nil {
+		return nil, err
+	}
 	if _, isSys := s.systemSnaps[wsID]; isSys {
 		return &vcs.WorktreeStatus{
 			Initialized:    false,
@@ -2610,7 +2686,10 @@ func (s *WorkspaceStore) InspectWorkspaceGit(ctx context.Context, wsID string, f
 // MutateWorkspaceGit executes a Git mutation under `wsID`'s write lock, updates external workspace metadata
 // directly from the returned `*vcs.WorktreeStatus` without spawning a redundant `git status`,
 // and reloads the resulting `WorkspaceSnapshot` when `reloadSnap` is true.
-func (s *WorkspaceStore) MutateWorkspaceGit(_ context.Context, wsID string, reloadSnap bool, fn func(wsDir string, meta *WorkspaceMeta) (*vcs.WorktreeStatus, error)) (*WorkspaceSnapshot, *vcs.WorktreeStatus, error) {
+func (s *WorkspaceStore) MutateWorkspaceGit(ctx context.Context, wsID string, reloadSnap bool, fn func(wsDir string, meta *WorkspaceMeta) (*vcs.WorktreeStatus, error)) (*WorkspaceSnapshot, *vcs.WorktreeStatus, error) {
+	if err := checkStoreContext(ctx); err != nil {
+		return nil, nil, err
+	}
 	wsDir, unlock, err := s.acquireExistingWorkspaceLock(wsID, true)
 	if err != nil {
 		return nil, nil, err

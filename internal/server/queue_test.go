@@ -12,7 +12,7 @@ import (
 	"testing"
 	"time"
 
-	"proof-forest/internal/prover"
+	"github.com/mobiusone-org/proof-forest/internal/prover"
 )
 
 func TestFairQueuePerActorCapRoundRobinAndLimits(t *testing.T) {

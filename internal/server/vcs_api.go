@@ -1,18 +1,20 @@
 package server
 
 import (
+	"context"
 	"errors"
 	"net/http"
 	"net/url"
 	"path/filepath"
 	"strings"
 
-	"proof-forest/internal/prover"
-	"proof-forest/internal/vcs"
+	"github.com/mobiusone-org/proof-forest/internal/prover"
+	"github.com/mobiusone-org/proof-forest/internal/vcs"
 )
 
 // VCSConfig configures Git execution, SSRF protections, and the 4-tier credential vault on `Server`.
 type VCSConfig struct {
+	Vault                vcs.Vault
 	SecretsDir           string
 	MasterKeyRaw         string
 	AllowedGitHostsCSV   string
@@ -30,10 +32,20 @@ func WithVCSConfig(cfg VCSConfig) ServerOption {
 	return func(o *serverBuildOptions) { o.vcsCfg = &cfg }
 }
 
-func initServerVCS(workspacesDir string, authMode string, readOnlyDisk bool, opt *VCSConfig, workerURLs []string) (*vcs.Engine, *vcs.CredentialBroker, error) {
+// WithVCSVault overrides the persistence backend used for Git user credentials and workspace SSH deploy keys.
+// When unconfigured, the server defaults to the AES-256-GCM encrypted `vault.json` (`vcs.FileVault`).
+func WithVCSVault(vault vcs.Vault) ServerOption {
+	return func(o *serverBuildOptions) { o.vcsVault = vault }
+}
+
+func initServerVCS(workspacesDir string, authMode string, readOnlyDisk bool, opt *VCSConfig, vaultOverride vcs.Vault, workerURLs []string) (*vcs.Engine, *vcs.CredentialBroker, error) {
 	var cfg VCSConfig
 	if opt != nil {
 		cfg = *opt
+	}
+	vault := cfg.Vault
+	if vaultOverride != nil {
+		vault = vaultOverride
 	}
 
 	allowAmbient := authMode == AuthModeNone && !readOnlyDisk
@@ -70,6 +82,7 @@ func initServerVCS(workspacesDir string, authMode string, readOnlyDisk bool, opt
 	}
 
 	broker, err := vcs.NewCredentialBroker(vcs.BrokerConfig{
+		Vault:        vault,
 		VaultDir:     vaultDir,
 		MasterKeyRaw: cfg.MasterKeyRaw,
 		AllowAmbient: allowAmbient,
@@ -82,27 +95,36 @@ func initServerVCS(workspacesDir string, authMode string, readOnlyDisk bool, opt
 }
 
 func writeVCSError(w http.ResponseWriter, err error) {
+	var apiErr *APIError
+	if errors.As(err, &apiErr) && apiErr != nil {
+		writeStructuredAPIError(w, apiErr)
+		return
+	}
 	switch {
+	case errors.Is(err, ErrAuthRequired):
+		writeError(w, http.StatusUnauthorized, ErrAuthRequired.Error())
 	case errors.Is(err, ErrWorkspaceNotFound):
 		writeError(w, http.StatusNotFound, ErrWorkspaceNotFound.Error())
-	case errors.Is(err, ErrWorkspaceReadOnly), errors.Is(err, ErrWorkspaceQuotaExceeded), errors.Is(err, vcs.ErrDisallowedRemote):
+	case errors.Is(err, ErrWorkspaceReadOnly), errors.Is(err, ErrWorkspaceQuotaExceeded), errors.Is(err, ErrPublicListingDisabled), errors.Is(err, vcs.ErrDisallowedRemote):
 		writeError(w, http.StatusForbidden, err.Error())
 	case errors.Is(err, ErrWorkspaceSizeLimit), errors.Is(err, vcs.ErrUnsafeWorktree):
 		writeError(w, http.StatusRequestEntityTooLarge, err.Error())
-	case errors.Is(err, vcs.ErrGitUnavailable):
+	case errors.Is(err, vcs.ErrGitUnavailable), errors.Is(err, ErrStoreUnavailable):
 		writeError(w, http.StatusServiceUnavailable, err.Error())
+	case errors.Is(err, context.DeadlineExceeded):
+		writeError(w, http.StatusGatewayTimeout, err.Error())
 	case errors.Is(err, vcs.ErrCredentialNotFound):
 		writeError(w, http.StatusNotFound, err.Error())
 	case errors.Is(err, vcs.ErrAuthFailed):
 		writeError(w, http.StatusBadGateway, err.Error())
-	case errors.Is(err, vcs.ErrDirtyWorktree), errors.Is(err, vcs.ErrSyncConflict), errors.Is(err, vcs.ErrNonFastForward), errors.Is(err, vcs.ErrAlreadyGitRepo):
+	case errors.Is(err, ErrWorkspaceConflict), errors.Is(err, vcs.ErrDirtyWorktree), errors.Is(err, vcs.ErrSyncConflict), errors.Is(err, vcs.ErrNonFastForward), errors.Is(err, vcs.ErrAlreadyGitRepo):
 		writeError(w, http.StatusConflict, err.Error())
 	default:
 		writeError(w, http.StatusBadRequest, sanitizeStoreErrorMessage(err))
 	}
 }
 
-func (s *Server) decorateGitStatusForPrincipal(wsID, ownerID string, canWrite bool, st *vcs.WorktreeStatus) *vcs.WorktreeStatus {
+func (s *Server) decorateGitStatusForPrincipal(ctx context.Context, wsID, ownerID string, canWrite bool, st *vcs.WorktreeStatus) *vcs.WorktreeStatus {
 	if st == nil {
 		return nil
 	}
@@ -119,17 +141,20 @@ func (s *Server) decorateGitStatusForPrincipal(wsID, ownerID string, canWrite bo
 		}
 	}
 	if s.vcsBroker != nil {
-		st.DeployPublicKey = s.vcsBroker.GetWorkspaceDeployPublicKey(wsID)
+		if pub, kErr := s.vcsBroker.GetWorkspaceDeployPublicKey(ctx, wsID); kErr == nil {
+			st.DeployPublicKey = pub
+		}
 		if st.RemoteURL != "" {
-			cred := s.vcsBroker.Resolve(ownerID, wsID, st.RemoteURL)
-			st.AuthSource = cred.Source
-			if cred.Forge != "" && st.Forge == vcs.ForgeGeneric {
-				forge := vcs.ForgeForKind(cred.Forge)
-				st.Forge = forge.ID()
-				if !st.Detached && st.Branch != "" && st.Branch != st.DefaultBranch {
-					if parsed, pErr := vcs.ParseRemoteURL(st.RemoteURL); pErr == nil && parsed.WebBaseURL != "" {
-						st.ChangeRequestURL = forge.BuildChangeRequestURL(parsed.WebBaseURL, st.DefaultBranch, st.Branch)
-						st.ChangeRequestLabel = forge.ChangeRequestLabel()
+			if cred, rErr := s.vcsBroker.Resolve(ctx, ownerID, wsID, st.RemoteURL); rErr == nil {
+				st.AuthSource = cred.Source
+				if cred.Forge != "" && st.Forge == vcs.ForgeGeneric {
+					forge := vcs.ForgeForKind(cred.Forge)
+					st.Forge = forge.ID()
+					if !st.Detached && st.Branch != "" && st.Branch != st.DefaultBranch {
+						if parsed, pErr := vcs.ParseRemoteURL(st.RemoteURL); pErr == nil && parsed.WebBaseURL != "" {
+							st.ChangeRequestURL = forge.BuildChangeRequestURL(parsed.WebBaseURL, st.DefaultBranch, st.Branch)
+							st.ChangeRequestLabel = forge.ChangeRequestLabel()
+						}
 					}
 				}
 			}
@@ -164,7 +189,12 @@ func (s *Server) handleCloneWorkspace(w http.ResponseWriter, r *http.Request) {
 
 	var cred vcs.ResolvedCredential
 	if s.vcsBroker != nil {
-		cred = s.vcsBroker.Resolve(p.UserID, "", req.RemoteURL)
+		resolved, rErr := s.vcsBroker.Resolve(r.Context(), p.UserID, "", req.RemoteURL)
+		if rErr != nil {
+			writeVCSError(w, rErr)
+			return
+		}
+		cred = resolved
 	}
 
 	snap, gitStatus, err := s.store.CloneGitWorkspace(r.Context(), s.vcsEngine, p.UserID, req.Title, vcs.CloneOptions{
@@ -177,10 +207,10 @@ func (s *Server) handleCloneWorkspace(w http.ResponseWriter, r *http.Request) {
 		writeVCSError(w, err)
 		return
 	}
-	s.annotateWriteSnapshot(snap, p)
-	s.touchUserRecentWorkspace(p, snap.ID)
+	s.annotateWriteSnapshot(r.Context(), snap, p)
+	s.touchUserRecentWorkspace(r.Context(), p, snap.ID)
 	s.elaborateActiveSnapshot(r, snap)
-	gitStatus = s.decorateGitStatusForPrincipal(snap.ID, p.UserID, snap.CanWrite, gitStatus)
+	gitStatus = s.decorateGitStatusForPrincipal(r.Context(), snap.ID, p.UserID, snap.CanWrite, gitStatus)
 	writeJSON(w, http.StatusCreated, map[string]any{
 		"workspace": snap,
 		"git":       gitStatus,
@@ -194,7 +224,11 @@ func (s *Server) handleWorkspaceGitStatus(w http.ResponseWriter, r *http.Request
 	}
 	p := principalFromContext(r.Context())
 	wsID := r.PathValue("ws")
-	meta, ok := s.store.GetWorkspaceMeta(wsID)
+	meta, ok, mErr := s.store.GetWorkspaceMeta(r.Context(), wsID)
+	if mErr != nil {
+		writeVCSError(w, mErr)
+		return
+	}
 	if !ok {
 		writeError(w, http.StatusNotFound, ErrWorkspaceNotFound.Error())
 		return
@@ -208,7 +242,7 @@ func (s *Server) handleWorkspaceGitStatus(w http.ResponseWriter, r *http.Request
 		writeVCSError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, s.decorateGitStatusForPrincipal(wsID, p.UserID, canWrite, st))
+	writeJSON(w, http.StatusOK, s.decorateGitStatusForPrincipal(r.Context(), wsID, p.UserID, canWrite, st))
 }
 
 func (s *Server) handleWorkspaceGitInit(w http.ResponseWriter, r *http.Request) {
@@ -240,7 +274,7 @@ func (s *Server) handleWorkspaceGitInit(w http.ResponseWriter, r *http.Request) 
 
 	var deployPub string
 	if req.UseDeployKey && s.vcsBroker != nil {
-		pub, err := s.vcsBroker.EnsureWorkspaceDeployKey(wsID, false)
+		pub, err := s.vcsBroker.EnsureWorkspaceDeployKey(r.Context(), wsID, false)
 		if err != nil {
 			writeVCSError(w, err)
 			return
@@ -262,8 +296,8 @@ func (s *Server) handleWorkspaceGitInit(w http.ResponseWriter, r *http.Request) 
 		writeVCSError(w, err)
 		return
 	}
-	s.annotateWriteSnapshot(snap, p)
-	st = s.decorateGitStatusForPrincipal(wsID, p.UserID, true, st)
+	s.annotateWriteSnapshot(r.Context(), snap, p)
+	st = s.decorateGitStatusForPrincipal(r.Context(), wsID, p.UserID, true, st)
 	if deployPub != "" && st != nil {
 		st.DeployPublicKey = deployPub
 	}
@@ -290,7 +324,7 @@ func (s *Server) handleWorkspaceGitConfig(w http.ResponseWriter, r *http.Request
 	}
 
 	if req.UseDeployKey && s.vcsBroker != nil {
-		if _, err := s.vcsBroker.EnsureWorkspaceDeployKey(wsID, false); err != nil {
+		if _, err := s.vcsBroker.EnsureWorkspaceDeployKey(r.Context(), wsID, false); err != nil {
 			writeVCSError(w, err)
 			return
 		}
@@ -319,9 +353,9 @@ func (s *Server) handleWorkspaceGitConfig(w http.ResponseWriter, r *http.Request
 		writeVCSError(w, err)
 		return
 	}
-	s.annotateWriteSnapshot(snap, p)
+	s.annotateWriteSnapshot(r.Context(), snap, p)
 	writeJSON(w, http.StatusOK, map[string]any{
-		"git":       s.decorateGitStatusForPrincipal(wsID, p.UserID, true, st),
+		"git":       s.decorateGitStatusForPrincipal(r.Context(), wsID, p.UserID, true, st),
 		"workspace": snap.WorkspaceMeta,
 	})
 }
@@ -339,7 +373,7 @@ func (s *Server) handleWorkspaceGitDeployKey(w http.ResponseWriter, r *http.Requ
 	if !decodeOptionalJSONBody(w, r, &req, "invalid deploy key request") {
 		return
 	}
-	pub, err := s.vcsBroker.EnsureWorkspaceDeployKey(wsID, req.Regenerate)
+	pub, err := s.vcsBroker.EnsureWorkspaceDeployKey(r.Context(), wsID, req.Regenerate)
 	if err != nil {
 		writeVCSError(w, err)
 		return
@@ -352,7 +386,7 @@ func (s *Server) handleWorkspaceGitDeployKey(w http.ResponseWriter, r *http.Requ
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"publicKey": pub,
-		"git":       s.decorateGitStatusForPrincipal(wsID, p.UserID, true, st),
+		"git":       s.decorateGitStatusForPrincipal(r.Context(), wsID, p.UserID, true, st),
 	})
 }
 
@@ -381,15 +415,15 @@ func (s *Server) handleWorkspaceGitBranch(w http.ResponseWriter, r *http.Request
 		writeVCSError(w, err)
 		return
 	}
-	s.annotateWriteSnapshot(snap, p)
-	s.touchUserRecentWorkspace(p, snap.ID)
+	s.annotateWriteSnapshot(r.Context(), snap, p)
+	s.touchUserRecentWorkspace(r.Context(), p, snap.ID)
 	s.elaborateActiveSnapshot(r, snap)
 	if snap.Visibility == VisibilityPublic {
 		s.warmPublicWorkspaceCache(r, snap)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"workspace": snap,
-		"git":       s.decorateGitStatusForPrincipal(wsID, p.UserID, true, st),
+		"git":       s.decorateGitStatusForPrincipal(r.Context(), wsID, p.UserID, true, st),
 	})
 }
 
@@ -417,7 +451,11 @@ func (s *Server) handleWorkspaceGitCommit(w http.ResponseWriter, r *http.Request
 			if rem == "" {
 				rem = meta.GitRemoteURL
 			}
-			cred = s.vcsBroker.Resolve(p.UserID, wsID, rem)
+			resolved, rErr := s.vcsBroker.Resolve(r.Context(), p.UserID, wsID, rem)
+			if rErr != nil {
+				return nil, rErr
+			}
+			cred = resolved
 		}
 		var cErr error
 		res, cErr = s.vcsEngine.Commit(r.Context(), wsDir, vcs.CommitOptions{
@@ -436,8 +474,8 @@ func (s *Server) handleWorkspaceGitCommit(w http.ResponseWriter, r *http.Request
 		writeVCSError(w, err)
 		return
 	}
-	s.annotateWriteSnapshot(snap, p)
-	st = s.decorateGitStatusForPrincipal(wsID, p.UserID, true, st)
+	s.annotateWriteSnapshot(r.Context(), snap, p)
+	st = s.decorateGitStatusForPrincipal(r.Context(), wsID, p.UserID, true, st)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"commitHash": res.CommitHash,
 		"subject":    res.Subject,
@@ -473,7 +511,7 @@ func (s *Server) handleWorkspaceGitSync(w http.ResponseWriter, r *http.Request) 
 			remoteOverride = sshURL
 		}
 		if s.vcsBroker != nil {
-			if _, kErr := s.vcsBroker.EnsureWorkspaceDeployKey(wsID, false); kErr != nil {
+			if _, kErr := s.vcsBroker.EnsureWorkspaceDeployKey(r.Context(), wsID, false); kErr != nil {
 				writeVCSError(w, kErr)
 				return
 			}
@@ -493,7 +531,11 @@ func (s *Server) handleWorkspaceGitSync(w http.ResponseWriter, r *http.Request) 
 		}
 		var cred vcs.ResolvedCredential
 		if s.vcsBroker != nil {
-			cred = s.vcsBroker.Resolve(p.UserID, wsID, effectiveRemote)
+			resolved, rErr := s.vcsBroker.Resolve(r.Context(), p.UserID, wsID, effectiveRemote)
+			if rErr != nil {
+				return nil, rErr
+			}
+			cred = resolved
 		}
 		var sErr error
 		syncRes, sErr = s.vcsEngine.Sync(r.Context(), wsDir, vcs.SyncOptions{
@@ -510,14 +552,14 @@ func (s *Server) handleWorkspaceGitSync(w http.ResponseWriter, r *http.Request) 
 		writeVCSError(w, err)
 		return
 	}
-	s.annotateWriteSnapshot(snap, p)
+	s.annotateWriteSnapshot(r.Context(), snap, p)
 	if needsReload {
 		s.elaborateActiveSnapshot(r, snap)
 		if snap.Visibility == VisibilityPublic {
 			s.warmPublicWorkspaceCache(r, snap)
 		}
 	}
-	st = s.decorateGitStatusForPrincipal(wsID, p.UserID, true, st)
+	st = s.decorateGitStatusForPrincipal(r.Context(), wsID, p.UserID, true, st)
 	resp := map[string]any{
 		"mode":    syncRes.Mode,
 		"summary": syncRes.Summary,
@@ -552,15 +594,15 @@ func (s *Server) handleWorkspaceGitDiscard(w http.ResponseWriter, r *http.Reques
 		writeVCSError(w, err)
 		return
 	}
-	s.annotateWriteSnapshot(snap, p)
-	s.touchUserRecentWorkspace(p, snap.ID)
+	s.annotateWriteSnapshot(r.Context(), snap, p)
+	s.touchUserRecentWorkspace(r.Context(), p, snap.ID)
 	s.elaborateActiveSnapshot(r, snap)
 	if snap.Visibility == VisibilityPublic {
 		s.warmPublicWorkspaceCache(r, snap)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"workspace": snap,
-		"git":       s.decorateGitStatusForPrincipal(wsID, p.UserID, true, st),
+		"git":       s.decorateGitStatusForPrincipal(r.Context(), wsID, p.UserID, true, st),
 	})
 }
 
@@ -570,7 +612,12 @@ func (s *Server) handleListGitCredentials(w http.ResponseWriter, r *http.Request
 	ambient := false
 	shared := false
 	if s.vcsBroker != nil {
-		creds = s.vcsBroker.ListUserCredentials(p.UserID)
+		listed, lErr := s.vcsBroker.ListUserCredentials(r.Context(), p.UserID)
+		if lErr != nil {
+			writeVCSError(w, lErr)
+			return
+		}
+		creds = listed
 		ambient = s.vcsBroker.AllowAmbient()
 		shared = s.vcsBroker.HasSharedRules()
 	}
@@ -630,14 +677,22 @@ func (s *Server) handleUpsertGitCredential(w http.ResponseWriter, r *http.Reques
 		}
 	}
 
-	summary, err := s.vcsBroker.UpsertUserCredential(p.UserID, req.UpsertCredentialInput)
+	summary, err := s.vcsBroker.UpsertUserCredential(r.Context(), p.UserID, req.UpsertCredentialInput)
 	if err != nil {
 		writeVCSError(w, err)
 		return
 	}
+	listed, lErr := s.vcsBroker.ListUserCredentials(r.Context(), p.UserID)
+	if lErr != nil {
+		writeVCSError(w, lErr)
+		return
+	}
+	if listed == nil {
+		listed = []vcs.CredentialSummary{}
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"credential":  summary,
-		"credentials": s.vcsBroker.ListUserCredentials(p.UserID),
+		"credentials": listed,
 	})
 }
 
@@ -652,12 +707,20 @@ func (s *Server) handleDeleteGitCredential(w http.ResponseWriter, r *http.Reques
 		writeError(w, http.StatusBadRequest, "credential id query parameter is required")
 		return
 	}
-	if err := s.vcsBroker.DeleteUserCredential(p.UserID, credID); err != nil {
+	if err := s.vcsBroker.DeleteUserCredential(r.Context(), p.UserID, credID); err != nil {
 		writeVCSError(w, err)
 		return
 	}
+	listed, lErr := s.vcsBroker.ListUserCredentials(r.Context(), p.UserID)
+	if lErr != nil {
+		writeVCSError(w, lErr)
+		return
+	}
+	if listed == nil {
+		listed = []vcs.CredentialSummary{}
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"deleted":     credID,
-		"credentials": s.vcsBroker.ListUserCredentials(p.UserID),
+		"credentials": listed,
 	})
 }

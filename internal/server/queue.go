@@ -11,7 +11,7 @@ import (
 	"sync"
 	"time"
 
-	"proof-forest/internal/prover"
+	"github.com/mobiusone-org/proof-forest/internal/prover"
 )
 
 const (

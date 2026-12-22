@@ -15,7 +15,7 @@ import (
 	"sync"
 	"testing"
 
-	"proof-forest/internal/prover"
+	"github.com/mobiusone-org/proof-forest/internal/prover"
 )
 
 func TestWorkspaceStoreMultiKernelPathsTraversalAndBatchAtomicity(t *testing.T) {
@@ -279,9 +279,11 @@ func TestPerWorkspaceLockingAndMetadataIndexConcurrency(t *testing.T) {
 		t.Fatalf("NewWorkspaceStore: %v", err)
 	}
 
+	ctx := context.Background()
+
 	// Probing nonexistent IDs returns ErrWorkspaceNotFound cleanly
 	for i := 0; i < 100; i++ {
-		_, lErr := store.LoadWorkspace(fmt.Sprintf("nonexistent-probe-%d", i))
+		_, lErr := store.LoadWorkspace(ctx, fmt.Sprintf("nonexistent-probe-%d", i))
 		if !errors.Is(lErr, ErrWorkspaceNotFound) {
 			t.Fatalf("expected ErrWorkspaceNotFound for probe %d, got %v", i, lErr)
 		}
@@ -304,7 +306,7 @@ func TestPerWorkspaceLockingAndMetadataIndexConcurrency(t *testing.T) {
 		go func(id int) {
 			defer wg.Done()
 			title := fmt.Sprintf("Concurrent Lab %d", id)
-			snap, cErr := store.CreateWorkspace(OwnerLocal, title)
+			snap, cErr := store.CreateWorkspace(ctx, OwnerLocal, title)
 			if cErr != nil {
 				errCh <- fmt.Errorf("worker %d CreateWorkspace: %w", id, cErr)
 				return
@@ -314,7 +316,7 @@ func TestPerWorkspaceLockingAndMetadataIndexConcurrency(t *testing.T) {
 			for step := 0; step < 5; step++ {
 				pathA := fmt.Sprintf("Mod%d/PartA.lean", step)
 				pathB := fmt.Sprintf("Mod%d/PartB.lean", step)
-				_, _, sErr := store.SaveFiles(wsID, []BatchFileUpdate{
+				_, _, sErr := store.SaveFiles(ctx, wsID, []BatchFileUpdate{
 					{Path: pathA, Source: fmt.Sprintf("theorem a_%d : True := by trivial\n", step), UpdateLayout: true},
 					{Path: pathB, Source: fmt.Sprintf("theorem b_%d : True := by trivial\n", step), UpdateLayout: true},
 				}, pathB, true)
@@ -323,18 +325,18 @@ func TestPerWorkspaceLockingAndMetadataIndexConcurrency(t *testing.T) {
 					return
 				}
 
-				if _, rErr := store.ReadSourceMap(wsID); rErr != nil {
+				if _, rErr := store.ReadSourceMap(ctx, wsID); rErr != nil {
 					errCh <- fmt.Errorf("worker %d step %d ReadSourceMap: %w", id, step, rErr)
 					return
 				}
 
-				if list, lErr := store.ListWorkspaces(localPrincipal); lErr != nil || len(list) == 0 {
+				if list, lErr := store.ListWorkspaces(ctx, localPrincipal); lErr != nil || len(list) == 0 {
 					errCh <- fmt.Errorf("worker %d step %d ListWorkspaces: err=%v len=%d", id, step, lErr, len(list))
 					return
 				}
 			}
 
-			updSnap, uErr := store.UpdateWorkspaceMeta(wsID, fmt.Sprintf("Renamed Lab %d", id), "Mod4/PartA.lean", "")
+			updSnap, uErr := store.UpdateWorkspaceMeta(ctx, wsID, fmt.Sprintf("Renamed Lab %d", id), "Mod4/PartA.lean", "")
 			if uErr != nil {
 				errCh <- fmt.Errorf("worker %d UpdateWorkspaceMeta: %w", id, uErr)
 				return
@@ -345,7 +347,7 @@ func TestPerWorkspaceLockingAndMetadataIndexConcurrency(t *testing.T) {
 			}
 
 			if id%2 == 0 {
-				if dErr := store.DeleteWorkspace(wsID); dErr != nil {
+				if dErr := store.DeleteWorkspace(ctx, wsID); dErr != nil {
 					errCh <- fmt.Errorf("worker %d DeleteWorkspace: %w", id, dErr)
 					return
 				}
@@ -359,7 +361,7 @@ func TestPerWorkspaceLockingAndMetadataIndexConcurrency(t *testing.T) {
 		t.Fatal(e)
 	}
 
-	finalList, err := store.ListWorkspaces(localPrincipal)
+	finalList, err := store.ListWorkspaces(ctx, localPrincipal)
 	if err != nil {
 		t.Fatalf("final ListWorkspaces: %v", err)
 	}
@@ -441,20 +443,20 @@ func TestPerWorkspaceFileAndByteLimits(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewWorkspaceStore: %v", err)
 	}
-	byteWs, err := store.CreateWorkspace("alice@example.edu", "Byte Cap Test")
+	byteWs, err := store.CreateWorkspace(context.Background(), "alice@example.edu", "Byte Cap Test")
 	if err != nil {
 		t.Fatalf("CreateWorkspace: %v", err)
 	}
 	sevenMiBComment := "-- " + strings.Repeat("x", 7<<20) + "\ntheorem big : True := trivial\n"
 	for i := 0; i < 4; i++ {
-		if _, _, sErr := store.SaveFiles(byteWs.ID, []BatchFileUpdate{{
+		if _, _, sErr := store.SaveFiles(context.Background(), byteWs.ID, []BatchFileUpdate{{
 			Path:   fmt.Sprintf("Chunk%d.lean", i),
 			Source: sevenMiBComment,
 		}}, "", false); sErr != nil {
 			t.Fatalf("chunk %d (<= 28 MiB) unexpectedly failed: %v", i, sErr)
 		}
 	}
-	if _, _, fifthErr := store.SaveFiles(byteWs.ID, []BatchFileUpdate{{
+	if _, _, fifthErr := store.SaveFiles(context.Background(), byteWs.ID, []BatchFileUpdate{{
 		Path:   "Chunk4.lean",
 		Source: sevenMiBComment,
 	}}, "", false); !errors.Is(fifthErr, ErrWorkspaceSizeLimit) {

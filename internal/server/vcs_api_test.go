@@ -1,14 +1,17 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os/exec"
 	"path/filepath"
+	"sync"
 	"testing"
 
-	"proof-forest/internal/vcs"
+	"github.com/mobiusone-org/proof-forest/internal/vcs"
 )
 
 func TestGitWorkspaceAPISmokeAndAuthBoundary(t *testing.T) {
@@ -217,5 +220,342 @@ func TestGuestPlaygroundStatusExposesGitDetectedWithoutAmbientLeak(t *testing.T)
 	}
 	if !st.GitDetected || st.GitAmbientEnabled {
 		t.Fatalf("expected guest playground gitDetected=true gitAmbientEnabled=false, got %+v", st)
+	}
+}
+
+type mockCustomVault struct {
+	mu          sync.Mutex
+	creds       map[string]vcs.StoredUserCredential
+	deployKeys  map[string]vcs.StoredDeployKey
+	seenCtxKeys int
+	nextErr     error
+}
+
+type testTraceCtxKey struct{}
+
+func (v *mockCustomVault) observe(ctx context.Context) error {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if ctx != nil && ctx.Value(testTraceCtxKey{}) == "traced-req" {
+		v.seenCtxKeys++
+	}
+	if v.nextErr != nil {
+		err := v.nextErr
+		v.nextErr = nil
+		return err
+	}
+	return nil
+}
+
+func (v *mockCustomVault) ListUserCredentials(ctx context.Context, ownerID string) ([]vcs.CredentialSummary, error) {
+	if err := v.observe(ctx); err != nil {
+		return nil, err
+	}
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	var out []vcs.CredentialSummary
+	for _, c := range v.creds {
+		if c.OwnerID == ownerID {
+			out = append(out, c.CredentialSummary)
+		}
+	}
+	return out, nil
+}
+
+func (v *mockCustomVault) ResolveUserCredential(ctx context.Context, ownerID, host string, kind vcs.AuthKind) (*vcs.StoredUserCredential, error) {
+	if err := v.observe(ctx); err != nil {
+		return nil, err
+	}
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	for _, c := range v.creds {
+		if c.OwnerID == ownerID && c.Host == host && c.Kind == kind {
+			cp := c
+			return &cp, nil
+		}
+	}
+	return nil, nil
+}
+
+func (v *mockCustomVault) UpsertUserCredential(ctx context.Context, rec vcs.StoredUserCredential) (vcs.CredentialSummary, error) {
+	if err := v.observe(ctx); err != nil {
+		return vcs.CredentialSummary{}, err
+	}
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if v.creds == nil {
+		v.creds = make(map[string]vcs.StoredUserCredential)
+	}
+	key := rec.OwnerID + ":" + rec.Host + ":" + string(rec.Kind)
+	if prev, ok := v.creds[key]; ok {
+		rec.ID = prev.ID
+	}
+	v.creds[key] = rec
+	return rec.CredentialSummary, nil
+}
+
+func (v *mockCustomVault) DeleteUserCredential(ctx context.Context, ownerID, credID string) error {
+	if err := v.observe(ctx); err != nil {
+		return err
+	}
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	for k, c := range v.creds {
+		if c.OwnerID == ownerID && c.ID == credID {
+			delete(v.creds, k)
+			return nil
+		}
+	}
+	return vcs.ErrCredentialNotFound
+}
+
+func (v *mockCustomVault) GetDeployKey(ctx context.Context, wsID string) (*vcs.StoredDeployKey, error) {
+	if err := v.observe(ctx); err != nil {
+		return nil, err
+	}
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if dk, ok := v.deployKeys[wsID]; ok {
+		cp := dk
+		return &cp, nil
+	}
+	return nil, nil
+}
+
+func (v *mockCustomVault) PutDeployKey(ctx context.Context, key vcs.StoredDeployKey, overwrite bool) (*vcs.StoredDeployKey, error) {
+	if err := v.observe(ctx); err != nil {
+		return nil, err
+	}
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if v.deployKeys == nil {
+		v.deployKeys = make(map[string]vcs.StoredDeployKey)
+	}
+	if prev, ok := v.deployKeys[key.WorkspaceID]; ok && !overwrite {
+		cp := prev
+		return &cp, nil
+	}
+	v.deployKeys[key.WorkspaceID] = key
+	cp := key
+	return &cp, nil
+}
+
+func (v *mockCustomVault) DeleteDeployKey(ctx context.Context, wsID string) error {
+	if err := v.observe(ctx); err != nil {
+		return err
+	}
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	delete(v.deployKeys, wsID)
+	return nil
+}
+
+type faultInjectingStore struct {
+	Store
+	mu          sync.Mutex
+	seenCtxKeys int
+	createErr   error
+	saveErr     error
+	metaErr     error
+}
+
+func (s *faultInjectingStore) recordCtx(ctx context.Context) {
+	if ctx != nil && ctx.Value(testTraceCtxKey{}) == "traced-req" {
+		s.mu.Lock()
+		s.seenCtxKeys++
+		s.mu.Unlock()
+	}
+}
+
+func (s *faultInjectingStore) GetWorkspaceMeta(ctx context.Context, wsID string) (WorkspaceMeta, bool, error) {
+	s.recordCtx(ctx)
+	s.mu.Lock()
+	err := s.metaErr
+	s.mu.Unlock()
+	if err != nil {
+		return WorkspaceMeta{}, false, err
+	}
+	return s.Store.GetWorkspaceMeta(ctx, wsID)
+}
+
+func (s *faultInjectingStore) CreateWorkspaceWithEnvironment(ctx context.Context, ownerID, title, envID, starterPath, starterSource string) (*WorkspaceSnapshot, error) {
+	s.recordCtx(ctx)
+	s.mu.Lock()
+	err := s.createErr
+	s.mu.Unlock()
+	if err != nil {
+		return nil, err
+	}
+	return s.Store.CreateWorkspaceWithEnvironment(ctx, ownerID, title, envID, starterPath, starterSource)
+}
+
+func (s *faultInjectingStore) SaveFiles(ctx context.Context, wsID string, updates []BatchFileUpdate, activeFile string, setActive bool) (*WorkspaceSnapshot, []string, error) {
+	s.recordCtx(ctx)
+	s.mu.Lock()
+	err := s.saveErr
+	s.mu.Unlock()
+	if err != nil {
+		return nil, nil, err
+	}
+	return s.Store.SaveFiles(ctx, wsID, updates, activeFile, setActive)
+}
+
+func TestCustomVaultAndStoreErrorContextContracts(t *testing.T) {
+	rootFS, webSub := fixtureAssetsFS(t)
+	proxyAuth, err := NewAuthenticator(AuthConfig{Mode: AuthModeProxy})
+	if err != nil {
+		t.Fatal(err)
+	}
+	baseStore, err := NewWorkspaceStore(rootFS, t.TempDir(), StoreConfig{SharedMode: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	customStore := &faultInjectingStore{Store: baseStore}
+	customVault := &mockCustomVault{}
+
+	srv, err := NewWithWorkspaces(
+		rootFS,
+		"",
+		WithAuthenticator(proxyAuth),
+		WithStore(customStore),
+		WithVCSVault(customVault),
+		WithProverAdapter(defaultMockAdapter()),
+		WithStatusDecorator(func(_ *http.Request, p Principal, st *StatusResponse) {
+			if p.Authenticated {
+				st.SessionBadge = "Pro"
+				disallowManual := false
+				st.Policy = &UIPolicy{AllowManualGitCredentials: &disallowManual}
+			}
+		}),
+	)
+	if err != nil {
+		t.Fatalf("NewWithWorkspaces with custom Store & Vault: %v", err)
+	}
+	srv.AddAllowedHosts("proof.example.edu")
+	mux := http.NewServeMux()
+	srv.RegisterRoutes(mux, webSub)
+
+	withTrace := func(r *http.Request) *http.Request {
+		return r.WithContext(context.WithValue(r.Context(), testTraceCtxKey{}, "traced-req"))
+	}
+
+	// 1. WithStatusDecorator injects declarative policy & badge into /api/status
+	recSt := httptest.NewRecorder()
+	mux.ServeHTTP(recSt, newProxyReq(t, http.MethodGet, "/api/status", "alice", nil))
+	var st StatusResponse
+	_ = json.Unmarshal(recSt.Body.Bytes(), &st)
+	if st.SessionBadge != "Pro" || st.Policy == nil || st.Policy.AllowManualGitCredentials == nil || *st.Policy.AllowManualGitCredentials {
+		t.Fatalf("expected StatusDecorator to inject SessionBadge='Pro' and AllowManualGitCredentials=false, got %+v", st)
+	}
+
+	// 2. Actionable APIError from Store propagates status, code, actionLabel, actionUrl (and strips unsafe schemes)
+	customStore.createErr = fmt.Errorf("quota check: %w", &APIError{
+		Status:      http.StatusForbidden,
+		Message:     "Free plan workspace limit reached",
+		Code:        "plan_quota_exceeded",
+		ActionLabel: "Upgrade Plan",
+		ActionURL:   "/billing/upgrade",
+		Cause:       ErrWorkspaceQuotaExceeded,
+	})
+	recQuota := httptest.NewRecorder()
+	mux.ServeHTTP(recQuota, withTrace(newProxyReq(t, http.MethodPost, "/api/workspaces", "alice", map[string]string{"title": "Blocked"})))
+	if recQuota.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for actionable quota error, got %d: %s", recQuota.Code, recQuota.Body.String())
+	}
+	var errResp APIErrorResponse
+	_ = json.Unmarshal(recQuota.Body.Bytes(), &errResp)
+	if errResp.Code != "plan_quota_exceeded" || errResp.ActionLabel != "Upgrade Plan" || errResp.ActionURL != "/billing/upgrade" {
+		t.Fatalf("unexpected actionable APIErrorResponse: %+v", errResp)
+	}
+
+	// Unsafe javascript: ActionURL is stripped server-side before serialization
+	customStore.createErr = &APIError{
+		Status:      http.StatusPaymentRequired,
+		Message:     "Upgrade required",
+		Code:        "payment_required",
+		ActionLabel: "Click",
+		ActionURL:   "javascript:alert(1)",
+	}
+	recUnsafe := httptest.NewRecorder()
+	mux.ServeHTTP(recUnsafe, newProxyReq(t, http.MethodPost, "/api/workspaces", "alice", map[string]string{"title": "UnsafeURL"}))
+	var unsafeResp APIErrorResponse
+	_ = json.Unmarshal(recUnsafe.Body.Bytes(), &unsafeResp)
+	if recUnsafe.Code != http.StatusPaymentRequired || unsafeResp.ActionURL != "" || unsafeResp.ActionLabel != "" {
+		t.Fatalf("expected javascript: ActionURL stripped, got status=%d resp=%+v", recUnsafe.Code, unsafeResp)
+	}
+	customStore.createErr = nil
+
+	// 3. Normal workspace creation + 409 Conflict & 503 Unavailable propagation (never falsely 404!)
+	recCreate := httptest.NewRecorder()
+	mux.ServeHTTP(recCreate, withTrace(newProxyReq(t, http.MethodPost, "/api/workspaces", "alice", map[string]string{"title": "Cloud WS"})))
+	if recCreate.Code != http.StatusCreated {
+		t.Fatalf("create workspace: %d %s", recCreate.Code, recCreate.Body.String())
+	}
+	var wsSnap WorkspaceSnapshot
+	_ = json.Unmarshal(recCreate.Body.Bytes(), &wsSnap)
+
+	customStore.saveErr = fmt.Errorf("%w: etag mismatch", ErrWorkspaceConflict)
+	recConflict := httptest.NewRecorder()
+	mux.ServeHTTP(recConflict, withTrace(newProxyReq(t, http.MethodPut, "/api/workspaces/"+wsSnap.ID+"/files", "alice", map[string]any{
+		"files":     []map[string]any{{"path": "Main.lean", "source": "theorem c : True := trivial\n"}},
+		"elaborate": false,
+	})))
+	if recConflict.Code != http.StatusConflict {
+		t.Fatalf("expected 409 Conflict for ErrWorkspaceConflict, got %d: %s", recConflict.Code, recConflict.Body.String())
+	}
+	customStore.saveErr = nil
+
+	customStore.metaErr = fmt.Errorf("%w: database connection pool exhausted", ErrStoreUnavailable)
+	recOutage := httptest.NewRecorder()
+	mux.ServeHTTP(recOutage, withTrace(newProxyReq(t, http.MethodGet, "/api/workspaces/"+wsSnap.ID, "alice", nil)))
+	if recOutage.Code != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503 Service Unavailable (NOT 404) when GetWorkspaceMeta returns ErrStoreUnavailable, got %d", recOutage.Code)
+	}
+	customStore.metaErr = nil
+
+	// 4. Custom vcs.Vault handles credentials, deploy keys, context propagation, and workspace deletion cleanup
+	recUpsertCred := httptest.NewRecorder()
+	mux.ServeHTTP(recUpsertCred, withTrace(newProxyReq(t, http.MethodPut, "/api/git/credentials", "alice", map[string]any{
+		"host":   "github.com",
+		"kind":   "pat",
+		"secret": "ghp_custom_vault_secret_9999",
+	})))
+	if recUpsertCred.Code != http.StatusOK {
+		t.Fatalf("custom vault upsert cred: %d %s", recUpsertCred.Code, recUpsertCred.Body.String())
+	}
+
+	recDK := httptest.NewRecorder()
+	mux.ServeHTTP(recDK, withTrace(newProxyReq(t, http.MethodPost, "/api/workspaces/"+wsSnap.ID+"/git/deploy-key", "alice", map[string]any{})))
+	if recDK.Code != http.StatusOK {
+		t.Fatalf("custom vault deploy key: %d %s", recDK.Code, recDK.Body.String())
+	}
+	if dk, _ := customVault.GetDeployKey(context.Background(), wsSnap.ID); dk == nil || dk.PublicKey == "" || len(dk.PrivateKey) == 0 {
+		t.Fatalf("expected deploy key persisted in customVault, got %+v", dk)
+	}
+
+	customVault.nextErr = &APIError{
+		Status:     http.StatusServiceUnavailable,
+		Message:    "KMS backend temporarily unavailable",
+		Code:       "kms_unavailable",
+		RetryAfter: 5,
+	}
+	recVaultOutage := httptest.NewRecorder()
+	mux.ServeHTTP(recVaultOutage, newProxyReq(t, http.MethodGet, "/api/git/credentials", "alice", nil))
+	if recVaultOutage.Code != http.StatusServiceUnavailable || recVaultOutage.Header().Get("Retry-After") != "5" {
+		t.Fatalf("expected 503 with Retry-After=5 on customVault outage, got %d hdr=%q", recVaultOutage.Code, recVaultOutage.Header().Get("Retry-After"))
+	}
+
+	recDelWs := httptest.NewRecorder()
+	mux.ServeHTTP(recDelWs, withTrace(newProxyReq(t, http.MethodDelete, "/api/workspaces/"+wsSnap.ID, "alice", nil)))
+	if recDelWs.Code != http.StatusOK {
+		t.Fatalf("delete workspace: %d %s", recDelWs.Code, recDelWs.Body.String())
+	}
+	if dk, _ := customVault.GetDeployKey(context.Background(), wsSnap.ID); dk != nil {
+		t.Fatalf("expected customVault deploy key purged on workspace delete")
+	}
+
+	if customStore.seenCtxKeys < 4 || customVault.seenCtxKeys < 3 {
+		t.Fatalf("expected request context.Context propagated into custom Store (%d) and Vault (%d)",
+			customStore.seenCtxKeys, customVault.seenCtxKeys)
 	}
 }

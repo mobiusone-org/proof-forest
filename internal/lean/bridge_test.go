@@ -7,13 +7,14 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
-	"proof-forest/internal/prover"
+	"github.com/mobiusone-org/proof-forest/internal/prover"
 )
 
 func stubWorkerForest() *ProofForest {
@@ -735,5 +736,243 @@ func TestMultiFileModuleHeaderElaborationInFullMode(t *testing.T) {
 	}
 	if len(f.ImportedTheorems) != 2 {
 		t.Fatalf("expected 2 imported theorems (legacy_helper & mod_helper), got %+v", f.ImportedTheorems)
+	}
+}
+
+func inspectActiveSlotState(idx int) (pid int, lastActor string, tmpDir string, alive bool) {
+	slots := globalWorkerPool.snapshotSlots()
+	if idx < 0 || idx >= len(slots) {
+		return 0, "", "", false
+	}
+	sl := slots[idx]
+	sl.mu.Lock()
+	defer sl.mu.Unlock()
+	alive = sl.alive.Load()
+	lastActor = sl.getLastActor()
+	tmpDir = sl.slotTmpDir
+	if sl.cmd != nil && sl.cmd.Process != nil {
+		pid = sl.cmd.Process.Pid
+	}
+	return pid, lastActor, tmpDir, alive
+}
+
+func TestUnrestrictedActorSubprocessAndTmpDirIsolation(t *testing.T) {
+	rt := DetectLocalLeanToolchain()
+	if !rt.LeanDetected {
+		t.Skip("Lean 4 toolchain not installed locally")
+	}
+
+	prevMode := GetLeanMode()
+	prevProcs := GetWorkerProcs()
+	t.Cleanup(func() {
+		SetIsolateActors(nil)
+		_ = SetLeanMode(prevMode)
+		SetWorkerProcs(prevProcs)
+	})
+
+	SetIsolateActors(nil)
+	if err := SetLeanMode(LeanModeProofOnly); err != nil {
+		t.Fatal(err)
+	}
+	if ShouldIsolateActors() {
+		t.Fatalf("expected ShouldIsolateActors() == false by default in proof-only mode")
+	}
+	if err := SetLeanMode(LeanModeFull); err != nil {
+		t.Fatal(err)
+	}
+	if !ShouldIsolateActors() {
+		t.Fatalf("expected ShouldIsolateActors() == true by default in full mode")
+	}
+
+	// 1. Single-slot full worker: pre-warmed virgin slot (`servedReqs == 0`) is claimed directly by the
+	//    first actor without a redundant cold restart; same actor stays warm; different actor or empty
+	//    ActorKey recycles subprocess and purges slot-scoped TMPDIR & working directory.
+	SetWorkerProcs(1)
+	if err := WarmupLocalWorkerSync(); err != nil {
+		t.Fatalf("WarmupLocalWorkerSync in full mode: %v", err)
+	}
+	warmBootPID, warmBootAct, _, warmBootAlive := inspectActiveSlotState(0)
+	if !warmBootAlive || warmBootPID <= 0 || warmBootAct != "" {
+		t.Fatalf("expected virgin pre-warmed full slot, got pid=%d act=%q alive=%v", warmBootPID, warmBootAct, warmBootAlive)
+	}
+	adapter := NewLocalAdapter()
+
+	writeProbeSrc := `def writeActorProbe : IO String := do
+  IO.FS.writeFile "cwd_secret.txt" "alice-cwd-secret"
+  let td := (← IO.getEnv "TMPDIR").getD "."
+  IO.FS.writeFile (td ++ "/tmp_secret.txt") "alice-tmp-secret"
+  return "wrote:" ++ td
+
+#eval writeActorProbe
+
+theorem probe_goal (P : Prop) : P → P := by
+  sorry
+`
+	readProbeSrc := `def readActorProbe : IO String := do
+  let cwdExists ← System.FilePath.pathExists "cwd_secret.txt"
+  let td := (← IO.getEnv "TMPDIR").getD "."
+  let tmpExists ← System.FilePath.pathExists (td ++ "/tmp_secret.txt")
+  return s!"cwd={cwdExists},tmp={tmpExists}"
+
+#eval readActorProbe
+
+theorem probe_read_ok : True := by
+  trivial
+`
+
+	fAlice1, err := adapter.Elaborate(
+		context.Background(),
+		prover.DispatchContext{ActorKey: "user:alice", WorkspaceID: "ws-alice"},
+		prover.ElaborateInput{AffinityKey: "ws-alice", Filename: "Probe.lean", Source: writeProbeSrc},
+	)
+	if err != nil {
+		t.Fatalf("alice initial full elaborate failed: %v", err)
+	}
+	alicePID1, lastAct1, aliceTmpDir, alive1 := inspectActiveSlotState(0)
+	if !alive1 || alicePID1 != warmBootPID || lastAct1 != "user:alice" || aliceTmpDir == "" {
+		t.Fatalf("expected first actor user:alice to claim virgin pre-warmed PID %d without cold restart, got pid=%d actor=%q tmp=%q alive=%v",
+			warmBootPID, alicePID1, lastAct1, aliceTmpDir, alive1)
+	}
+
+	// Consecutive request by the same ActorKey reuses the warm subprocess (identical PID & slot temp dir)
+	fAlice2, err := adapter.Elaborate(
+		context.Background(),
+		prover.DispatchContext{ActorKey: "user:alice", WorkspaceID: "ws-alice"},
+		prover.ElaborateInput{AffinityKey: "ws-alice", Filename: "ReadProbe.lean", Source: readProbeSrc},
+	)
+	if err != nil {
+		t.Fatalf("alice second full elaborate failed: %v", err)
+	}
+	alicePID2, _, _, _ := inspectActiveSlotState(0)
+	if alicePID2 != alicePID1 {
+		t.Fatalf("expected consecutive user:alice request to reuse warm PID %d, got %d", alicePID1, alicePID2)
+	}
+	sawWarmFiles := false
+	for _, d := range fAlice2.Diagnostics {
+		if strings.Contains(d.Message, "cwd=true,tmp=true") {
+			sawWarmFiles = true
+		}
+	}
+	if !sawWarmFiles {
+		t.Fatalf("expected same-actor warm slot to retain its own working/temp files, got diags=%+v", fAlice2.Diagnostics)
+	}
+
+	// Interactive mutation by the same ActorKey still hits the actor-scoped pre-mutation cache (1 kernel pass)
+	beforeMutElabs := workerElaborationCount()
+	mutRes, err := adapter.Mutate(
+		context.Background(),
+		prover.DispatchContext{ActorKey: "user:alice", WorkspaceID: "ws-alice"},
+		prover.MutateInput{
+			AffinityKey: "ws-alice",
+			Request: prover.MutateRequest{
+				Filename:   "Probe.lean",
+				Source:     fAlice1.Source,
+				SourceHash: fAlice1.SourceHash,
+				Operation:  "apply_tactic",
+				NodeID:     "tree_probe_goal_r",
+				ActionID:   "intro",
+				Tactic:     "intro hp",
+			},
+		},
+	)
+	if err != nil || mutRes == nil || mutRes.Forest == nil {
+		t.Fatalf("alice full-mode mutate failed: %v", err)
+	}
+	if delta := workerElaborationCount() - beforeMutElabs; delta != 1 {
+		t.Fatalf("expected same-actor full-mode mutate to run in 1 kernel elaboration, got %d", delta)
+	}
+
+	// Different ActorKey (`user:bob`) MUST recycle the subprocess and purge Alice's temp files
+	fBob, err := adapter.Elaborate(
+		context.Background(),
+		prover.DispatchContext{ActorKey: "user:bob", WorkspaceID: "ws-bob"},
+		prover.ElaborateInput{AffinityKey: "ws-bob", Filename: "ReadProbe.lean", Source: readProbeSrc},
+	)
+	if err != nil {
+		t.Fatalf("bob full elaborate failed: %v", err)
+	}
+	bobPID, lastActBob, _, aliveBob := inspectActiveSlotState(0)
+	if !aliveBob || bobPID <= 0 || bobPID == alicePID1 || lastActBob != "user:bob" {
+		t.Fatalf("expected cross-actor request to spawn fresh subprocess for user:bob (oldPID=%d newPID=%d actor=%q alive=%v)",
+			alicePID1, bobPID, lastActBob, aliveBob)
+	}
+	sawCleanFiles := false
+	for _, d := range fBob.Diagnostics {
+		if strings.Contains(d.Message, "cwd=false,tmp=false") {
+			sawCleanFiles = true
+		}
+	}
+	if !sawCleanFiles {
+		t.Fatalf("expected user:bob isolated from user:alice temp files (cwd=false,tmp=false), got diags=%+v", fBob.Diagnostics)
+	}
+
+	// Empty ActorKey (`""`) recycles before executing AND immediately shuts down + purges slot temp dir afterward
+	_, err = adapter.Elaborate(
+		context.Background(),
+		prover.DispatchContext{ActorKey: "", WorkspaceID: "ws-anon"},
+		prover.ElaborateInput{AffinityKey: "ws-anon", Filename: "Anon.lean", Source: readProbeSrc},
+	)
+	if err != nil {
+		t.Fatalf("unattributed full elaborate failed: %v", err)
+	}
+	anonPID, anonActor, anonTmp, anonAlive := inspectActiveSlotState(0)
+	if anonAlive || anonPID != 0 || anonActor != "" || anonTmp != "" {
+		t.Fatalf("expected unattributed full request to leave slot shut down and unbound, got pid=%d actor=%q tmp=%q alive=%v",
+			anonPID, anonActor, anonTmp, anonAlive)
+	}
+	if _, statErr := os.Stat(aliceTmpDir); !os.IsNotExist(statErr) {
+		t.Fatalf("expected slot temp dir %q removed after shutdown, statErr=%v", aliceTmpDir, statErr)
+	}
+
+	// 2. Multi-slot (`procs=2`) actor affinity: interleaved requests from 2 actors stick to their own warm slots
+	SetWorkerProcs(2)
+	simpleSrc := "theorem quick_ok : True := by\n  trivial\n"
+	if _, err := adapter.Elaborate(context.Background(), prover.DispatchContext{ActorKey: "user:alice", WorkspaceID: "ws-a"}, prover.ElaborateInput{Filename: "A.lean", Source: simpleSrc}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := adapter.Elaborate(context.Background(), prover.DispatchContext{ActorKey: "user:bob", WorkspaceID: "ws-b"}, prover.ElaborateInput{Filename: "B.lean", Source: simpleSrc}); err != nil {
+		t.Fatal(err)
+	}
+	pidSlot0Before, act0Before, _, _ := inspectActiveSlotState(0)
+	pidSlot1Before, act1Before, _, _ := inspectActiveSlotState(1)
+	if pidSlot0Before <= 0 || pidSlot1Before <= 0 || act0Before == act1Before {
+		t.Fatalf("expected 2 distinct warm actor slots, got slot0=(%d,%q) slot1=(%d,%q)",
+			pidSlot0Before, act0Before, pidSlot1Before, act1Before)
+	}
+	for round := 0; round < 2; round++ {
+		for _, act := range []string{"user:alice", "user:bob"} {
+			if _, err := adapter.Elaborate(context.Background(), prover.DispatchContext{ActorKey: act, WorkspaceID: "ws-" + act}, prover.ElaborateInput{Filename: "Loop.lean", Source: simpleSrc}); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	pidSlot0After, _, _, _ := inspectActiveSlotState(0)
+	pidSlot1After, _, _, _ := inspectActiveSlotState(1)
+	if pidSlot0After != pidSlot0Before || pidSlot1After != pidSlot1Before {
+		t.Fatalf("expected actor-aware slot selection to preserve both warm PIDs (%d,%d), got (%d,%d)",
+			pidSlot0Before, pidSlot1Before, pidSlot0After, pidSlot1After)
+	}
+
+	// 3. `proof-only` mode continues sharing a single warm subprocess across different actors
+	SetWorkerProcs(1)
+	if err := SetLeanMode(LeanModeProofOnly); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := adapter.Elaborate(context.Background(), prover.DispatchContext{ActorKey: "user:alice", WorkspaceID: "ws-shared"}, prover.ElaborateInput{Filename: "Shared.lean", Source: simpleSrc}); err != nil {
+		t.Fatal(err)
+	}
+	sharedPID1, _, _, sharedAlive1 := inspectActiveSlotState(0)
+	if !sharedAlive1 || sharedPID1 <= 0 {
+		t.Fatalf("expected warm proof-only slot after alice, got pid=%d alive=%v", sharedPID1, sharedAlive1)
+	}
+	for _, nextActor := range []string{"user:bob", ""} {
+		if _, err := adapter.Elaborate(context.Background(), prover.DispatchContext{ActorKey: nextActor, WorkspaceID: "ws-shared"}, prover.ElaborateInput{Filename: "Shared2.lean", Source: simpleSrc}); err != nil {
+			t.Fatal(err)
+		}
+		sharedPIDNext, _, _, sharedAliveNext := inspectActiveSlotState(0)
+		if !sharedAliveNext || sharedPIDNext != sharedPID1 {
+			t.Fatalf("expected proof-only slot to share warm PID %d across actor %q, got pid=%d alive=%v",
+				sharedPID1, nextActor, sharedPIDNext, sharedAliveNext)
+		}
 	}
 }

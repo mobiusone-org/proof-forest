@@ -21,7 +21,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"proof-forest/internal/prover"
+	"github.com/mobiusone-org/proof-forest/internal/prover"
 )
 
 //go:embed extractor/ProofForestExtractor.lean
@@ -98,6 +98,9 @@ var (
 	configuredWorkerProcs   int
 	configuredWorkerTimeout time.Duration
 	configuredSubprocLim    subprocessLimits
+	configuredIsolateActors *bool
+
+	nextWorkerSlotID        atomic.Uint64
 
 	remoteProbeMu           sync.Mutex
 	statusCacheMu           sync.Mutex
@@ -310,10 +313,51 @@ func getEnvironmentIdentity() (string, string) {
 	return configuredEnvID, configuredEnvLabel
 }
 
+// SetIsolateActors configures an optional explicit override for actor-boundary subprocess and
+// temp-directory isolation (`nil` uses mode default: enabled in `full` mode, disabled in `proof-only`).
+func SetIsolateActors(enable *bool) {
+	var cp *bool
+	if enable != nil {
+		v := *enable
+		cp = &v
+	}
+	configMu.Lock()
+	configuredIsolateActors = cp
+	configMu.Unlock()
+}
+
+// ShouldIsolateActors reports whether worker slots enforce strict actor-boundary subprocess and
+// temp-directory recycling across differing or empty `ActorKey` requests.
+// Defaults to `true` in `full` (`unrestricted`) mode and `false` in `proof-only` mode.
+func ShouldIsolateActors() bool {
+	configMu.RLock()
+	override := configuredIsolateActors
+	mode := configuredLeanMode
+	configMu.RUnlock()
+	if override != nil {
+		return *override
+	}
+	return mode == LeanModeFull
+}
+
+func parseOptionalEnvBool(name string) *bool {
+	raw := strings.ToLower(strings.TrimSpace(EnvString(name)))
+	switch raw {
+	case "1", "true", "yes", "on":
+		v := true
+		return &v
+	case "0", "false", "no", "off":
+		v := false
+		return &v
+	default:
+		return nil
+	}
+}
+
 // ConfigureWorkerFromEnv applies shared Lean worker runtime settings from environment variables
 // (`PROOF_FOREST_EXTRACTOR_BIN`, `LEAN_VERSION`, `PROOF_FOREST_ENV_ID`, `PROOF_FOREST_ENV_LABEL`,
 // `LEAN_WORKER_PROCS`, `LEAN_WORKER_TIMEOUT`, `LEAN_SUBPROCESS_MAX_RSS_MB`,
-// `LEAN_SUBPROCESS_RECYCLE_RSS_MB`, `LEAN_SUBPROCESS_MAX_REQS`),
+// `LEAN_SUBPROCESS_RECYCLE_RSS_MB`, `LEAN_SUBPROCESS_MAX_REQS`, `LEAN_ISOLATE_ACTORS`),
 // allowing explicit CLI flag overrides for `extractorBin` and `procs`.
 func ConfigureWorkerFromEnv(extractorBinOverride string, procsOverride int) {
 	extBin := strings.TrimSpace(extractorBinOverride)
@@ -323,6 +367,7 @@ func ConfigureWorkerFromEnv(extractorBinOverride string, procsOverride int) {
 	SetExtractorBinaryPath(extBin)
 	SetLeanVersionFallback(EnvString("LEAN_VERSION"))
 	SetEnvironmentIdentity(EnvString("PROOF_FOREST_ENV_ID"), EnvString("PROOF_FOREST_ENV_LABEL"))
+	SetIsolateActors(parseOptionalEnvBool("LEAN_ISOLATE_ACTORS"))
 
 	procs := procsOverride
 	if procs <= 0 {
@@ -716,11 +761,18 @@ func WarmupLocalWorkerSync() error {
 // TryElaborateLocal attempts to run elaboration on an idle local worker slot
 // with workspace soft affinity, returning `ErrWorkerBusy` immediately if all slots are occupied.
 func TryElaborateLocal(affinityKey, filename, cleanSource string, res WorkspaceResolution) (*ProofForest, error) {
+	return TryElaborateLocalForActor("", affinityKey, filename, cleanSource, res)
+}
+
+// TryElaborateLocalForActor attempts to run elaboration on an idle local worker slot
+// honoring actor isolation (in `full` mode) and workspace soft affinity, returning `ErrWorkerBusy`
+// immediately if all slots are occupied.
+func TryElaborateLocalForActor(actorKey, affinityKey, filename, cleanSource string, res WorkspaceResolution) (*ProofForest, error) {
 	st := DetectLocalLeanToolchain()
 	if !st.LeanDetected || st.LeanPath == "" {
 		return nil, errors.New("local lean binary or precompiled extractor not available")
 	}
-	return globalWorkerPool.tryElaborate(st.LeanPath, affinityKey, filename, cleanSource, res)
+	return globalWorkerPool.tryElaborate(st.LeanPath, actorKey, affinityKey, filename, cleanSource, res)
 }
 
 type defaultBackendDispatcher struct{}
@@ -740,17 +792,17 @@ func (defaultBackendDispatcher) Dispatch(ctx context.Context, meta DispatchConte
 	}
 
 	if workerURLs := GetRemoteWorkerURLs(); len(workerURLs) > 0 {
-		return elaborateViaRemotePool(ctx, workerURLs, meta.WorkspaceID, filename, cleanSource, res)
+		return elaborateViaRemotePool(ctx, workerURLs, meta, filename, cleanSource, res)
 	}
 
 	rt := DetectLocalLeanToolchain()
 	if !rt.LeanDetected || rt.LeanPath == "" {
 		return nil, ErrLeanToolchainNotFound
 	}
-	return globalWorkerPool.elaborateWaitContext(ctx, rt.LeanPath, meta.WorkspaceID, filename, cleanSource, res)
+	return globalWorkerPool.elaborateWaitContext(ctx, rt.LeanPath, meta.ActorKey, meta.WorkspaceID, filename, cleanSource, res)
 }
 
-func elaborateViaRemotePool(ctx context.Context, workerURLs []string, affinityKey, filename, cleanSource string, res WorkspaceResolution) (*ProofForest, error) {
+func elaborateViaRemotePool(ctx context.Context, workerURLs []string, meta DispatchContext, filename, cleanSource string, res WorkspaceResolution) (*ProofForest, error) {
 	mode := GetLeanMode()
 	expectedEnv := prover.EnvironmentInfo{
 		Language:        "lean4",
@@ -768,8 +820,8 @@ func elaborateViaRemotePool(ctx context.Context, workerURLs []string, affinityKe
 		}
 	}
 	pool := prover.NewRemotePoolAdapter(workerURLs, expectedEnv, effectiveRemoteHTTPTimeout)
-	forest, err := pool.Elaborate(ctx, DispatchContext{WorkspaceID: affinityKey}, prover.ElaborateInput{
-		AffinityKey: affinityKey,
+	forest, err := pool.Elaborate(ctx, meta, prover.ElaborateInput{
+		AffinityKey: meta.WorkspaceID,
 		Filename:    filename,
 		Source:      cleanSource,
 		Files:       files,
@@ -890,9 +942,15 @@ type workerPool struct {
 	notifyCh chan struct{}
 }
 
+func newWorkerSlot() *leanWorkerSlot {
+	return &leanWorkerSlot{
+		slotID: nextWorkerSlotID.Add(1),
+	}
+}
+
 func newWorkerPool() *workerPool {
 	p := &workerPool{
-		slots:    []*leanWorkerSlot{{}},
+		slots:    []*leanWorkerSlot{newWorkerSlot()},
 		notifyCh: make(chan struct{}),
 	}
 	return p
@@ -916,7 +974,7 @@ func (p *workerPool) resize(target int) {
 	}
 	if target > len(p.slots) {
 		for len(p.slots) < target {
-			p.slots = append(p.slots, &leanWorkerSlot{})
+			p.slots = append(p.slots, newWorkerSlot())
 		}
 		return
 	}
@@ -991,9 +1049,12 @@ func tryLockSlot(sl *leanWorkerSlot) bool {
 	return true
 }
 
-// tryAcquireSlot selects an idle slot preferring warm workspace affinity (`lastAffinity == affinityKey`),
-// then the deterministic hash slot for `affinityKey`, then any other idle slot.
-func (p *workerPool) tryAcquireSlot(affinityKey string) (*leanWorkerSlot, bool) {
+// tryAcquireSlot selects an idle slot. When actor isolation is enabled (`full` mode by default),
+// it prioritizes (1) warm slots already bound to `(actorKey, affinityKey)`, (2) warm slots bound to
+// `actorKey`, (3) cold or unbound slots so another actor's warm `EnvCache` is preserved whenever
+// possible, and finally (4) any idle slot (which `elaborateWithDeps` recycles before executing).
+// In `proof-only` mode it uses workspace `affinityKey` soft affinity across shared warm slots.
+func (p *workerPool) tryAcquireSlot(actorKey, affinityKey string) (*leanWorkerSlot, bool) {
 	p.resize(GetWorkerProcs())
 	slots := p.snapshotSlots()
 	n := len(slots)
@@ -1001,15 +1062,53 @@ func (p *workerPool) tryAcquireSlot(affinityKey string) (*leanWorkerSlot, bool) 
 		return nil, false
 	}
 
-	if affinityKey != "" {
+	cleanActor := strings.TrimSpace(actorKey)
+	cleanAffinity := strings.TrimSpace(affinityKey)
+
+	if ShouldIsolateActors() {
+		if cleanActor != "" {
+			if cleanAffinity != "" {
+				for _, sl := range slots {
+					if sl.getLastActor() == cleanActor && sl.getLastAffinity() == cleanAffinity && tryLockSlot(sl) {
+						return sl, true
+					}
+				}
+			}
+			for _, sl := range slots {
+				if sl.getLastActor() == cleanActor && tryLockSlot(sl) {
+					return sl, true
+				}
+			}
+		}
+		hashSeed := cleanAffinity
+		if hashSeed == "" {
+			hashSeed = cleanActor
+		}
+		startIdx := prover.HashAffinityIndex(hashSeed, n)
+		for k := 0; k < n; k++ {
+			cand := slots[(startIdx+k)%n]
+			if (!cand.isAlive() || cand.getLastActor() == "") && tryLockSlot(cand) {
+				return cand, true
+			}
+		}
+		for k := 0; k < n; k++ {
+			cand := slots[(startIdx+k)%n]
+			if tryLockSlot(cand) {
+				return cand, true
+			}
+		}
+		return nil, false
+	}
+
+	if cleanAffinity != "" {
 		for _, sl := range slots {
-			if sl.getLastAffinity() == affinityKey && tryLockSlot(sl) {
+			if sl.getLastAffinity() == cleanAffinity && tryLockSlot(sl) {
 				return sl, true
 			}
 		}
 	}
 
-	startIdx := prover.HashAffinityIndex(affinityKey, n)
+	startIdx := prover.HashAffinityIndex(cleanAffinity, n)
 	for k := 0; k < n; k++ {
 		cand := slots[(startIdx+k)%n]
 		if tryLockSlot(cand) {
@@ -1035,27 +1134,27 @@ func (p *workerPool) waitSignal() <-chan struct{} {
 	return ch
 }
 
-func (p *workerPool) tryElaborate(leanBin, affinityKey, filename, cleanSource string, res WorkspaceResolution) (*ProofForest, error) {
-	slot, ok := p.tryAcquireSlot(affinityKey)
+func (p *workerPool) tryElaborate(leanBin, actorKey, affinityKey, filename, cleanSource string, res WorkspaceResolution) (*ProofForest, error) {
+	slot, ok := p.tryAcquireSlot(actorKey, affinityKey)
 	if !ok {
 		return nil, ErrWorkerBusy
 	}
 	defer p.releaseSlot(slot)
-	return slot.elaborateWithDeps(leanBin, affinityKey, filename, cleanSource, res)
+	return slot.elaborateWithDeps(leanBin, actorKey, affinityKey, filename, cleanSource, res)
 }
 
-func (p *workerPool) elaborateWaitContext(ctx context.Context, leanBin, affinityKey, filename, cleanSource string, res WorkspaceResolution) (*ProofForest, error) {
+func (p *workerPool) elaborateWaitContext(ctx context.Context, leanBin, actorKey, affinityKey, filename, cleanSource string, res WorkspaceResolution) (*ProofForest, error) {
 	for {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
 		waitCh := p.waitSignal()
-		if slot, ok := p.tryAcquireSlot(affinityKey); ok {
+		if slot, ok := p.tryAcquireSlot(actorKey, affinityKey); ok {
 			defer p.releaseSlot(slot)
 			if err := ctx.Err(); err != nil {
 				return nil, err
 			}
-			return slot.elaborateWithDeps(leanBin, affinityKey, filename, cleanSource, res)
+			return slot.elaborateWithDeps(leanBin, actorKey, affinityKey, filename, cleanSource, res)
 		}
 		select {
 		case <-ctx.Done():
@@ -1066,21 +1165,25 @@ func (p *workerPool) elaborateWaitContext(ctx context.Context, leanBin, affinity
 }
 
 type leanWorkerSlot struct {
+	slotID       uint64
 	busy         atomic.Bool
 	lastAffinity atomic.Value
+	lastActor    atomic.Value
 
-	mu         sync.Mutex
-	cmd        *exec.Cmd
-	stdin      io.WriteCloser
-	stdoutPipe io.Closer
-	stdout     *bufio.Reader
-	stderrTail *ringTailBuffer
-	reqSeq     int
-	servedReqs int
-	activeMode string
-	handshakeV atomic.Value
-	alive      atomic.Bool
-	retired    atomic.Bool
+	mu            sync.Mutex
+	cmd           *exec.Cmd
+	stdin         io.WriteCloser
+	stdoutPipe    io.Closer
+	stdout        *bufio.Reader
+	stderrTail    *ringTailBuffer
+	reqSeq        int
+	servedReqs    int
+	activeMode    string
+	activeIsolate bool
+	slotTmpDir    string
+	handshakeV    atomic.Value
+	alive         atomic.Bool
+	retired       atomic.Bool
 }
 
 // isAlive is lock-free so /api/status and /healthz never stall behind a long elaboration.
@@ -1100,6 +1203,63 @@ func (w *leanWorkerSlot) getLastAffinity() string {
 		return v
 	}
 	return ""
+}
+
+func (w *leanWorkerSlot) getLastActor() string {
+	if v, ok := w.lastActor.Load().(string); ok {
+		return v
+	}
+	return ""
+}
+
+func (w *leanWorkerSlot) slotTmpDirPathLocked() string {
+	id := w.slotID
+	if id == 0 {
+		id = nextWorkerSlotID.Add(1)
+		w.slotID = id
+	}
+	return filepath.Join(os.TempDir(), fmt.Sprintf("proof-forest-slot-%d-%d", os.Getpid(), id))
+}
+
+func (w *leanWorkerSlot) resetSlotTmpDirLocked() (string, error) {
+	dir := w.slotTmpDirPathLocked()
+	_ = os.RemoveAll(dir)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return "", fmt.Errorf("failed to create isolated worker slot temp dir: %w", err)
+	}
+	_ = os.Chmod(dir, 0o700)
+	w.slotTmpDir = dir
+	return dir, nil
+}
+
+func (w *leanWorkerSlot) cleanupSlotTmpDirLocked() {
+	dir := w.slotTmpDir
+	if dir == "" && w.slotID != 0 {
+		dir = filepath.Join(os.TempDir(), fmt.Sprintf("proof-forest-slot-%d-%d", os.Getpid(), w.slotID))
+	}
+	w.slotTmpDir = ""
+	if dir != "" {
+		_ = os.RemoveAll(dir)
+	}
+}
+
+func buildSubprocessEnv(targetMode, slotTmpDir string) []string {
+	base := os.Environ()
+	out := make([]string, 0, len(base)+4)
+	for _, kv := range base {
+		if strings.HasPrefix(kv, "PROOF_FOREST_LEAN_MODE=") {
+			continue
+		}
+		if slotTmpDir != "" && (strings.HasPrefix(kv, "TMPDIR=") || strings.HasPrefix(kv, "TEMP=") || strings.HasPrefix(kv, "TMP=")) {
+			continue
+		}
+		out = append(out, kv)
+	}
+	out = append(out, "PROOF_FOREST_LEAN_MODE="+targetMode)
+	if slotTmpDir != "" {
+		out = append(out, "TMPDIR="+slotTmpDir, "TEMP="+slotTmpDir, "TMP="+slotTmpDir)
+	}
+	return out
 }
 
 func (w *leanWorkerSlot) shutdownWhenIdle(p *workerPool) {
@@ -1127,8 +1287,9 @@ func (w *leanWorkerSlot) ensureStartedLocked(leanBin string) error {
 		return errors.New("worker slot retired")
 	}
 	targetMode := GetLeanMode()
+	targetIsolate := ShouldIsolateActors()
 	if w.alive.Load() && w.cmd != nil && w.stdin != nil && w.stdout != nil {
-		if w.activeMode == targetMode {
+		if w.activeMode == targetMode && w.activeIsolate == targetIsolate {
 			return nil
 		}
 		w.shutdownLocked()
@@ -1137,6 +1298,24 @@ func (w *leanWorkerSlot) ensureStartedLocked(leanBin string) error {
 	extBin := getExtractorBinaryPath()
 	if extBin == "" && leanBin == "" {
 		return errors.New("lean binary not available")
+	}
+
+	var scriptPath string
+	if extBin == "" {
+		var sErr error
+		scriptPath, sErr = ensureVerifiedExtractorScript()
+		if sErr != nil {
+			return sErr
+		}
+	}
+
+	slotTmpDir := ""
+	if targetIsolate {
+		var tErr error
+		slotTmpDir, tErr = w.resetSlotTmpDirLocked()
+		if tErr != nil {
+			return tErr
+		}
 	}
 
 	stderrTail := &ringTailBuffer{maxBytes: 4096}
@@ -1158,17 +1337,16 @@ func (w *leanWorkerSlot) ensureStartedLocked(leanBin string) error {
 		}
 		cmd = exec.Command(extBin, args...)
 	} else {
-		scriptPath, sErr := ensureVerifiedExtractorScript()
-		if sErr != nil {
-			return sErr
-		}
 		args := []string{"--run", scriptPath, "--mode=" + targetMode}
 		if ipcOutArg != "" {
 			args = append(args, ipcOutArg)
 		}
 		cmd = exec.Command(leanBin, args...)
 	}
-	cmd.Env = append(os.Environ(), "PROOF_FOREST_LEAN_MODE="+targetMode)
+	cmd.Env = buildSubprocessEnv(targetMode, slotTmpDir)
+	if slotTmpDir != "" {
+		cmd.Dir = slotTmpDir
+	}
 
 	stdinPipe, err := cmd.StdinPipe()
 	if err != nil {
@@ -1200,6 +1378,7 @@ func (w *leanWorkerSlot) ensureStartedLocked(leanBin string) error {
 			_ = ipcWrite.Close()
 			_ = stdoutPipe.Close()
 		}
+		w.cleanupSlotTmpDirLocked()
 		return err
 	}
 	if ipcWrite != nil {
@@ -1241,6 +1420,7 @@ func (w *leanWorkerSlot) ensureStartedLocked(leanBin string) error {
 			_ = stdoutPipe.Close()
 			_ = cmd.Process.Kill()
 			_ = cmd.Wait()
+			w.cleanupSlotTmpDirLocked()
 			return w.wrapWithStderr(res.err, stderrTail)
 		}
 		if res.leanVersion != "" {
@@ -1250,6 +1430,7 @@ func (w *leanWorkerSlot) ensureStartedLocked(leanBin string) error {
 		_ = stdoutPipe.Close()
 		_ = cmd.Process.Kill()
 		_ = cmd.Wait()
+		w.cleanupSlotTmpDirLocked()
 		return w.wrapWithStderr(errors.New("lean worker startup timed out"), stderrTail)
 	}
 
@@ -1260,25 +1441,63 @@ func (w *leanWorkerSlot) ensureStartedLocked(leanBin string) error {
 	w.stderrTail = stderrTail
 	w.servedReqs = 0
 	w.activeMode = targetMode
+	w.activeIsolate = targetIsolate
 	w.alive.Store(true)
 	return nil
 }
 
-func (w *leanWorkerSlot) elaborateWithDeps(leanBin, affinityKey, filename, cleanSource string, res WorkspaceResolution) (*ProofForest, error) {
+func (w *leanWorkerSlot) elaborateWithDeps(leanBin, actorKey, affinityKey, filename, cleanSource string, res WorkspaceResolution) (*ProofForest, error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
+
+	cleanActor := strings.TrimSpace(actorKey)
+	cleanAffinity := strings.TrimSpace(affinityKey)
+	isolate := ShouldIsolateActors()
+
+	if w.alive.Load() {
+		if w.activeIsolate != isolate {
+			w.shutdownLocked()
+		} else if isolate {
+			prevActor := w.getLastActor()
+			// A freshly warmed slot (`prevActor == "" && w.servedReqs == 0`) has executed zero user code
+			// and can be claimed directly without paying a redundant cold restart; any slot that has
+			// already served >=1 request or belongs to a different actor is recycled before execution.
+			if (prevActor != "" && prevActor != cleanActor) || (prevActor == "" && w.servedReqs > 0) {
+				w.shutdownLocked()
+			}
+		}
+	}
+
+	if isolate && cleanActor != "" {
+		// Record actor ownership before dispatching IPC so even non-fatal error returns attribute the slot.
+		w.lastActor.Store(cleanActor)
+	}
 
 	wasWarm := w.alive.Load()
 	forest, err, ioBroken := w.elaborateOnceLocked(leanBin, filename, cleanSource, res)
 	if err != nil && wasWarm && ioBroken {
 		// If an idle `lean` subprocess exited unexpectedly, restart once transparently.
+		if isolate && cleanActor != "" {
+			w.lastActor.Store(cleanActor)
+		}
 		forest, err, _ = w.elaborateOnceLocked(leanBin, filename, cleanSource, res)
 	}
-	if err == nil && w.alive.Load() {
-		if affinityKey != "" {
-			w.lastAffinity.Store(affinityKey)
+	if w.alive.Load() {
+		if isolate && (cleanActor == "" || err != nil) {
+			// Fail-closed in isolated mode: never retain warm process or temp-dir state after
+			// an unattributed request or an abnormal worker error response.
+			w.shutdownLocked()
+			return forest, err
 		}
-		w.maybeRecycleAfterRequestLocked()
+		if err == nil {
+			if isolate {
+				w.lastActor.Store(cleanActor)
+			}
+			if cleanAffinity != "" {
+				w.lastAffinity.Store(cleanAffinity)
+			}
+			w.maybeRecycleAfterRequestLocked()
+		}
 	}
 	return forest, err
 }
@@ -1436,6 +1655,7 @@ func (w *leanWorkerSlot) wrapWithStderr(err error, tail *ringTailBuffer) error {
 func (w *leanWorkerSlot) shutdownLocked() {
 	w.alive.Store(false)
 	w.lastAffinity.Store("")
+	w.lastActor.Store("")
 	if w.stdin != nil {
 		_ = w.stdin.Close()
 	}
@@ -1446,6 +1666,7 @@ func (w *leanWorkerSlot) shutdownLocked() {
 		_ = w.cmd.Process.Kill()
 		_ = w.cmd.Wait()
 	}
+	w.cleanupSlotTmpDirLocked()
 	w.cmd = nil
 	w.stdin = nil
 	w.stdoutPipe = nil
@@ -1453,4 +1674,5 @@ func (w *leanWorkerSlot) shutdownLocked() {
 	w.stderrTail = nil
 	w.servedReqs = 0
 	w.activeMode = ""
+	w.activeIsolate = false
 }

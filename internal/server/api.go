@@ -20,8 +20,8 @@ import (
 	"sync"
 	"time"
 
-	"proof-forest/internal/prover"
-	"proof-forest/internal/vcs"
+	"github.com/mobiusone-org/proof-forest/internal/prover"
+	"github.com/mobiusone-org/proof-forest/internal/vcs"
 )
 
 const (
@@ -33,19 +33,35 @@ const (
 	defaultWebCSP              = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'"
 )
 
-// ServerOption customizes internal Server dependencies (`Store`, `StoreConfig`, `Authenticator`, `prover.Registry`, or `QueueConfig`).
+// StatusDecoratorFunc optionally decorates `/api/status` responses per request
+// (for example, attaching declarative `UIPolicy`, session badges, or environment restrictions).
+type StatusDecoratorFunc func(r *http.Request, p Principal, st *StatusResponse)
+
+// ServerOption customizes internal Server dependencies (`Store`, `StoreConfig`, `Authenticator`, `prover.Registry`, `vcs.Vault`, or `QueueConfig`).
 type ServerOption func(*serverBuildOptions)
 
 type serverBuildOptions struct {
-	store          Store
-	storeCfg       *StoreConfig
-	auth           Authenticator
-	registry       *prover.Registry
-	adapter        prover.Adapter
-	enableCache    *bool
-	queueCfg       *QueueConfig
-	vcsCfg         *VCSConfig
-	uiExtensionURL string
+	workspacesDir   *string
+	store           Store
+	storeCfg        *StoreConfig
+	auth            Authenticator
+	registry        *prover.Registry
+	adapter         prover.Adapter
+	enableCache     *bool
+	queueCfg        *QueueConfig
+	vcsCfg          *VCSConfig
+	vcsVault        vcs.Vault
+	uiExtensionURL  string
+	statusDecorator StatusDecoratorFunc
+}
+
+// WithWorkspacesDir overrides the filesystem root directory used when constructing the default
+// `WorkspaceStore` and default `vcs.FileVault` location.
+func WithWorkspacesDir(dir string) ServerOption {
+	return func(o *serverBuildOptions) {
+		d := dir
+		o.workspacesDir = &d
+	}
 }
 
 // WithStore overrides the backing workspace `Store` implementation.
@@ -94,6 +110,11 @@ func WithUIExtensionURL(rawURL string) ServerOption {
 	return func(o *serverBuildOptions) { o.uiExtensionURL = rawURL }
 }
 
+// WithStatusDecorator configures an optional per-request callback to decorate `/api/status` responses.
+func WithStatusDecorator(fn StatusDecoratorFunc) ServerOption {
+	return func(o *serverBuildOptions) { o.statusDecorator = fn }
+}
+
 // RouteAuthPolicy declares the coarse authorization class enforced on an `/api/*` route.
 type RouteAuthPolicy string
 
@@ -122,6 +143,7 @@ type Server struct {
 	vcsEngine        *vcs.Engine
 	vcsBroker        *vcs.CredentialBroker
 	uiExtensionURL   string
+	statusDecorator  StatusDecoratorFunc
 	allowedHosts     []string
 	registeredRoutes []apiRouteSpec
 	unauthReadMu     sync.Mutex
@@ -136,6 +158,9 @@ func NewWithWorkspaces(examplesFS fs.FS, workspacesDir string, opts ...ServerOpt
 		if opt != nil {
 			opt(&cfg)
 		}
+	}
+	if cfg.workspacesDir != nil {
+		workspacesDir = *cfg.workspacesDir
 	}
 
 	auth := cfg.auth
@@ -174,7 +199,7 @@ func NewWithWorkspaces(examplesFS fs.FS, workspacesDir string, opts ...ServerOpt
 		useCache = *cfg.enableCache
 	}
 
-	vcsEngine, vcsBroker, vErr := initServerVCS(workspacesDir, auth.Mode(), sCfg.ReadOnlyDisk, cfg.vcsCfg, reg.RemoteWorkerURLs())
+	vcsEngine, vcsBroker, vErr := initServerVCS(workspacesDir, auth.Mode(), sCfg.ReadOnlyDisk, cfg.vcsCfg, cfg.vcsVault, reg.RemoteWorkerURLs())
 	if vErr != nil {
 		return nil, vErr
 	}
@@ -194,15 +219,16 @@ func NewWithWorkspaces(examplesFS fs.FS, workspacesDir string, opts ...ServerOpt
 	queue := NewFairQueueScheduler(qCfg)
 
 	return &Server{
-		store:          store,
-		auth:           auth,
-		registry:       reg,
-		queue:          queue,
-		cache:          prover.NewForestCache(prover.DefaultForestCacheMaxEntries, prover.DefaultForestCacheMaxBytes),
-		useCache:       useCache,
-		vcsEngine:      vcsEngine,
-		vcsBroker:      vcsBroker,
-		uiExtensionURL: uiExtURL,
+		store:           store,
+		auth:            auth,
+		registry:        reg,
+		queue:           queue,
+		cache:           prover.NewForestCache(prover.DefaultForestCacheMaxEntries, prover.DefaultForestCacheMaxBytes),
+		useCache:        useCache,
+		vcsEngine:       vcsEngine,
+		vcsBroker:       vcsBroker,
+		uiExtensionURL:  uiExtURL,
+		statusDecorator: cfg.statusDecorator,
 	}, nil
 }
 
@@ -444,13 +470,17 @@ func (s *Server) writePersistenceDenied(w http.ResponseWriter, p Principal) {
 // authorizeWorkspaceAccess enforces Read (`needWrite == false`) or Owner (`needWrite == true`)
 // permissions on `wsID` before touching disk, returning `404` whenever the workspace does not exist
 // or is another user's `private` workspace so private workspace IDs are never leaked.
-func (s *Server) authorizeWorkspaceAccess(w http.ResponseWriter, p Principal, wsID string, needWrite bool) (WorkspaceMeta, bool) {
+func (s *Server) authorizeWorkspaceAccess(w http.ResponseWriter, ctx context.Context, p Principal, wsID string, needWrite bool) (WorkspaceMeta, bool) {
 	cleanID := strings.TrimSpace(wsID)
 	if s.store == nil {
 		writeError(w, http.StatusNotFound, ErrWorkspaceNotFound.Error())
 		return WorkspaceMeta{}, false
 	}
-	meta, exists := s.store.GetWorkspaceMeta(cleanID)
+	meta, exists, err := s.store.GetWorkspaceMeta(ctx, cleanID)
+	if err != nil {
+		writeStoreError(w, err)
+		return WorkspaceMeta{}, false
+	}
 	if !exists || !CanReadWorkspace(meta, p) {
 		writeError(w, http.StatusNotFound, ErrWorkspaceNotFound.Error())
 		return WorkspaceMeta{}, false
@@ -527,7 +557,12 @@ func (s *Server) guardAPI(policy RouteAuthPolicy, next http.HandlerFunc) http.Ha
 				exists := false
 				allowListing := false
 				if s.store != nil {
-					meta, exists = s.store.GetWorkspaceMeta(cleanID)
+					var mErr error
+					meta, exists, mErr = s.store.GetWorkspaceMeta(r.Context(), cleanID)
+					if mErr != nil {
+						writeStoreError(w, mErr)
+						return
+					}
 					allowListing = s.store.AllowPublicListing()
 				}
 				if !exists || !CanStaticPublicReadWorkspace(meta, allowListing) {
@@ -540,7 +575,7 @@ func (s *Server) guardAPI(policy RouteAuthPolicy, next http.HandlerFunc) http.Ha
 				}
 				defer releaseSlot()
 			} else {
-				if _, ok := s.authorizeWorkspaceAccess(w, p, r.PathValue("ws"), false); !ok {
+				if _, ok := s.authorizeWorkspaceAccess(w, r.Context(), p, r.PathValue("ws"), false); !ok {
 					return
 				}
 			}
@@ -549,7 +584,7 @@ func (s *Server) guardAPI(policy RouteAuthPolicy, next http.HandlerFunc) http.Ha
 				writeError(w, http.StatusUnauthorized, ErrAuthRequired.Error())
 				return
 			}
-			if _, ok := s.authorizeWorkspaceAccess(w, p, r.PathValue("ws"), false); !ok {
+			if _, ok := s.authorizeWorkspaceAccess(w, r.Context(), p, r.PathValue("ws"), false); !ok {
 				return
 			}
 		case PolicyWorkspaceFork:
@@ -557,7 +592,7 @@ func (s *Server) guardAPI(policy RouteAuthPolicy, next http.HandlerFunc) http.Ha
 				s.writePersistenceDenied(w, p)
 				return
 			}
-			if _, ok := s.authorizeWorkspaceAccess(w, p, r.PathValue("ws"), false); !ok {
+			if _, ok := s.authorizeWorkspaceAccess(w, r.Context(), p, r.PathValue("ws"), false); !ok {
 				return
 			}
 		case PolicyWorkspaceOwner:
@@ -565,7 +600,7 @@ func (s *Server) guardAPI(policy RouteAuthPolicy, next http.HandlerFunc) http.Ha
 				writeError(w, http.StatusUnauthorized, ErrAuthRequired.Error())
 				return
 			}
-			if _, ok := s.authorizeWorkspaceAccess(w, p, r.PathValue("ws"), true); !ok {
+			if _, ok := s.authorizeWorkspaceAccess(w, r.Context(), p, r.PathValue("ws"), true); !ok {
 				return
 			}
 		default:
@@ -842,15 +877,18 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 	if p.CanPersist && s.vcsEngine != nil && s.vcsBroker != nil {
 		st.GitAmbientEnabled = s.vcsBroker.AllowAmbient()
 	}
+	if s.statusDecorator != nil {
+		s.statusDecorator(r, p, &st)
+	}
 	writeJSON(w, http.StatusOK, st)
 }
 
-func (s *Server) readDiskSources(workspaceID string) map[string]string {
+func (s *Server) readDiskSources(ctx context.Context, workspaceID string) map[string]string {
 	wsID := strings.TrimSpace(workspaceID)
 	if wsID == "" || s.store == nil {
 		return nil
 	}
-	m, err := s.store.ReadSourceMap(wsID)
+	m, err := s.store.ReadSourceMap(ctx, wsID)
 	if err != nil {
 		return nil
 	}
@@ -914,7 +952,103 @@ func sanitizeStoreErrorMessage(err error) string {
 	return err.Error()
 }
 
+// APIError is a structured HTTP API error that custom `Store`, `vcs.Vault`, or `Authenticator`
+// implementations may return (directly or wrapped) to specify an explicit HTTP status code,
+// machine-readable `Code`, optional `RetryAfter` seconds, and optional remediation action
+// (`ActionLabel` + `ActionURL`) serialized into `APIErrorResponse`.
+type APIError struct {
+	Status      int
+	Message     string
+	Code        string
+	ActionLabel string
+	ActionURL   string
+	RetryAfter  int
+	Cause       error
+}
+
+func (e *APIError) Error() string {
+	if e == nil {
+		return ""
+	}
+	if msg := strings.TrimSpace(e.Message); msg != "" {
+		return msg
+	}
+	if e.Cause != nil {
+		return e.Cause.Error()
+	}
+	if e.Status > 0 {
+		if txt := http.StatusText(e.Status); txt != "" {
+			return txt
+		}
+	}
+	return "request failed"
+}
+
+func (e *APIError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.Cause
+}
+
+// SanitizeActionURL validates an actionable error remediation link, permitting only same-origin
+// relative paths (`/path` without `..` traversal, backslashes, or `//`), `https://` URLs,
+// or loopback `http://` URLs.
+func SanitizeActionURL(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	if strings.HasPrefix(trimmed, "/") {
+		rel, err := ValidateUIExtensionURL(trimmed)
+		if err != nil {
+			return ""
+		}
+		return rel
+	}
+	validated, err := ValidateAuthNavigationURL(trimmed, false)
+	if err != nil {
+		return ""
+	}
+	return validated
+}
+
+func writeStructuredAPIError(w http.ResponseWriter, apiErr *APIError) {
+	status := apiErr.Status
+	if status < 400 || status > 599 {
+		status = http.StatusBadRequest
+	}
+	if apiErr.RetryAfter > 0 {
+		w.Header().Set("Retry-After", strconv.Itoa(apiErr.RetryAfter))
+	}
+	actionURL := SanitizeActionURL(apiErr.ActionURL)
+	actionLabel := strings.TrimSpace(apiErr.ActionLabel)
+	if actionURL == "" || actionLabel == "" {
+		actionURL = ""
+		actionLabel = ""
+	}
+	msg := strings.TrimSpace(apiErr.Message)
+	if msg == "" {
+		msg = sanitizeStoreErrorMessage(apiErr)
+	}
+	writeJSON(w, status, APIErrorResponse{
+		Error:       msg,
+		Code:        strings.TrimSpace(apiErr.Code),
+		ActionLabel: actionLabel,
+		ActionURL:   actionURL,
+	})
+}
+
 func writeStoreError(w http.ResponseWriter, err error) {
+	var apiErr *APIError
+	if errors.As(err, &apiErr) && apiErr != nil {
+		writeStructuredAPIError(w, apiErr)
+		return
+	}
+	if errors.Is(err, ErrAuthRequired) {
+		writeError(w, http.StatusUnauthorized, ErrAuthRequired.Error())
+		return
+	}
 	if errors.Is(err, ErrWorkspaceNotFound) {
 		writeError(w, http.StatusNotFound, ErrWorkspaceNotFound.Error())
 		return
@@ -923,8 +1057,20 @@ func writeStoreError(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusForbidden, err.Error())
 		return
 	}
+	if errors.Is(err, ErrWorkspaceConflict) {
+		writeError(w, http.StatusConflict, err.Error())
+		return
+	}
 	if errors.Is(err, ErrWorkspaceSizeLimit) {
 		writeError(w, http.StatusRequestEntityTooLarge, err.Error())
+		return
+	}
+	if errors.Is(err, ErrStoreUnavailable) {
+		writeError(w, http.StatusServiceUnavailable, err.Error())
+		return
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		writeError(w, http.StatusGatewayTimeout, err.Error())
 		return
 	}
 	writeError(w, http.StatusBadRequest, sanitizeStoreErrorMessage(err))
@@ -932,6 +1078,11 @@ func writeStoreError(w http.ResponseWriter, err error) {
 
 func writeDispatchOrMutateError(w http.ResponseWriter, r *http.Request, err error) {
 	if errors.Is(err, context.Canceled) && r.Context().Err() != nil {
+		return
+	}
+	var apiErr *APIError
+	if errors.As(err, &apiErr) && apiErr != nil {
+		writeStructuredAPIError(w, apiErr)
 		return
 	}
 	if errors.Is(err, ErrAuthRequired) {
@@ -1235,7 +1386,7 @@ func (s *Server) handleElaborate(w http.ResponseWriter, r *http.Request) {
 	isOwnerWritable := false
 	var metaEnvID string
 	if wsID != "" {
-		meta, ok := s.authorizeWorkspaceAccess(w, p, wsID, false)
+		meta, ok := s.authorizeWorkspaceAccess(w, r.Context(), p, wsID, false)
 		if !ok {
 			return
 		}
@@ -1243,7 +1394,7 @@ func (s *Server) handleElaborate(w http.ResponseWriter, r *http.Request) {
 		if envID == "" {
 			envID = meta.EnvironmentID
 		}
-		wsFiles = s.readDiskSources(wsID)
+		wsFiles = s.readDiskSources(r.Context(), wsID)
 		isOwnerWritable = CanWriteWorkspace(meta, p)
 	}
 	mergedFiles, mErr := mergePlaygroundOverlaySources(wsFiles, req.WorkspaceFiles, !isOwnerWritable)
@@ -1268,7 +1419,7 @@ func (s *Server) handleElaborate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if cacheable && diskCachePath != "" && forest != nil {
-		_ = s.store.WriteCachedWorkspaceForest(wsID, metaEnvID, diskCachePath, diskCacheSig, forest)
+		_ = s.store.WriteCachedWorkspaceForest(r.Context(), wsID, metaEnvID, diskCachePath, diskCacheSig, forest)
 	}
 	if r.Context().Err() != nil {
 		return
@@ -1290,7 +1441,7 @@ func (s *Server) handleMutate(w http.ResponseWriter, r *http.Request) {
 	var wsFiles map[string]string
 	shouldPersist := false
 	if wsID != "" {
-		meta, ok := s.authorizeWorkspaceAccess(w, p, wsID, false)
+		meta, ok := s.authorizeWorkspaceAccess(w, r.Context(), p, wsID, false)
 		if !ok {
 			return
 		}
@@ -1303,7 +1454,7 @@ func (s *Server) handleMutate(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		req.Filename = normPath
-		wsFiles = s.readDiskSources(wsID)
+		wsFiles = s.readDiskSources(r.Context(), wsID)
 		shouldPersist = CanWriteWorkspace(meta, p)
 	}
 	mergedFiles, mErr := mergePlaygroundOverlaySources(wsFiles, req.WorkspaceFiles, !shouldPersist)
@@ -1332,26 +1483,26 @@ func (s *Server) handleMutate(w http.ResponseWriter, r *http.Request) {
 					UpdateLayout: false,
 				})
 			}
-			if _, _, saveErr := s.store.SaveFiles(wsID, updates, req.Filename, true); saveErr != nil {
+			if _, _, saveErr := s.store.SaveFiles(r.Context(), wsID, updates, req.Filename, true); saveErr != nil {
 				writeStoreError(w, saveErr)
 				return
 			}
 		} else {
-			if _, _, saveErr := s.store.SaveSourceOnly(wsID, req.Filename, res.Forest.Source, true); saveErr != nil {
+			if _, _, saveErr := s.store.SaveSourceOnly(r.Context(), wsID, req.Filename, res.Forest.Source, true); saveErr != nil {
 				writeStoreError(w, saveErr)
 				return
 			}
 		}
 		res.Persisted = true
-		s.syncOwnerDisplay(wsID, p, nil)
-		if postMeta, ok := s.store.GetWorkspaceMeta(wsID); ok && strings.TrimSpace(envID) == strings.TrimSpace(postMeta.EnvironmentID) {
-			postFiles := s.readDiskSources(wsID)
+		s.syncOwnerDisplay(r.Context(), wsID, p, nil)
+		if postMeta, ok, mErr := s.store.GetWorkspaceMeta(r.Context(), wsID); mErr == nil && ok && strings.TrimSpace(envID) == strings.TrimSpace(postMeta.EnvironmentID) {
+			postFiles := s.readDiskSources(r.Context(), wsID)
 			if diskSrc, exists := postFiles[req.Filename]; exists && prover.StripEmbeddedLayout(req.Filename, res.Forest.Source) == diskSrc {
 				sig := ComputeWorkspaceForestSignature(postMeta.EnvironmentID, req.Filename, diskSrc, postFiles)
-				_ = s.store.WriteCachedWorkspaceForest(wsID, postMeta.EnvironmentID, req.Filename, sig, res.Forest)
+				_ = s.store.WriteCachedWorkspaceForest(r.Context(), wsID, postMeta.EnvironmentID, req.Filename, sig, res.Forest)
 			}
 			if normVis, vErr := NormalizeVisibility(postMeta.Visibility); vErr == nil && normVis == VisibilityPublic {
-				if postSnap, lErr := s.store.LoadWorkspace(wsID); lErr == nil {
+				if postSnap, lErr := s.store.LoadWorkspace(r.Context(), wsID); lErr == nil {
 					AnnotateSnapshotForPrincipal(postSnap, p)
 					s.warmPublicWorkspaceCache(r, postSnap)
 				}
@@ -1443,7 +1594,7 @@ func (s *Server) elaborateSnapshotFile(r *http.Request, snap *WorkspaceSnapshot,
 		return nil
 	}
 	if cacheable && diskSig != "" && forest != nil {
-		_ = s.store.WriteCachedWorkspaceForest(snap.ID, snap.EnvironmentID, targetEntry.Path, diskSig, forest)
+		_ = s.store.WriteCachedWorkspaceForest(r.Context(), snap.ID, snap.EnvironmentID, targetEntry.Path, diskSig, forest)
 	}
 	return forest
 }
@@ -1467,41 +1618,41 @@ func (s *Server) warmPublicWorkspaceCache(r *http.Request, snap *WorkspaceSnapsh
 			return
 		}
 		p := snap.Files[i].Path
-		if _, ok := s.store.ReadCachedWorkspaceForest(snap.ID, p); ok {
+		if _, ok, _ := s.store.ReadCachedWorkspaceForest(r.Context(), snap.ID, p); ok {
 			continue
 		}
 		_ = s.elaborateSnapshotFile(r, snap, p)
 	}
 }
 
-func (s *Server) syncOwnerDisplay(wsID string, p Principal, snap *WorkspaceSnapshot) {
+func (s *Server) syncOwnerDisplay(ctx context.Context, wsID string, p Principal, snap *WorkspaceSnapshot) {
 	if s == nil || s.store == nil || wsID == "" || !p.Authenticated || !p.CanPersist || p.UserID == "" || p.DisplayLabel == "" {
 		return
 	}
 	if snap != nil && !CanWriteWorkspace(snap.WorkspaceMeta, p) {
 		return
 	}
-	if lbl := s.store.SyncWorkspaceOwnerDisplay(wsID, p.UserID, p.DisplayLabel); lbl != "" && snap != nil {
+	if lbl, err := s.store.SyncWorkspaceOwnerDisplay(ctx, wsID, p.UserID, p.DisplayLabel); err == nil && lbl != "" && snap != nil {
 		snap.OwnerDisplay = lbl
 	}
 }
 
-func (s *Server) annotateWriteSnapshot(snap *WorkspaceSnapshot, p Principal) {
+func (s *Server) annotateWriteSnapshot(ctx context.Context, snap *WorkspaceSnapshot, p Principal) {
 	if snap == nil {
 		return
 	}
-	s.syncOwnerDisplay(snap.ID, p, snap)
+	s.syncOwnerDisplay(ctx, snap.ID, p, snap)
 	AnnotateSnapshotForPrincipal(snap, p)
 }
 
-func (s *Server) touchUserRecentWorkspace(p Principal, wsID string) {
+func (s *Server) touchUserRecentWorkspace(ctx context.Context, p Principal, wsID string) {
 	if !p.Authenticated || !p.CanPersist || p.UserID == "" || s.store == nil || wsID == "" || wsID == OwnerSystem {
 		return
 	}
-	if meta, ok := s.store.GetWorkspaceMeta(wsID); ok && meta.OwnerID == OwnerSystem {
+	if meta, ok, err := s.store.GetWorkspaceMeta(ctx, wsID); err == nil && ok && meta.OwnerID == OwnerSystem {
 		return
 	}
-	_, _ = s.store.UpdateUserWorkspacePrefs(p.UserID, UserWorkspacePrefsUpdate{TouchRecentID: wsID})
+	_, _ = s.store.UpdateUserWorkspacePrefs(ctx, p.UserID, UserWorkspacePrefsUpdate{TouchRecentID: wsID})
 }
 
 func (s *Server) acquireUnauthStaticReadSlot(w http.ResponseWriter, r *http.Request) (func(), bool) {
@@ -1541,7 +1692,11 @@ func (s *Server) acquireUnauthStaticReadSlot(w http.ResponseWriter, r *http.Requ
 
 func (s *Server) handleGetUserWorkspacePrefs(w http.ResponseWriter, r *http.Request) {
 	p := principalFromContext(r.Context())
-	prefs := s.store.GetUserWorkspacePrefs(p.UserID)
+	prefs, err := s.store.GetUserWorkspacePrefs(r.Context(), p.UserID)
+	if err != nil {
+		writeStoreError(w, err)
+		return
+	}
 	writeJSON(w, http.StatusOK, prefs)
 }
 
@@ -1551,12 +1706,12 @@ func (s *Server) handleUpdateUserWorkspacePrefs(w http.ResponseWriter, r *http.R
 	if !decodeJSONBody(w, r, &req, "invalid workspace preferences payload") {
 		return
 	}
-	prefs, err := s.store.UpdateUserWorkspacePrefs(p.UserID, req)
+	prefs, err := s.store.UpdateUserWorkspacePrefs(r.Context(), p.UserID, req)
 	if err != nil {
 		writeStoreError(w, err)
 		return
 	}
-	quickRes, _ := s.store.QueryWorkspaces(p, WorkspaceQueryOptions{Scope: "quick"})
+	quickRes, _ := s.store.QueryWorkspaces(r.Context(), p, WorkspaceQueryOptions{Scope: "quick"})
 	writeJSON(w, http.StatusOK, struct {
 		UserWorkspacePrefs
 		Quick *WorkspaceQueryResult `json:"quick,omitempty"`
@@ -1571,7 +1726,7 @@ func (s *Server) handleListWorkspaces(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	limit, _ := strconv.Atoi(strings.TrimSpace(q.Get("limit")))
 	offset, _ := strconv.Atoi(strings.TrimSpace(q.Get("offset")))
-	res, err := s.store.QueryWorkspaces(p, WorkspaceQueryOptions{
+	res, err := s.store.QueryWorkspaces(r.Context(), p, WorkspaceQueryOptions{
 		Scope:  q.Get("scope"),
 		Query:  q.Get("q"),
 		EnvID:  q.Get("env"),
@@ -1580,7 +1735,7 @@ func (s *Server) handleListWorkspaces(w http.ResponseWriter, r *http.Request) {
 		Offset: offset,
 	})
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+		writeStoreError(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, res)
@@ -1608,13 +1763,13 @@ func (s *Server) handleCreateWorkspace(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
-	snap, err := s.store.CreateWorkspaceWithEnvironment(p.UserID, req.Title, envID, starterPath, starterSrc)
+	snap, err := s.store.CreateWorkspaceWithEnvironment(r.Context(), p.UserID, req.Title, envID, starterPath, starterSrc)
 	if err != nil {
 		writeStoreError(w, err)
 		return
 	}
-	s.annotateWriteSnapshot(snap, p)
-	s.touchUserRecentWorkspace(p, snap.ID)
+	s.annotateWriteSnapshot(r.Context(), snap, p)
+	s.touchUserRecentWorkspace(r.Context(), p, snap.ID)
 	s.elaborateActiveSnapshot(r, snap)
 	writeJSON(w, http.StatusCreated, snap)
 }
@@ -1631,18 +1786,18 @@ func (s *Server) handleForkWorkspace(w http.ResponseWriter, r *http.Request) {
 	if !decodeOptionalJSONBody(w, r, &req, "invalid JSON fork payload") {
 		return
 	}
-	snap, err := s.store.ForkWorkspace(wsID, p.UserID, req.Title, req.ActiveFile, req.Files)
+	snap, err := s.store.ForkWorkspace(r.Context(), wsID, p.UserID, req.Title, req.ActiveFile, req.Files)
 	if err != nil {
 		writeStoreError(w, err)
 		return
 	}
 	if req.EnvironmentID != nil {
-		if updated, uErr := s.store.UpdateWorkspaceMetaWithEnvironment(snap.ID, "", "", "", req.EnvironmentID); uErr == nil && updated != nil {
+		if updated, uErr := s.store.UpdateWorkspaceMetaWithEnvironment(r.Context(), snap.ID, "", "", "", req.EnvironmentID); uErr == nil && updated != nil {
 			snap = updated
 		}
 	}
-	s.annotateWriteSnapshot(snap, p)
-	s.touchUserRecentWorkspace(p, snap.ID)
+	s.annotateWriteSnapshot(r.Context(), snap, p)
+	s.touchUserRecentWorkspace(r.Context(), p, snap.ID)
 	s.elaborateActiveSnapshot(r, snap)
 	writeJSON(w, http.StatusCreated, snap)
 }
@@ -1659,7 +1814,7 @@ func shouldElaborateWorkspaceQuery(r *http.Request) bool {
 func (s *Server) handleGetWorkspace(w http.ResponseWriter, r *http.Request) {
 	p := principalFromContext(r.Context())
 	wsID := r.PathValue("ws")
-	snap, err := s.store.LoadWorkspace(wsID)
+	snap, err := s.store.LoadWorkspace(r.Context(), wsID)
 	if err != nil {
 		writeStoreError(w, err)
 		return
@@ -1674,11 +1829,11 @@ func (s *Server) handleGetWorkspace(w http.ResponseWriter, r *http.Request) {
 		snap.ActiveFile = snap.Files[0].Path
 	}
 	if r.URL.Query().Get("touchRecent") != "false" {
-		s.touchUserRecentWorkspace(p, snap.ID)
+		s.touchUserRecentWorkspace(r.Context(), p, snap.ID)
 	}
 	if !p.CanExecute {
 		if shouldElaborateWorkspaceQuery(r) && snap.ActiveFile != "" {
-			if rawForest, ok := s.store.ReadCachedWorkspaceForest(wsID, snap.ActiveFile); ok {
+			if rawForest, ok, cErr := s.store.ReadCachedWorkspaceForest(r.Context(), wsID, snap.ActiveFile); cErr == nil && ok {
 				writeJSON(w, http.StatusOK, struct {
 					*WorkspaceSnapshot
 					Forest json.RawMessage `json:"forest,omitempty"`
@@ -1715,12 +1870,12 @@ func (s *Server) handleUpdateWorkspace(w http.ResponseWriter, r *http.Request) {
 	if !decodeJSONBody(w, r, &req, "invalid JSON payload") {
 		return
 	}
-	snap, err := s.store.UpdateWorkspaceMetaWithEnvironment(wsID, req.Title, req.ActiveFile, req.Visibility, req.EnvironmentID)
+	snap, err := s.store.UpdateWorkspaceMetaWithEnvironment(r.Context(), wsID, req.Title, req.ActiveFile, req.Visibility, req.EnvironmentID)
 	if err != nil {
 		writeStoreError(w, err)
 		return
 	}
-	s.annotateWriteSnapshot(snap, p)
+	s.annotateWriteSnapshot(r.Context(), snap, p)
 	if req.Elaborate {
 		s.elaborateActiveSnapshot(r, snap)
 	}
@@ -1733,16 +1888,16 @@ func (s *Server) handleUpdateWorkspace(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleDeleteWorkspace(w http.ResponseWriter, r *http.Request) {
 	p := principalFromContext(r.Context())
 	wsID := r.PathValue("ws")
-	if err := s.store.DeleteWorkspace(wsID); err != nil {
+	if err := s.store.DeleteWorkspace(r.Context(), wsID); err != nil {
 		writeStoreError(w, err)
 		return
 	}
 	if s.vcsBroker != nil {
-		s.vcsBroker.DeleteWorkspaceSecrets(wsID)
+		_ = s.vcsBroker.DeleteWorkspaceSecrets(r.Context(), wsID)
 	}
-	quickRes, err := s.store.QueryWorkspaces(p, WorkspaceQueryOptions{Scope: "quick"})
+	quickRes, err := s.store.QueryWorkspaces(r.Context(), p, WorkspaceQueryOptions{Scope: "quick"})
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+		writeStoreError(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, struct {
@@ -1756,11 +1911,11 @@ func (s *Server) handleDeleteWorkspace(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) saveBatchAndElaborate(r *http.Request, wsID string, updates []BatchFileUpdate, activeFile string, setActive, elaborate bool) (*WorkspaceSnapshot, []string, *prover.ProofForest, error) {
 	p := principalFromContext(r.Context())
-	snap, savedPaths, err := s.store.SaveFiles(wsID, updates, activeFile, setActive)
+	snap, savedPaths, err := s.store.SaveFiles(r.Context(), wsID, updates, activeFile, setActive)
 	if err != nil {
 		return nil, nil, nil, err
 	}
-	s.annotateWriteSnapshot(snap, p)
+	s.annotateWriteSnapshot(r.Context(), snap, p)
 	var forest *prover.ProofForest
 	if elaborate && len(snap.Files) > 0 {
 		targetPath := snap.ActiveFile
@@ -1771,7 +1926,7 @@ func (s *Server) saveBatchAndElaborate(r *http.Request, wsID string, updates []B
 		}
 		forest = s.elaborateSnapshotFile(r, snap, targetPath)
 	}
-	if snap.Visibility == VisibilityPublic {
+	if elaborate && snap.Visibility == VisibilityPublic {
 		s.warmPublicWorkspaceCache(r, snap)
 	}
 	return snap, savedPaths, forest, nil
@@ -1814,12 +1969,12 @@ func (s *Server) handleRenameWorkspaceEntry(w http.ResponseWriter, r *http.Reque
 	if !decodeJSONBody(w, r, &req, "invalid rename payload") {
 		return
 	}
-	snap, newPath, err := s.store.RenameEntry(wsID, req.OldPath, req.NewPath)
+	snap, newPath, err := s.store.RenameEntry(r.Context(), wsID, req.OldPath, req.NewPath)
 	if err != nil {
 		writeStoreError(w, err)
 		return
 	}
-	s.annotateWriteSnapshot(snap, p)
+	s.annotateWriteSnapshot(r.Context(), snap, p)
 	s.elaborateActiveSnapshot(r, snap)
 	if snap.Visibility == VisibilityPublic {
 		s.warmPublicWorkspaceCache(r, snap)
@@ -1838,12 +1993,12 @@ func (s *Server) handleDeleteWorkspaceEntry(w http.ResponseWriter, r *http.Reque
 		writeError(w, http.StatusBadRequest, "missing path parameter")
 		return
 	}
-	snap, err := s.store.DeleteEntry(wsID, targetPath)
+	snap, err := s.store.DeleteEntry(r.Context(), wsID, targetPath)
 	if err != nil {
 		writeStoreError(w, err)
 		return
 	}
-	s.annotateWriteSnapshot(snap, p)
+	s.annotateWriteSnapshot(r.Context(), snap, p)
 	s.elaborateActiveSnapshot(r, snap)
 	if snap.Visibility == VisibilityPublic {
 		s.warmPublicWorkspaceCache(r, snap)
@@ -1870,19 +2025,19 @@ func readBoundedStream(w http.ResponseWriter, reader io.Reader, badMsg string) (
 }
 
 func (s *Server) finalizeWorkspaceImport(w http.ResponseWriter, r *http.Request, p Principal, customTitle, cleanTarget, preferredActive string, entries []WorkspaceFileEntry) {
-	snap, err := s.store.ImportEntries(p.UserID, customTitle, cleanTarget, entries)
+	snap, err := s.store.ImportEntries(r.Context(), p.UserID, customTitle, cleanTarget, entries)
 	if err != nil {
 		writeStoreError(w, err)
 		return
 	}
 	if cleanTarget == "" && strings.TrimSpace(preferredActive) != "" {
-		if updated, uErr := s.store.UpdateWorkspaceMeta(snap.ID, "", preferredActive, ""); uErr == nil && updated != nil {
+		if updated, uErr := s.store.UpdateWorkspaceMeta(r.Context(), snap.ID, "", preferredActive, ""); uErr == nil && updated != nil {
 			snap = updated
 		}
 	}
-	s.annotateWriteSnapshot(snap, p)
+	s.annotateWriteSnapshot(r.Context(), snap, p)
 	if cleanTarget == "" {
-		s.touchUserRecentWorkspace(p, snap.ID)
+		s.touchUserRecentWorkspace(r.Context(), p, snap.ID)
 	}
 	s.elaborateActiveSnapshot(r, snap)
 	if snap.Visibility == VisibilityPublic {
@@ -1898,7 +2053,7 @@ func (s *Server) handleImportWorkspace(w http.ResponseWriter, r *http.Request) {
 	targetWs := queryTargetWs
 	customTitle := strings.TrimSpace(r.URL.Query().Get("title"))
 	if targetWs != "" {
-		if _, ok := s.authorizeWorkspaceAccess(w, p, targetWs, true); !ok {
+		if _, ok := s.authorizeWorkspaceAccess(w, r.Context(), p, targetWs, true); !ok {
 			return
 		}
 	}
@@ -1932,7 +2087,7 @@ func (s *Server) handleImportWorkspace(w http.ResponseWriter, r *http.Request) {
 	}
 	if bodyTarget := strings.TrimSpace(req.TargetWorkspaceID); bodyTarget != "" {
 		if bodyTarget != queryTargetWs {
-			if _, ok := s.authorizeWorkspaceAccess(w, p, bodyTarget, true); !ok {
+			if _, ok := s.authorizeWorkspaceAccess(w, r.Context(), p, bodyTarget, true); !ok {
 				return
 			}
 		}
@@ -1958,9 +2113,9 @@ func (s *Server) handleExportWorkspaceZip(w http.ResponseWriter, r *http.Request
 	if mode != "embedded" {
 		mode = "sidecar"
 	}
-	snap, err := s.store.LoadWorkspace(wsID)
+	snap, err := s.store.LoadWorkspace(r.Context(), wsID)
 	if err != nil {
-		writeError(w, http.StatusNotFound, err.Error())
+		writeStoreError(w, err)
 		return
 	}
 	zipBytes, err := BuildZipArchive(snap.Files, snap.ID, mode)

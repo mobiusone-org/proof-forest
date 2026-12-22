@@ -5,7 +5,7 @@ import (
 	"strings"
 	"sync"
 
-	"proof-forest/internal/prover"
+	"github.com/mobiusone-org/proof-forest/internal/prover"
 )
 
 // Adapter implements `prover.Adapter` for Lean 4, encapsulating Lean import graph resolution,
@@ -50,7 +50,7 @@ func (a *Adapter) Elaborate(ctx context.Context, meta prover.DispatchContext, in
 		meta.WorkspaceID = strings.TrimSpace(in.AffinityKey)
 	}
 
-	disp, release := a.makeRequestDispatcher(meta.WorkspaceID)
+	disp, release := a.makeRequestDispatcher(meta)
 	defer release()
 
 	forest, err := elaborateLeanSourceStrict(ctx, meta, disp, filename, in.Source, in.Files)
@@ -84,7 +84,7 @@ func (a *Adapter) Mutate(ctx context.Context, meta prover.DispatchContext, in pr
 		}
 	}
 
-	disp, release := a.makeRequestDispatcher(meta.WorkspaceID)
+	disp, release := a.makeRequestDispatcher(meta)
 	defer release()
 
 	res, err := MutateLeanProof(ctx, meta, disp, in.Request, in.Files)
@@ -105,17 +105,20 @@ func (a *Adapter) Mutate(ctx context.Context, meta prover.DispatchContext, in pr
 
 // makeRequestDispatcher constructs a request-scoped `WorkerDispatcher` that lazily acquires
 // at most one local subprocess slot on first kernel miss and holds it across any multi-step
-// `Mutate` verification so warm `EnvCache` affinity is preserved without mid-mutation `503 Busy` preemption.
-func (a *Adapter) makeRequestDispatcher(affinityKey string) (WorkerDispatcher, func()) {
+// `Mutate` verification so warm `EnvCache` affinity (and actor isolation in `full` mode) is
+// preserved without mid-mutation `503 Busy` preemption.
+func (a *Adapter) makeRequestDispatcher(meta prover.DispatchContext) (WorkerDispatcher, func()) {
 	d := &localAdapterDispatcher{
 		nonBlocking: a != nil && a.NonBlockingBusy,
-		affinityKey: affinityKey,
+		actorKey:    strings.TrimSpace(meta.ActorKey),
+		affinityKey: strings.TrimSpace(meta.WorkspaceID),
 	}
 	return d, d.release
 }
 
 type localAdapterDispatcher struct {
 	nonBlocking bool
+	actorKey    string
 	affinityKey string
 
 	mu   sync.Mutex
@@ -146,9 +149,13 @@ func (d *localAdapterDispatcher) Dispatch(ctx context.Context, meta DispatchCont
 		return nil, ErrLeanToolchainNotFound
 	}
 
+	act := d.actorKey
+	if act == "" {
+		act = strings.TrimSpace(meta.ActorKey)
+	}
 	aff := d.affinityKey
 	if aff == "" {
-		aff = meta.WorkspaceID
+		aff = strings.TrimSpace(meta.WorkspaceID)
 	}
 
 	d.mu.Lock()
@@ -156,18 +163,18 @@ func (d *localAdapterDispatcher) Dispatch(ctx context.Context, meta DispatchCont
 	d.mu.Unlock()
 
 	if held != nil {
-		return held.elaborateWithDeps(rt.LeanPath, aff, filename, cleanSource, res)
+		return held.elaborateWithDeps(rt.LeanPath, act, aff, filename, cleanSource, res)
 	}
 
 	if d.nonBlocking {
-		sl, ok := globalWorkerPool.tryAcquireSlot(aff)
+		sl, ok := globalWorkerPool.tryAcquireSlot(act, aff)
 		if !ok {
 			return nil, ErrWorkerBusy
 		}
 		d.mu.Lock()
 		d.slot = sl
 		d.mu.Unlock()
-		return sl.elaborateWithDeps(rt.LeanPath, aff, filename, cleanSource, res)
+		return sl.elaborateWithDeps(rt.LeanPath, act, aff, filename, cleanSource, res)
 	}
 
 	// Single-binary mode: wait cooperatively for a local slot while honoring ctx cancellation.
@@ -176,7 +183,7 @@ func (d *localAdapterDispatcher) Dispatch(ctx context.Context, meta DispatchCont
 			return nil, err
 		}
 		waitCh := globalWorkerPool.waitSignal()
-		if sl, ok := globalWorkerPool.tryAcquireSlot(aff); ok {
+		if sl, ok := globalWorkerPool.tryAcquireSlot(act, aff); ok {
 			if err := ctx.Err(); err != nil {
 				globalWorkerPool.releaseSlot(sl)
 				return nil, err
@@ -184,7 +191,7 @@ func (d *localAdapterDispatcher) Dispatch(ctx context.Context, meta DispatchCont
 			d.mu.Lock()
 			d.slot = sl
 			d.mu.Unlock()
-			return sl.elaborateWithDeps(rt.LeanPath, aff, filename, cleanSource, res)
+			return sl.elaborateWithDeps(rt.LeanPath, act, aff, filename, cleanSource, res)
 		}
 		select {
 		case <-ctx.Done():

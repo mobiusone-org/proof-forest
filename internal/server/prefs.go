@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -164,17 +165,23 @@ func (s *WorkspaceStore) writeUserWorkspacePrefsLocked(userID string, prefs User
 }
 
 // GetUserWorkspacePrefs returns the caller's saved Quick Switcher pins and recent history.
-func (s *WorkspaceStore) GetUserWorkspacePrefs(userID string) UserWorkspacePrefs {
+func (s *WorkspaceStore) GetUserWorkspacePrefs(ctx context.Context, userID string) (UserWorkspacePrefs, error) {
+	if err := checkStoreContext(ctx); err != nil {
+		return emptyUserWorkspacePrefs(), err
+	}
 	if s == nil || strings.TrimSpace(userID) == "" {
-		return emptyUserWorkspacePrefs()
+		return emptyUserWorkspacePrefs(), nil
 	}
 	s.prefsMu.Lock()
 	defer s.prefsMu.Unlock()
-	return s.readUserWorkspacePrefsLocked(userID)
+	return s.readUserWorkspacePrefsLocked(userID), nil
 }
 
 // UpdateUserWorkspacePrefs atomically updates a user's pinned workspace order and/or recent open history.
-func (s *WorkspaceStore) UpdateUserWorkspacePrefs(userID string, upd UserWorkspacePrefsUpdate) (UserWorkspacePrefs, error) {
+func (s *WorkspaceStore) UpdateUserWorkspacePrefs(ctx context.Context, userID string, upd UserWorkspacePrefsUpdate) (UserWorkspacePrefs, error) {
+	if err := checkStoreContext(ctx); err != nil {
+		return emptyUserWorkspacePrefs(), err
+	}
 	if s == nil || strings.TrimSpace(userID) == "" {
 		return emptyUserWorkspacePrefs(), nil
 	}
@@ -370,7 +377,10 @@ func paginateWorkspaceMetas(items []WorkspaceMeta, offset, limit int) []Workspac
 
 // QueryWorkspaces resolves scoped workspace lists (`quick`, `mine`, `portal`, `samples`) for principal `p`.
 // Unauthenticated callers never receive user-owned workspaces in any list scope.
-func (s *WorkspaceStore) QueryWorkspaces(p Principal, opts WorkspaceQueryOptions) (*WorkspaceQueryResult, error) {
+func (s *WorkspaceStore) QueryWorkspaces(ctx context.Context, p Principal, opts WorkspaceQueryOptions) (*WorkspaceQueryResult, error) {
+	if err := checkStoreContext(ctx); err != nil {
+		return nil, err
+	}
 	scope := strings.ToLower(strings.TrimSpace(opts.Scope))
 	lowerQuery := strings.ToLower(strings.TrimSpace(opts.Query))
 	envFilter := strings.TrimSpace(opts.EnvID)
@@ -441,7 +451,11 @@ func (s *WorkspaceStore) QueryWorkspaces(p Principal, opts WorkspaceQueryOptions
 
 	prefs := emptyUserWorkspacePrefs()
 	if p.CanPersist && p.UserID != "" {
-		prefs = s.GetUserWorkspacePrefs(p.UserID)
+		loadedPrefs, pErr := s.GetUserWorkspacePrefs(ctx, p.UserID)
+		if pErr != nil {
+			return nil, pErr
+		}
+		prefs = loadedPrefs
 	}
 
 	pinnedMetas := make([]WorkspaceMeta, 0, len(prefs.PinnedIDs))

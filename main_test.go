@@ -13,10 +13,30 @@ import (
 	"strings"
 	"testing"
 
-	"proof-forest/internal/lean"
-	"proof-forest/internal/prover"
-	"proof-forest/internal/server"
+	"github.com/mobiusone-org/proof-forest/examples"
+	"github.com/mobiusone-org/proof-forest/internal/lean"
+	"github.com/mobiusone-org/proof-forest/internal/prover"
+	"github.com/mobiusone-org/proof-forest/internal/server"
+	"github.com/mobiusone-org/proof-forest/web"
 )
+
+type combinedRootFS struct{}
+
+func (combinedRootFS) Open(name string) (fs.File, error) {
+	if !fs.ValidPath(name) {
+		return nil, &fs.PathError{Op: "open", Path: name, Err: fs.ErrInvalid}
+	}
+	switch {
+	case strings.HasPrefix(name, "web/"):
+		return web.FS().Open(strings.TrimPrefix(name, "web/"))
+	case strings.HasPrefix(name, "examples/"):
+		return examples.FS().Open(strings.TrimPrefix(name, "examples/"))
+	default:
+		return nil, &fs.PathError{Op: "open", Path: name, Err: fs.ErrNotExist}
+	}
+}
+
+var embeddedAssets fs.FS = combinedRootFS{}
 
 type stubAdapter struct{}
 
@@ -56,19 +76,15 @@ func (stubAdapter) Mutate(_ context.Context, _ prover.DispatchContext, _ prover.
 
 func mountEmbeddedServer(t *testing.T, wsDir string, opts ...server.ServerOption) (*server.Server, *http.ServeMux) {
 	t.Helper()
-	webSub, err := fs.Sub(embeddedAssets, "web")
-	if err != nil {
-		t.Fatalf("failed to sub web fs: %v", err)
-	}
 	reg := prover.NewRegistry()
 	reg.RegisterLocalAdapter(lean.NewLocalAdapter())
 	allOpts := append([]server.ServerOption{server.WithProverRegistry(reg)}, opts...)
-	srv, err := server.NewWithWorkspaces(embeddedAssets, wsDir, allOpts...)
+	srv, err := server.NewWithWorkspaces(examples.FS(), wsDir, allOpts...)
 	if err != nil {
 		t.Fatalf("NewWithWorkspaces failed: %v", err)
 	}
 	mux := http.NewServeMux()
-	srv.RegisterRoutes(mux, webSub)
+	srv.RegisterRoutes(mux, web.FS())
 	return srv, mux
 }
 
@@ -134,6 +150,12 @@ func TestEmbeddedAssetsAndSeededWorkspaces(t *testing.T) {
 				}
 			}
 		}
+	}
+
+	recEmbedGo := httptest.NewRecorder()
+	mux.ServeHTTP(recEmbedGo, newAppJSONReq(t, http.MethodGet, "/embed.go", "127.0.0.1:8420", "", nil))
+	if recEmbedGo.Code != http.StatusNotFound {
+		t.Fatalf("expected GET /embed.go to return 404 Not Found, got %d", recEmbedGo.Code)
 	}
 
 	recStatus := httptest.NewRecorder()
@@ -1108,5 +1130,55 @@ func TestSourceStudioGutterAndColumnZeroSpacingContracts(t *testing.T) {
 	}
 	if strings.Contains(eStr, "2.45rem") || strings.Contains(eStr, "1.4rem") {
 		t.Fatalf("expected hardcoded gutter rem widths to be removed from web/js/editor.js")
+	}
+}
+
+func TestSourceAutoSaveAndStaleIndicatorContracts(t *testing.T) {
+	wsJS, err := fs.ReadFile(embeddedAssets, "web/js/workspace.js")
+	if err != nil {
+		t.Fatalf("read embedded workspace.js: %v", err)
+	}
+	wsStr := string(wsJS)
+	for _, token := range []string{
+		"export const LAYOUT_AUTOSAVE_DEBOUNCE_MS = 800;",
+		"export const SOURCE_AUTOSAVE_DEBOUNCE_MS = 1_500;",
+		"export const SOURCE_AUTOSAVE_MAX_WAIT_MS = 10_000;",
+		"scheduleSourceAutoSave(",
+		"flushAutoSaveOnHide(",
+		"_runBackgroundAutoSave(",
+		"this._pendingAutoSaveAfterFlight",
+	} {
+		if !strings.Contains(wsStr, token) {
+			t.Fatalf("expected web/js/workspace.js to contain %s", token)
+		}
+	}
+
+	appJS, err := fs.ReadFile(embeddedAssets, "web/js/app.js")
+	if err != nil {
+		t.Fatalf("read embedded app.js: %v", err)
+	}
+	appStr := string(appJS)
+	for _, token := range []string{
+		"ws.flushAutoSaveOnHide();",
+		"Boolean(canExecute && (active?.dirty || unverified))",
+		"Source auto-saved · press",
+	} {
+		if !strings.Contains(appStr, token) {
+			t.Fatalf("expected web/js/app.js to contain %s", token)
+		}
+	}
+
+	apiJS, err := fs.ReadFile(embeddedAssets, "web/js/api.js")
+	if err != nil {
+		t.Fatalf("read embedded api.js: %v", err)
+	}
+	apiStr := string(apiJS)
+	for _, token := range []string{
+		"MAX_KEEPALIVE_BODY_BYTES",
+		"keepalive: useKeepalive",
+	} {
+		if !strings.Contains(apiStr, token) {
+			t.Fatalf("expected web/js/api.js to contain %s", token)
+		}
 	}
 }

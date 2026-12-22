@@ -4,7 +4,7 @@ import (
 	"fmt"
 	"strings"
 
-	"proof-forest/internal/prover"
+	"github.com/mobiusone-org/proof-forest/internal/prover"
 )
 
 const (

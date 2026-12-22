@@ -1,6 +1,7 @@
 package vcs
 
 import (
+	"context"
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/rand"
@@ -17,6 +18,8 @@ import (
 	"sync"
 	"time"
 )
+
+const maxSavedCredentialsPerUser = 32
 
 // CredentialSummary is the public, secret-redacted representation returned to UI callers.
 type CredentialSummary struct {
@@ -56,6 +59,39 @@ type SharedCredentialRule struct {
 	CommitterEmail  string    `json:"committerEmail,omitempty"`
 }
 
+// StoredUserCredential represents a validated per-user Git host credential record passed to or
+// returned from a `Vault` backend. `Vault` implementations are responsible for encrypting `Secret` at rest.
+type StoredUserCredential struct {
+	CredentialSummary
+	OwnerID string `json:"ownerId"`
+	Secret  string `json:"-"`
+}
+
+// StoredDeployKey represents an Ed25519 SSH deploy keypair bound to a workspace in a `Vault`.
+// `Vault` implementations are responsible for encrypting `PrivateKey` at rest.
+type StoredDeployKey struct {
+	WorkspaceID string `json:"workspaceId"`
+	PublicKey   string `json:"publicKey"`
+	PrivateKey  []byte `json:"-"`
+	CreatedAt   string `json:"createdAt"`
+}
+
+// Vault abstracts persistence and encryption-at-rest for per-user Git credentials and
+// per-workspace SSH deploy keys so external deployments can replace the default AES-256-GCM
+// `vault.json` implementation (`FileVault`) with a database or KMS-backed store.
+type Vault interface {
+	ListUserCredentials(ctx context.Context, ownerID string) ([]CredentialSummary, error)
+	ResolveUserCredential(ctx context.Context, ownerID, host string, kind AuthKind) (*StoredUserCredential, error)
+	UpsertUserCredential(ctx context.Context, rec StoredUserCredential) (CredentialSummary, error)
+	DeleteUserCredential(ctx context.Context, ownerID, credID string) error
+
+	GetDeployKey(ctx context.Context, wsID string) (*StoredDeployKey, error)
+	PutDeployKey(ctx context.Context, key StoredDeployKey, overwrite bool) (*StoredDeployKey, error)
+	DeleteDeployKey(ctx context.Context, wsID string) error
+}
+
+var _ Vault = (*FileVault)(nil)
+
 type storedUserCred struct {
 	ID              string    `json:"id"`
 	OwnerID         string    `json:"ownerId"`
@@ -71,10 +107,10 @@ type storedUserCred struct {
 }
 
 type storedDeployKey struct {
-	WorkspaceID     string `json:"workspaceId"`
-	PublicKey       string `json:"publicKey"`
-	EncryptedPriv   string `json:"encryptedPriv"`
-	CreatedAt       string `json:"createdAt"`
+	WorkspaceID   string `json:"workspaceId"`
+	PublicKey     string `json:"publicKey"`
+	EncryptedPriv string `json:"encryptedPriv"`
+	CreatedAt     string `json:"createdAt"`
 }
 
 type vaultDiskFormat struct {
@@ -83,23 +119,466 @@ type vaultDiskFormat struct {
 	DeployKeys map[string]storedDeployKey `json:"deployKeys"`
 }
 
+// FileVault is the default single-node `Vault` implementation backed by an AES-256-GCM encrypted
+// `vault.json` file (or in-memory AES-256-GCM storage when `vaultDir` is empty).
+type FileVault struct {
+	vaultPath string
+	aead      cipher.AEAD
+
+	mu         sync.RWMutex
+	userCreds  map[string]storedUserCred
+	deployKeys map[string]storedDeployKey
+}
+
+// NewFileVault constructs an AES-256-GCM encrypted `FileVault` backed by `vaultDir/vault.json`.
+// When `vaultDir` is empty, secrets remain AES-256-GCM encrypted in memory without touching disk.
+func NewFileVault(vaultDir, masterKeyRaw string) (*FileVault, error) {
+	var vaultPath string
+	var keyBytes []byte
+
+	if strings.TrimSpace(vaultDir) != "" {
+		absDir, err := filepath.Abs(vaultDir)
+		if err != nil {
+			return nil, err
+		}
+		if err := os.MkdirAll(absDir, 0o700); err != nil {
+			return nil, fmt.Errorf("failed to create VCS credential vault directory: %w", err)
+		}
+		_ = os.Chmod(absDir, 0o700)
+		vaultPath = filepath.Join(absDir, "vault.json")
+
+		if strings.TrimSpace(masterKeyRaw) != "" {
+			keyBytes = deriveMasterKey(masterKeyRaw)
+		} else {
+			var kErr error
+			keyBytes, kErr = loadOrCreateMasterKeyFile(filepath.Join(absDir, "master.key"))
+			if kErr != nil {
+				return nil, kErr
+			}
+		}
+	} else {
+		if strings.TrimSpace(masterKeyRaw) != "" {
+			keyBytes = deriveMasterKey(masterKeyRaw)
+		} else {
+			keyBytes = make([]byte, 32)
+			_, _ = rand.Read(keyBytes)
+		}
+	}
+
+	block, err := aes.NewCipher(keyBytes)
+	if err != nil {
+		return nil, err
+	}
+	aead, err := cipher.NewGCM(block)
+	if err != nil {
+		return nil, err
+	}
+
+	v := &FileVault{
+		vaultPath:  vaultPath,
+		aead:       aead,
+		userCreds:  make(map[string]storedUserCred),
+		deployKeys: make(map[string]storedDeployKey),
+	}
+	if vaultPath != "" {
+		if err := v.loadFromDisk(); err != nil {
+			return nil, err
+		}
+	}
+	return v, nil
+}
+
+func checkVaultContext(ctx context.Context) error {
+	if ctx != nil {
+		return ctx.Err()
+	}
+	return nil
+}
+
+func (v *FileVault) encryptSecret(plaintext []byte, aad string) (string, error) {
+	nonce := make([]byte, v.aead.NonceSize())
+	if _, err := rand.Read(nonce); err != nil {
+		return "", err
+	}
+	sealed := v.aead.Seal(nonce, nonce, plaintext, []byte(aad))
+	return base64.StdEncoding.EncodeToString(sealed), nil
+}
+
+func (v *FileVault) decryptSecret(encoded, aad string) ([]byte, error) {
+	raw, err := base64.StdEncoding.DecodeString(encoded)
+	if err != nil {
+		return nil, err
+	}
+	ns := v.aead.NonceSize()
+	if len(raw) < ns {
+		return nil, errors.New("corrupted encrypted credential")
+	}
+	return v.aead.Open(nil, raw[:ns], raw[ns:], []byte(aad))
+}
+
+func (v *FileVault) loadFromDisk() error {
+	if v.vaultPath == "" {
+		return nil
+	}
+	raw, err := os.ReadFile(v.vaultPath)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	var disk vaultDiskFormat
+	if err := json.Unmarshal(raw, &disk); err != nil {
+		return fmt.Errorf("corrupted VCS vault file: %w", err)
+	}
+	if disk.UserCreds != nil {
+		v.userCreds = disk.UserCreds
+	}
+	if disk.DeployKeys != nil {
+		v.deployKeys = disk.DeployKeys
+	}
+	return nil
+}
+
+func (v *FileVault) persistLocked() error {
+	if v.vaultPath == "" {
+		return nil
+	}
+	disk := vaultDiskFormat{
+		Version:    1,
+		UserCreds:  v.userCreds,
+		DeployKeys: v.deployKeys,
+	}
+	encoded, err := json.MarshalIndent(disk, "", "  ")
+	if err != nil {
+		return err
+	}
+	dir := filepath.Dir(v.vaultPath)
+	tmp, err := os.CreateTemp(dir, ".vault-tmp-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	if _, wErr := tmp.Write(append(encoded, '\n')); wErr != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
+		return wErr
+	}
+	if cErr := tmp.Close(); cErr != nil {
+		_ = os.Remove(tmpName)
+		return cErr
+	}
+	_ = os.Chmod(tmpName, 0o600)
+	if rErr := os.Rename(tmpName, v.vaultPath); rErr != nil {
+		_ = os.Remove(tmpName)
+		return rErr
+	}
+	return nil
+}
+
+func (v *FileVault) ListUserCredentials(ctx context.Context, ownerID string) ([]CredentialSummary, error) {
+	if err := checkVaultContext(ctx); err != nil {
+		return nil, err
+	}
+	if v == nil || strings.TrimSpace(ownerID) == "" {
+		return nil, nil
+	}
+	v.mu.RLock()
+	var out []CredentialSummary
+	for _, rec := range v.userCreds {
+		if rec.OwnerID != ownerID {
+			continue
+		}
+		out = append(out, CredentialSummary{
+			ID:          rec.ID,
+			Host:        rec.Host,
+			Forge:       rec.Forge,
+			Kind:        rec.Kind,
+			Username:    rec.Username,
+			AuthorName:  rec.AuthorName,
+			AuthorEmail: rec.AuthorEmail,
+			SecretHint:  rec.SecretHint,
+			UpdatedAt:   rec.UpdatedAt,
+		})
+	}
+	v.mu.RUnlock()
+
+	sortCredentialSummaries(out)
+	return out, nil
+}
+
+func (v *FileVault) ResolveUserCredential(ctx context.Context, ownerID, host string, kind AuthKind) (*StoredUserCredential, error) {
+	if err := checkVaultContext(ctx); err != nil {
+		return nil, err
+	}
+	if v == nil || ownerID == "" || host == "" {
+		return nil, nil
+	}
+	v.mu.RLock()
+	defer v.mu.RUnlock()
+
+	for _, rec := range v.userCreds {
+		if rec.OwnerID == ownerID && rec.Host == host && rec.Kind == kind {
+			aad := fmt.Sprintf("user:%s:%s:%s:%s", rec.ID, rec.OwnerID, rec.Host, rec.Kind)
+			secretBytes, dErr := v.decryptSecret(rec.EncryptedSecret, aad)
+			if dErr != nil {
+				continue
+			}
+			return &StoredUserCredential{
+				CredentialSummary: CredentialSummary{
+					ID:          rec.ID,
+					Host:        rec.Host,
+					Forge:       rec.Forge,
+					Kind:        rec.Kind,
+					Username:    rec.Username,
+					AuthorName:  rec.AuthorName,
+					AuthorEmail: rec.AuthorEmail,
+					SecretHint:  rec.SecretHint,
+					UpdatedAt:   rec.UpdatedAt,
+				},
+				OwnerID: rec.OwnerID,
+				Secret:  string(secretBytes),
+			}, nil
+		}
+	}
+	return nil, nil
+}
+
+func (v *FileVault) UpsertUserCredential(ctx context.Context, in StoredUserCredential) (CredentialSummary, error) {
+	if err := checkVaultContext(ctx); err != nil {
+		return CredentialSummary{}, err
+	}
+	if v == nil {
+		return CredentialSummary{}, errors.New("credential vault is not configured")
+	}
+
+	v.mu.Lock()
+	defer v.mu.Unlock()
+
+	recID := ""
+	for id, existing := range v.userCreds {
+		if existing.OwnerID == in.OwnerID && existing.Host == in.Host && existing.Kind == in.Kind {
+			recID = id
+			break
+		}
+	}
+	if recID == "" {
+		count := 0
+		for _, existing := range v.userCreds {
+			if existing.OwnerID == in.OwnerID {
+				count++
+			}
+		}
+		if count >= maxSavedCredentialsPerUser {
+			return CredentialSummary{}, fmt.Errorf("maximum number of saved Git credentials (%d) reached", maxSavedCredentialsPerUser)
+		}
+		recID = strings.TrimSpace(in.ID)
+		if recID == "" {
+			recID = newCredRecordID()
+		}
+	}
+
+	aad := fmt.Sprintf("user:%s:%s:%s:%s", recID, in.OwnerID, in.Host, in.Kind)
+	enc, err := v.encryptSecret([]byte(in.Secret), aad)
+	if err != nil {
+		return CredentialSummary{}, err
+	}
+
+	updatedAt := strings.TrimSpace(in.UpdatedAt)
+	if updatedAt == "" {
+		updatedAt = time.Now().UTC().Format(time.RFC3339)
+	}
+	hint := in.SecretHint
+	if hint == "" {
+		hint = maskSecretHint(in.Kind, in.Secret)
+	}
+
+	rec := storedUserCred{
+		ID:              recID,
+		OwnerID:         in.OwnerID,
+		Host:            in.Host,
+		Forge:           in.Forge,
+		Kind:            in.Kind,
+		Username:        in.Username,
+		AuthorName:      in.AuthorName,
+		AuthorEmail:     in.AuthorEmail,
+		SecretHint:      hint,
+		EncryptedSecret: enc,
+		UpdatedAt:       updatedAt,
+	}
+	prev, hadPrev := v.userCreds[recID]
+	v.userCreds[recID] = rec
+	if pErr := v.persistLocked(); pErr != nil {
+		if hadPrev {
+			v.userCreds[recID] = prev
+		} else {
+			delete(v.userCreds, recID)
+		}
+		return CredentialSummary{}, pErr
+	}
+
+	return CredentialSummary{
+		ID:          rec.ID,
+		Host:        rec.Host,
+		Forge:       rec.Forge,
+		Kind:        rec.Kind,
+		Username:    rec.Username,
+		AuthorName:  rec.AuthorName,
+		AuthorEmail: rec.AuthorEmail,
+		SecretHint:  rec.SecretHint,
+		UpdatedAt:   rec.UpdatedAt,
+	}, nil
+}
+
+func (v *FileVault) DeleteUserCredential(ctx context.Context, ownerID, credID string) error {
+	if err := checkVaultContext(ctx); err != nil {
+		return err
+	}
+	if v == nil {
+		return ErrCredentialNotFound
+	}
+	v.mu.Lock()
+	defer v.mu.Unlock()
+
+	rec, exists := v.userCreds[credID]
+	if !exists || rec.OwnerID != ownerID {
+		return ErrCredentialNotFound
+	}
+	delete(v.userCreds, credID)
+	if err := v.persistLocked(); err != nil {
+		v.userCreds[credID] = rec
+		return err
+	}
+	return nil
+}
+
+func (v *FileVault) GetDeployKey(ctx context.Context, wsID string) (*StoredDeployKey, error) {
+	if err := checkVaultContext(ctx); err != nil {
+		return nil, err
+	}
+	if v == nil || wsID == "" {
+		return nil, nil
+	}
+	v.mu.RLock()
+	dk, ok := v.deployKeys[wsID]
+	v.mu.RUnlock()
+	if !ok {
+		return nil, nil
+	}
+	var priv []byte
+	if dk.EncryptedPriv != "" {
+		decrypted, err := v.decryptSecret(dk.EncryptedPriv, "deploy:"+wsID)
+		if err != nil {
+			return nil, err
+		}
+		priv = decrypted
+	}
+	return &StoredDeployKey{
+		WorkspaceID: dk.WorkspaceID,
+		PublicKey:   dk.PublicKey,
+		PrivateKey:  priv,
+		CreatedAt:   dk.CreatedAt,
+	}, nil
+}
+
+func (v *FileVault) PutDeployKey(ctx context.Context, key StoredDeployKey, overwrite bool) (*StoredDeployKey, error) {
+	if err := checkVaultContext(ctx); err != nil {
+		return nil, err
+	}
+	if v == nil || strings.TrimSpace(key.WorkspaceID) == "" {
+		return nil, errors.New("workspace ID is required")
+	}
+	wsID := strings.TrimSpace(key.WorkspaceID)
+
+	v.mu.Lock()
+	defer v.mu.Unlock()
+
+	if existing, ok := v.deployKeys[wsID]; ok && !overwrite {
+		var priv []byte
+		if existing.EncryptedPriv != "" {
+			dec, dErr := v.decryptSecret(existing.EncryptedPriv, "deploy:"+wsID)
+			if dErr != nil {
+				return nil, dErr
+			}
+			priv = dec
+		}
+		return &StoredDeployKey{
+			WorkspaceID: existing.WorkspaceID,
+			PublicKey:   existing.PublicKey,
+			PrivateKey:  priv,
+			CreatedAt:   existing.CreatedAt,
+		}, nil
+	}
+
+	enc, err := v.encryptSecret(key.PrivateKey, "deploy:"+wsID)
+	if err != nil {
+		return nil, err
+	}
+	createdAt := strings.TrimSpace(key.CreatedAt)
+	if createdAt == "" {
+		createdAt = time.Now().UTC().Format(time.RFC3339)
+	}
+	prev, hadPrev := v.deployKeys[wsID]
+	v.deployKeys[wsID] = storedDeployKey{
+		WorkspaceID:   wsID,
+		PublicKey:     key.PublicKey,
+		EncryptedPriv: enc,
+		CreatedAt:     createdAt,
+	}
+	if pErr := v.persistLocked(); pErr != nil {
+		if hadPrev {
+			v.deployKeys[wsID] = prev
+		} else {
+			delete(v.deployKeys, wsID)
+		}
+		return nil, pErr
+	}
+	cpPriv := append([]byte(nil), key.PrivateKey...)
+	return &StoredDeployKey{
+		WorkspaceID: wsID,
+		PublicKey:   key.PublicKey,
+		PrivateKey:  cpPriv,
+		CreatedAt:   createdAt,
+	}, nil
+}
+
+func (v *FileVault) DeleteDeployKey(ctx context.Context, wsID string) error {
+	if err := checkVaultContext(ctx); err != nil {
+		return err
+	}
+	if v == nil || wsID == "" {
+		return nil
+	}
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	rec, exists := v.deployKeys[wsID]
+	if !exists {
+		return nil
+	}
+	delete(v.deployKeys, wsID)
+	if err := v.persistLocked(); err != nil {
+		v.deployKeys[wsID] = rec
+		return err
+	}
+	return nil
+}
+
+// BrokerConfig configures `CredentialBroker` with an optional custom `Vault` backend
+// (defaulting to `FileVault` using `VaultDir` and `MasterKeyRaw` when `Vault` is nil).
 type BrokerConfig struct {
+	Vault        Vault
 	VaultDir     string
 	MasterKeyRaw string
 	AllowAmbient bool
 	SharedRules  []SharedCredentialRule
 }
 
-// CredentialBroker manages the 4-tier Git credential hierarchy with AES-256-GCM encryption at rest.
+// CredentialBroker manages the 4-tier Git credential hierarchy while delegating secret persistence
+// and encryption-at-rest to a pluggable `Vault` implementation (`FileVault` by default).
 type CredentialBroker struct {
-	vaultPath    string
-	aead         cipher.AEAD
+	vault        Vault
 	allowAmbient bool
 	sharedRules  []SharedCredentialRule
-
-	mu         sync.RWMutex
-	userCreds  map[string]storedUserCred
-	deployKeys map[string]storedDeployKey
 }
 
 // LoadSharedRulesFromJSON parses a JSON file containing `[]SharedCredentialRule`.
@@ -137,61 +616,26 @@ func LoadSharedRulesFromJSON(filePath string) ([]SharedCredentialRule, error) {
 }
 
 func NewCredentialBroker(cfg BrokerConfig) (*CredentialBroker, error) {
-	var vaultPath string
-	var keyBytes []byte
-
-	if strings.TrimSpace(cfg.VaultDir) != "" {
-		absDir, err := filepath.Abs(cfg.VaultDir)
+	vault := cfg.Vault
+	if vault == nil {
+		fv, err := NewFileVault(cfg.VaultDir, cfg.MasterKeyRaw)
 		if err != nil {
 			return nil, err
 		}
-		if err := os.MkdirAll(absDir, 0o700); err != nil {
-			return nil, fmt.Errorf("failed to create VCS credential vault directory: %w", err)
-		}
-		_ = os.Chmod(absDir, 0o700)
-		vaultPath = filepath.Join(absDir, "vault.json")
-
-		if strings.TrimSpace(cfg.MasterKeyRaw) != "" {
-			keyBytes = deriveMasterKey(cfg.MasterKeyRaw)
-		} else {
-			var kErr error
-			keyBytes, kErr = loadOrCreateMasterKeyFile(filepath.Join(absDir, "master.key"))
-			if kErr != nil {
-				return nil, kErr
-			}
-		}
-	} else {
-		if strings.TrimSpace(cfg.MasterKeyRaw) != "" {
-			keyBytes = deriveMasterKey(cfg.MasterKeyRaw)
-		} else {
-			keyBytes = make([]byte, 32)
-			_, _ = rand.Read(keyBytes)
-		}
+		vault = fv
 	}
-
-	block, err := aes.NewCipher(keyBytes)
-	if err != nil {
-		return nil, err
-	}
-	aead, err := cipher.NewGCM(block)
-	if err != nil {
-		return nil, err
-	}
-
-	b := &CredentialBroker{
-		vaultPath:    vaultPath,
-		aead:         aead,
+	return &CredentialBroker{
+		vault:        vault,
 		allowAmbient: cfg.AllowAmbient,
 		sharedRules:  cfg.SharedRules,
-		userCreds:    make(map[string]storedUserCred),
-		deployKeys:   make(map[string]storedDeployKey),
+	}, nil
+}
+
+func (b *CredentialBroker) Vault() Vault {
+	if b == nil {
+		return nil
 	}
-	if vaultPath != "" {
-		if err := b.loadFromDisk(); err != nil {
-			return nil, err
-		}
-	}
-	return b, nil
+	return b.vault
 }
 
 func (b *CredentialBroker) AllowAmbient() bool {
@@ -235,87 +679,6 @@ func loadOrCreateMasterKeyFile(keyPath string) ([]byte, error) {
 	return raw[:], nil
 }
 
-func (b *CredentialBroker) encryptSecret(plaintext []byte, aad string) (string, error) {
-	nonce := make([]byte, b.aead.NonceSize())
-	if _, err := rand.Read(nonce); err != nil {
-		return "", err
-	}
-	sealed := b.aead.Seal(nonce, nonce, plaintext, []byte(aad))
-	return base64.StdEncoding.EncodeToString(sealed), nil
-}
-
-func (b *CredentialBroker) decryptSecret(encoded, aad string) ([]byte, error) {
-	raw, err := base64.StdEncoding.DecodeString(encoded)
-	if err != nil {
-		return nil, err
-	}
-	ns := b.aead.NonceSize()
-	if len(raw) < ns {
-		return nil, errors.New("corrupted encrypted credential")
-	}
-	return b.aead.Open(nil, raw[:ns], raw[ns:], []byte(aad))
-}
-
-func (b *CredentialBroker) loadFromDisk() error {
-	if b.vaultPath == "" {
-		return nil
-	}
-	raw, err := os.ReadFile(b.vaultPath)
-	if err != nil {
-		if os.IsNotExist(err) {
-			return nil
-		}
-		return err
-	}
-	var disk vaultDiskFormat
-	if err := json.Unmarshal(raw, &disk); err != nil {
-		return fmt.Errorf("corrupted VCS vault file: %w", err)
-	}
-	if disk.UserCreds != nil {
-		b.userCreds = disk.UserCreds
-	}
-	if disk.DeployKeys != nil {
-		b.deployKeys = disk.DeployKeys
-	}
-	return nil
-}
-
-func (b *CredentialBroker) persistLocked() error {
-	if b.vaultPath == "" {
-		return nil
-	}
-	disk := vaultDiskFormat{
-		Version:    1,
-		UserCreds:  b.userCreds,
-		DeployKeys: b.deployKeys,
-	}
-	encoded, err := json.MarshalIndent(disk, "", "  ")
-	if err != nil {
-		return err
-	}
-	dir := filepath.Dir(b.vaultPath)
-	tmp, err := os.CreateTemp(dir, ".vault-tmp-*")
-	if err != nil {
-		return err
-	}
-	tmpName := tmp.Name()
-	if _, wErr := tmp.Write(append(encoded, '\n')); wErr != nil {
-		_ = tmp.Close()
-		_ = os.Remove(tmpName)
-		return wErr
-	}
-	if cErr := tmp.Close(); cErr != nil {
-		_ = os.Remove(tmpName)
-		return cErr
-	}
-	_ = os.Chmod(tmpName, 0o600)
-	if rErr := os.Rename(tmpName, b.vaultPath); rErr != nil {
-		_ = os.Remove(tmpName)
-		return rErr
-	}
-	return nil
-}
-
 // NormalizeCredentialHost extracts a canonical lowercase hostname from either a bare host or a full Git URL.
 func NormalizeCredentialHost(raw string) string {
 	s := strings.TrimSpace(raw)
@@ -345,43 +708,37 @@ func newCredRecordID() string {
 	return "cred_" + hex.EncodeToString(buf[:])
 }
 
-// ListUserCredentials returns redacted credential summaries belonging strictly to `ownerID`.
-func (b *CredentialBroker) ListUserCredentials(ownerID string) []CredentialSummary {
-	if b == nil || strings.TrimSpace(ownerID) == "" {
-		return nil
-	}
-	b.mu.RLock()
-	var out []CredentialSummary
-	for _, rec := range b.userCreds {
-		if rec.OwnerID != ownerID {
-			continue
+func sortCredentialSummaries(items []CredentialSummary) {
+	sort.Slice(items, func(i, j int) bool {
+		if items[i].Host != items[j].Host {
+			return items[i].Host < items[j].Host
 		}
-		out = append(out, CredentialSummary{
-			ID:          rec.ID,
-			Host:        rec.Host,
-			Forge:       rec.Forge,
-			Kind:        rec.Kind,
-			Username:    rec.Username,
-			AuthorName:  rec.AuthorName,
-			AuthorEmail: rec.AuthorEmail,
-			SecretHint:  rec.SecretHint,
-			UpdatedAt:   rec.UpdatedAt,
-		})
-	}
-	b.mu.RUnlock()
-
-	sort.Slice(out, func(i, j int) bool {
-		if out[i].Host != out[j].Host {
-			return out[i].Host < out[j].Host
-		}
-		return out[i].Kind < out[j].Kind
+		return items[i].Kind < items[j].Kind
 	})
-	return out
 }
 
-// UpsertUserCredential stores or updates an encrypted PAT or SSH private key for `(ownerID, host, kind)`.
-func (b *CredentialBroker) UpsertUserCredential(ownerID string, in UpsertCredentialInput) (CredentialSummary, error) {
-	if b == nil {
+// ListUserCredentials returns redacted credential summaries belonging strictly to `ownerID`.
+func (b *CredentialBroker) ListUserCredentials(ctx context.Context, ownerID string) ([]CredentialSummary, error) {
+	if err := checkVaultContext(ctx); err != nil {
+		return nil, err
+	}
+	if b == nil || b.vault == nil || strings.TrimSpace(ownerID) == "" {
+		return nil, nil
+	}
+	items, err := b.vault.ListUserCredentials(ctx, strings.TrimSpace(ownerID))
+	if err != nil {
+		return nil, err
+	}
+	sortCredentialSummaries(items)
+	return items, nil
+}
+
+// UpsertUserCredential validates and stores (or updates) a PAT or SSH private key for `(ownerID, host, kind)`.
+func (b *CredentialBroker) UpsertUserCredential(ctx context.Context, ownerID string, in UpsertCredentialInput) (CredentialSummary, error) {
+	if err := checkVaultContext(ctx); err != nil {
+		return CredentialSummary{}, err
+	}
+	if b == nil || b.vault == nil {
 		return CredentialSummary{}, errors.New("credential broker is not configured")
 	}
 	owner := strings.TrimSpace(ownerID)
@@ -411,238 +768,173 @@ func (b *CredentialBroker) UpsertUserCredential(ownerID string, in UpsertCredent
 	}
 
 	forgeDriver := DetectForge(host, NormalizeForgeKind(string(in.Forge)))
-	forgeKind := forgeDriver.ID()
-
-	b.mu.Lock()
-	defer b.mu.Unlock()
-
-	// Replace existing `(owner, host, kind)` entry if one already exists
-	recID := ""
-	for id, existing := range b.userCreds {
-		if existing.OwnerID == owner && existing.Host == host && existing.Kind == kind {
-			recID = id
-			break
-		}
+	rec := StoredUserCredential{
+		CredentialSummary: CredentialSummary{
+			ID:          newCredRecordID(),
+			Host:        host,
+			Forge:       forgeDriver.ID(),
+			Kind:        kind,
+			Username:    strings.TrimSpace(in.Username),
+			AuthorName:  sanitizeGitIdentField(in.AuthorName),
+			AuthorEmail: sanitizeGitIdentField(in.AuthorEmail),
+			SecretHint:  maskSecretHint(kind, secret),
+			UpdatedAt:   time.Now().UTC().Format(time.RFC3339),
+		},
+		OwnerID: owner,
+		Secret:  secret,
 	}
-	if recID == "" {
-		// Enforce reasonable per-user cap (32 host credentials)
-		count := 0
-		for _, existing := range b.userCreds {
-			if existing.OwnerID == owner {
-				count++
-			}
-		}
-		if count >= 32 {
-			return CredentialSummary{}, errors.New("maximum number of saved Git credentials (32) reached")
-		}
-		recID = newCredRecordID()
-	}
-
-	aad := fmt.Sprintf("user:%s:%s:%s:%s", recID, owner, host, kind)
-	enc, err := b.encryptSecret([]byte(secret), aad)
-	if err != nil {
-		return CredentialSummary{}, err
-	}
-
-	rec := storedUserCred{
-		ID:              recID,
-		OwnerID:         owner,
-		Host:            host,
-		Forge:           forgeKind,
-		Kind:            kind,
-		Username:        strings.TrimSpace(in.Username),
-		AuthorName:      sanitizeGitIdentField(in.AuthorName),
-		AuthorEmail:     sanitizeGitIdentField(in.AuthorEmail),
-		SecretHint:      maskSecretHint(kind, secret),
-		EncryptedSecret: enc,
-		UpdatedAt:       time.Now().UTC().Format(time.RFC3339),
-	}
-	prev, hadPrev := b.userCreds[recID]
-	b.userCreds[recID] = rec
-	if pErr := b.persistLocked(); pErr != nil {
-		if hadPrev {
-			b.userCreds[recID] = prev
-		} else {
-			delete(b.userCreds, recID)
-		}
-		return CredentialSummary{}, pErr
-	}
-
-	return CredentialSummary{
-		ID:          rec.ID,
-		Host:        rec.Host,
-		Forge:       rec.Forge,
-		Kind:        rec.Kind,
-		Username:    rec.Username,
-		AuthorName:  rec.AuthorName,
-		AuthorEmail: rec.AuthorEmail,
-		SecretHint:  rec.SecretHint,
-		UpdatedAt:   rec.UpdatedAt,
-	}, nil
+	return b.vault.UpsertUserCredential(ctx, rec)
 }
 
 // DeleteUserCredential removes a stored credential owned by `ownerID`.
-func (b *CredentialBroker) DeleteUserCredential(ownerID, credID string) error {
-	if b == nil {
-		return ErrCredentialNotFound
-	}
-	b.mu.Lock()
-	defer b.mu.Unlock()
-
-	rec, exists := b.userCreds[credID]
-	if !exists || rec.OwnerID != ownerID {
-		return ErrCredentialNotFound
-	}
-	delete(b.userCreds, credID)
-	if err := b.persistLocked(); err != nil {
-		b.userCreds[credID] = rec
+func (b *CredentialBroker) DeleteUserCredential(ctx context.Context, ownerID, credID string) error {
+	if err := checkVaultContext(ctx); err != nil {
 		return err
 	}
-	return nil
+	if b == nil || b.vault == nil {
+		return ErrCredentialNotFound
+	}
+	return b.vault.DeleteUserCredential(ctx, strings.TrimSpace(ownerID), strings.TrimSpace(credID))
 }
 
 // EnsureWorkspaceDeployKey returns the existing Ed25519 deploy public key for `wsID`,
-// or generates and encrypts a fresh keypair when `regenerate == true` or none exists yet.
-func (b *CredentialBroker) EnsureWorkspaceDeployKey(wsID string, regenerate bool) (string, error) {
-	if b == nil || strings.TrimSpace(wsID) == "" {
+// or generates and stores a fresh keypair when `regenerate == true` or none exists yet.
+func (b *CredentialBroker) EnsureWorkspaceDeployKey(ctx context.Context, wsID string, regenerate bool) (string, error) {
+	if err := checkVaultContext(ctx); err != nil {
+		return "", err
+	}
+	cleanWs := strings.TrimSpace(wsID)
+	if b == nil || b.vault == nil || cleanWs == "" {
 		return "", errors.New("workspace ID is required")
 	}
-	b.mu.Lock()
-	defer b.mu.Unlock()
-
-	if existing, ok := b.deployKeys[wsID]; ok && !regenerate {
-		return existing.PublicKey, nil
-	}
-
-	pub, priv, err := GenerateEd25519DeployKey("proof-forest:" + wsID)
-	if err != nil {
-		return "", err
-	}
-	aad := "deploy:" + wsID
-	enc, err := b.encryptSecret(priv, aad)
-	if err != nil {
-		return "", err
-	}
-
-	prev, hadPrev := b.deployKeys[wsID]
-	b.deployKeys[wsID] = storedDeployKey{
-		WorkspaceID:   wsID,
-		PublicKey:     pub,
-		EncryptedPriv: enc,
-		CreatedAt:     time.Now().UTC().Format(time.RFC3339),
-	}
-	if pErr := b.persistLocked(); pErr != nil {
-		if hadPrev {
-			b.deployKeys[wsID] = prev
-		} else {
-			delete(b.deployKeys, wsID)
+	if !regenerate {
+		existing, err := b.vault.GetDeployKey(ctx, cleanWs)
+		if err != nil {
+			return "", err
 		}
-		return "", pErr
+		if existing != nil && existing.PublicKey != "" {
+			return existing.PublicKey, nil
+		}
+	}
+
+	pub, priv, err := GenerateEd25519DeployKey("proof-forest:" + cleanWs)
+	if err != nil {
+		return "", err
+	}
+	saved, err := b.vault.PutDeployKey(ctx, StoredDeployKey{
+		WorkspaceID: cleanWs,
+		PublicKey:   pub,
+		PrivateKey:  priv,
+		CreatedAt:   time.Now().UTC().Format(time.RFC3339),
+	}, regenerate)
+	if err != nil {
+		return "", err
+	}
+	if saved != nil && saved.PublicKey != "" {
+		return saved.PublicKey, nil
 	}
 	return pub, nil
 }
 
 // GetWorkspaceDeployPublicKey returns the public SSH deploy key for `wsID` if one has been generated.
-func (b *CredentialBroker) GetWorkspaceDeployPublicKey(wsID string) string {
-	if b == nil || wsID == "" {
-		return ""
+func (b *CredentialBroker) GetWorkspaceDeployPublicKey(ctx context.Context, wsID string) (string, error) {
+	if err := checkVaultContext(ctx); err != nil {
+		return "", err
 	}
-	b.mu.RLock()
-	dk, ok := b.deployKeys[wsID]
-	b.mu.RUnlock()
-	if !ok {
-		return ""
+	cleanWs := strings.TrimSpace(wsID)
+	if b == nil || b.vault == nil || cleanWs == "" {
+		return "", nil
 	}
-	return dk.PublicKey
+	dk, err := b.vault.GetDeployKey(ctx, cleanWs)
+	if err != nil || dk == nil {
+		return "", err
+	}
+	return dk.PublicKey, nil
 }
 
 // DeleteWorkspaceSecrets purges any stored deploy key when a workspace is deleted.
-func (b *CredentialBroker) DeleteWorkspaceSecrets(wsID string) {
-	if b == nil || wsID == "" {
-		return
+func (b *CredentialBroker) DeleteWorkspaceSecrets(ctx context.Context, wsID string) error {
+	if err := checkVaultContext(ctx); err != nil {
+		return err
 	}
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if _, exists := b.deployKeys[wsID]; exists {
-		delete(b.deployKeys, wsID)
-		_ = b.persistLocked()
+	cleanWs := strings.TrimSpace(wsID)
+	if b == nil || b.vault == nil || cleanWs == "" {
+		return nil
 	}
+	return b.vault.DeleteDeployKey(ctx, cleanWs)
 }
 
 // Resolve selects the highest-priority applicable credential for `(ownerID, wsID, rawRemoteURL)`:
-//   1. Workspace Deploy Key (for SSH remotes when generated on `wsID`)
-//   2. Per-User Saved Credential (`ownerID` + `host` matching scheme)
-//   3. Server Shared Credential (`host` + `allowedPrefixes` matching `repoPath` and scheme)
-//   4. HostAmbient (`AUTH_MODE=none` local binary mode)
-//   5. Anonymous (`AuthNone` for public HTTPS clones)
-func (b *CredentialBroker) Resolve(ownerID, wsID, rawRemoteURL string) ResolvedCredential {
+//  1. Workspace Deploy Key (for SSH remotes when generated on `wsID`)
+//  2. Per-User Saved Credential (`ownerID` + `host` matching scheme)
+//  3. Server Shared Credential (`host` + `allowedPrefixes` matching `repoPath` and scheme)
+//  4. HostAmbient (`AUTH_MODE=none` local binary mode)
+//  5. Anonymous (`AuthNone` for public HTTPS clones)
+func (b *CredentialBroker) Resolve(ctx context.Context, ownerID, wsID, rawRemoteURL string) (ResolvedCredential, error) {
+	if err := checkVaultContext(ctx); err != nil {
+		return ResolvedCredential{}, err
+	}
 	if b == nil {
-		return ResolvedCredential{Source: AuthSourceNone, Kind: AuthNone, Forge: ForgeGeneric}
+		return ResolvedCredential{Source: AuthSourceNone, Kind: AuthNone, Forge: ForgeGeneric}, nil
 	}
 
 	parsed, pErr := ParseRemoteURL(rawRemoteURL)
 	forge := DetectForge(rawRemoteURL, "")
-
-	b.mu.RLock()
-	defer b.mu.RUnlock()
 
 	if pErr == nil {
 		isSSH := parsed.Scheme == "ssh"
 		isHTTP := parsed.Scheme == "https" || parsed.Scheme == "http"
 
 		// 1. Workspace-scoped SSH Deploy Key
-		if isSSH && wsID != "" {
-			if dk, ok := b.deployKeys[wsID]; ok {
-				if priv, dErr := b.decryptSecret(dk.EncryptedPriv, "deploy:"+wsID); dErr == nil {
-					return ResolvedCredential{
-						Source:        AuthSourceDeployKey,
-						Kind:          AuthDeployKey,
-						Forge:         forge.ID(),
-						Host:          parsed.Host,
-						SSHPrivateKey: priv,
-					}
-				}
+		if isSSH && wsID != "" && b.vault != nil {
+			dk, err := b.vault.GetDeployKey(ctx, wsID)
+			if err != nil {
+				return ResolvedCredential{}, err
+			}
+			if dk != nil && len(dk.PrivateKey) > 0 {
+				return ResolvedCredential{
+					Source:        AuthSourceDeployKey,
+					Kind:          AuthDeployKey,
+					Forge:         forge.ID(),
+					Host:          parsed.Host,
+					SSHPrivateKey: dk.PrivateKey,
+				}, nil
 			}
 		}
 
 		// 2. Per-User Credential (`ownerID` + `parsed.Host`)
-		if ownerID != "" {
+		if ownerID != "" && b.vault != nil && (isHTTP || isSSH) {
 			wantKind := AuthPAT
 			if isSSH {
 				wantKind = AuthSSHKey
 			}
-			if isHTTP || isSSH {
-				for _, rec := range b.userCreds {
-					if rec.OwnerID == ownerID && rec.Host == parsed.Host && rec.Kind == wantKind {
-						aad := fmt.Sprintf("user:%s:%s:%s:%s", rec.ID, rec.OwnerID, rec.Host, rec.Kind)
-						secretBytes, dErr := b.decryptSecret(rec.EncryptedSecret, aad)
-						if dErr != nil {
-							continue
-						}
-						userForge := DetectForge(parsed.Host, rec.Forge)
-						httpUser := rec.Username
-						if httpUser == "" {
-							httpUser = userForge.HTTPSGitUsername()
-						}
-						out := ResolvedCredential{
-							Source:        AuthSourceUser,
-							Kind:          rec.Kind,
-							Forge:         userForge.ID(),
-							Host:          parsed.Host,
-							HTTPSUsername: httpUser,
-							Author: GitIdentity{
-								Name:  rec.AuthorName,
-								Email: rec.AuthorEmail,
-							},
-						}
-						if rec.Kind == AuthPAT {
-							out.Token = string(secretBytes)
-						} else {
-							out.SSHPrivateKey = secretBytes
-						}
-						return out
-					}
+			rec, err := b.vault.ResolveUserCredential(ctx, ownerID, parsed.Host, wantKind)
+			if err != nil {
+				return ResolvedCredential{}, err
+			}
+			if rec != nil && rec.Secret != "" {
+				userForge := DetectForge(parsed.Host, rec.Forge)
+				httpUser := rec.Username
+				if httpUser == "" {
+					httpUser = userForge.HTTPSGitUsername()
 				}
+				out := ResolvedCredential{
+					Source:        AuthSourceUser,
+					Kind:          rec.Kind,
+					Forge:         userForge.ID(),
+					Host:          parsed.Host,
+					HTTPSUsername: httpUser,
+					Author: GitIdentity{
+						Name:  rec.AuthorName,
+						Email: rec.AuthorEmail,
+					},
+				}
+				if rec.Kind == AuthPAT {
+					out.Token = rec.Secret
+				} else {
+					out.SSHPrivateKey = []byte(rec.Secret)
+				}
+				return out, nil
 			}
 		}
 
@@ -665,7 +957,7 @@ func (b *CredentialBroker) Resolve(ownerID, wsID, rawRemoteURL string) ResolvedC
 					HTTPSUsername: firstNonBlank(rule.Username, ruleForge.HTTPSGitUsername()),
 					Token:         rule.Token,
 					Committer:     committer,
-				}
+				}, nil
 			}
 			if isSSH && (rule.Kind == AuthSSHKey || rule.Kind == AuthDeployKey) && rule.SSHPrivateKey != "" {
 				return ResolvedCredential{
@@ -675,7 +967,7 @@ func (b *CredentialBroker) Resolve(ownerID, wsID, rawRemoteURL string) ResolvedC
 					Host:          parsed.Host,
 					SSHPrivateKey: []byte(rule.SSHPrivateKey),
 					Committer:     committer,
-				}
+				}, nil
 			}
 		}
 	}
@@ -687,7 +979,7 @@ func (b *CredentialBroker) Resolve(ownerID, wsID, rawRemoteURL string) ResolvedC
 			Kind:   AuthAmbient,
 			Forge:  forge.ID(),
 			Host:   parsed.Host,
-		}
+		}, nil
 	}
 
 	return ResolvedCredential{
@@ -695,7 +987,7 @@ func (b *CredentialBroker) Resolve(ownerID, wsID, rawRemoteURL string) ResolvedC
 		Kind:   AuthNone,
 		Forge:  forge.ID(),
 		Host:   parsed.Host,
-	}
+	}, nil
 }
 
 func matchesRepoPrefixAllowlist(repoPath string, prefixes []string) bool {

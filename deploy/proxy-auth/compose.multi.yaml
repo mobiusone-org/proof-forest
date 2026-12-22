@@ -72,6 +72,7 @@ services:
       - PROOF_FOREST_ENV_ID=lean4-4.37.1-full
       - PROOF_FOREST_ENV_LABEL=Lean 4.37.1
       - LEAN_WORKER_PROCS=${LEAN_WORKER_PROCS:-2}
+      - LEAN_ISOLATE_ACTORS=${LEAN_ISOLATE_ACTORS:-true}
     read_only: true
     tmpfs:
       - /tmp:size=512m,mode=1777
@@ -110,6 +111,7 @@ services:
       - LEAN_WORKER_TIMEOUT=${LEAN_MATHLIB_WORKER_TIMEOUT:-55s}
       - LEAN_SUBPROCESS_MAX_RSS_MB=${LEAN_MATHLIB_MAX_RSS_MB:-2560}
       - LEAN_SUBPROCESS_RECYCLE_RSS_MB=${LEAN_MATHLIB_RECYCLE_RSS_MB:-1792}
+      - LEAN_ISOLATE_ACTORS=${LEAN_ISOLATE_ACTORS:-true}
     read_only: true
     tmpfs:
       - /tmp:size=512m,mode=1777

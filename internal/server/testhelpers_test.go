@@ -14,7 +14,7 @@ import (
 	"testing"
 	"testing/fstest"
 
-	"proof-forest/internal/prover"
+	"github.com/mobiusone-org/proof-forest/internal/prover"
 )
 
 var randomWsIDRe = regexp.MustCompile(`^ws_[0-9a-f]{32}$`)

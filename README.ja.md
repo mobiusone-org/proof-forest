@@ -75,7 +75,7 @@ go build -o proof-forest .
 
 ### アーキテクチャ概要
 
-- **外部依存ゼロの単一バイナリ**: Go 標準ライブラリ（`CGO_ENABLED=0`）のサーバとバニラ ES モジュールのフロントエンドのみで動作します。
+- **外部依存ゼロの単一バイナリ＆埋め込み公開パッケージ**: Go 標準ライブラリ（`CGO_ENABLED=0`）のサーバとバニラ ES モジュールのフロントエンドのみで動作し、`github.com/mobiusone-org/proof-forest/proofforest` パッケージからカスタム `Store`・VCS `Vault`・`Authenticator` を注入して外部 Go モジュールへ埋め込むことも可能です。
 - **サンドボックス化された Lean 4 検証**: 既定では外部通信遮断・読み取り専用ルート FS の `lean-worker` コンテナ上で **`proof-only` モード**として動作し、`#eval`・任意 IO・メタ拡張を遮断しつつユーザ定義 `axiom` への依存を検出します。ローカル単一ユーザ環境でフルメタプログラミング機能や Mathlib を使う場合は `LEAN_WORKER_TARGET=worker-full PROOF_FOREST_LEAN_MODE=full docker compose up -d --build` または `LEAN_WORKER_TARGET=worker-mathlib PROOF_FOREST_LEAN_MODE=full docker compose up -d --build`（単一バイナリ時は `-lean-mode full`）を指定してください。Mathlib 利用時は `import Mathlib.Tactic` 等の個別指定や 1 行目に `module` を置く `module` + `import Mathlib` が省メモリ・高速で推奨されます。非 `meta` 定義の `#eval` 等を含む従来互換の `import Mathlib` も利用でき、メモリに余裕がある環境では `LEAN_WORKER_MEM_LIMIT=8g`（`compose.multi.yaml` 利用時は `LEAN_MATHLIB_MEM_LIMIT=8g`）の指定でキャッシュ常駐性を高められます。
 - **高速描画**: 2D R-Tree 空間インデックス・マルチ解像度 Canvas2D ミップタイルキャッシュ・仮想化されたソース／コードミニマップ描画により、1,000 ノード超の導出木群や数千行規模のファイルでも 60〜120 FPS を維持します（左下 `METRICS` で確認可能）。
 
@@ -118,6 +118,7 @@ docker compose -f deploy/proxy-auth/compose.yaml up -d --build
 | `PROOF_FOREST_ENV_ID` / `PROOF_FOREST_ENV_LABEL` | `lean4-<mode>` / *(自動)* | ワーカーコンテナが `/v1/info` で申告する環境 ID と表示名 |
 | `LEAN_WORKER_URL` / `LEAN_WORKER_PROCS` / `LEAN_WORKER_TIMEOUT` | *(ローカル)* / `2`（`compose`） / `10s`（`full` 時 `25s`） | `lean-worker` URL（複数カンマ区切り可）、常駐プロセス数（`1..16`）、1 検証あたりタイムアウト |
 | `LEAN_SUBPROCESS_MAX_RSS_MB` / `LEAN_SUBPROCESS_RECYCLE_RSS_MB` / `LEAN_SUBPROCESS_MAX_REQS` | `1536`（`worker-mathlib` は `2560`） / `1024`（`1792`） / `250` | サブプロセス強制終了 RSS 上限、リクエスト後再起動 RSS 閾値、リクエスト回数上限 |
+| `LEAN_ISOLATE_ACTORS` | `true`（`full` 時） / `false`（`proof-only` 時） | `full`（`unrestricted`）ワーカーで `ActorKey` が変化（または未指定）した際にサブプロセスとスロット専用 `TMPDIR` を再起動・消去し、同一アクターの連続要求ではウォーム `EnvCache` を維持（プロセス・一時領域レベルの衛生隔離。非信頼マルチテナントではコンテナ単位分離や `LEAN_WORKER_PROCS=1` との併用を推奨） |
 | `PROOF_FOREST_MAX_CONCURRENT_ELAB` / `PROOF_FOREST_MAX_QUEUE_DEPTH` | ワーカー総容量 / `32` | 全体同時検証数と待機キュー上限 |
 | `PROOF_FOREST_MAX_PER_ACTOR_INFLIGHT` / `PROOF_FOREST_MAX_PER_ACTOR_QUEUED` | `1`（4スロット以上は `2`） / `6` | ユーザ／IP ごとの同時実行数・待機数上限 |
 | `PROOF_FOREST_TIMEOUT_STRIKES` / `PROOF_FOREST_TIMEOUT_WINDOW` / `PROOF_FOREST_TIMEOUT_COOLDOWN` | `2` / `60s` / `15s` | 連続タイムアウト検知回数、集計ウィンドウ、クールダウン期間 |

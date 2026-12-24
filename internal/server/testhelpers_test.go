@@ -13,6 +13,7 @@ import (
 	"strings"
 	"testing"
 	"testing/fstest"
+	"time"
 
 	"github.com/mobiusone-org/proof-forest/internal/prover"
 )
@@ -198,11 +199,19 @@ func defaultMockAdapter() prover.Adapter {
 func newTestServer(t *testing.T, wsDir string, opts ...ServerOption) (*Server, *http.ServeMux) {
 	t.Helper()
 	rootFS, webSub := fixtureAssetsFS(t)
-	allOpts := append([]ServerOption{WithProverAdapter(defaultMockAdapter())}, opts...)
+	allOpts := append([]ServerOption{
+		WithProverAdapter(defaultMockAdapter()),
+		WithEnableForestCache(false),
+	}, opts...)
 	srv, err := NewWithWorkspaces(rootFS, wsDir, allOpts...)
 	if err != nil {
 		t.Fatalf("NewWithWorkspaces failed: %v", err)
 	}
+	t.Cleanup(func() {
+		shutCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(shutCtx)
+	})
 	mux := http.NewServeMux()
 	srv.RegisterRoutes(mux, webSub)
 	return srv, mux

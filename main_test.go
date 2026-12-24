@@ -83,9 +83,19 @@ func mountEmbeddedServer(t *testing.T, wsDir string, opts ...server.ServerOption
 	if err != nil {
 		t.Fatalf("NewWithWorkspaces failed: %v", err)
 	}
+	t.Cleanup(func() {
+		_ = srv.Shutdown(context.Background())
+	})
 	mux := http.NewServeMux()
 	srv.RegisterRoutes(mux, web.FS())
 	return srv, mux
+}
+
+func requireLocalLeanKernel(t *testing.T) {
+	t.Helper()
+	if !lean.DetectLocalLeanToolchain().LeanDetected {
+		t.Skip("skipping real Lean 4 kernel integration test: local lean toolchain not available in PATH")
+	}
 }
 
 func newAppJSONReq(t *testing.T, method, target, host, proxyUser string, payload any) *http.Request {
@@ -157,6 +167,8 @@ func TestEmbeddedAssetsAndSeededWorkspaces(t *testing.T) {
 	if recEmbedGo.Code != http.StatusNotFound {
 		t.Fatalf("expected GET /embed.go to return 404 Not Found, got %d", recEmbedGo.Code)
 	}
+
+	requireLocalLeanKernel(t)
 
 	recStatus := httptest.NewRecorder()
 	mux.ServeHTTP(recStatus, newAppJSONReq(t, http.MethodGet, "/api/status", "127.0.0.1:8420", "", nil))
@@ -238,6 +250,7 @@ func TestEmbeddedAssetsAndSeededWorkspaces(t *testing.T) {
 }
 
 func TestMultiFileWorkspaceImportsRenamePlaygroundAndFork(t *testing.T) {
+	requireLocalLeanKernel(t)
 	// Part A: Local AUTH_MODE=none — built-in sample `04-type-safety` is virtual until forked onto disk;
 	//         verify cross-file `import` resolution, `connect_lemma`, and cross-file rename on the forked workspace.
 	wsDir := t.TempDir()

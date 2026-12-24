@@ -445,8 +445,9 @@ func (s *WorkspaceStore) QueryWorkspaces(ctx context.Context, p Principal, opts 
 
 	sortWorkspaceMetas(ownedList, "updated", nil)
 	sortWorkspaceMetas(portalCandidates, "updated", nil)
-	if s.maxPublicListed > 0 && len(portalCandidates) > s.maxPublicListed {
-		portalCandidates = portalCandidates[:s.maxPublicListed]
+	portalTotalCount := len(portalCandidates)
+	if s.maxPublicListed > 0 && portalTotalCount > s.maxPublicListed {
+		portalTotalCount = s.maxPublicListed
 	}
 
 	prefs := emptyUserWorkspacePrefs()
@@ -504,7 +505,7 @@ func (s *WorkspaceStore) QueryWorkspaces(ctx context.Context, p Principal, opts 
 			PinnedIDs:    activePinnedIDs,
 			Total:        len(filtered),
 			OwnedTotal:   len(ownedList),
-			PortalTotal:  len(portalCandidates),
+			PortalTotal:  portalTotalCount,
 			SamplesTotal: len(samplesList),
 		}, nil
 
@@ -516,13 +517,16 @@ func (s *WorkspaceStore) QueryWorkspaces(ctx context.Context, p Principal, opts 
 			}
 		}
 		sortWorkspaceMetas(filtered, opts.Sort, nil)
+		if s.maxPublicListed > 0 && len(filtered) > s.maxPublicListed {
+			filtered = filtered[:s.maxPublicListed]
+		}
 		page := paginateWorkspaceMetas(filtered, opts.Offset, opts.Limit)
 		return &WorkspaceQueryResult{
 			Workspaces:   page,
 			PinnedIDs:    activePinnedIDs,
 			Total:        len(filtered),
 			OwnedTotal:   len(ownedList),
-			PortalTotal:  len(portalCandidates),
+			PortalTotal:  portalTotalCount,
 			SamplesTotal: len(samplesList),
 		}, nil
 
@@ -539,7 +543,7 @@ func (s *WorkspaceStore) QueryWorkspaces(ctx context.Context, p Principal, opts 
 			PinnedIDs:    activePinnedIDs,
 			Total:        len(filtered),
 			OwnedTotal:   len(ownedList),
-			PortalTotal:  len(portalCandidates),
+			PortalTotal:  portalTotalCount,
 			SamplesTotal: len(samplesList),
 		}, nil
 
@@ -593,6 +597,16 @@ func (s *WorkspaceStore) QueryWorkspaces(ctx context.Context, p Principal, opts 
 			}
 		}
 
+		if lowerQuery != "" || envFilter != "" {
+			filteredCombined := make([]WorkspaceMeta, 0, len(combined))
+			for _, m := range combined {
+				if matchesWorkspaceFilter(m, lowerQuery, envFilter) {
+					filteredCombined = append(filteredCombined, m)
+				}
+			}
+			combined = filteredCombined
+		}
+
 		return &WorkspaceQueryResult{
 			Workspaces:   combined,
 			Pinned:       pinnedMetas,
@@ -601,7 +615,7 @@ func (s *WorkspaceStore) QueryWorkspaces(ctx context.Context, p Principal, opts 
 			PinnedIDs:    activePinnedIDs,
 			Total:        len(combined),
 			OwnedTotal:   len(ownedList),
-			PortalTotal:  len(portalCandidates),
+			PortalTotal:  portalTotalCount,
 			SamplesTotal: len(samplesList),
 		}, nil
 	}

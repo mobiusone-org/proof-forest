@@ -71,25 +71,17 @@ type (
 // embedding full Worker API v1 fields when served via `prover.WorkerInfoResponse`.
 type WorkerHealthResponse = prover.WorkerInfoResponse
 
-// Legacy wire request types retained for internal extractor dependency resolution.
-type WorkerElaborateRequest struct {
-	AffinityKey   string            `json:"affinityKey,omitempty"`
-	Module        string            `json:"module,omitempty"`
-	Filename      string            `json:"filename"`
-	Source        string            `json:"source"`
-	Files         map[string]string `json:"files,omitempty"`
-	StdlibImports []StdlibImport    `json:"stdlibImports,omitempty"`
-	Deps          []WorkspaceDep    `json:"deps,omitempty"`
-}
-
 type WorkspaceDep struct {
-	Module   string `json:"module"`
-	Filename string `json:"filename"`
-	Source   string `json:"source"`
-	Hash     string `json:"hash"`
+	Module        string         `json:"module"`
+	Filename      string         `json:"filename"`
+	Source        string         `json:"source"`
+	Hash          string         `json:"hash"`
+	StdlibImports []StdlibImport `json:"stdlibImports,omitempty"`
+	DepModules    []string       `json:"depModules,omitempty"`
 }
 
 type StdlibImport struct {
 	Module string `json:"module"`
 	Line   int    `json:"line"`
+	Public bool   `json:"isPublic,omitempty"`
 }

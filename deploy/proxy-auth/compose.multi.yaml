@@ -3,12 +3,35 @@
 # signing in via Authelia unlocks both isolated Full workers (`Lean 4.37.1 · Full` & `Lean 4.37.1 · Mathlib`).
 # Usage: docker compose -f deploy/proxy-auth/compose.yaml -f deploy/proxy-auth/compose.multi.yaml up -d --build
 
+x-lean-worker-sandbox: &lean-worker-sandbox
+  read_only: true
+  tmpfs:
+    - /tmp:size=512m,mode=1777
+  cap_drop:
+    - ALL
+  pids_limit: 128
+  cpus: "2.0"
+  security_opt:
+    - no-new-privileges:true
+  mem_limit: 4g
+  healthcheck:
+    test: ["CMD", "/usr/local/bin/lean-worker", "-healthcheck"]
+    interval: 5s
+    timeout: 3s
+    retries: 10
+    start_period: 5s
+  networks:
+    - lean-sandbox
+  restart: unless-stopped
+
 services:
   proof-forest:
     environment:
       - PROOF_FOREST_WORKERS=http://lean-worker:8421,http://lean-worker-full:8421,http://lean-worker-mathlib:8421,http://lean-worker-436:8421
       - PROOF_FOREST_DEFAULT_ENV=lean4-4.37.1-proof-only
       - PROOF_FOREST_ALLOW_UNRESTRICTED_WORKERS=true
+      - PROOF_FOREST_ALLOW_PUBLIC_PLAYGROUND=${PROOF_FOREST_ALLOW_PUBLIC_PLAYGROUND:-true}
+      - LEAN_WORKER_TIMEOUT=${LEAN_WORKER_TIMEOUT:-${LEAN_MATHLIB_WORKER_TIMEOUT:-55s}}
     depends_on:
       lean-worker:
         condition: service_healthy
@@ -27,6 +50,7 @@ services:
       - LEAN_WORKER_PROCS=${LEAN_WORKER_PROCS:-2}
 
   lean-worker-436:
+    <<: *lean-worker-sandbox
     image: proof-forest-lean-worker:4.36.0-slim
     build:
       context: ../..
@@ -39,27 +63,9 @@ services:
       - PROOF_FOREST_ENV_ID=lean4-4.36.0-proof-only
       - PROOF_FOREST_ENV_LABEL=Lean 4.36.0
       - LEAN_WORKER_PROCS=${LEAN_WORKER_PROCS:-2}
-    read_only: true
-    tmpfs:
-      - /tmp:size=512m,mode=1777
-    cap_drop:
-      - ALL
-    pids_limit: 128
-    cpus: "2.0"
-    security_opt:
-      - no-new-privileges:true
-    mem_limit: 4g
-    healthcheck:
-      test: ["CMD", "/usr/local/bin/lean-worker", "-healthcheck"]
-      interval: 5s
-      timeout: 3s
-      retries: 10
-      start_period: 5s
-    networks:
-      - lean-sandbox
-    restart: unless-stopped
 
   lean-worker-full:
+    <<: *lean-worker-sandbox
     image: proof-forest-lean-worker:4.37.1-full
     build:
       context: ../..
@@ -73,29 +79,11 @@ services:
       - PROOF_FOREST_ENV_LABEL=Lean 4.37.1
       - LEAN_WORKER_PROCS=${LEAN_WORKER_PROCS:-2}
       - LEAN_ISOLATE_ACTORS=${LEAN_ISOLATE_ACTORS:-true}
-    read_only: true
-    tmpfs:
-      - /tmp:size=512m,mode=1777
-    cap_drop:
-      - ALL
-    pids_limit: 128
-    cpus: "2.0"
-    security_opt:
-      - no-new-privileges:true
-    mem_limit: 4g
-    healthcheck:
-      test: ["CMD", "/usr/local/bin/lean-worker", "-healthcheck"]
-      interval: 5s
-      timeout: 3s
-      retries: 10
-      start_period: 5s
-    networks:
-      - lean-sandbox
-    restart: unless-stopped
 
   # Memory-saving default (`4g`): prefer `import Mathlib.Tactic` or `module` + `import Mathlib`.
   # Unprefixed `import Mathlib` also works; set `LEAN_MATHLIB_MEM_LIMIT=8g` on hosts with ample RAM to avoid cache eviction.
   lean-worker-mathlib:
+    <<: *lean-worker-sandbox
     image: proof-forest-lean-worker:4.37.1-mathlib
     build:
       context: ../..
@@ -112,22 +100,5 @@ services:
       - LEAN_SUBPROCESS_MAX_RSS_MB=${LEAN_MATHLIB_MAX_RSS_MB:-2560}
       - LEAN_SUBPROCESS_RECYCLE_RSS_MB=${LEAN_MATHLIB_RECYCLE_RSS_MB:-1792}
       - LEAN_ISOLATE_ACTORS=${LEAN_ISOLATE_ACTORS:-true}
-    read_only: true
-    tmpfs:
-      - /tmp:size=512m,mode=1777
-    cap_drop:
-      - ALL
     pids_limit: 256
-    cpus: "2.0"
-    security_opt:
-      - no-new-privileges:true
     mem_limit: ${LEAN_MATHLIB_MEM_LIMIT:-4g}
-    healthcheck:
-      test: ["CMD", "/usr/local/bin/lean-worker", "-healthcheck"]
-      interval: 5s
-      timeout: 3s
-      retries: 10
-      start_period: 5s
-    networks:
-      - lean-sandbox
-    restart: unless-stopped

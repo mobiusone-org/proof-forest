@@ -295,7 +295,13 @@ const DECL_KIND_SHORT = Object.freeze({
   theorem: 'thm',
   lemma: 'thm',
   example: 'thm',
+  schematic_goal: 'thm',
+  proposition: 'thm',
+  corollary: 'thm',
   Proposition: 'thm',
+  Property: 'thm',
+  Example: 'thm',
+  Goal: 'thm',
   Theorem: 'thm',
   Lemma: 'thm',
   Corollary: 'thm',
@@ -303,15 +309,30 @@ const DECL_KIND_SHORT = Object.freeze({
   Remark: 'thm',
   def: 'def',
   abbrev: 'def',
+  definition: 'def',
+  fun: 'def',
+  primrec: 'def',
+  function: 'def',
+  abbreviation: 'def',
   Definition: 'def',
   Fixpoint: 'def',
   CoFixpoint: 'def',
   axiom: 'axm',
   opaque: 'def',
+  axiomatization: 'axm',
+  consts: 'axm',
   Axiom: 'axm',
   Hypothesis: 'axm',
   Parameter: 'axm',
+  Variable: 'axm',
+  Variables: 'axm',
   inductive: 'ind',
+  datatype: 'ind',
+  codatatype: 'ind',
+  record: 'ind',
+  type_synonym: 'ind',
+  typedef: 'ind',
+  locale: 'ind',
   CoInductive: 'ind',
   Inductive: 'ind',
   structure: 'ind',
@@ -319,6 +340,7 @@ const DECL_KIND_SHORT = Object.freeze({
   Record: 'ind',
   Structure: 'ind',
   Class: 'ind',
+  instantiation: 'def',
   instance: 'def',
   Instance: 'def',
 });
@@ -338,8 +360,11 @@ export function extractFileSymbols(source, filePath = 'Main.lean', profile = nul
     : pathToModuleName(filePath);
 
   const declStarters = activeProfile.vocabulary?.declStarters || new Set(['theorem', 'lemma', 'def', 'inductive']);
+  const proofDeclStarters = activeProfile.vocabulary?.proofDeclStarters || null;
   const topStopWords = activeProfile.vocabulary?.topStopWords || new Set();
-  const anonStarter = activeProfile.id === 'rocq' ? 'Example' : 'example';
+  const anonStarter = activeProfile.vocabulary?.anonDeclStarter !== undefined
+    ? activeProfile.vocabulary.anonDeclStarter
+    : (activeProfile.id === 'rocq' ? 'Goal' : 'example');
 
   // Track namespace / Module scope by 1-based line
   const nsStack = [];
@@ -554,6 +579,13 @@ export function extractFileSymbols(source, filePath = 'Main.lean', profile = nul
           binders: [],
           statement: '',
         };
+        if (
+          activeProfile.id === 'rocq' &&
+          (!proofDeclStarters || !proofDeclStarters.has(kwTok.text)) &&
+          /\.\s*$/.test(trimmed)
+        ) {
+          finalizeCurrent(line1 + 1);
+        }
         continue;
       }
     }
@@ -567,8 +599,14 @@ export function extractFileSymbols(source, filePath = 'Main.lean', profile = nul
         current.bodyStartLine = line1;
       }
     }
-    if (current && activeProfile.id === 'rocq' && /\b(Qed|Defined|Admitted|Abort)\s*\./.test(trimmed)) {
-      finalizeCurrent(line1 + 1);
+    if (current && activeProfile.id === 'rocq') {
+      const isProofDecl = !proofDeclStarters || proofDeclStarters.has(current.declKind);
+      if (
+        /\b(Qed|Defined|Admitted|Abort)\s*\./.test(trimmed) ||
+        (!isProofDecl && /\.\s*$/.test(trimmed))
+      ) {
+        finalizeCurrent(line1 + 1);
+      }
     }
   }
 

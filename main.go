@@ -8,9 +8,11 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/mobiusone-org/proof-forest/examples"
@@ -86,6 +88,7 @@ func main() {
 	defaultEnvFlag := flag.String("default-env", "", "Optional default prover environment ID (or set PROOF_FOREST_DEFAULT_ENV)")
 	extractorBin := flag.String("extractor-bin", "", "Optional path to precompiled proof-forest-extractor binary (or set PROOF_FOREST_EXTRACTOR_BIN)")
 	workspacesFlag := flag.String("workspaces", "", "Persistent server workspaces root directory (or set PROOF_FOREST_WORKSPACES_DIR)")
+	cacheFlushFlag := flag.String("cache-flush-interval", "", "Write-behind .forest-cache periodic flush interval, e.g. 15s (or set PROOF_FOREST_CACHE_FLUSH_INTERVAL)")
 	secretsDirFlag := flag.String("secrets-dir", "", "Encrypted VCS credentials vault directory (or set PROOF_FOREST_SECRETS_DIR)")
 	gitAllowedHostsFlag := flag.String("git-allowed-hosts", "", "Comma-separated private/on-prem Git hosts allowed through SSRF guard (or set PROOF_FOREST_GIT_ALLOWED_HOSTS)")
 	gitRestrictHostsFlag := flag.String("git-restrict-hosts", "", "Comma-separated allowlist of permitted outbound Git hosts or .domain suffixes (or set PROOF_FOREST_GIT_RESTRICT_HOSTS)")
@@ -142,12 +145,7 @@ func main() {
 	allowUnres := validatedAuthCfg.AllowUnrestrictedWorkers || validatedMode == lean.LeanModeFull
 	reg.SetAllowUnrestricted(allowUnres)
 	reg.SetDefaultEnvironmentID(firstNonEmpty(*defaultEnvFlag, "PROOF_FOREST_DEFAULT_ENV"))
-	reg.SetRemoteHTTPTimeoutFunc(func() time.Duration {
-		if wt := lean.GetWorkerRequestTimeout(); wt+10*time.Second > 65*time.Second {
-			return wt + 10*time.Second
-		}
-		return 65 * time.Second
-	})
+	reg.SetRemoteHTTPTimeoutFunc(lean.RecommendedRemoteHTTPTimeout)
 
 	if rawWorkerURLs != "" {
 		reg.SetRemoteWorkerURLs(rawWorkerURLs)
@@ -214,15 +212,26 @@ func main() {
 		vcsCfg.AllowAmbient = &ambVal
 	}
 
-	srv, err := server.NewWithWorkspaces(
-		examples.FS(),
-		wsRoot,
+	serverOpts := []server.ServerOption{
 		server.WithAuthenticator(authenticator),
 		server.WithStoreConfig(storeCfg),
 		server.WithProverRegistry(reg),
 		server.WithQueueConfig(queueCfg),
 		server.WithVCSConfig(vcsCfg),
 		server.WithUIExtensionURL(uiExtensionURL),
+	}
+	if rawFlush := strings.TrimSpace(*cacheFlushFlag); rawFlush != "" {
+		flushDur, fErr := time.ParseDuration(rawFlush)
+		if fErr != nil || flushDur < 0 {
+			log.Fatalf("invalid -cache-flush-interval %q: expected non-negative duration (e.g. 15s)", rawFlush)
+		}
+		serverOpts = append(serverOpts, server.WithForestCacheFlushInterval(flushDur))
+	}
+
+	srv, err := server.NewWithWorkspaces(
+		examples.FS(),
+		wsRoot,
+		serverOpts...,
 	)
 	if err != nil {
 		log.Fatalf("failed to initialize workspaces directory %q: %v", wsRoot, err)
@@ -260,7 +269,33 @@ func main() {
 		WriteTimeout:      lean.RecommendedHTTPWriteTimeout(),
 		IdleTimeout:       120 * time.Second,
 	}
-	if err := httpSrv.Serve(ln); err != nil && err != http.ErrServerClosed {
-		log.Fatalf("server error: %v", err)
+
+	sigCtx, stopSignals := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stopSignals()
+
+	serveErr := make(chan error, 1)
+	go func() {
+		if err := httpSrv.Serve(ln); err != nil && err != http.ErrServerClosed {
+			serveErr <- err
+		}
+		close(serveErr)
+	}()
+
+	select {
+	case err := <-serveErr:
+		shutCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		_ = srv.Shutdown(shutCtx)
+		cancel()
+		lean.ShutdownWorkerPool()
+		if err != nil {
+			log.Fatalf("server error: %v", err)
+		}
+	case <-sigCtx.Done():
+		stopSignals()
+		shutCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		_ = httpSrv.Shutdown(shutCtx)
+		_ = srv.Shutdown(shutCtx)
+		lean.ShutdownWorkerPool()
 	}
 }

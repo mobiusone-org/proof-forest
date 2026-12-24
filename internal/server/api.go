@@ -14,7 +14,6 @@ import (
 	"net/url"
 	"os"
 	"path"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -41,18 +40,19 @@ type StatusDecoratorFunc func(r *http.Request, p Principal, st *StatusResponse)
 type ServerOption func(*serverBuildOptions)
 
 type serverBuildOptions struct {
-	workspacesDir   *string
-	store           Store
-	storeCfg        *StoreConfig
-	auth            Authenticator
-	registry        *prover.Registry
-	adapter         prover.Adapter
-	enableCache     *bool
-	queueCfg        *QueueConfig
-	vcsCfg          *VCSConfig
-	vcsVault        vcs.Vault
-	uiExtensionURL  string
-	statusDecorator StatusDecoratorFunc
+	workspacesDir        *string
+	store                Store
+	storeCfg             *StoreConfig
+	auth                 Authenticator
+	registry             *prover.Registry
+	adapter              prover.Adapter
+	enableCache          *bool
+	cacheFlushInterval   time.Duration
+	queueCfg             *QueueConfig
+	vcsCfg               *VCSConfig
+	vcsVault             vcs.Vault
+	uiExtensionURL       string
+	statusDecorator      StatusDecoratorFunc
 }
 
 // WithWorkspacesDir overrides the filesystem root directory used when constructing the default
@@ -100,6 +100,12 @@ func WithEnableForestCache(enable bool) ServerOption {
 	return func(o *serverBuildOptions) { o.enableCache = &enable }
 }
 
+// WithForestCacheFlushInterval configures the periodic write-behind flush interval for L2 `.forest-cache`
+// persistence (default 15s). Buffered entries are coalesced per `(workspaceId, file)` and flushed on `Server.Shutdown`.
+func WithForestCacheFlushInterval(d time.Duration) ServerOption {
+	return func(o *serverBuildOptions) { o.cacheFlushInterval = d }
+}
+
 // WithQueueConfig customizes the API server's centralized `FairQueueScheduler`.
 func WithQueueConfig(cfg QueueConfig) ServerOption {
 	return func(o *serverBuildOptions) { o.queueCfg = &cfg }
@@ -139,16 +145,23 @@ type Server struct {
 	registry         *prover.Registry
 	queue            *FairQueueScheduler
 	cache            *prover.ForestCache
+	forestWB         *forestWriteBehind
 	useCache         bool
 	vcsEngine        *vcs.Engine
 	vcsBroker        *vcs.CredentialBroker
 	uiExtensionURL   string
 	statusDecorator  StatusDecoratorFunc
+	allowedHostsMu   sync.RWMutex
 	allowedHosts     []string
 	registeredRoutes []apiRouteSpec
 	unauthReadMu     sync.Mutex
 	unauthReadTotal  int
 	unauthReadByIP   map[string]int
+
+	warmMu     sync.Mutex
+	warmCtx    context.Context
+	warmCancel context.CancelFunc
+	warmWg     sync.WaitGroup
 }
 
 // NewWithWorkspaces initializes a Server backed by workspacesDir (unless overridden via `WithStore`).
@@ -178,12 +191,20 @@ func NewWithWorkspaces(examplesFS fs.FS, workspacesDir string, opts ...ServerOpt
 	}
 
 	store := cfg.store
+	var autoWsStore *WorkspaceStore
 	if store == nil {
 		wsStore, err := NewWorkspaceStore(examplesFS, workspacesDir, sCfg)
 		if err != nil {
 			return nil, err
 		}
 		store = wsStore
+		autoWsStore = wsStore
+	}
+	effectiveWsDir := strings.TrimSpace(workspacesDir)
+	if effectiveWsDir == "" {
+		if rooter, ok := store.(interface{ RootDir() string }); ok {
+			effectiveWsDir = rooter.RootDir()
+		}
 	}
 
 	reg := cfg.registry
@@ -192,20 +213,25 @@ func NewWithWorkspaces(examplesFS fs.FS, workspacesDir string, opts ...ServerOpt
 		reg = prover.NewRegistry()
 		if cfg.adapter != nil {
 			reg.RegisterLocalAdapter(cfg.adapter)
-			useCache = false
 		}
 	}
 	if cfg.enableCache != nil {
 		useCache = *cfg.enableCache
 	}
 
-	vcsEngine, vcsBroker, vErr := initServerVCS(workspacesDir, auth.Mode(), sCfg.ReadOnlyDisk, cfg.vcsCfg, cfg.vcsVault, reg.RemoteWorkerURLs())
+	vcsEngine, vcsBroker, vErr := initServerVCS(effectiveWsDir, auth.Mode(), sCfg.ReadOnlyDisk, cfg.vcsCfg, cfg.vcsVault, reg)
 	if vErr != nil {
+		if autoWsStore != nil {
+			_ = autoWsStore.Close()
+		}
 		return nil, vErr
 	}
 
 	uiExtURL, uErr := ValidateUIExtensionURL(cfg.uiExtensionURL)
 	if uErr != nil {
+		if autoWsStore != nil {
+			_ = autoWsStore.Close()
+		}
 		return nil, uErr
 	}
 
@@ -218,18 +244,80 @@ func NewWithWorkspaces(examplesFS fs.FS, workspacesDir string, opts ...ServerOpt
 	}
 	queue := NewFairQueueScheduler(qCfg)
 
+	var cache *prover.ForestCache
+	if useCache {
+		cache = prover.NewForestCache(prover.DefaultForestCacheMaxEntries, prover.DefaultForestCacheMaxBytes)
+	}
+	flushInterval := cfg.cacheFlushInterval
+	if flushInterval <= 0 {
+		if envDur := prover.EnvPositiveDuration("PROOF_FOREST_CACHE_FLUSH_INTERVAL"); envDur > 0 {
+			flushInterval = envDur
+		} else {
+			flushInterval = DefaultForestCacheFlushInterval
+		}
+	}
+
+	warmCtx, warmCancel := context.WithCancel(context.Background())
 	return &Server{
 		store:           store,
 		auth:            auth,
 		registry:        reg,
 		queue:           queue,
-		cache:           prover.NewForestCache(prover.DefaultForestCacheMaxEntries, prover.DefaultForestCacheMaxBytes),
+		cache:           cache,
+		forestWB:        newForestWriteBehind(store, flushInterval),
 		useCache:        useCache,
 		vcsEngine:       vcsEngine,
 		vcsBroker:       vcsBroker,
 		uiExtensionURL:  uiExtURL,
 		statusDecorator: cfg.statusDecorator,
+		warmCtx:         warmCtx,
+		warmCancel:      warmCancel,
 	}, nil
+}
+
+// FlushForestCache forces an immediate write-behind flush of all staged L2 `.forest-cache` entries.
+func (s *Server) FlushForestCache(ctx context.Context) error {
+	if s == nil || s.forestWB == nil {
+		return nil
+	}
+	return s.forestWB.FlushAll(ctx)
+}
+
+// Shutdown cancels background cache warmers, flushes all pending write-behind L2 `.forest-cache`
+// entries to the backing `Store` within `ctx`, and cleans up any ephemeral workspace storage.
+func (s *Server) Shutdown(ctx context.Context) error {
+	if s == nil {
+		return nil
+	}
+	s.warmMu.Lock()
+	cancel := s.warmCancel
+	s.warmMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+
+	waitDone := make(chan struct{})
+	go func() {
+		s.warmWg.Wait()
+		close(waitDone)
+	}()
+	select {
+	case <-waitDone:
+	case <-ctxDoneOrNever(ctx):
+	}
+
+	var firstErr error
+	if s.forestWB != nil {
+		if err := s.forestWB.Shutdown(ctx); err != nil {
+			firstErr = err
+		}
+	}
+	if closer, ok := s.store.(io.Closer); ok && closer != nil {
+		if err := closer.Close(); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	return firstErr
 }
 
 // Registry returns the underlying prover environment registry managed by this Server.
@@ -254,9 +342,14 @@ func (s *Server) dispatchContext(r *http.Request, workspaceID, environmentID str
 // AddAllowedHosts registers comma-separated exact hosts/IPs (e.g. "192.168.1.10,macbook.local")
 // or leading-dot domain suffixes (e.g. ".local,.ts.net") permitted in incoming Host headers.
 func (s *Server) AddAllowedHosts(rawCSVs ...string) {
+	if s == nil {
+		return
+	}
+	s.allowedHostsMu.Lock()
+	defer s.allowedHostsMu.Unlock()
 	for _, rawCSV := range rawCSVs {
 		for _, item := range strings.Split(rawCSV, ",") {
-			entry := normalizeAllowedHostEntry(item)
+			entry := vcs.NormalizeHostPattern(strings.TrimRight(strings.TrimSpace(item), "/"))
 			if entry == "" {
 				continue
 			}
@@ -275,33 +368,7 @@ func (s *Server) AddAllowedHosts(rawCSVs ...string) {
 }
 
 func normalizeAllowedHostEntry(raw string) string {
-	h := strings.TrimSpace(raw)
-	if h == "" {
-		return ""
-	}
-	if strings.Contains(h, "://") {
-		if u, err := url.Parse(h); err == nil && u.Host != "" {
-			h = u.Host
-		}
-	}
-	h = strings.TrimRight(h, "/")
-
-	if strings.HasPrefix(h, ".") {
-		if idx := strings.IndexByte(h, ':'); idx > 0 {
-			h = h[:idx]
-		}
-		h = strings.ToLower(strings.TrimSpace(h))
-		if len(h) <= 1 || strings.HasSuffix(h, ".") {
-			return ""
-		}
-		return h
-	}
-
-	h, _ = splitNormalizedHostPort(h)
-	if h == "" || h == "0.0.0.0" || h == "::" || h == "*" {
-		return ""
-	}
-	return h
+	return vcs.NormalizeHostPattern(strings.TrimRight(strings.TrimSpace(raw), "/"))
 }
 
 func splitNormalizedHostPort(raw string) (host, port string) {
@@ -521,7 +588,11 @@ func (s *Server) guardAPI(policy RouteAuthPolicy, next http.HandlerFunc) http.Ha
 
 		if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" {
 			u, err := url.Parse(origin)
-			if err != nil || !sameOriginHost(u, r.Host) {
+			trustedPeer := false
+			if checker, ok := s.auth.(interface{ IsTrustedProxyPeer(string) bool }); ok {
+				trustedPeer = checker.IsTrustedProxyPeer(r.RemoteAddr)
+			}
+			if err != nil || !sameOriginRequest(r, trustedPeer, u) {
 				writeError(w, http.StatusForbidden, "cross-origin API request rejected")
 				return
 			}
@@ -531,7 +602,15 @@ func (s *Server) guardAPI(policy RouteAuthPolicy, next http.HandlerFunc) http.Ha
 		if s.auth != nil {
 			resolved, aErr := s.auth.ResolvePrincipal(r)
 			if aErr != nil {
-				writeError(w, http.StatusForbidden, aErr.Error())
+				var apiErr *APIError
+				switch {
+				case errors.As(aErr, &apiErr) && apiErr != nil:
+					writeStructuredAPIError(w, apiErr)
+				case errors.Is(aErr, ErrAuthRequired):
+					writeError(w, http.StatusUnauthorized, ErrAuthRequired.Error())
+				default:
+					writeError(w, http.StatusForbidden, aErr.Error())
+				}
 				return
 			}
 			p = resolved
@@ -662,17 +741,27 @@ func resolveWorkerPeerIPs(host string) []net.IP {
 	}
 	workerPeerCacheMu.Unlock()
 
-	ips, err := net.LookupIP(host)
+	lookupCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	ips, err := net.DefaultResolver.LookupIPAddr(lookupCtx, host)
+	cancel()
+	var resolved []net.IP
+	ttl := 15 * time.Second
 	if err != nil {
-		return nil
+		// Cache negative DNS lookups briefly so unreachable worker hostnames do not stall every API request.
+		ttl = 3 * time.Second
+	} else {
+		resolved = make([]net.IP, 0, len(ips))
+		for _, ipAddr := range ips {
+			resolved = append(resolved, ipAddr.IP)
+		}
 	}
 	workerPeerCacheMu.Lock()
 	workerPeerCache[host] = peerCacheEntry{
-		ips: ips,
-		exp: now.Add(15 * time.Second),
+		ips: resolved,
+		exp: time.Now().Add(ttl),
 	}
 	workerPeerCacheMu.Unlock()
-	return ips
+	return resolved
 }
 
 func (s *Server) isRemoteWorkerPeerAddr(remoteAddr string) bool {
@@ -705,12 +794,21 @@ func (s *Server) isRemoteWorkerPeerAddr(remoteAddr string) bool {
 	return false
 }
 
-func sameOriginHost(u *url.URL, rawReqHost string) bool {
-	if u == nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") {
+func sameOriginRequest(r *http.Request, fromTrustedProxy bool, u *url.URL) bool {
+	if r == nil || u == nil || u.Host == "" {
 		return false
 	}
+	oScheme := strings.ToLower(u.Scheme)
+	if oScheme != "http" && oScheme != "https" {
+		return false
+	}
+	reqHTTPS := isHTTPSRequest(r, fromTrustedProxy)
+	if reqHTTPS && oScheme != "https" {
+		return false
+	}
+
 	defaultPort := "80"
-	if strings.EqualFold(u.Scheme, "https") {
+	if oScheme == "https" {
 		defaultPort = "443"
 	}
 	oHost := strings.ToLower(strings.Trim(u.Hostname(), "[]"))
@@ -719,11 +817,28 @@ func sameOriginHost(u *url.URL, rawReqHost string) bool {
 		oPort = defaultPort
 	}
 
-	rHost, rPort := splitNormalizedHostPort(rawReqHost)
-	if rPort == "" {
-		rPort = defaultPort
+	rHost, rPort := splitNormalizedHostPort(r.Host)
+	if oHost == "" || oHost != rHost {
+		return false
 	}
-	return oHost != "" && oHost == rHost && oPort == rPort
+	if rPort != "" {
+		return oPort == rPort
+	}
+	if fromTrustedProxy {
+		if xfh := firstHeaderValueToken(r.Header.Get("X-Forwarded-Host")); xfh != "" {
+			xfHost, xfPort := splitNormalizedHostPort(xfh)
+			if xfPort == "" {
+				xfPort = defaultPort
+			}
+			if xfHost == oHost && xfPort == oPort {
+				return true
+			}
+		}
+		if xfp := firstHeaderValueToken(r.Header.Get("X-Forwarded-Port")); xfp != "" {
+			return xfp == oPort
+		}
+	}
+	return oPort == defaultPort
 }
 
 func (s *Server) isAllowedRequestHost(rawHost string) bool {
@@ -734,16 +849,10 @@ func (s *Server) isAllowedRequestHost(rawHost string) bool {
 	if isLoopbackHost(h) {
 		return true
 	}
-	for _, allowed := range s.allowedHosts {
-		if strings.HasPrefix(allowed, ".") {
-			if len(h) > len(allowed) && strings.HasSuffix(h, allowed) {
-				return true
-			}
-		} else if h == allowed {
-			return true
-		}
-	}
-	return false
+	s.allowedHostsMu.RLock()
+	patterns := append([]string(nil), s.allowedHosts...)
+	s.allowedHostsMu.RUnlock()
+	return vcs.MatchHostPatterns(h, patterns)
 }
 
 // UIPolicy carries optional declarative UI capability flags in `/api/status`.
@@ -1183,64 +1292,111 @@ func (s *Server) resolveEnvironmentForPrincipal(ctx context.Context, requestedEn
 	return nil, prover.EnvironmentInfo{}, ErrAuthRequired
 }
 
-func (s *Server) elaborateSource(ctx context.Context, meta prover.DispatchContext, filename, source string, workspaceFiles map[string]string) (*prover.ProofForest, bool, error) {
-	if ctx == nil {
-		ctx = context.Background()
+func finalizeElaboratedForest(filename, clean, sourceHash string, spec prover.LanguageSpec, env prover.EnvironmentInfo, forest *prover.ProofForest) *prover.ProofForest {
+	if forest == nil {
+		return nil
 	}
-	if err := ctx.Err(); err != nil {
-		return nil, false, err
-	}
-
-	spec := prover.LanguageForFilename(filename)
 	ext := ".lean"
 	if len(spec.Extensions) > 0 {
 		ext = spec.Extensions[0]
 	}
+	if forest.EnvironmentID == "" && env.ID != "" && !strings.HasSuffix(env.ID, "-stub") {
+		forest.EnvironmentID = env.ID
+	}
+	if forest.Language == "" {
+		if env.Language != "" {
+			forest.Language = env.Language
+		} else {
+			forest.Language = spec.ID
+		}
+	}
+	if forest.FileExt == "" {
+		forest.FileExt = ext
+	}
+	forest.Filename = filename
+	forest.Source = clean
+	forest.SourceHash = sourceHash
+	if forest.EngineMode == "" {
+		forest.EngineMode = env.EngineMode
+	}
+	if forest.EngineVersion == "" {
+		forest.EngineVersion = env.EngineVersion
+	}
+	if forest.LeanVersion == "" && forest.Language == "lean4" && env.EngineVersion != "" {
+		forest.LeanVersion = env.EngineVersion
+	}
+	if forest.Trees == nil {
+		forest.Trees = []prover.DerivationTree{}
+	}
+	if forest.LemmaLinks == nil {
+		forest.LemmaLinks = []prover.LemmaLink{}
+	}
+	if forest.MetaLinks == nil {
+		forest.MetaLinks = []prover.MetaLink{}
+	}
+	return forest
+}
+
+func (s *Server) stageL2Forest(wsID, metaEnvID, normPath, cleanSrc string, cleanFiles map[string]string, env prover.EnvironmentInfo, forest *prover.ProofForest) {
+	if s == nil || s.forestWB == nil || wsID == "" || wsID == OwnerSystem || normPath == "" {
+		return
+	}
+	raw, ok := marshalValidatedCacheForest(forest)
+	if !ok {
+		return
+	}
+	filesSig := ComputeWorkspaceForestSignature(metaEnvID, normPath, cleanSrc, cleanFiles)
+	envSig := ComputeWorkspaceForestEnvSignature(filesSig, env)
+	s.forestWB.Stage(wsID, ForestCacheEntry{
+		Path:            normPath,
+		FilesSignature:  filesSig,
+		EnvSignature:    envSig,
+		ExecutionPolicy: env.ExecutionPolicy,
+		Forest:          raw,
+	})
+}
+
+func (s *Server) tryReadLiveL2Forest(ctx context.Context, wsID, metaEnvID, normPath, cleanSrc string, cleanFiles map[string]string, canWrite bool, env prover.EnvironmentInfo) (*prover.ProofForest, bool) {
+	if s == nil || !s.useCache || s.forestWB == nil || wsID == "" || wsID == OwnerSystem || !env.Available {
+		return nil, false
+	}
+	// Preserve actor isolation for unrestricted environments: only the workspace owner reuses unrestricted L2 snapshots.
+	if env.ExecutionPolicy == prover.PolicyUnrestricted && !canWrite {
+		return nil, false
+	}
+	filesSig := ComputeWorkspaceForestSignature(metaEnvID, normPath, cleanSrc, cleanFiles)
+	envSig := ComputeWorkspaceForestEnvSignature(filesSig, env)
+	raw, ok, err := s.forestWB.ReadThrough(ctx, wsID, normPath, filesSig, envSig)
+	if err != nil || !ok || len(raw) == 0 {
+		return nil, false
+	}
+	var forest prover.ProofForest
+	if json.Unmarshal(raw, &forest) != nil {
+		return nil, false
+	}
+	return &forest, true
+}
+
+func (s *Server) elaborateSource(ctx context.Context, meta prover.DispatchContext, filename, source string, workspaceFiles map[string]string) (*prover.ProofForest, prover.EnvironmentInfo, bool, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, prover.EnvironmentInfo{}, false, err
+	}
+
+	spec := prover.LanguageForFilename(filename)
 	clean := spec.Codec.Strip(source)
 	sourceHash := prover.ComputeSourceHash(clean)
 
 	finalize := func(forest *prover.ProofForest, env prover.EnvironmentInfo) *prover.ProofForest {
-		if forest.EnvironmentID == "" && env.ID != "" && !strings.HasSuffix(env.ID, "-stub") {
-			forest.EnvironmentID = env.ID
-		}
-		if forest.Language == "" {
-			if env.Language != "" {
-				forest.Language = env.Language
-			} else {
-				forest.Language = spec.ID
-			}
-		}
-		if forest.FileExt == "" {
-			forest.FileExt = ext
-		}
-		forest.Filename = filename
-		forest.Source = clean
-		forest.SourceHash = sourceHash
-		if forest.EngineMode == "" {
-			forest.EngineMode = env.EngineMode
-		}
-		if forest.EngineVersion == "" {
-			forest.EngineVersion = env.EngineVersion
-		}
-		if forest.LeanVersion == "" && forest.Language == "lean4" && env.EngineVersion != "" {
-			forest.LeanVersion = env.EngineVersion
-		}
-		if forest.Trees == nil {
-			forest.Trees = []prover.DerivationTree{}
-		}
-		if forest.LemmaLinks == nil {
-			forest.LemmaLinks = []prover.LemmaLink{}
-		}
-		if forest.MetaLinks == nil {
-			forest.MetaLinks = []prover.MetaLink{}
-		}
-		return forest
+		return finalizeElaboratedForest(filename, clean, sourceHash, spec, env, forest)
 	}
 
 	ad, env, rErr := s.resolveEnvironmentForPrincipal(ctx, meta.EnvironmentID, filename)
 	if rErr != nil {
 		if errors.Is(rErr, ErrAuthRequired) {
-			return nil, false, rErr
+			return nil, prover.EnvironmentInfo{}, false, rErr
 		}
 		return finalize(&prover.ProofForest{
 			EnvironmentID: meta.EnvironmentID,
@@ -1251,7 +1407,7 @@ func (s *Server) elaborateSource(ctx context.Context, meta prover.DispatchContex
 				Severity: "error",
 				Message:  fmt.Sprintf("Selected prover environment %q is not available on this server; choose an active environment in the workspace menu.", meta.EnvironmentID),
 			}},
-		}, prover.EnvironmentInfo{Language: spec.ID, EngineMode: "no-kernel"}), false, nil
+		}, prover.EnvironmentInfo{Language: spec.ID, EngineMode: "no-kernel"}), prover.EnvironmentInfo{}, false, nil
 	}
 
 	if _, isStub := ad.(*prover.StubAdapter); isStub {
@@ -1262,22 +1418,22 @@ func (s *Server) elaborateSource(ctx context.Context, meta prover.DispatchContex
 			Files:       workspaceFiles,
 		})
 		if err != nil {
-			return nil, false, err
+			return nil, env, false, err
 		}
-		return finalize(f, env), false, nil
+		return finalize(f, env), env, false, nil
 	}
 
 	cacheKey := ""
 	if s.useCache && s.cache != nil && env.Available && env.ExecutionPolicy != prover.PolicyUnrestricted {
-		cacheKey = prover.BuildWorkspaceForestCacheKey(env.ID+":"+env.EngineMode, filename, clean, workspaceFiles)
+		cacheKey = prover.BuildWorkspaceForestCacheKey(env.ID+":"+env.EngineMode+":"+env.EngineVersion, filename, clean, workspaceFiles)
 		if cached := s.cache.Get(cacheKey); cached != nil {
-			return cached, true, nil
+			return cached, env, true, nil
 		}
 	}
 
 	release, qErr := s.queue.Acquire(ctx, meta.ActorKey)
 	if qErr != nil {
-		return nil, false, qErr
+		return nil, env, false, qErr
 	}
 
 	forest, execErr := ad.Elaborate(ctx, meta, prover.ElaborateInput{
@@ -1290,7 +1446,7 @@ func (s *Server) elaborateSource(ctx context.Context, meta prover.DispatchContex
 
 	if execErr != nil {
 		if errors.Is(execErr, context.Canceled) || errors.Is(execErr, context.DeadlineExceeded) || prover.IsDispatchRejection(execErr) {
-			return nil, false, execErr
+			return nil, env, false, execErr
 		}
 		engMode := env.EngineMode
 		if engMode == "" || errors.Is(execErr, prover.ErrToolchainNotFound) {
@@ -1304,42 +1460,42 @@ func (s *Server) elaborateSource(ctx context.Context, meta prover.DispatchContex
 				Severity: "error",
 				Message:  execErr.Error(),
 			}},
-		}, env), false, nil
+		}, env), env, false, nil
 	}
 
 	out := finalize(forest, env)
 	if cacheKey != "" {
 		s.cache.Put(cacheKey, out)
 	}
-	return out, true, nil
+	return out, env, true, nil
 }
 
-func (s *Server) mutateSource(ctx context.Context, meta prover.DispatchContext, req prover.MutateRequest, workspaceFiles map[string]string) (*prover.MutateResponse, error) {
+func (s *Server) mutateSource(ctx context.Context, meta prover.DispatchContext, req prover.MutateRequest, workspaceFiles map[string]string) (*prover.MutateResponse, prover.EnvironmentInfo, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return nil, prover.EnvironmentInfo{}, err
 	}
 
 	clean := prover.StripEmbeddedLayout(req.Filename, req.Source)
 	if strings.TrimSpace(req.SourceHash) != "" {
 		if req.SourceHash != prover.ComputeSourceHash(clean) {
-			return nil, prover.ErrStaleSourceHash
+			return nil, prover.EnvironmentInfo{}, prover.ErrStaleSourceHash
 		}
 	}
 
 	ad, env, rErr := s.resolveEnvironmentForPrincipal(ctx, meta.EnvironmentID, req.Filename)
 	if rErr != nil {
-		return nil, rErr
+		return nil, prover.EnvironmentInfo{}, rErr
 	}
 	if !env.Capabilities.Mutate {
-		return nil, fmt.Errorf("%w: %s", prover.ErrMutateUnsupported, env.DisplayName)
+		return nil, env, fmt.Errorf("%w: %s", prover.ErrMutateUnsupported, env.DisplayName)
 	}
 
 	release, qErr := s.queue.Acquire(ctx, meta.ActorKey)
 	if qErr != nil {
-		return nil, qErr
+		return nil, env, qErr
 	}
 
 	req.Source = clean
@@ -1350,19 +1506,32 @@ func (s *Server) mutateSource(ctx context.Context, meta prover.DispatchContext, 
 	})
 	release(execErr)
 	if execErr != nil {
-		return nil, execErr
+		return nil, env, execErr
 	}
 	if res == nil || res.Forest == nil {
-		return nil, prover.ErrWorkerUnavailable
+		return nil, env, prover.ErrWorkerUnavailable
 	}
-	if res.Forest.EnvironmentID == "" && env.ID != "" {
-		res.Forest.EnvironmentID = env.ID
+	spec := prover.LanguageForFilename(req.Filename)
+	cleanResSrc := spec.Codec.Strip(res.Forest.Source)
+	res.Forest = finalizeElaboratedForest(req.Filename, cleanResSrc, prover.ComputeSourceHash(cleanResSrc), spec, env, res.Forest)
+
+	postFiles := workspaceFiles
+	if len(res.UpdatedFiles) > 0 {
+		postFiles = make(map[string]string, len(workspaceFiles)+len(res.UpdatedFiles))
+		for k, v := range workspaceFiles {
+			postFiles[k] = v
+		}
+		for k, v := range res.UpdatedFiles {
+			if nk, nErr := prover.NormalizeSourceWorkspacePath(k); nErr == nil {
+				postFiles[nk] = prover.StripEmbeddedLayout(nk, v)
+			}
+		}
 	}
 	if s.useCache && s.cache != nil && env.Available && env.ExecutionPolicy != prover.PolicyUnrestricted {
-		cacheKey := prover.BuildWorkspaceForestCacheKey(env.ID+":"+env.EngineMode, req.Filename, res.Forest.Source, workspaceFiles)
+		cacheKey := prover.BuildWorkspaceForestCacheKey(env.ID+":"+env.EngineMode+":"+env.EngineVersion, req.Filename, res.Forest.Source, postFiles)
 		s.cache.Put(cacheKey, res.Forest)
 	}
-	return res, nil
+	return res, env, nil
 }
 
 func (s *Server) handleElaborate(w http.ResponseWriter, r *http.Request) {
@@ -1380,16 +1549,21 @@ func (s *Server) handleElaborate(w http.ResponseWriter, r *http.Request) {
 	if strings.TrimSpace(req.Filename) == "" {
 		req.Filename = prover.DefaultLeanFilename
 	}
+	if normFn, nErr := prover.NormalizeSourceWorkspacePath(req.Filename); nErr == nil {
+		req.Filename = normFn
+	}
 	wsID := strings.TrimSpace(req.WorkspaceID)
 	envID := strings.TrimSpace(req.EnvironmentID)
 	var wsFiles map[string]string
 	isOwnerWritable := false
+	canReadWs := false
 	var metaEnvID string
 	if wsID != "" {
 		meta, ok := s.authorizeWorkspaceAccess(w, r.Context(), p, wsID, false)
 		if !ok {
 			return
 		}
+		canReadWs = true
 		metaEnvID = meta.EnvironmentID
 		if envID == "" {
 			envID = meta.EnvironmentID
@@ -1402,24 +1576,30 @@ func (s *Server) handleElaborate(w http.ResponseWriter, r *http.Request) {
 		writeStoreError(w, mErr)
 		return
 	}
-	var diskCachePath, diskCacheSig string
-	if isOwnerWritable && wsID != "" && len(req.WorkspaceFiles) == 0 && s.store != nil && strings.TrimSpace(envID) == strings.TrimSpace(metaEnvID) {
-		if normPath, nErr := prover.NormalizeSourceWorkspacePath(req.Filename); nErr == nil {
-			if diskSrc, exists := wsFiles[normPath]; exists {
-				if prover.StripEmbeddedLayout(normPath, req.Source) == diskSrc {
-					diskCachePath = normPath
-					diskCacheSig = ComputeWorkspaceForestSignature(metaEnvID, normPath, diskSrc, wsFiles)
-				}
+	cleanReqSrc := prover.StripEmbeddedLayout(req.Filename, req.Source)
+	matchesPersistedDisk := canReadWs && wsID != "" && len(req.WorkspaceFiles) == 0 && strings.TrimSpace(envID) == strings.TrimSpace(metaEnvID)
+	if matchesPersistedDisk {
+		if diskSrc, exists := wsFiles[req.Filename]; !exists || cleanReqSrc != diskSrc {
+			matchesPersistedDisk = false
+		}
+	}
+	// For deterministic `proof-only` elaborations matching persisted workspace state, consult L2 cache on L1 miss.
+	if matchesPersistedDisk && s.useCache {
+		if _, envInfo, rErr := s.resolveEnvironmentForPrincipal(r.Context(), envID, req.Filename); rErr == nil && envInfo.Available && envInfo.ExecutionPolicy != prover.PolicyUnrestricted {
+			if l2Forest, ok := s.tryReadLiveL2Forest(r.Context(), wsID, metaEnvID, req.Filename, cleanReqSrc, wsFiles, isOwnerWritable, envInfo); ok {
+				writeJSON(w, http.StatusOK, l2Forest)
+				return
 			}
 		}
 	}
-	forest, cacheable, err := s.elaborateSource(r.Context(), s.dispatchContext(r, wsID, envID), req.Filename, req.Source, mergedFiles)
+
+	forest, resolvedEnv, cacheable, err := s.elaborateSource(r.Context(), s.dispatchContext(r, wsID, envID), req.Filename, req.Source, mergedFiles)
 	if err != nil {
 		writeDispatchOrMutateError(w, r, err)
 		return
 	}
-	if cacheable && diskCachePath != "" && forest != nil {
-		_ = s.store.WriteCachedWorkspaceForest(r.Context(), wsID, metaEnvID, diskCachePath, diskCacheSig, forest)
+	if cacheable && isOwnerWritable && matchesPersistedDisk && forest != nil {
+		s.stageL2Forest(wsID, metaEnvID, req.Filename, cleanReqSrc, wsFiles, resolvedEnv, forest)
 	}
 	if r.Context().Err() != nil {
 		return
@@ -1456,6 +1636,8 @@ func (s *Server) handleMutate(w http.ResponseWriter, r *http.Request) {
 		req.Filename = normPath
 		wsFiles = s.readDiskSources(r.Context(), wsID)
 		shouldPersist = CanWriteWorkspace(meta, p)
+	} else if normPath, nErr := prover.NormalizeSourceWorkspacePath(req.Filename); nErr == nil {
+		req.Filename = normPath
 	}
 	mergedFiles, mErr := mergePlaygroundOverlaySources(wsFiles, req.WorkspaceFiles, !shouldPersist)
 	if mErr != nil {
@@ -1463,7 +1645,7 @@ func (s *Server) handleMutate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	res, err := s.mutateSource(r.Context(), s.dispatchContext(r, wsID, envID), req, mergedFiles)
+	res, resolvedEnv, err := s.mutateSource(r.Context(), s.dispatchContext(r, wsID, envID), req, mergedFiles)
 	if err != nil {
 		writeDispatchOrMutateError(w, r, err)
 		return
@@ -1474,8 +1656,9 @@ func (s *Server) handleMutate(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if shouldPersist && s.store != nil && res.Forest != nil {
+		var updates []BatchFileUpdate
 		if len(res.UpdatedFiles) > 0 {
-			updates := make([]BatchFileUpdate, 0, len(res.UpdatedFiles))
+			updates = make([]BatchFileUpdate, 0, len(res.UpdatedFiles))
 			for pathKey, srcVal := range res.UpdatedFiles {
 				updates = append(updates, BatchFileUpdate{
 					Path:         pathKey,
@@ -1483,29 +1666,29 @@ func (s *Server) handleMutate(w http.ResponseWriter, r *http.Request) {
 					UpdateLayout: false,
 				})
 			}
-			if _, _, saveErr := s.store.SaveFiles(r.Context(), wsID, updates, req.Filename, true); saveErr != nil {
-				writeStoreError(w, saveErr)
-				return
-			}
 		} else {
-			if _, _, saveErr := s.store.SaveSourceOnly(r.Context(), wsID, req.Filename, res.Forest.Source, true); saveErr != nil {
-				writeStoreError(w, saveErr)
-				return
-			}
+			updates = []BatchFileUpdate{{
+				Path:         req.Filename,
+				Source:       res.Forest.Source,
+				UpdateLayout: false,
+			}}
 		}
+		savedSnap, _, saveErr := s.store.SaveFiles(r.Context(), wsID, updates, req.Filename, true)
+		if saveErr != nil {
+			writeStoreError(w, saveErr)
+			return
+		}
+		s.forestWB.InvalidateWorkspace(wsID)
 		res.Persisted = true
-		s.syncOwnerDisplay(r.Context(), wsID, p, nil)
-		if postMeta, ok, mErr := s.store.GetWorkspaceMeta(r.Context(), wsID); mErr == nil && ok && strings.TrimSpace(envID) == strings.TrimSpace(postMeta.EnvironmentID) {
-			postFiles := s.readDiskSources(r.Context(), wsID)
-			if diskSrc, exists := postFiles[req.Filename]; exists && prover.StripEmbeddedLayout(req.Filename, res.Forest.Source) == diskSrc {
-				sig := ComputeWorkspaceForestSignature(postMeta.EnvironmentID, req.Filename, diskSrc, postFiles)
-				_ = s.store.WriteCachedWorkspaceForest(r.Context(), wsID, postMeta.EnvironmentID, req.Filename, sig, res.Forest)
+		s.syncOwnerDisplay(r.Context(), wsID, p, savedSnap)
+		if savedSnap != nil && strings.TrimSpace(envID) == strings.TrimSpace(savedSnap.EnvironmentID) {
+			postFiles := SourceMapFromEntries(savedSnap.Files)
+			cleanMutSrc := prover.StripEmbeddedLayout(req.Filename, res.Forest.Source)
+			if diskSrc, exists := postFiles[req.Filename]; exists && cleanMutSrc == diskSrc {
+				s.stageL2Forest(wsID, savedSnap.EnvironmentID, req.Filename, diskSrc, postFiles, resolvedEnv, res.Forest)
 			}
-			if normVis, vErr := NormalizeVisibility(postMeta.Visibility); vErr == nil && normVis == VisibilityPublic {
-				if postSnap, lErr := s.store.LoadWorkspace(r.Context(), wsID); lErr == nil {
-					AnnotateSnapshotForPrincipal(postSnap, p)
-					s.warmPublicWorkspaceCache(r, postSnap)
-				}
+			if normVis, vErr := NormalizeVisibility(savedSnap.Visibility); vErr == nil && normVis == VisibilityPublic {
+				s.scheduleAsyncPublicWarmup(savedSnap, p)
 			}
 		}
 	}
@@ -1524,8 +1707,9 @@ func (s *Server) handleExport(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	baseName := filepath.Base(req.Filename)
-	if baseName == "." || baseName == "/" || baseName == "" {
+	slashName := strings.ReplaceAll(strings.TrimSpace(req.Filename), "\\", "/")
+	baseName := path.Base(slashName)
+	if baseName == "." || baseName == "/" || baseName == "" || strings.HasPrefix(baseName, ".") {
 		baseName = "ExportedProof.lean"
 	}
 	if !prover.HasSupportedExtension(baseName) {
@@ -1553,7 +1737,7 @@ func (s *Server) handleExport(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func (s *Server) elaborateSnapshotFile(r *http.Request, snap *WorkspaceSnapshot, preferredPath string) *prover.ProofForest {
+func (s *Server) elaborateSnapshotFile(r *http.Request, snap *WorkspaceSnapshot, preferredPath string, recordSkipped bool) *prover.ProofForest {
 	if snap == nil || len(snap.Files) == 0 {
 		return nil
 	}
@@ -1582,47 +1766,94 @@ func (s *Server) elaborateSnapshotFile(r *http.Request, snap *WorkspaceSnapshot,
 	}
 	wsMap := SourceMapFromEntries(snap.Files)
 	cleanSrc := prover.StripEmbeddedLayout(targetEntry.Path, targetEntry.Source)
-	var diskSig string
-	if snap.CanWrite && s.store != nil && snap.OwnerID != OwnerSystem {
-		diskSig = ComputeWorkspaceForestSignature(snap.EnvironmentID, targetEntry.Path, cleanSrc, wsMap)
+
+	if snap.ID != "" && snap.OwnerID != OwnerSystem && s.useCache {
+		if _, envInfo, rErr := s.resolveEnvironmentForPrincipal(r.Context(), snap.EnvironmentID, targetEntry.Path); rErr == nil && envInfo.Available {
+			if cachedForest, ok := s.tryReadLiveL2Forest(r.Context(), snap.ID, snap.EnvironmentID, targetEntry.Path, cleanSrc, wsMap, snap.CanWrite, envInfo); ok {
+				return cachedForest
+			}
+		}
 	}
-	forest, cacheable, err := s.elaborateSource(r.Context(), s.dispatchContext(r, snap.ID, snap.EnvironmentID), targetEntry.Path, targetEntry.Source, wsMap)
+
+	forest, resolvedEnv, cacheable, err := s.elaborateSource(r.Context(), s.dispatchContext(r, snap.ID, snap.EnvironmentID), targetEntry.Path, targetEntry.Source, wsMap)
 	if err != nil {
-		if !errors.Is(err, context.Canceled) {
+		if !errors.Is(err, context.Canceled) && recordSkipped {
 			snap.ElaborationSkipped = err.Error()
 		}
 		return nil
 	}
-	if cacheable && diskSig != "" && forest != nil {
-		_ = s.store.WriteCachedWorkspaceForest(r.Context(), snap.ID, snap.EnvironmentID, targetEntry.Path, diskSig, forest)
+	if cacheable && snap.CanWrite && snap.ID != "" && snap.OwnerID != OwnerSystem && forest != nil {
+		s.stageL2Forest(snap.ID, snap.EnvironmentID, targetEntry.Path, cleanSrc, wsMap, resolvedEnv, forest)
 	}
 	return forest
 }
 
 func (s *Server) elaborateActiveSnapshot(r *http.Request, snap *WorkspaceSnapshot) {
-	if forest := s.elaborateSnapshotFile(r, snap, ""); forest != nil {
+	if forest := s.elaborateSnapshotFile(r, snap, "", true); forest != nil {
 		snap.Forest = forest
 	}
 }
 
-func (s *Server) warmPublicWorkspaceCache(r *http.Request, snap *WorkspaceSnapshot) {
-	if snap == nil || !snap.CanWrite || snap.Visibility != VisibilityPublic || s.store == nil || snap.OwnerID == OwnerSystem {
+func (s *Server) warmPublicWorkspaceCacheSync(ctx context.Context, actorKey string, p Principal, snap *WorkspaceSnapshot, flushNow bool) {
+	if snap == nil || !snap.CanWrite || snap.Visibility != VisibilityPublic || s.forestWB == nil || snap.OwnerID == OwnerSystem {
 		return
 	}
+	wsMap := SourceMapFromEntries(snap.Files)
 	limit := len(snap.Files)
 	if limit > maxWarmPublicFiles {
 		limit = maxWarmPublicFiles
 	}
+	reqCtx := context.WithValue(ctx, principalContextKey{}, p)
 	for i := 0; i < limit; i++ {
-		if r.Context().Err() != nil {
+		if reqCtx.Err() != nil {
 			return
 		}
-		p := snap.Files[i].Path
-		if _, ok, _ := s.store.ReadCachedWorkspaceForest(r.Context(), snap.ID, p); ok {
+		f := snap.Files[i]
+		cleanSrc := prover.StripEmbeddedLayout(f.Path, f.Source)
+		filesSig := ComputeWorkspaceForestSignature(snap.EnvironmentID, f.Path, cleanSrc, wsMap)
+		if _, ok, _ := s.forestWB.ReadThrough(reqCtx, snap.ID, f.Path, filesSig, ""); ok {
 			continue
 		}
-		_ = s.elaborateSnapshotFile(r, snap, p)
+		dMeta := prover.DispatchContext{
+			ActorKey:      actorKey,
+			WorkspaceID:   snap.ID,
+			EnvironmentID: snap.EnvironmentID,
+		}
+		forest, resolvedEnv, cacheable, err := s.elaborateSource(reqCtx, dMeta, f.Path, f.Source, wsMap)
+		if err == nil && cacheable && forest != nil {
+			s.stageL2Forest(snap.ID, snap.EnvironmentID, f.Path, cleanSrc, wsMap, resolvedEnv, forest)
+		}
 	}
+	if flushNow {
+		_ = s.forestWB.FlushWorkspace(reqCtx, snap.ID)
+	}
+}
+
+func (s *Server) scheduleAsyncPublicWarmup(snap *WorkspaceSnapshot, p Principal) {
+	if s == nil || snap == nil || !snap.CanWrite || snap.Visibility != VisibilityPublic || s.forestWB == nil || snap.OwnerID == OwnerSystem || len(snap.Files) <= 1 {
+		return
+	}
+	s.warmMu.Lock()
+	baseCtx := s.warmCtx
+	if baseCtx == nil || baseCtx.Err() != nil {
+		s.warmMu.Unlock()
+		return
+	}
+	cp := cloneWorkspaceSnapshot(*snap)
+	cp.CanWrite = true
+	s.warmWg.Add(1)
+	s.warmMu.Unlock()
+
+	actorKey := "user:" + p.UserID
+	if p.UserID == "" {
+		actorKey = "ip:loopback"
+	}
+	go func() {
+		defer s.warmWg.Done()
+		warmCtx, cancel := context.WithTimeout(baseCtx, 45*time.Second)
+		defer cancel()
+		s.warmPublicWorkspaceCacheSync(warmCtx, actorKey, p, cp, false)
+	}()
 }
 
 func (s *Server) syncOwnerDisplay(ctx context.Context, wsID string, p Principal, snap *WorkspaceSnapshot) {
@@ -1832,8 +2063,11 @@ func (s *Server) handleGetWorkspace(w http.ResponseWriter, r *http.Request) {
 		s.touchUserRecentWorkspace(r.Context(), p, snap.ID)
 	}
 	if !p.CanExecute {
-		if shouldElaborateWorkspaceQuery(r) && snap.ActiveFile != "" {
-			if rawForest, ok, cErr := s.store.ReadCachedWorkspaceForest(r.Context(), wsID, snap.ActiveFile); cErr == nil && ok {
+		if shouldElaborateWorkspaceQuery(r) && snap.ActiveFile != "" && s.forestWB != nil {
+			wsMap := SourceMapFromEntries(snap.Files)
+			cleanSrc := prover.StripEmbeddedLayout(snap.ActiveFile, wsMap[snap.ActiveFile])
+			filesSig := ComputeWorkspaceForestSignature(snap.EnvironmentID, snap.ActiveFile, cleanSrc, wsMap)
+			if rawForest, ok, cErr := s.forestWB.ReadThrough(r.Context(), wsID, snap.ActiveFile, filesSig, ""); cErr == nil && ok {
 				writeJSON(w, http.StatusOK, struct {
 					*WorkspaceSnapshot
 					Forest json.RawMessage `json:"forest,omitempty"`
@@ -1875,12 +2109,22 @@ func (s *Server) handleUpdateWorkspace(w http.ResponseWriter, r *http.Request) {
 		writeStoreError(w, err)
 		return
 	}
+	if req.EnvironmentID != nil {
+		s.forestWB.InvalidateWorkspace(wsID)
+	}
 	s.annotateWriteSnapshot(r.Context(), snap, p)
 	if req.Elaborate {
 		s.elaborateActiveSnapshot(r, snap)
 	}
 	if snap.Visibility == VisibilityPublic {
-		s.warmPublicWorkspaceCache(r, snap)
+		// When explicitly publishing (`visibility` present in PATCH), warm & flush immediately so static public
+		// readers see all files on disk right away; otherwise refresh asynchronously.
+		if strings.TrimSpace(req.Visibility) != "" {
+			actorKey := s.dispatchContext(r, wsID, snap.EnvironmentID).ActorKey
+			s.warmPublicWorkspaceCacheSync(r.Context(), actorKey, p, snap, true)
+		} else {
+			s.scheduleAsyncPublicWarmup(snap, p)
+		}
 	}
 	writeJSON(w, http.StatusOK, snap)
 }
@@ -1888,10 +2132,12 @@ func (s *Server) handleUpdateWorkspace(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleDeleteWorkspace(w http.ResponseWriter, r *http.Request) {
 	p := principalFromContext(r.Context())
 	wsID := r.PathValue("ws")
+	s.forestWB.InvalidateWorkspace(wsID)
 	if err := s.store.DeleteWorkspace(r.Context(), wsID); err != nil {
 		writeStoreError(w, err)
 		return
 	}
+	s.forestWB.InvalidateWorkspace(wsID)
 	if s.vcsBroker != nil {
 		_ = s.vcsBroker.DeleteWorkspaceSecrets(r.Context(), wsID)
 	}
@@ -1915,6 +2161,7 @@ func (s *Server) saveBatchAndElaborate(r *http.Request, wsID string, updates []B
 	if err != nil {
 		return nil, nil, nil, err
 	}
+	s.forestWB.InvalidateWorkspace(wsID)
 	s.annotateWriteSnapshot(r.Context(), snap, p)
 	var forest *prover.ProofForest
 	if elaborate && len(snap.Files) > 0 {
@@ -1924,10 +2171,13 @@ func (s *Server) saveBatchAndElaborate(r *http.Request, wsID string, updates []B
 				targetPath = normTarget
 			}
 		}
-		forest = s.elaborateSnapshotFile(r, snap, targetPath)
+		forest = s.elaborateSnapshotFile(r, snap, targetPath, true)
 	}
 	if elaborate && snap.Visibility == VisibilityPublic {
-		s.warmPublicWorkspaceCache(r, snap)
+		// Stage sibling public files into the in-memory write-behind buffer (zero synchronous disk writes per save,
+		// instant Read-Your-Own-Writes for static public readers, and zero pollution of `snap.ElaborationSkipped`).
+		actorKey := s.dispatchContext(r, wsID, snap.EnvironmentID).ActorKey
+		s.warmPublicWorkspaceCacheSync(r.Context(), actorKey, p, snap, false)
 	}
 	return snap, savedPaths, forest, nil
 }
@@ -1974,10 +2224,11 @@ func (s *Server) handleRenameWorkspaceEntry(w http.ResponseWriter, r *http.Reque
 		writeStoreError(w, err)
 		return
 	}
+	s.forestWB.InvalidateWorkspace(wsID)
 	s.annotateWriteSnapshot(r.Context(), snap, p)
 	s.elaborateActiveSnapshot(r, snap)
 	if snap.Visibility == VisibilityPublic {
-		s.warmPublicWorkspaceCache(r, snap)
+		s.scheduleAsyncPublicWarmup(snap, p)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"newPath":   newPath,
@@ -1998,10 +2249,11 @@ func (s *Server) handleDeleteWorkspaceEntry(w http.ResponseWriter, r *http.Reque
 		writeStoreError(w, err)
 		return
 	}
+	s.forestWB.InvalidateWorkspace(wsID)
 	s.annotateWriteSnapshot(r.Context(), snap, p)
 	s.elaborateActiveSnapshot(r, snap)
 	if snap.Visibility == VisibilityPublic {
-		s.warmPublicWorkspaceCache(r, snap)
+		s.scheduleAsyncPublicWarmup(snap, p)
 	}
 	writeJSON(w, http.StatusOK, snap)
 }
@@ -2024,14 +2276,35 @@ func readBoundedStream(w http.ResponseWriter, reader io.Reader, badMsg string) (
 	return data, true
 }
 
-func (s *Server) finalizeWorkspaceImport(w http.ResponseWriter, r *http.Request, p Principal, customTitle, cleanTarget, preferredActive string, entries []WorkspaceFileEntry) {
+func resolveImportedActivePath(preferred string, entries []WorkspaceFileEntry) string {
+	pref := strings.TrimSpace(preferred)
+	if pref == "" || len(entries) == 0 {
+		return ""
+	}
+	if norm, err := prover.NormalizeSourceWorkspacePath(pref); err == nil {
+		if containsFilePath(entries, norm) {
+			return norm
+		}
+		// Match after root-folder stripping (e.g. `RepoRoot/Sub/A.lean` -> `Sub/A.lean`)
+		for _, ent := range entries {
+			if strings.HasSuffix(norm, "/"+ent.Path) {
+				return ent.Path
+			}
+		}
+	}
+	return ""
+}
+
+func (s *Server) finalizeWorkspaceImport(w http.ResponseWriter, r *http.Request, p Principal, customTitle, cleanTarget, preferredActive string, envID *string, entries []WorkspaceFileEntry) {
 	snap, err := s.store.ImportEntries(r.Context(), p.UserID, customTitle, cleanTarget, entries)
 	if err != nil {
 		writeStoreError(w, err)
 		return
 	}
-	if cleanTarget == "" && strings.TrimSpace(preferredActive) != "" {
-		if updated, uErr := s.store.UpdateWorkspaceMeta(r.Context(), snap.ID, "", preferredActive, ""); uErr == nil && updated != nil {
+	s.forestWB.InvalidateWorkspace(snap.ID)
+	resolvedActive := resolveImportedActivePath(preferredActive, snap.Files)
+	if resolvedActive != "" || envID != nil {
+		if updated, uErr := s.store.UpdateWorkspaceMetaWithEnvironment(r.Context(), snap.ID, "", resolvedActive, "", envID); uErr == nil && updated != nil {
 			snap = updated
 		}
 	}
@@ -2041,7 +2314,7 @@ func (s *Server) finalizeWorkspaceImport(w http.ResponseWriter, r *http.Request,
 	}
 	s.elaborateActiveSnapshot(r, snap)
 	if snap.Visibility == VisibilityPublic {
-		s.warmPublicWorkspaceCache(r, snap)
+		s.scheduleAsyncPublicWarmup(snap, p)
 	}
 	writeJSON(w, http.StatusCreated, snap)
 }
@@ -2052,6 +2325,11 @@ func (s *Server) handleImportWorkspace(w http.ResponseWriter, r *http.Request) {
 	queryTargetWs := strings.TrimSpace(r.URL.Query().Get("targetWs"))
 	targetWs := queryTargetWs
 	customTitle := strings.TrimSpace(r.URL.Query().Get("title"))
+	queryEnv := strings.TrimSpace(r.URL.Query().Get("environmentId"))
+	var envPtr *string
+	if queryEnv != "" {
+		envPtr = &queryEnv
+	}
 	if targetWs != "" {
 		if _, ok := s.authorizeWorkspaceAccess(w, r.Context(), p, targetWs, true); !ok {
 			return
@@ -2071,13 +2349,14 @@ func (s *Server) handleImportWorkspace(w http.ResponseWriter, r *http.Request) {
 		if customTitle == "" {
 			customTitle = suggestedTitle
 		}
-		s.finalizeWorkspaceImport(w, r, p, customTitle, targetWs, "", entries)
+		s.finalizeWorkspaceImport(w, r, p, customTitle, targetWs, "", envPtr, entries)
 		return
 	}
 
 	var req struct {
 		Title             string          `json:"title"`
 		TargetWorkspaceID string          `json:"targetWorkspaceId,omitempty"`
+		EnvironmentID     *string         `json:"environmentId,omitempty"`
 		ActiveFile        string          `json:"activeFile,omitempty"`
 		PreservePaths     bool            `json:"preservePaths,omitempty"`
 		Files             []RawUploadFile `json:"files"`
@@ -2093,6 +2372,9 @@ func (s *Server) handleImportWorkspace(w http.ResponseWriter, r *http.Request) {
 		}
 		targetWs = bodyTarget
 	}
+	if req.EnvironmentID != nil {
+		envPtr = req.EnvironmentID
+	}
 	if req.Title != "" {
 		customTitle = req.Title
 	}
@@ -2104,7 +2386,7 @@ func (s *Server) handleImportWorkspace(w http.ResponseWriter, r *http.Request) {
 	if customTitle == "" {
 		customTitle = suggestedTitle
 	}
-	s.finalizeWorkspaceImport(w, r, p, customTitle, targetWs, req.ActiveFile, entries)
+	s.finalizeWorkspaceImport(w, r, p, customTitle, targetWs, req.ActiveFile, envPtr, entries)
 }
 
 func (s *Server) handleExportWorkspaceZip(w http.ResponseWriter, r *http.Request) {

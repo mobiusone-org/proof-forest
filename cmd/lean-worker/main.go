@@ -8,7 +8,9 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"os/signal"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/mobiusone-org/proof-forest/internal/lean"
@@ -104,7 +106,20 @@ func main() {
 		WriteTimeout:      lean.RecommendedHTTPWriteTimeout(),
 		IdleTimeout:       120 * time.Second,
 	}
+	defer lean.ShutdownWorkerPool()
+
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
+	go func() {
+		<-sigCh
+		shutCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		_ = httpSrv.Shutdown(shutCtx)
+		lean.ShutdownWorkerPool()
+	}()
+
 	if err := httpSrv.Serve(ln); err != nil && err != http.ErrServerClosed {
+		lean.ShutdownWorkerPool()
 		log.Fatalf("lean-worker server error: %v", err)
 	}
 }

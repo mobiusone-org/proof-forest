@@ -34,7 +34,7 @@ func (f funcAdapter) Info(_ context.Context) prover.WorkerInfoResponse {
 		Environment: prover.EnvironmentInfo{
 			ID:              "lean4-proof-only",
 			Language:        "lean4",
-			DisplayName:     "Lean 4.36.0 (Proof-Only)",
+			DisplayName:     "Lean 4.36.0",
 			EngineVersion:   "Lean 4.36.0",
 			EngineMode:      "lean4-proof-only",
 			Extensions:      []string{".lean"},

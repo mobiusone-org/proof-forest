@@ -32,7 +32,7 @@ func (stubEmbedAdapter) Info(_ context.Context) pf.WorkerInfoResponse {
 		Environment: pf.EnvironmentInfo{
 			ID:              "lean4-proof-only",
 			Language:        "lean4",
-			DisplayName:     "Lean 4 (Proof-Only)",
+			DisplayName:     "Lean 4",
 			EngineMode:      "lean4-proof-only",
 			Extensions:      []string{".lean"},
 			ExecutionPolicy: pf.PolicyProofOnly,

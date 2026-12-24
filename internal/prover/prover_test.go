@@ -67,7 +67,7 @@ func TestRegistryMultiEnvironmentGroupingPolicyAndConformance(t *testing.T) {
 				Environment: EnvironmentInfo{
 					ID:              "lean4-4.36.0-std",
 					Language:        "lean4",
-					DisplayName:     "Lean 4.36.0 (Std)",
+					DisplayName:     "Lean 4.36.0",
 					EngineVersion:   "Lean 4.36.0",
 					EngineMode:      "lean4-proof-only",
 					Extensions:      []string{".lean"},
@@ -84,7 +84,7 @@ func TestRegistryMultiEnvironmentGroupingPolicyAndConformance(t *testing.T) {
 				Environment: EnvironmentInfo{
 					ID:              "lean4-4.36.0-mathlib",
 					Language:        "lean4",
-					DisplayName:     "Lean 4.36.0 (Mathlib)",
+					DisplayName:     "Lean 4.36.0",
 					EngineVersion:   "Lean 4.36.0",
 					EngineMode:      "lean4-kernel",
 					Extensions:      []string{".lean"},
@@ -156,7 +156,7 @@ func TestRegistryMultiEnvironmentGroupingPolicyAndConformance(t *testing.T) {
 		env: EnvironmentInfo{
 			ID:              "rocq-tier1-mock",
 			Language:        "rocq",
-			DisplayName:     "Rocq Mock (Tier 1)",
+			DisplayName:     "Rocq 9.0",
 			EngineMode:      "rocq-check",
 			Extensions:      []string{".v"},
 			ExecutionPolicy: PolicyProofOnly,
@@ -386,7 +386,7 @@ func TestWorkerHTTPActorHeaderPropagationAndTrailingJSONRejection(t *testing.T) 
 			Environment: EnvironmentInfo{
 				ID:              "lean4-full",
 				Language:        "lean4",
-				DisplayName:     "Lean 4 Full",
+				DisplayName:     "Lean 4",
 				EngineMode:      "lean4-kernel",
 				Extensions:      []string{".lean"},
 				ExecutionPolicy: PolicyUnrestricted,
@@ -511,5 +511,106 @@ func TestRegistryCanonicalVersionAndProfileOrdering(t *testing.T) {
 	}
 	if cmp := compareVersionSegmentsDesc(parseFirstNumericVersion("lean4-4.100.0"), parseFirstNumericVersion("lean4-4.37.1")); cmp >= 0 {
 		t.Fatalf("expected 4.100.0 to sort before 4.37.1, got cmp=%d", cmp)
+	}
+}
+
+func TestEnvironmentDisplayNameCanonicalContract(t *testing.T) {
+	for _, valid := range []string{"Lean 4.37.1", "Lean 4", "Rocq 9.0", "Isabelle"} {
+		if err := ValidateEnvironmentDisplayName(valid); err != nil {
+			t.Fatalf("expected %q to be a valid base DisplayName, got %v", valid, err)
+		}
+	}
+	for _, invalid := range []string{
+		"",
+		"Lean 4 (Proof-Only)",
+		"Lean 4.37.1 (Mathlib)",
+		"Lean 4 + Mathlib",
+		"Lean 4.37.1 · Full",
+		"Lean 4 Full",
+		"Lean 4.36.0 (Std)",
+		"Rocq (Source Only)",
+		"Lean 4.36.0 (Offline)",
+	} {
+		if err := ValidateEnvironmentDisplayName(invalid); err == nil {
+			t.Fatalf("expected non-canonical DisplayName %q to be rejected", invalid)
+		}
+	}
+
+	for _, spec := range RegisteredLanguages() {
+		stubEnv := NewStubAdapter(spec).Info(context.Background()).Environment
+		if err := ValidateEnvironmentDisplayName(stubEnv.DisplayName); err != nil {
+			t.Fatalf("StubAdapter(%s) emitted non-canonical DisplayName: %v", spec.ID, err)
+		}
+	}
+
+	cases := []struct {
+		env           EnvironmentInfo
+		wantVariant   string
+		wantQualified string
+	}{
+		{
+			env: EnvironmentInfo{
+				ID:              "lean4-4.37.1-proof-only",
+				Language:        "lean4",
+				DisplayName:     "Lean 4.37.1",
+				ExecutionPolicy: PolicyProofOnly,
+			},
+			wantVariant:   "",
+			wantQualified: "Lean 4.37.1",
+		},
+		{
+			env: EnvironmentInfo{
+				ID:              "lean4-4.37.1-full",
+				Language:        "lean4",
+				DisplayName:     "Lean 4.37.1",
+				ExecutionPolicy: PolicyUnrestricted,
+			},
+			wantVariant:   "Full",
+			wantQualified: "Lean 4.37.1 · Full",
+		},
+		{
+			env: EnvironmentInfo{
+				ID:              "lean4-4.37.1-mathlib",
+				Language:        "lean4",
+				DisplayName:     "Lean 4.37.1",
+				ExecutionPolicy: PolicyUnrestricted,
+			},
+			wantVariant:   "Mathlib",
+			wantQualified: "Lean 4.37.1 · Mathlib",
+		},
+		{
+			env: EnvironmentInfo{
+				ID:              "rocq-9.0",
+				Language:        "rocq",
+				DisplayName:     "Rocq 9.0",
+				ExecutionPolicy: PolicyUnrestricted,
+			},
+			wantVariant:   "",
+			wantQualified: "Rocq 9.0",
+		},
+		{
+			env: EnvironmentInfo{
+				ID:              "lean4_mathlib",
+				Language:        "lean4",
+				ExecutionPolicy: PolicyUnrestricted,
+			},
+			wantVariant:   "Mathlib",
+			wantQualified: "Lean 4 · Mathlib",
+		},
+		{
+			env: EnvironmentInfo{
+				ID: "lean4-4.37.1-mathlib",
+			},
+			wantVariant:   "Mathlib",
+			wantQualified: "lean4-4.37.1-mathlib",
+		},
+	}
+	for _, tc := range cases {
+		if got := tc.env.VariantLabel(); got != tc.wantVariant {
+			t.Fatalf("%s VariantLabel() = %q, want %q", tc.env.ID, got, tc.wantVariant)
+		}
+		if got := tc.env.QualifiedDisplayName(); got != tc.wantQualified {
+			t.Fatalf("%s QualifiedDisplayName() = %q, want %q", tc.env.ID, got, tc.wantQualified)
+		}
 	}
 }

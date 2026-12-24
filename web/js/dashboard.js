@@ -426,8 +426,8 @@ export class WorkspaceDashboardController {
       const envObj = this.ws.getEnvironmentById(item.environmentId);
       const envChip = document.createElement('span');
       envChip.className = 'ws-chip';
-      const info = typeof this.describeEnv === 'function'
-        ? this.describeEnv(envObj || { id: item.environmentId, displayName: item.environmentId })
+      const info = envObj && typeof this.describeEnv === 'function'
+        ? this.describeEnv(envObj)
         : { label: item.environmentId, tone: '' };
       envChip.textContent = info.label;
       if (info.tone) {

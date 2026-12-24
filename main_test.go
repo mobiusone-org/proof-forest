@@ -51,7 +51,7 @@ func (stubAdapter) Info(_ context.Context) prover.WorkerInfoResponse {
 		Environment: prover.EnvironmentInfo{
 			ID:              "lean4-proof-only",
 			Language:        "lean4",
-			DisplayName:     "Lean 4 (Proof-Only)",
+			DisplayName:     "Lean 4",
 			EngineMode:      "lean4-proof-only",
 			Extensions:      []string{".lean"},
 			ExecutionPolicy: prover.PolicyProofOnly,
@@ -1057,6 +1057,7 @@ func TestUIExtensibilityFrontendContracts(t *testing.T) {
 		"fillGitCloneForm:",
 		"applyTactic:",
 		"insertSourceText:",
+		"prepareForNavigation:",
 	} {
 		if !strings.Contains(eStr, token) {
 			t.Fatalf("expected web/js/extension.js to contain %s", token)
@@ -1072,6 +1073,9 @@ func TestUIExtensibilityFrontendContracts(t *testing.T) {
 		"export function validateSameOriginRelativePath(",
 		"export function sanitizeActionUrl(",
 		"export function renderActionableErrorBanner(",
+		"out['Accept'] = 'application/json'",
+		"out['X-Requested-With'] = 'XMLHttpRequest'",
+		"code: 'auth_session_expired'",
 		"this.actionLabel =",
 		"this.actionUrl =",
 		"this.details =",
@@ -1090,6 +1094,8 @@ func TestUIExtensibilityFrontendContracts(t *testing.T) {
 		"new ExtensionHost(",
 		"document.querySelector('dialog[open]')",
 		"environment:restricted",
+		"prepareForNavigation:",
+		"ws.shouldPreventBeforeUnload()",
 		"allowManualGitCredentials",
 		"allowPrivateVisibility",
 		"allowMembersVisibility",

@@ -306,12 +306,13 @@ const (
 )
 
 var (
-	NewRegistry                  = prover.NewRegistry
-	ProbeWorkerInfo              = prover.ProbeWorkerInfo
-	ParseWorkerURLList           = prover.ParseWorkerURLList
-	NewWorkerHTTPHandler         = prover.NewWorkerHTTPHandler
-	NewRemotePoolAdapter         = prover.NewRemotePoolAdapter
-	RegisteredLanguages          = prover.RegisteredLanguages
+	NewRegistry                    = prover.NewRegistry
+	ProbeWorkerInfo                = prover.ProbeWorkerInfo
+	ParseWorkerURLList             = prover.ParseWorkerURLList
+	NewWorkerHTTPHandler           = prover.NewWorkerHTTPHandler
+	NewRemotePoolAdapter           = prover.NewRemotePoolAdapter
+	ValidateEnvironmentDisplayName = prover.ValidateEnvironmentDisplayName
+	RegisteredLanguages            = prover.RegisteredLanguages
 	LanguageByID                 = prover.LanguageByID
 	LanguageForFilename          = prover.LanguageForFilename
 	ComputeSourceHash            = prover.ComputeSourceHash

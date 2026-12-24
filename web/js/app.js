@@ -488,14 +488,18 @@ let dashboardCtl = null;
 let tutorialCtl = null;
 let extensionHost = null;
 
-function prepareForSignInNav() {
-  ws.flushBrowserDraftSync();
+function saveLastWorkspaceForNav() {
   const pendingWs = new URLSearchParams(window.location.search).get('ws') || ws.current.id || '';
   if (pendingWs) {
     try {
       localStorage.setItem(STORAGE_KEYS.lastWorkspaceId, pendingWs);
     } catch {}
   }
+}
+
+function prepareForSignInNav() {
+  ws.markIntentionalNavigation();
+  saveLastWorkspaceForNav();
 }
 
 function dismissGlobalErrorBanner() {
@@ -833,12 +837,30 @@ const ws = new WorkspaceController({
   },
 
   onSaveError(err) {
-    if (err?.status === 404) return;
-    if (err?.status === 401 && ws.isDraftPersistedInStorage) {
-      announceStatus('Save failed (session expired) — unsaved edits are backed up in this browser; sign in again to save.');
+    if (!err || err.handled || err.status === 404) return;
+    if (err.status === 401 && ws.isDraftPersistedInStorage) {
+      const msg =
+        'Save failed (session expired) — unsaved edits are backed up in this browser; reload or sign in to save.';
+      if (err.actionUrl && err.actionLabel) {
+        reportClientError({
+          message: msg,
+          actionUrl: err.actionUrl,
+          actionLabel: err.actionLabel,
+          actionExternal: err.actionExternal,
+          handled: err.handled,
+        });
+      } else {
+        announceStatus(msg);
+      }
       return;
     }
     reportClientError(err, 'Save failed');
+  },
+
+  onElaborateError(err) {
+    if (err && typeof err === 'object' && !err.handled && err.actionUrl && err.actionLabel) {
+      reportClientError(err);
+    }
   },
 });
 
@@ -1098,11 +1120,7 @@ async function init() {
   });
 
   window.addEventListener('beforeunload', (e) => {
-    ws.flushBrowserDraftSync();
-    if (
-      (ws.canWriteCurrent && ws.hasAnyUnsaved()) ||
-      (!ws.canWriteCurrent && ws.hasUnsavedPlaygroundEdits() && !ws.isDraftPersistedInStorage)
-    ) {
+    if (ws.shouldPreventBeforeUnload()) {
       e.preventDefault();
     }
   });
@@ -1213,6 +1231,11 @@ async function init() {
         sourceStudio.replaceRangeUndoable(selStart, selEnd, str);
         return true;
       },
+      prepareForNavigation: ({ flushServerSave = true } = {}) =>
+        ws.prepareForNavigation({
+          flushServerSave,
+          onBeforeNavigate: saveLastWorkspaceForNav,
+        }),
     },
   });
 
@@ -4148,9 +4171,8 @@ function wireFileExplorerAndCloudMenu() {
   });
 
   proverPopover?.addEventListener('toggle', (e) => {
-    if (e.newState === 'closed' && proverPopNote) {
-      proverPopNote.hidden = true;
-      proverPopNote.textContent = '';
+    if (e.newState === 'closed') {
+      renderActionableErrorBanner(proverPopNote, '');
     }
   });
 
@@ -4163,23 +4185,29 @@ function wireFileExplorerAndCloudMenu() {
     if (candidateEnv?.restricted) {
       const restrictionMsg =
         (typeof candidateEnv.restrictionMessage === 'string' && candidateEnv.restrictionMessage.trim()) ||
-        `${formatCleanProverName(candidateEnv)} is restricted for this session.`;
+        `${describeProverEnvironmentDisplay(candidateEnv).label} is restricted for this session.`;
       const res = extensionHost?.emit('environment:restricted', { environment: candidateEnv });
       if (res?.handled) {
         hidePopoverSafe(proverPopover);
         return;
       }
-      if (proverPopNote) {
-        proverPopNote.textContent = restrictionMsg;
-        proverPopNote.hidden = false;
-      }
+      const loginUrl = !ws.session.authenticated ? (ws.session.authLoginUrl || '') : '';
+      renderActionableErrorBanner(
+        proverPopNote,
+        loginUrl
+          ? {
+              message: restrictionMsg,
+              actionLabel: 'Sign in',
+              actionUrl: loginUrl,
+              actionExternal: false,
+            }
+          : restrictionMsg,
+        { onBeforeNavigate: prepareForSignInNav },
+      );
       announceStatus(restrictionMsg);
       return;
     }
-    if (proverPopNote) {
-      proverPopNote.hidden = true;
-      proverPopNote.textContent = '';
-    }
+    renderActionableErrorBanner(proverPopNote, '');
     hidePopoverSafe(proverPopover);
     try {
       const changed = await ws.setEnvironment(nextEnvId);
@@ -4589,6 +4617,7 @@ function canMutateCurrentEnvironment() {
   if (!ws.session.canExecute) return false;
   if (state.forest?.engineMode === 'no-kernel') return false;
   const env = resolveActiveProverEnvironment(state.forest);
+  if (env?.restricted) return false;
   if (env && env.capabilities && env.capabilities.mutate === false) {
     return false;
   }
@@ -4598,13 +4627,16 @@ function canMutateCurrentEnvironment() {
 function syncBoardMutationControls() {
   const canExec = Boolean(ws.session.canExecute);
   const canMut = canMutateCurrentEnvironment();
+  const activeEnv = resolveActiveProverEnvironment(state.forest);
   if (btnNewTheorem) {
     btnNewTheorem.disabled = !canMut;
     btnNewTheorem.title = !canExec
       ? 'Sign in to add or edit theorems'
       : canMut
         ? ''
-        : 'Interactive whiteboard proof construction is not supported by this prover environment';
+        : activeEnv?.restricted
+          ? (activeEnv.restrictionMessage || 'Selected prover environment is restricted')
+          : 'Interactive whiteboard proof construction is not supported by this prover environment';
   }
   if (btnAddNote) {
     btnAddNote.disabled = !canExec;
@@ -4614,22 +4646,34 @@ function syncBoardMutationControls() {
   }
 }
 
+function hasEnvIdToken(id, token) {
+  return String(id || '')
+    .toLowerCase()
+    .split(/[^a-z0-9]+/)
+    .includes(token);
+}
+
 function isMathlibEnvironment(env) {
-  return /\bmathlib\b/i.test(String(env?.id || '')) || /\bmathlib\b/i.test(String(env?.displayName || ''));
+  return hasEnvIdToken(env?.id, 'mathlib');
 }
 
 function describeProverEnvironmentDisplay(env, { includeProofOnlySuffix = false, fallbackVersion = '' } = {}) {
-  const rawId = String(env?.id || env?.displayName || '');
-  const baseLabel = formatCleanProverName(env, fallbackVersion) || rawId;
+  const baseLabel = formatCleanProverName(env, fallbackVersion);
+  if (!env?.displayName && !env?.engineVersion && !fallbackVersion && !env?.language) {
+    return { label: baseLabel, tone: '' };
+  }
   if (isMathlibEnvironment(env)) {
     return {
-      label: /\bmathlib\b/i.test(baseLabel) ? baseLabel : `${baseLabel} · Mathlib`,
+      label: `${baseLabel} · Mathlib`,
       tone: 'violet',
     };
   }
-  if (env?.executionPolicy === 'unrestricted' || /\bfull\b/i.test(rawId)) {
+  if (
+    (env?.executionPolicy === 'unrestricted' && (!env?.language || env.language === 'lean4')) ||
+    hasEnvIdToken(env?.id, 'full')
+  ) {
     return {
-      label: /\bfull\b/i.test(baseLabel) ? baseLabel : `${baseLabel} · Full`,
+      label: `${baseLabel} · Full`,
       tone: 'amber',
     };
   }
@@ -4673,13 +4717,8 @@ function describeEnvironmentPolicyBadge(env, { canExecute = true, missingSelecte
 }
 
 function formatCleanProverName(env, fallbackVersion = '') {
-  const stripPolicy = (raw) =>
-    String(raw || '')
-      .replace(/\s*\((?:proof[- ]only|full(?:\s+kernel)?|mathlib)\)\s*$/i, '')
-      .replace(/\s*[·+]\s*(?:proof[- ]only|full(?:\s+kernel)?|mathlib)\s*$/i, '')
-      .trim();
   const normalizeVer = (raw) => {
-    const cleaned = stripPolicy(raw);
+    const cleaned = String(raw || '').trim();
     if (!cleaned) return '';
     const m = cleaned.match(/version\s+([0-9]+\.[0-9]+(?:\.[0-9]+)?(?:-[A-Za-z0-9.]+)?)/i);
     if (m) return `Lean ${m[1]}`;
@@ -4690,7 +4729,7 @@ function formatCleanProverName(env, fallbackVersion = '') {
   const fromVer = normalizeVer(fallbackVersion || env?.engineVersion);
   if (fromVer) return fromVer;
   if (env?.language === 'lean4') return 'Lean 4';
-  return stripPolicy(env?.id) || 'Prover';
+  return String(env?.id || '').trim() || 'Prover';
 }
 
 function syncProverPopoverUI(forestLike = null) {
@@ -4724,7 +4763,9 @@ function syncProverPopoverUI(forestLike = null) {
       const isRestricted = Boolean(env.restricted);
       const pol = describeEnvironmentPolicyBadge(env, { canExecute });
       const tagTone = pol.tone && pol.tone !== 'neutral' ? ` data-tone="${pol.tone}"` : '';
-      const cleanName = formatCleanProverName(env);
+      const cleanName = isRestricted
+        ? describeProverEnvironmentDisplay(env).label
+        : formatCleanProverName(env);
       const restrictedAttrs = isRestricted
         ? ` data-restricted="true" aria-disabled="true"${env.restrictionMessage ? ` title="${escapeHTML(env.restrictionMessage)}"` : ''}`
         : '';
@@ -4804,6 +4845,11 @@ function syncEngineBadge({
     const topbarText = matchedEnv
       ? describeProverEnvironmentDisplay(matchedEnv, { fallbackVersion: ver }).label
       : (isFull ? `${baseName} · Full` : baseName);
+    if (matchedEnv?.restricted) {
+      setStatusLabels(topbarText, matchedEnv.restrictionMessage || `${topbarText} (restricted)`);
+      setDotTone(pol.dotTone);
+      return;
+    }
     const modeDesc = isMathlib
       ? 'Mathlib full kernel mode'
       : isFull

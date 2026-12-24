@@ -149,6 +149,10 @@ export class ExtensionHost {
         fillGitCloneForm: safeAction(actions.fillGitCloneForm),
         applyTactic: safeAction(actions.applyTactic),
         insertSourceText: safeAction(actions.insertSourceText),
+        prepareForNavigation: async (...args) =>
+          typeof actions.prepareForNavigation === 'function'
+            ? await actions.prepareForNavigation(...args)
+            : { savedOnServer: false, draftPersisted: false },
       }),
 
       http: Object.freeze({

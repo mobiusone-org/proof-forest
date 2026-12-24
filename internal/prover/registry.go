@@ -507,9 +507,7 @@ func envProfileTier(env EnvironmentInfo) int {
 	if env.ExecutionPolicy != PolicyUnrestricted {
 		return 0
 	}
-	lowerID := strings.ToLower(env.ID)
-	lowerDisp := strings.ToLower(env.DisplayName)
-	if strings.Contains(lowerID, "mathlib") || strings.Contains(lowerDisp, "mathlib") {
+	if env.VariantLabel() == "Mathlib" {
 		return 2
 	}
 	return 1

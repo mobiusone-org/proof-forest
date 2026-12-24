@@ -116,7 +116,7 @@ docker compose -f deploy/proxy-auth/compose.yaml up -d --build
 | `PROOF_FOREST_LEAN_MODE` | `proof-only` | `proof-only`（`#eval`・IO・メタ拡張遮断）または `full`（ローカル単一ユーザ専用） |
 | `PROOF_FOREST_WORKERS` / `PROOF_FOREST_DEFAULT_ENV` | *(`LEAN_WORKER_URL` またはローカル)* / *(先頭環境)* | Worker API v1 エンドポイントのカンマ区切りリスト（`environment.id` ごとに環境カタログ／レプリカプールを自動構成）と既定環境 ID |
 | `PROOF_FOREST_ALLOW_UNRESTRICTED_WORKERS` | `false` | セルフホスト `AUTH_MODE=proxy` またはループバック `none` 時に、隔離された任意評価ワーカー（Mathlib・Rocq 等）の利用を許可 |
-| `PROOF_FOREST_ENV_ID` / `PROOF_FOREST_ENV_LABEL` | `lean4-<mode>` / *(自動)* | ワーカーコンテナが `/v1/info` で申告する環境 ID と表示名 |
+| `PROOF_FOREST_ENV_ID` / `PROOF_FOREST_ENV_LABEL` | `lean4-<mode>` / *(自動)* | ワーカーコンテナが `/v1/info` で申告する環境 ID と基盤ツールチェイン表示名（例：`Lean 4.37.1`、ポリシー／構成接尾辞は含めない） |
 | `LEAN_WORKER_URL` / `LEAN_WORKER_PROCS` / `LEAN_WORKER_TIMEOUT` | *(ローカル)* / `2`（`compose`） / `10s`（`full` 時 `25s`） | `lean-worker` URL（複数カンマ区切り可）、常駐プロセス数（`1..16`）、1 検証あたりタイムアウト |
 | `LEAN_SUBPROCESS_MAX_RSS_MB` / `LEAN_SUBPROCESS_RECYCLE_RSS_MB` / `LEAN_SUBPROCESS_MAX_REQS` | `1536`（`worker-mathlib` は `2560`） / `1024`（`1792`） / `250` | サブプロセス強制終了 RSS 上限、リクエスト後再起動 RSS 閾値、リクエスト回数上限 |
 | `LEAN_ISOLATE_ACTORS` | `true`（`full` 時） / `false`（`proof-only` 時） | `full`（`unrestricted`）ワーカーで `ActorKey` が変化（または未指定）した際にサブプロセスとスロット専用 `TMPDIR` を再起動・消去し、同一アクターの連続要求ではウォーム `EnvCache` を維持（プロセス・一時領域レベルの衛生隔離。非信頼マルチテナントではコンテナ単位分離や `LEAN_WORKER_PROCS=1` との併用を推奨） |

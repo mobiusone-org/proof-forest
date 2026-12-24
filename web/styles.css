@@ -8198,7 +8198,8 @@ select.flat-input.compact-input.ws-browser-select {
    ========================================================================== */
 
 .server-error-banner.has-action,
-.explorer-inline-error.has-action {
+.explorer-inline-error.has-action,
+.prover-restriction-note.has-action {
   display: flex;
   align-items: center;
   justify-content: space-between;

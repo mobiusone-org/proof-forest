@@ -618,7 +618,7 @@ func TestMultiWorkerCatalogEnvironmentRoutingAndCapabilityGuards(t *testing.T) {
 	stdSrv := makeMockWorkerServer(prover.EnvironmentInfo{
 		ID:              "lean4-4.36.0-std",
 		Language:        "lean4",
-		DisplayName:     "Lean 4.36.0 (Std)",
+		DisplayName:     "Lean 4.36.0",
 		EngineVersion:   "Lean 4.36.0",
 		EngineMode:      "lean4-proof-only",
 		Extensions:      []string{".lean"},
@@ -630,7 +630,7 @@ func TestMultiWorkerCatalogEnvironmentRoutingAndCapabilityGuards(t *testing.T) {
 	mathlibSrv := makeMockWorkerServer(prover.EnvironmentInfo{
 		ID:              "lean4-4.37.1-mathlib",
 		Language:        "lean4",
-		DisplayName:     "Lean 4.37.1 (Mathlib)",
+		DisplayName:     "Lean 4.37.1",
 		EngineVersion:   "Lean 4.37.1",
 		EngineMode:      "lean4-kernel",
 		Extensions:      []string{".lean"},
@@ -739,8 +739,9 @@ func TestMultiWorkerCatalogEnvironmentRoutingAndCapabilityGuards(t *testing.T) {
 		t.Fatalf("expected forked workspace to inherit environmentId=lean4-4.37.1-mathlib, got %q", forkedSnap.EnvironmentID)
 	}
 
-	// 4. In `AUTH_MODE=proxy` with `AllowPublicPlayground=true`, anonymous visitors only see and execute
-	// `proof-only` environments, while authenticated users unlock `unrestricted` workers.
+	// 4. In `AUTH_MODE=proxy` with `AllowPublicPlayground=true`, anonymous visitors see `unrestricted`
+	// environments decorated as `restricted: true` (`SIGN IN`) in the catalog while default environment
+	// selection and `/api/elaborate` + `/api/mutate` execution remain strictly restricted to `proof-only`.
 	proxyAuth, authErr := NewAuthenticator(AuthConfig{
 		Mode:                     AuthModeProxy,
 		TrustedProxyCIDRs:        "127.0.0.0/8,::1/128",
@@ -759,11 +760,133 @@ func TestMultiWorkerCatalogEnvironmentRoutingAndCapabilityGuards(t *testing.T) {
 	recAnonSt := httptest.NewRecorder()
 	proxyMux.ServeHTTP(recAnonSt, anonStReq)
 	var anonSt StatusResponse
-	_ = json.Unmarshal(recAnonSt.Body.Bytes(), &anonSt)
-	if len(anonSt.Environments) != 1 || anonSt.Environments[0].ID != "lean4-4.36.0-std" {
-		t.Fatalf("expected anonymous public-playground visitor to see only proof-only environment, got %+v", anonSt.Environments)
+	if err := json.Unmarshal(recAnonSt.Body.Bytes(), &anonSt); err != nil {
+		t.Fatalf("decode anonymous StatusResponse: %v", err)
+	}
+	if anonSt.DefaultEnvironmentID != "lean4-4.36.0-std" ||
+		anonSt.EngineMode != "lean4-proof-only" ||
+		anonSt.LeanMode != prover.PolicyProofOnly ||
+		!anonSt.LeanDetected ||
+		anonSt.LeanVersion != "Lean 4.36.0" {
+		t.Fatalf("expected anonymous default status fields to stay strictly proof-only, got %+v", anonSt)
+	}
+	if len(anonSt.Environments) != 3 {
+		t.Fatalf("expected anonymous catalog to list 3 environments (1 proof-only + 2 restricted), got %+v", anonSt.Environments)
+	}
+	byID := make(map[string]prover.EnvironmentInfo, len(anonSt.Environments))
+	for _, env := range anonSt.Environments {
+		byID[env.ID] = env
+	}
+	if stdEnv := byID["lean4-4.36.0-std"]; stdEnv.Restricted || stdEnv.RestrictionBadge != "" || stdEnv.RestrictionMessage != "" {
+		t.Fatalf("expected proof-only environment to stay unrestricted for anonymous visitor, got %+v", stdEnv)
+	}
+	for _, tc := range []struct {
+		id      string
+		wantMsg string
+	}{
+		{id: "lean4-4.37.1-mathlib", wantMsg: "Sign in to use Lean 4.37.1 · Mathlib."},
+		{id: "rocq-9.0", wantMsg: "Sign in to use Rocq 9.0."},
+	} {
+		gotEnv, ok := byID[tc.id]
+		if !ok {
+			t.Fatalf("expected restricted environment %q in anonymous /api/status, got %+v", tc.id, anonSt.Environments)
+		}
+		if !gotEnv.Restricted || gotEnv.RestrictionBadge != "SIGN IN" || gotEnv.RestrictionMessage != tc.wantMsg {
+			t.Fatalf("unexpected restriction decoration on %q: %+v", tc.id, gotEnv)
+		}
 	}
 
+	// Even if the registry's configured default (and first) worker is `unrestricted`, anonymous `/api/status`
+	// must never pick an `unrestricted` environment as `DefaultEnvironmentID` or report `LeanMode == "full"`.
+	regUnresFirst := prover.NewRegistry()
+	regUnresFirst.SetAllowUnrestricted(true)
+	regUnresFirst.SetDefaultEnvironmentID("lean4-4.37.1-mathlib")
+	regUnresFirst.SetRemoteWorkerURLs(strings.Join([]string{mathlibSrv.URL, stdSrv.URL}, ","))
+	_, proxyUnresFirstMux := newTestServer(
+		t,
+		t.TempDir(),
+		WithAuthenticator(proxyAuth),
+		WithProverRegistry(regUnresFirst),
+		WithStatusDecorator(func(_ *http.Request, p Principal, st *StatusResponse) {
+			if !p.Authenticated {
+				for i := range st.Environments {
+					if st.Environments[i].Restricted {
+						st.Environments[i].RestrictionBadge = "SSO"
+					}
+				}
+			}
+		}),
+	)
+	recUnresFirst := httptest.NewRecorder()
+	anonUnresFirstReq := newJSONReq(t, http.MethodGet, "/api/status", nil)
+	anonUnresFirstReq.RemoteAddr = "127.0.0.1:4242"
+	anonUnresFirstReq.Header.Set("X-Forwarded-Proto", "https")
+	proxyUnresFirstMux.ServeHTTP(recUnresFirst, anonUnresFirstReq)
+	var anonUnresFirstSt StatusResponse
+	if err := json.Unmarshal(recUnresFirst.Body.Bytes(), &anonUnresFirstSt); err != nil {
+		t.Fatalf("decode fallback StatusResponse: %v", err)
+	}
+	if anonUnresFirstSt.DefaultEnvironmentID != "lean4-4.36.0-std" ||
+		anonUnresFirstSt.EngineMode != "lean4-proof-only" ||
+		anonUnresFirstSt.LeanMode != prover.PolicyProofOnly ||
+		anonUnresFirstSt.LeanVersion != "Lean 4.36.0" {
+		t.Fatalf("expected anonymous fallback away from unrestricted default to proof-only, got %+v", anonUnresFirstSt)
+	}
+	if len(anonUnresFirstSt.Environments) != 2 || !anonUnresFirstSt.Environments[0].Restricted || anonUnresFirstSt.Environments[0].RestrictionBadge != "SSO" {
+		t.Fatalf("expected WithStatusDecorator to observe and customize restricted environments, got %+v", anonUnresFirstSt.Environments)
+	}
+
+	// When the configured `proof-only` default worker is offline while an `unrestricted` worker is online,
+	// anonymous `/api/status` must report `engineMode == "no-kernel"` and `leanDetected == false` rather
+	// than leaking the online `unrestricted` worker's `engineMode`, while composing `· Full` from clean
+	// base `DisplayName` ("Lean 4.37.1").
+	regOfflineDefault := prover.NewRegistry()
+	regOfflineDefault.SetAllowUnrestricted(true)
+	regOfflineDefault.SetDefaultEnvironmentID("lean4-offline-std")
+	regOfflineDefault.RegisterLocalAdapter(&customMockWorkerAdapter{
+		offline: true,
+		env: prover.EnvironmentInfo{
+			ID:              "lean4-offline-std",
+			Language:        "lean4",
+			DisplayName:     "Lean 4.36.0",
+			EngineVersion:   "Lean 4.36.0",
+			EngineMode:      "lean4-proof-only",
+			Extensions:      []string{".lean"},
+			ExecutionPolicy: prover.PolicyProofOnly,
+		},
+	})
+	regOfflineDefault.RegisterLocalAdapter(&customMockWorkerAdapter{
+		env: prover.EnvironmentInfo{
+			ID:              "lean4-4.37.1-full",
+			Language:        "lean4",
+			DisplayName:     "Lean 4.37.1",
+			EngineVersion:   "Lean 4.37.1",
+			EngineMode:      "lean4-kernel",
+			Extensions:      []string{".lean"},
+			ExecutionPolicy: prover.PolicyUnrestricted,
+		},
+	})
+	_, proxyOfflineMux := newTestServer(t, t.TempDir(), WithAuthenticator(proxyAuth), WithProverRegistry(regOfflineDefault))
+	recOfflineSt := httptest.NewRecorder()
+	anonOfflineReq := newJSONReq(t, http.MethodGet, "/api/status", nil)
+	anonOfflineReq.RemoteAddr = "127.0.0.1:4242"
+	anonOfflineReq.Header.Set("X-Forwarded-Proto", "https")
+	proxyOfflineMux.ServeHTTP(recOfflineSt, anonOfflineReq)
+	var anonOfflineSt StatusResponse
+	if err := json.Unmarshal(recOfflineSt.Body.Bytes(), &anonOfflineSt); err != nil {
+		t.Fatalf("decode offline-default StatusResponse: %v", err)
+	}
+	if anonOfflineSt.DefaultEnvironmentID != "lean4-offline-std" ||
+		anonOfflineSt.EngineMode != "no-kernel" ||
+		anonOfflineSt.LeanDetected {
+		t.Fatalf("expected offline proof-only default not to leak unrestricted engineMode, got %+v", anonOfflineSt)
+	}
+	if len(anonOfflineSt.Environments) != 2 ||
+		anonOfflineSt.Environments[0].RestrictionMessage != "Sign in to use Lean 4.37.1 · Full." {
+		t.Fatalf("expected Lean 4.37.1 · Full restrictionMessage on unrestricted worker, got %+v", anonOfflineSt.Environments)
+	}
+
+	mathlibHitsBeforeAnon := mathlibHits.Load()
 	anonElabReq := newJSONReq(t, http.MethodPost, "/api/elaborate", map[string]string{
 		"environmentId": "lean4-4.37.1-mathlib",
 		"filename":      "Main.lean",
@@ -774,8 +897,45 @@ func TestMultiWorkerCatalogEnvironmentRoutingAndCapabilityGuards(t *testing.T) {
 	recAnonElab := httptest.NewRecorder()
 	proxyMux.ServeHTTP(recAnonElab, anonElabReq)
 	if recAnonElab.Code != http.StatusUnauthorized {
-		t.Fatalf("expected 401 Unauthorized when anonymous visitor requests unrestricted worker, got %d (%s)",
+		t.Fatalf("expected 401 Unauthorized when anonymous visitor requests unrestricted worker on /api/elaborate, got %d (%s)",
 			recAnonElab.Code, recAnonElab.Body.String())
+	}
+
+	anonMutReq := newJSONReq(t, http.MethodPost, "/api/mutate", prover.MutateRequest{
+		EnvironmentID: "lean4-4.37.1-mathlib",
+		Filename:      "Main.lean",
+		Source:        "theorem t : True := trivial\n",
+		Operation:     "add_theorem",
+		DeclName:      "anon_blocked",
+		Goal:          "True",
+	})
+	anonMutReq.RemoteAddr = "127.0.0.1:4242"
+	anonMutReq.Header.Set("X-Forwarded-Proto", "https")
+	recAnonMut := httptest.NewRecorder()
+	proxyMux.ServeHTTP(recAnonMut, anonMutReq)
+	if recAnonMut.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 Unauthorized when anonymous visitor requests unrestricted worker on /api/mutate, got %d (%s)",
+			recAnonMut.Code, recAnonMut.Body.String())
+	}
+	if mathlibHits.Load() != mathlibHitsBeforeAnon {
+		t.Fatalf("expected 0 hits on unrestricted worker from rejected anonymous calls, got %d -> %d",
+			mathlibHitsBeforeAnon, mathlibHits.Load())
+	}
+
+	authedStReq := newJSONReq(t, http.MethodGet, "/api/status", nil)
+	authedStReq.RemoteAddr = "127.0.0.1:4242"
+	authedStReq.Header.Set("X-Forwarded-Proto", "https")
+	authedStReq.Header.Set("X-Forwarded-User", "alice")
+	recAuthedSt := httptest.NewRecorder()
+	proxyMux.ServeHTTP(recAuthedSt, authedStReq)
+	var authedSt StatusResponse
+	if err := json.Unmarshal(recAuthedSt.Body.Bytes(), &authedSt); err != nil {
+		t.Fatalf("decode authenticated StatusResponse: %v", err)
+	}
+	for _, env := range authedSt.Environments {
+		if env.Restricted {
+			t.Fatalf("expected authenticated user to see unrestricted environments unlocked, got %+v", env)
+		}
 	}
 
 	authedElabReq := newJSONReq(t, http.MethodPost, "/api/elaborate", map[string]string{
@@ -795,18 +955,19 @@ func TestMultiWorkerCatalogEnvironmentRoutingAndCapabilityGuards(t *testing.T) {
 }
 
 type customMockWorkerAdapter struct {
-	env  prover.EnvironmentInfo
-	hits *atomic.Int32
+	env     prover.EnvironmentInfo
+	hits    *atomic.Int32
+	offline bool
 }
 
 func (c *customMockWorkerAdapter) Info(_ context.Context) prover.WorkerInfoResponse {
 	env := c.env
-	env.Available = true
+	env.Available = !c.offline
 	return prover.WorkerInfoResponse{
-		OK:              true,
+		OK:              !c.offline,
 		ProtocolVersion: prover.ProtocolVersion,
 		Environment:     env,
-		WorkerActive:    true,
+		WorkerActive:    !c.offline,
 		WorkerSlots:     2,
 		EngineMode:      env.EngineMode,
 	}
@@ -904,7 +1065,7 @@ func TestUnrestrictedForestCacheBypassAndTrailingJSONRejection(t *testing.T) {
 		env: prover.EnvironmentInfo{
 			ID:              "lean4-proof-only",
 			Language:        "lean4",
-			DisplayName:     "Lean 4 (Proof-Only)",
+			DisplayName:     "Lean 4.37.1",
 			EngineVersion:   "Lean 4.37.1",
 			EngineMode:      "lean4-proof-only",
 			Extensions:      []string{".lean"},
@@ -917,7 +1078,7 @@ func TestUnrestrictedForestCacheBypassAndTrailingJSONRejection(t *testing.T) {
 		env: prover.EnvironmentInfo{
 			ID:              "lean4-mathlib",
 			Language:        "lean4",
-			DisplayName:     "Lean 4 + Mathlib",
+			DisplayName:     "Lean 4.37.1",
 			EngineVersion:   "Lean 4.37.1",
 			EngineMode:      "lean4-kernel",
 			Extensions:      []string{".lean"},
@@ -1046,7 +1207,7 @@ func TestBackgroundSourceAutoSaveSkipsElaborationEvenWhenPublic(t *testing.T) {
 		env: prover.EnvironmentInfo{
 			ID:              "lean4-proof-only",
 			Language:        "lean4",
-			DisplayName:     "Lean 4 (Proof-Only)",
+			DisplayName:     "Lean 4.37.1",
 			EngineVersion:   "Lean 4.37.1",
 			EngineMode:      "lean4-proof-only",
 			Extensions:      []string{".lean"},

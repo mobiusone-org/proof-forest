@@ -105,17 +105,23 @@ export function createActionableErrorLink(
   { className = 'flat-btn compact primary error-banner-action', onBeforeNavigate = null, onClick = null } = {},
 ) {
   if (!err || typeof err !== 'object' || !err.actionUrl || !err.actionLabel) return null;
+  const sanitized = sanitizeActionUrl(err.actionUrl);
+  const label = String(err.actionLabel || '').trim();
+  if (!sanitized || !label) return null;
+  const isExternal = err.actionExternal !== undefined ? Boolean(err.actionExternal) : sanitized.external;
   const link = document.createElement('a');
   link.className = className;
-  link.href = err.actionUrl;
-  link.textContent = err.actionLabel;
-  if (err.actionExternal) {
-    link.target = '_blank';
+  link.href = sanitized.href;
+  link.textContent = label;
+  if (sanitized.external || isExternal) {
     link.rel = 'noopener noreferrer';
+  }
+  if (isExternal) {
+    link.target = '_blank';
   }
   if (typeof onBeforeNavigate === 'function' || typeof onClick === 'function') {
     link.addEventListener('click', () => {
-      if (!err.actionExternal && typeof onBeforeNavigate === 'function') {
+      if (!isExternal && typeof onBeforeNavigate === 'function') {
         try { onBeforeNavigate(); } catch {}
       }
       if (typeof onClick === 'function') {
@@ -202,12 +208,82 @@ export function isAbortError(err) {
 }
 
 const MAX_KEEPALIVE_BODY_BYTES = 60_000;
+const AUTH_SESSION_EXPIRED_MESSAGE =
+  'Your authentication session has expired. Reload or sign in to continue.';
+
+function buildRequestHeaders(headers = {}, extraDefaults = undefined) {
+  const entries = [];
+  if (headers) {
+    if (typeof headers.entries === 'function') {
+      for (const [k, v] of headers.entries()) {
+        entries.push([String(k), String(v)]);
+      }
+    } else if (Array.isArray(headers)) {
+      for (const pair of headers) {
+        if (Array.isArray(pair) && pair.length >= 2) {
+          entries.push([String(pair[0]), String(pair[1])]);
+        }
+      }
+    } else if (typeof headers === 'object') {
+      for (const [k, v] of Object.entries(headers)) {
+        if (v !== undefined) {
+          entries.push([String(k), String(v)]);
+        }
+      }
+    }
+  }
+
+  const lowerKeys = new Set(entries.map(([k]) => k.toLowerCase()));
+  const out = {};
+  if (!lowerKeys.has('accept')) {
+    out['Accept'] = 'application/json';
+  }
+  if (!lowerKeys.has('x-requested-with')) {
+    out['X-Requested-With'] = 'XMLHttpRequest';
+  }
+  if (extraDefaults) {
+    for (const [k, v] of Object.entries(extraDefaults)) {
+      if (v !== undefined && !lowerKeys.has(k.toLowerCase())) {
+        out[k] = String(v);
+      }
+    }
+  }
+  for (const [k, v] of entries) {
+    out[k] = v;
+  }
+  return out;
+}
+
+function resolveCurrentReloadActionUrl(loc = globalThis.location) {
+  if (loc && typeof loc.pathname === 'string' && loc.pathname) {
+    const search = typeof loc.search === 'string' ? loc.search : '';
+    const candidate = validateSameOriginRelativePath(`${loc.pathname}${search}`, loc);
+    if (candidate) return candidate;
+  }
+  return '/';
+}
+
+function isHtmlRedirectResponse(resp) {
+  if (!resp?.redirected) return false;
+  const ct = resp.headers?.get?.('content-type') || '';
+  return /\btext\/html\b/i.test(ct);
+}
+
+function createAuthSessionExpiredError(cause = undefined) {
+  return new ApiError(AUTH_SESSION_EXPIRED_MESSAGE, 401, {
+    code: 'auth_session_expired',
+    actionLabel: 'Reload',
+    actionUrl: resolveCurrentReloadActionUrl(),
+    cause,
+  });
+}
 
 async function sendRequest(
   url,
   {
     method = 'GET',
     headers = {},
+    defaultHeaders = undefined,
     body = undefined,
     timeoutMs = DEFAULT_TIMEOUT_MS,
     signal = undefined,
@@ -236,11 +312,12 @@ async function sendRequest(
     (body === undefined ||
       (typeof body === 'string' && new Blob([body]).size <= MAX_KEEPALIVE_BODY_BYTES)),
   );
+  const requestHeaders = buildRequestHeaders(headers, defaultHeaders);
 
   try {
     const resp = await fetch(url, {
       method,
-      headers,
+      headers: requestHeaders,
       body,
       signal: fetchSignal,
       keepalive: useKeepalive,
@@ -250,10 +327,18 @@ async function sendRequest(
     try {
       data = await resp.json();
     } catch (parseErr) {
+      if (resp.status === 401 || isHtmlRedirectResponse(resp)) {
+        throw notifyError(createAuthSessionExpiredError(parseErr));
+      }
       if (!resp.ok) {
         throw notifyError(new ApiError(`HTTP ${resp.status} for ${url}`, resp.status, { cause: parseErr }));
       }
       throw notifyError(new ApiError(`Invalid JSON response from ${url}`, resp.status, { cause: parseErr }));
+    }
+
+    const hasStructuredError = Boolean(typeof data?.error === 'string' && data.error.trim());
+    if (!hasStructuredError && (resp.status === 401 || isHtmlRedirectResponse(resp))) {
+      throw notifyError(createAuthSessionExpiredError());
     }
 
     if (!resp.ok || data?.error) {
@@ -284,6 +369,7 @@ export async function requestJSON(
   url,
   {
     method = 'GET',
+    headers = {},
     body = undefined,
     timeoutMs = DEFAULT_TIMEOUT_MS,
     signal = undefined,
@@ -291,15 +377,16 @@ export async function requestJSON(
     silent = false,
   } = {},
 ) {
-  const headers = {};
   let serializedBody;
+  let defaultHeaders;
   if (body !== undefined) {
-    headers['Content-Type'] = 'application/json';
+    defaultHeaders = { 'Content-Type': 'application/json' };
     serializedBody = JSON.stringify(body);
   }
   return sendRequest(url, {
     method,
     headers,
+    defaultHeaders,
     body: serializedBody,
     timeoutMs,
     signal,
@@ -308,10 +395,11 @@ export async function requestJSON(
   });
 }
 
-export async function uploadBinary(url, { contentType, body, timeoutMs = 45_000 }) {
+export async function uploadBinary(url, { contentType, headers = {}, body, timeoutMs = 45_000 }) {
   return sendRequest(url, {
     method: 'POST',
-    headers: { 'Content-Type': contentType },
+    headers,
+    defaultHeaders: contentType ? { 'Content-Type': contentType } : undefined,
     body,
     timeoutMs,
     timeoutMessage: 'Upload timed out',

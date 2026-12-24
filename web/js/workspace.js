@@ -182,6 +182,7 @@ export class WorkspaceController {
     this._draftPersistedOk = true;
     this._signingOut = false;
     this._inFlightSaves = 0;
+    this._inFlightSavePromises = new Set();
     this._elabAbort = null;
     this._bootstrapped = false;
   }
@@ -989,7 +990,9 @@ export class WorkspaceController {
     const starterProfile = resolveLanguageProfile({ filename: starterPath });
     const starterSrc = starterExt === '.lean'
       ? DEFAULT_STARTER_LEAN_SOURCE
-      : (starterProfile?.starterSource || DEFAULT_STARTER_LEAN_SOURCE);
+      : (typeof starterProfile?.starterTemplate === 'function'
+          ? starterProfile.starterTemplate('main')
+          : DEFAULT_STARTER_LEAN_SOURCE);
     return this._applySnapshot(
       {
         id: '',
@@ -1083,17 +1086,9 @@ export class WorkspaceController {
     const snap = await api.forkWorkspace(this.current.id, {
       title: String(title || '').trim() || undefined,
       activeFile: this.current.activePath || undefined,
+      environmentId: this.current.environmentId || undefined,
       files,
     });
-    if (this.current.environmentId && snap?.id && snap.environmentId !== this.current.environmentId) {
-      const updated = await api.updateWorkspace(snap.id, {
-        environmentId: this.current.environmentId,
-        elaborate: false,
-      }).catch(() => null);
-      if (updated) {
-        snap.environmentId = updated.environmentId || this.current.environmentId;
-      }
-    }
     this.clearBrowserDraft();
     return this._applySnapshot(snap, { fitAfter: false, clearFiles: true, refreshList: true });
   }
@@ -1123,18 +1118,10 @@ export class WorkspaceController {
     const snap = await api.importWorkspaceJson({
       title: desiredTitle,
       activeFile: this.current.activePath || undefined,
+      environmentId: this.current.environmentId || undefined,
       preservePaths: true,
       files: rawUploads,
     });
-    if (this.current.environmentId && snap?.id && snap.environmentId !== this.current.environmentId) {
-      const updated = await api.updateWorkspace(snap.id, {
-        environmentId: this.current.environmentId,
-        elaborate: false,
-      }).catch(() => null);
-      if (updated) {
-        snap.environmentId = updated.environmentId || this.current.environmentId;
-      }
-    }
     this.clearBrowserDraft();
     return this._applySnapshot(snap, { fitAfter: false, clearFiles: true, refreshList: true });
   }
@@ -1341,10 +1328,14 @@ export class WorkspaceController {
     }
   }
 
-  _collectDirtyBatchFiles() {
+  _collectDirtyBatchFiles({ excludePathPrefix = '' } = {}) {
     const out = [];
+    const cleanPrefix = String(excludePathPrefix || '').trim();
     for (const rec of this.current.files.values()) {
       if (!rec.dirty) continue;
+      if (cleanPrefix && (rec.path === cleanPrefix || rec.path.startsWith(`${cleanPrefix}/`))) {
+        continue;
+      }
       out.push({
         path: rec.path,
         source: rec.source,
@@ -1353,6 +1344,12 @@ export class WorkspaceController {
       });
     }
     return out;
+  }
+
+  async waitForInFlightSaves() {
+    while (this._inFlightSavePromises.size > 0) {
+      await Promise.allSettled([...this._inFlightSavePromises]);
+    }
   }
 
   _armAutoSaveTimer(delayMs) {
@@ -1445,13 +1442,14 @@ export class WorkspaceController {
     void this._runBackgroundAutoSave({ keepalive: true });
   }
 
-  async flushPendingSave() {
+  async flushPendingSave({ excludePathPrefix = '' } = {}) {
     this._clearAutoSaveTimer({ resetWindow: true });
+    await this.waitForInFlightSaves();
     this.captureOutgoingState();
     if (!this.canWriteCurrent) {
       return;
     }
-    const dirtyFiles = this._collectDirtyBatchFiles();
+    const dirtyFiles = this._collectDirtyBatchFiles({ excludePathPrefix });
     if (dirtyFiles.length > 0) {
       await this.saveBatchFiles({
         files: dirtyFiles,
@@ -1464,6 +1462,13 @@ export class WorkspaceController {
 
   async persistFileRecord(rec, { elaborate = false, setActive = false, background = false, keepalive = false } = {}) {
     if (!rec) return null;
+    if (!background && this._inFlightSavePromises.size > 0) {
+      const savingWsId = this.current.id;
+      const targetPath = rec.path;
+      await this.waitForInFlightSaves();
+      if (this.current.id !== savingWsId) return null;
+      rec = this.current.files.get(targetPath) || rec;
+    }
     return this.saveBatchFiles({
       files: [{
         path: rec.path,
@@ -1553,6 +1558,7 @@ export class WorkspaceController {
     for (const f of files) {
       const rec = this.current.files.get(f.path);
       if (rec) {
+        rec._savingCount = (rec._savingCount || 0) + 1;
         rec.saving = true;
         touchedRecs.push(rec);
       }
@@ -1560,6 +1566,8 @@ export class WorkspaceController {
     this._inFlightSaves++;
     this.cb.onSyncStatusChanged?.();
 
+    const flightGate = Promise.withResolvers();
+    this._inFlightSavePromises.add(flightGate.promise);
     let saveSucceeded = false;
     try {
       let anySourceChanged = false;
@@ -1622,17 +1630,39 @@ export class WorkspaceController {
       if (anySourceChanged) {
         this.current.sourceRev++;
       }
+      const serverFilesByPath = new Map();
+      if (Array.isArray(data.workspace?.files)) {
+        for (const sf of data.workspace.files) {
+          if (sf?.path) serverFilesByPath.set(sf.path, sf);
+        }
+      }
       let activeSendingSource = null;
       for (const entry of sentEntries) {
         const { payload, sendingSource, sendingLayoutSig } = entry;
+        const srvFile = serverFilesByPath.get(payload.path);
+        const diskSource = typeof srvFile?.source === 'string' ? srvFile.source : sendingSource;
+        const extractedEmbeddedLayout = diskSource !== sendingSource && Boolean(srvFile?.layout);
         if (payload.path === activePath) {
-          activeSendingSource = sendingSource;
+          activeSendingSource = diskSource;
         }
         const rec = this.current.files.get(payload.path);
         if (!rec) continue;
-        rec.savedSource = sendingSource;
-        if (payload.updateLayout && payload.layout) {
+        const untouchedDuringFlight = rec.source === sendingSource;
+        rec.savedSource = diskSource;
+        if (srvFile?.layout) {
+          const normDiskLayout = normalizeLayout(srvFile.layout);
+          rec.savedLayoutSig = canonicalLayoutSig(normDiskLayout);
+          if (extractedEmbeddedLayout && untouchedDuringFlight) {
+            rec.source = diskSource;
+            rec.layout = normDiskLayout;
+            this.cb.onEmbeddedLayoutExtracted?.(rec);
+          }
+        } else if (payload.updateLayout && payload.layout) {
           rec.savedLayoutSig = sendingLayoutSig;
+        }
+        if (diskSource !== sendingSource && untouchedDuringFlight && rec.source !== diskSource) {
+          rec.source = diskSource;
+          this.cb.onEmbeddedLayoutExtracted?.(rec);
         }
         if (payload.path !== activePath) {
           // Sibling source changed on disk; invalidate cached forest so switching to it re-elaborates cleanly
@@ -1663,8 +1693,11 @@ export class WorkspaceController {
       saveSucceeded = true;
       return data;
     } finally {
+      this._inFlightSavePromises.delete(flightGate.promise);
+      flightGate.resolve();
       for (const rec of touchedRecs) {
-        rec.saving = false;
+        rec._savingCount = Math.max(0, (rec._savingCount || 1) - 1);
+        rec.saving = rec._savingCount > 0;
       }
       this._inFlightSaves = Math.max(0, this._inFlightSaves - 1);
       const needFollowUpAutoSave =
@@ -1970,11 +2003,7 @@ export class WorkspaceController {
 
   async deleteEntry(targetPath) {
     this._abortPendingElaboration();
-    const deletingActive = targetPath === this.current.activePath || this.current.activePath.startsWith(`${targetPath}/`);
-    if (deletingActive && this.activeFile) {
-      this.activeFile.dirty = false;
-    }
-    await this.flushPendingSave();
+    await this.flushPendingSave({ excludePathPrefix: targetPath });
     const targetWsId = this.current.id;
     let snap;
     try {
@@ -2027,7 +2056,7 @@ export class WorkspaceController {
       rawUploads.push({ path: rel, content: await f.text() });
     }
     if (rawUploads.length === 0) {
-      throw new Error(`No supported proof source (.lean, .v) or ${SIDECAR_EXT} files found in selection.`);
+      throw new Error(`No supported proof source (.lean, .v, .thy) or ${SIDECAR_EXT} files found in selection.`);
     }
 
     if (!this.session.canPersist) {

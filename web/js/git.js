@@ -1,7 +1,7 @@
 // Proof Forest — Git / VCS Source Control UI Controller
 // Integrates local & remote Git workflows (GitHub, GitLab, Generic SSH/HTTPS) directly below the Files explorer.
 
-import { api, createActionableErrorLink, renderActionableErrorBanner } from './api.js';
+import { api, createActionableErrorLink, renderActionableErrorBanner, sanitizeActionUrl } from './api.js';
 import { escapeHTML } from './math.js';
 import { SIDECAR_EXT, sidecarPathForSource } from './languages/index.js';
 
@@ -605,11 +605,13 @@ export class GitController {
     }
 
     if (this.prLink) {
-      if (st.changeRequestUrl) {
-        this.prLink.href = st.changeRequestUrl;
+      const safePrUrl = st.changeRequestUrl ? sanitizeActionUrl(st.changeRequestUrl) : '';
+      if (safePrUrl) {
+        this.prLink.href = safePrUrl;
         this.prLink.textContent = `${st.changeRequestLabel || 'Open PR'} ↗`;
         this.prLink.hidden = false;
       } else {
+        this.prLink.removeAttribute('href');
         this.prLink.hidden = true;
       }
     }
@@ -780,9 +782,8 @@ export class GitController {
     this._setFeedback('');
     this._setBusy(true);
     try {
-      if (this.ws.activeFile) {
-        this.ws.activeFile.dirty = false;
-      }
+      this.ws._clearAutoSaveTimer?.({ resetWindow: true });
+      await this.ws.waitForInFlightSaves?.();
       const res = await api.discardWorkspaceGit(this.ws.current.id, {});
       if (res.workspace) {
         await this.ws.applyGitSnapshot(res.workspace, { fitAfter: false, clearFiles: true, refreshList: true });

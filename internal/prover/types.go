@@ -151,6 +151,7 @@ type DerivationTree struct {
 type Hypothesis struct {
 	Name           string `json:"name"`
 	Type           string `json:"type"`
+	Value          string `json:"value,omitempty"`
 	TypeHead       string `json:"typeHead,omitempty"`
 	ConclusionHead string `json:"conclusionHead,omitempty"`
 	IsNew          bool   `json:"isNew,omitempty"`
@@ -254,6 +255,41 @@ func (l *SidecarLayout) HasContent() bool {
 		len(l.Notes) > 0 ||
 		strings.TrimSpace(l.Title) != "" ||
 		(l.Orientation != "" && l.Orientation != "gentzen")
+}
+
+// Clone returns a deep in-memory copy of l without JSON serialization overhead.
+func (l *SidecarLayout) Clone() *SidecarLayout {
+	if l == nil {
+		return nil
+	}
+	cp := &SidecarLayout{
+		Version:     l.Version,
+		Title:       l.Title,
+		Orientation: l.Orientation,
+	}
+	if len(l.TreeOffsets) > 0 {
+		cp.TreeOffsets = make(map[string]Vec2, len(l.TreeOffsets))
+		for k, v := range l.TreeOffsets {
+			cp.TreeOffsets[k] = v
+		}
+	}
+	if len(l.NodeOffsets) > 0 {
+		cp.NodeOffsets = make(map[string]Vec2, len(l.NodeOffsets))
+		for k, v := range l.NodeOffsets {
+			cp.NodeOffsets[k] = v
+		}
+	}
+	if len(l.FoldedNodes) > 0 {
+		cp.FoldedNodes = make(map[string]bool, len(l.FoldedNodes))
+		for k, v := range l.FoldedNodes {
+			cp.FoldedNodes[k] = v
+		}
+	}
+	if len(l.Notes) > 0 {
+		cp.Notes = make([]BoardNote, len(l.Notes))
+		copy(cp.Notes, l.Notes)
+	}
+	return cp
 }
 
 // MutateRequest describes an interactive GUI proof mutation sent from the whiteboard.
@@ -375,7 +411,7 @@ func NormalizePositionsAndDiagnostics(cleanSource string, forest *ProofForest) {
 		d := &forest.Diagnostics[i]
 		if len(cleanSource) > 0 && (d.StartByte > 0 || d.EndByte > 0) && d.StartByte <= len(cleanSource) {
 			d.Line, d.Column = idx.ByteToLineCol(d.StartByte)
-			if d.EndByte > d.StartByte && d.EndByte <= len(cleanSource) && (d.EndLine > 0 || d.EndColumn > 0) {
+			if d.EndByte > d.StartByte && d.EndByte <= len(cleanSource) {
 				d.EndLine, d.EndColumn = idx.ByteToLineCol(d.EndByte)
 			}
 		}

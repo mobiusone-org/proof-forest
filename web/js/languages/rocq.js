@@ -4,20 +4,28 @@
 import { createProverTokenizer, createIdentMatcher, stripHeaderCommentsOnLine, pathToModuleName } from './core.js';
 
 const ROCQ_PROOF_DECL_STARTERS = new Set([
-  'Theorem', 'Lemma', 'Fact', 'Remark', 'Corollary', 'Proposition', 'Property', 'Example',
+  'Theorem', 'Lemma', 'Fact', 'Remark', 'Corollary', 'Proposition', 'Property', 'Example', 'Goal',
 ]);
 
 const ROCQ_DECL_STARTERS = new Set([
   ...ROCQ_PROOF_DECL_STARTERS,
   'Definition', 'Fixpoint', 'CoFixpoint', 'Inductive', 'CoInductive',
   'Record', 'Structure', 'Class', 'Instance', 'Axiom', 'Hypothesis', 'Parameter',
+  'Variable', 'Variables',
+]);
+
+const ROCQ_TOP_STOP_WORDS = new Set([
+  'Module', 'Section', 'End', 'Require', 'Import', 'Export', 'From', 'Open', 'Close',
+  'Context', 'Notation', 'Infix', 'Ltac', 'Ltac2', 'Set', 'Unset',
+  'Check', 'Print', 'About', 'Search', 'Locate', 'Eval', 'Compute',
+  'Hint', 'Arguments', 'Implicit', 'Coercion', 'Canonical', 'Typeclasses', 'Opaque', 'Transparent',
 ]);
 
 const ROCQ_KEYWORDS = new Set([
   ...ROCQ_DECL_STARTERS,
+  ...ROCQ_TOP_STOP_WORDS,
   'Proof', 'Qed', 'Defined', 'Abort',
-  'Module', 'Section', 'End', 'Require', 'Import', 'Export', 'From', 'Open', 'Close', 'Scope',
-  'Variables', 'Variable', 'Context', 'Let', 'Notation', 'Infix', 'Ltac', 'Local', 'Global',
+  'Scope', 'Let', 'Local', 'Global',
   'match', 'with', 'end', 'fun', 'let', 'in', 'if', 'then', 'else', 'fix', 'cofix', 'as', 'return',
   'forall', 'exists', 'struct',
 ]);
@@ -66,7 +74,7 @@ const tokenizeRocq = createProverTokenizer({
   unicodeOperators: new Set(['∀', '∃', '→', '↔', '←', '⇒', '∧', '∨', '¬', '⊢', '⊤', '⊥', '≠', '≤', '≥']),
   extraSingleOps: new Set(['~']),
   declStarters: ROCQ_DECL_STARTERS,
-  anonDeclStarter: 'Example',
+  anonDeclStarter: 'Goal',
   declStopChars: new Set([':', '(', '{', '.']),
   keywords: ROCQ_KEYWORDS,
   tactics: ROCQ_TACTICS,
@@ -129,6 +137,8 @@ export const rocqProfile = Object.freeze({
   vocabulary: Object.freeze({
     declStarters: ROCQ_DECL_STARTERS,
     proofDeclStarters: ROCQ_PROOF_DECL_STARTERS,
+    topStopWords: ROCQ_TOP_STOP_WORDS,
+    anonDeclStarter: 'Goal',
     keywords: ROCQ_KEYWORDS,
     tactics: ROCQ_TACTICS,
     types: ROCQ_TYPES,

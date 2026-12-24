@@ -30,6 +30,7 @@ const (
 	SidecarExt                   = ".proof-forest.json"
 	projectMetaFilename          = ".proof-forest-project.json"
 	maxZipEntries                = 250
+	maxRawZipCentralDirEntries   = 4096
 	maxZipTotalBytes             = 32 << 20 // 32 MiB
 	defaultMaxWorkspacesPerOwner = 64
 	defaultMaxPublicListed       = 100
@@ -139,39 +140,44 @@ func checkStoreContext(ctx context.Context) error {
 	return nil
 }
 
-// Store abstracts workspace persistence so `Server` stays decoupled from concrete filesystem storage.
+// Store abstracts core workspace persistence so `Server` stays decoupled from concrete filesystem storage.
+// Optional persistent L2 ProofForest caching and local Git worktree operations are modeled as separate
+// extension interfaces (`ForestCacheStore` and `GitWorkspaceStore`), both implemented by `WorkspaceStore`.
 type Store interface {
 	AllowPublicListing() bool
 	GetWorkspaceMeta(ctx context.Context, wsID string) (WorkspaceMeta, bool, error)
-	ListWorkspaces(ctx context.Context, p Principal) ([]WorkspaceMeta, error)
 	QueryWorkspaces(ctx context.Context, p Principal, opts WorkspaceQueryOptions) (*WorkspaceQueryResult, error)
 	GetUserWorkspacePrefs(ctx context.Context, userID string) (UserWorkspacePrefs, error)
 	UpdateUserWorkspacePrefs(ctx context.Context, userID string, upd UserWorkspacePrefsUpdate) (UserWorkspacePrefs, error)
-	ReadCachedWorkspaceForest(ctx context.Context, wsID, relPath string) (json.RawMessage, bool, error)
-	WriteCachedWorkspaceForest(ctx context.Context, wsID, requestedEnvID, relPath, inputSignature string, forest *prover.ProofForest) error
 	SyncWorkspaceOwnerDisplay(ctx context.Context, wsID, ownerID, displayLabel string) (string, error)
-	CreateWorkspace(ctx context.Context, ownerID, title string) (*WorkspaceSnapshot, error)
 	CreateWorkspaceWithEnvironment(ctx context.Context, ownerID, title, envID, starterPath, starterSource string) (*WorkspaceSnapshot, error)
 	ForkWorkspace(ctx context.Context, sourceWsID, newOwnerID, customTitle, activeFile string, overrides []BatchFileUpdate) (*WorkspaceSnapshot, error)
 	LoadWorkspace(ctx context.Context, wsID string) (*WorkspaceSnapshot, error)
-	UpdateWorkspaceMeta(ctx context.Context, wsID, newTitle, activeFile, visibility string) (*WorkspaceSnapshot, error)
 	UpdateWorkspaceMetaWithEnvironment(ctx context.Context, wsID, newTitle, activeFile, visibility string, envID *string) (*WorkspaceSnapshot, error)
 	DeleteWorkspace(ctx context.Context, wsID string) error
-	SaveSourceOnly(ctx context.Context, wsID, relPath, source string, setActive bool) (*WorkspaceSnapshot, string, error)
 	SaveFiles(ctx context.Context, wsID string, updates []BatchFileUpdate, activeFile string, setActive bool) (*WorkspaceSnapshot, []string, error)
 	RenameEntry(ctx context.Context, wsID, oldPath, newPath string) (*WorkspaceSnapshot, string, error)
 	DeleteEntry(ctx context.Context, wsID, targetPath string) (*WorkspaceSnapshot, error)
 	ReadSourceMap(ctx context.Context, wsID string) (map[string]string, error)
 	ImportEntries(ctx context.Context, ownerID, title, targetWsID string, entries []WorkspaceFileEntry) (*WorkspaceSnapshot, error)
+}
+
+// GitWorkspaceStore is an optional extension interface implemented by local-worktree `Store` backends
+// (such as `WorkspaceStore`) that support Git repository cloning, status inspection, and worktree mutations.
+type GitWorkspaceStore interface {
 	CloneGitWorkspace(ctx context.Context, engine *vcs.Engine, ownerID, customTitle string, opts vcs.CloneOptions) (*WorkspaceSnapshot, *vcs.WorktreeStatus, error)
 	InspectWorkspaceGit(ctx context.Context, wsID string, fn func(wsDir string, meta WorkspaceMeta) (*vcs.WorktreeStatus, error)) (*vcs.WorktreeStatus, error)
 	MutateWorkspaceGit(ctx context.Context, wsID string, reloadSnap bool, fn func(wsDir string, meta *WorkspaceMeta) (*vcs.WorktreeStatus, error)) (*WorkspaceSnapshot, *vcs.WorktreeStatus, error)
 }
 
-var _ Store = (*WorkspaceStore)(nil)
+var (
+	_ Store             = (*WorkspaceStore)(nil)
+	_ GitWorkspaceStore = (*WorkspaceStore)(nil)
+)
 
 type WorkspaceStore struct {
 	rootDir               string
+	ownsTempRoot          bool
 	examplesFS            fs.FS
 	sharedMode            bool
 	readOnlyDisk          bool
@@ -277,6 +283,7 @@ func NewWorkspaceStore(examplesFS fs.FS, rootDir string, cfg StoreConfig) (*Work
 	}
 
 	var absRoot string
+	ownsTempRoot := false
 	if cfg.ReadOnlyDisk && strings.TrimSpace(rootDir) == "" {
 		absRoot = ""
 	} else {
@@ -286,13 +293,20 @@ func NewWorkspaceStore(examplesFS fs.FS, rootDir string, cfg StoreConfig) (*Work
 				return nil, err
 			}
 			rootDir = tmp
+			ownsTempRoot = true
 		}
 		resolved, err := filepath.Abs(rootDir)
 		if err != nil {
+			if ownsTempRoot {
+				_ = os.RemoveAll(rootDir)
+			}
 			return nil, err
 		}
 		if !cfg.ReadOnlyDisk {
 			if err := os.MkdirAll(resolved, 0o755); err != nil {
+				if ownsTempRoot {
+					_ = os.RemoveAll(resolved)
+				}
 				return nil, err
 			}
 		}
@@ -301,6 +315,7 @@ func NewWorkspaceStore(examplesFS fs.FS, rootDir string, cfg StoreConfig) (*Work
 
 	st := &WorkspaceStore{
 		rootDir:               absRoot,
+		ownsTempRoot:          ownsTempRoot,
 		examplesFS:            examplesFS,
 		sharedMode:            cfg.SharedMode || cfg.ReadOnlyDisk,
 		readOnlyDisk:          cfg.ReadOnlyDisk,
@@ -313,12 +328,31 @@ func NewWorkspaceStore(examplesFS fs.FS, rootDir string, cfg StoreConfig) (*Work
 		reservedOwners:        make(map[string]string),
 	}
 	if err := st.initVirtualSystemSamples(); err != nil {
+		_ = st.Close()
 		return nil, err
 	}
 	if err := st.bootstrapIndex(); err != nil {
+		_ = st.Close()
 		return nil, err
 	}
 	return st, nil
+}
+
+// RootDir returns the resolved filesystem root directory backing this `WorkspaceStore` (or `""` in read-only virtual mode).
+func (s *WorkspaceStore) RootDir() string {
+	if s == nil {
+		return ""
+	}
+	return s.rootDir
+}
+
+// Close removes any auto-allocated temporary root directory when `NewWorkspaceStore` was initialized with `rootDir == ""`.
+// Explicit persistent workspace directories passed by callers are never deleted on Close.
+func (s *WorkspaceStore) Close() error {
+	if s == nil || !s.ownsTempRoot || s.rootDir == "" {
+		return nil
+	}
+	return os.RemoveAll(s.rootDir)
 }
 
 // BuildSystemSampleSnapshots parses the embedded sample templates from `examplesFS` into ordered
@@ -404,14 +438,7 @@ func cloneWorkspaceSnapshot(src WorkspaceSnapshot) *WorkspaceSnapshot {
 		files[i] = WorkspaceFileEntry{
 			Path:   f.Path,
 			Source: f.Source,
-		}
-		if f.Layout != nil {
-			if b, err := json.Marshal(f.Layout); err == nil {
-				var cp prover.SidecarLayout
-				if json.Unmarshal(b, &cp) == nil {
-					files[i].Layout = &cp
-				}
-			}
+			Layout: f.Layout.Clone(),
 		}
 	}
 	return &WorkspaceSnapshot{
@@ -632,8 +659,9 @@ func (s *WorkspaceStore) acquireExistingWorkspaceLock(wsID string, write bool) (
 
 	s.indexMu.RLock()
 	_, stillExists := s.metaIndex[wsID]
+	curLk := s.wsLocks[wsID]
 	s.indexMu.RUnlock()
-	if !stillExists {
+	if !stillExists || curLk != lk {
 		unlock()
 		return "", nil, fmt.Errorf("%w: %q", ErrWorkspaceNotFound, wsID)
 	}
@@ -1574,21 +1602,35 @@ func (s *WorkspaceStore) LoadWorkspace(ctx context.Context, wsID string) (*Works
 }
 
 func (s *WorkspaceStore) loadWorkspaceFromDir(wsID, wsDir string) (*WorkspaceSnapshot, error) {
+	return s.loadWorkspaceFromDirWithMeta(wsID, wsDir, nil)
+}
+
+func (s *WorkspaceStore) loadWorkspaceFromDirWithMeta(wsID, wsDir string, preloadedMeta *WorkspaceMeta) (*WorkspaceSnapshot, error) {
 	files, err := s.scanWorkspaceFiles(wsDir)
 	if err != nil {
 		return nil, err
 	}
-	if len(files) == 0 {
+	isGit := vcs.IsGitWorktree(wsDir)
+	if len(files) == 0 && !isGit {
 		files = []WorkspaceFileEntry{{Path: "Main.lean", Source: defaultStarterLeanSource}}
 	}
 
-	meta := readProjectMetaFile(wsDir, wsID)
+	var meta WorkspaceMeta
+	if preloadedMeta != nil {
+		meta = *preloadedMeta
+	} else {
+		meta = readProjectMetaFile(wsDir, wsID)
+	}
 	if !s.sharedMode && meta.OwnerID == "" {
 		meta.OwnerID = OwnerLocal
 	}
 	meta.FileCount = len(files)
-	if !containsFilePath(files, meta.ActiveFile) {
-		meta.ActiveFile = files[0].Path
+	if len(files) > 0 {
+		if !containsFilePath(files, meta.ActiveFile) {
+			meta.ActiveFile = files[0].Path
+		}
+	} else {
+		meta.ActiveFile = ""
 	}
 	syncBasicGitFlagsOnMeta(wsDir, &meta)
 
@@ -1647,7 +1689,7 @@ func (s *WorkspaceStore) UpdateWorkspaceMetaWithEnvironment(ctx context.Context,
 	if err := writeProjectMetaFile(wsDir, meta); err != nil {
 		return nil, err
 	}
-	snap, err := s.loadWorkspaceFromDir(wsID, wsDir)
+	snap, err := s.loadWorkspaceFromDirWithMeta(wsID, wsDir, &meta)
 	if err != nil {
 		return nil, err
 	}
@@ -1791,7 +1833,7 @@ func (s *WorkspaceStore) SaveFiles(ctx context.Context, wsID string, updates []B
 		return nil, nil, err
 	}
 
-	snap, err := s.loadWorkspaceFromDir(wsID, wsDir)
+	snap, err := s.loadWorkspaceFromDirWithMeta(wsID, wsDir, &meta)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -1812,6 +1854,9 @@ func (s *WorkspaceStore) RenameEntry(ctx context.Context, wsID, oldPath, newPath
 	normOld, fullOld, err := resolveSafeFileInWorkspace(wsDir, oldPath)
 	if err != nil {
 		return nil, "", err
+	}
+	if strings.HasSuffix(strings.ToLower(normOld), SidecarExt) {
+		return nil, "", errors.New("layout sidecar files cannot be renamed directly")
 	}
 	info, err := os.Stat(fullOld)
 	if err != nil {
@@ -1838,13 +1883,13 @@ func (s *WorkspaceStore) RenameEntry(ctx context.Context, wsID, oldPath, newPath
 			return nil, "", dErr
 		}
 		if normNewDir == normOld {
-			snap, lErr := s.loadWorkspaceFromDir(wsID, wsDir)
+			snap, lErr := s.loadWorkspaceFromDirWithMeta(wsID, wsDir, &meta)
 			return snap, normNewDir, lErr
 		}
 		if strings.HasPrefix(normNewDir, normOld+"/") {
 			return nil, "", fmt.Errorf("cannot move folder %q inside itself", normOld)
 		}
-		if _, existsErr := os.Stat(fullNewDir); existsErr == nil {
+		if destInfo, existsErr := os.Stat(fullNewDir); existsErr == nil && !os.SameFile(info, destInfo) {
 			return nil, "", fmt.Errorf("destination %q already exists", normNewDir)
 		}
 		if err := os.MkdirAll(filepath.Dir(fullNewDir), 0o755); err != nil {
@@ -1859,6 +1904,9 @@ func (s *WorkspaceStore) RenameEntry(ctx context.Context, wsID, oldPath, newPath
 		}
 		resultingPath = normNewDir
 	} else {
+		if !prover.HasSupportedExtension(normOld) {
+			return nil, "", fmt.Errorf("only proof source files can be renamed (%q)", normOld)
+		}
 		normNewSrc, nErr := prover.NormalizeSourceWorkspacePath(newPath)
 		if nErr != nil {
 			return nil, "", nErr
@@ -1868,10 +1916,10 @@ func (s *WorkspaceStore) RenameEntry(ctx context.Context, wsID, oldPath, newPath
 			return nil, "", fErr
 		}
 		if normOld == normNewSrc {
-			snap, lErr := s.loadWorkspaceFromDir(wsID, wsDir)
+			snap, lErr := s.loadWorkspaceFromDirWithMeta(wsID, wsDir, &meta)
 			return snap, normNewSrc, lErr
 		}
-		if _, existsErr := os.Stat(fullNewSrc); existsErr == nil {
+		if destInfo, existsErr := os.Stat(fullNewSrc); existsErr == nil && !os.SameFile(info, destInfo) {
 			return nil, "", fmt.Errorf("file %q already exists", normNewSrc)
 		}
 		oldSidecars := existingSidecarsForSourceOnDisk(wsDir, normOld)
@@ -1887,25 +1935,29 @@ func (s *WorkspaceStore) RenameEntry(ctx context.Context, wsID, oldPath, newPath
 			return nil, "", err
 		}
 
-		if fullOldSc != "" {
-			newSibs := findSiblingSourcesOnDisk(wsDir, normNewSrc)
-			newScRel := SidecarRelPathForSource(normNewSrc)
-			if len(newSibs) > 0 {
-				if len(newSibs) == 1 {
-					legRel := SidecarRelPathForSource(normNewSrc)
-					sibQualRel := qualifiedSidecarRelPathForSource(newSibs[0])
-					if _, fullLeg, e1 := resolveSafeFileInWorkspace(wsDir, legRel); e1 == nil {
-						if _, fullSibQual, e2 := resolveSafeFileInWorkspace(wsDir, sibQualRel); e2 == nil {
-							if fullLeg != fullOldSc {
-								if _, stLeg := os.Lstat(fullLeg); stLeg == nil {
-									if _, stQual := os.Lstat(fullSibQual); os.IsNotExist(stQual) {
-										_ = os.Rename(fullLeg, fullSibQual)
-									}
-								}
+		// Disambiguate any pre-existing legacy `<stem>.proof-forest.json` belonging to a sibling with a different
+		// extension (e.g. `Demo.lean` + `Demo.proof-forest.json` when renaming `Other.v` -> `Demo.v`), even when
+		// the renamed file itself had no sidecar.
+		newSibs := findSiblingSourcesOnDisk(wsDir, normNewSrc)
+		if len(newSibs) == 1 {
+			legRel := SidecarRelPathForSource(normNewSrc)
+			sibQualRel := qualifiedSidecarRelPathForSource(newSibs[0])
+			if _, fullLeg, e1 := resolveSafeFileInWorkspace(wsDir, legRel); e1 == nil {
+				if _, fullSibQual, e2 := resolveSafeFileInWorkspace(wsDir, sibQualRel); e2 == nil {
+					if fullLeg != fullOldSc {
+						if _, stLeg := os.Lstat(fullLeg); stLeg == nil {
+							if _, stQual := os.Lstat(fullSibQual); os.IsNotExist(stQual) {
+								_ = os.Rename(fullLeg, fullSibQual)
 							}
 						}
 					}
 				}
+			}
+		}
+
+		if fullOldSc != "" {
+			newScRel := SidecarRelPathForSource(normNewSrc)
+			if len(newSibs) > 0 {
 				newScRel = qualifiedSidecarRelPathForSource(normNewSrc)
 			}
 			if _, fullNewSc, sErr := resolveSafeFileInWorkspace(wsDir, newScRel); sErr == nil {
@@ -1924,7 +1976,7 @@ func (s *WorkspaceStore) RenameEntry(ctx context.Context, wsID, oldPath, newPath
 	if err := writeProjectMetaFile(wsDir, meta); err != nil {
 		return nil, "", err
 	}
-	snap, err := s.loadWorkspaceFromDir(wsID, wsDir)
+	snap, err := s.loadWorkspaceFromDirWithMeta(wsID, wsDir, &meta)
 	if err != nil {
 		return nil, "", err
 	}
@@ -1973,21 +2025,38 @@ func (s *WorkspaceStore) DeleteEntry(ctx context.Context, wsID, targetPath strin
 	cleanupEmptyParents(wsDir, filepath.Dir(fullTarget))
 
 	paths, _ := s.scanWorkspaceFilePaths(wsDir)
+	meta := readProjectMetaFile(wsDir, wsID)
 	if len(paths) == 0 && !vcs.IsGitWorktree(wsDir) {
-		_ = s.writeWorkspaceFile(wsDir, "Main.lean", defaultStarterLeanSource, nil, true)
-		paths = []discoveredWorkspaceFile{{relPOSIX: "Main.lean", fullPath: filepath.Join(wsDir, "Main.lean")}}
+		spec := prover.LanguageForFilename(normTarget)
+		if !prover.HasSupportedExtension(normTarget) && strings.Contains(strings.ToLower(meta.EnvironmentID), "rocq") {
+			spec = prover.RocqSpec
+		}
+		ext := ".lean"
+		if len(spec.Extensions) > 0 {
+			ext = spec.Extensions[0]
+		}
+		starterName := "Main" + ext
+		starterSrc := spec.StarterSource
+		if starterSrc == "" {
+			starterSrc = defaultStarterLeanSource
+		}
+		_ = s.writeWorkspaceFile(wsDir, starterName, starterSrc, nil, true)
+		paths = []discoveredWorkspaceFile{{relPOSIX: starterName, fullPath: filepath.Join(wsDir, starterName)}}
 	}
 
-	meta := readProjectMetaFile(wsDir, wsID)
-	if !containsDiscoveredPath(paths, meta.ActiveFile) && len(paths) > 0 {
-		meta.ActiveFile = paths[0].relPOSIX
+	if !containsDiscoveredPath(paths, meta.ActiveFile) {
+		if len(paths) > 0 {
+			meta.ActiveFile = paths[0].relPOSIX
+		} else {
+			meta.ActiveFile = ""
+		}
 	}
 	meta.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
 	if err := writeProjectMetaFile(wsDir, meta); err != nil {
 		return nil, err
 	}
 
-	snap, err := s.loadWorkspaceFromDir(wsID, wsDir)
+	snap, err := s.loadWorkspaceFromDirWithMeta(wsID, wsDir, &meta)
 	if err != nil {
 		return nil, err
 	}
@@ -2116,7 +2185,7 @@ func (s *WorkspaceStore) ImportEntries(ctx context.Context, ownerID, title, targ
 	if err := writeProjectMetaFile(wsDir, meta); err != nil {
 		return nil, err
 	}
-	snap, err := s.loadWorkspaceFromDir(wsID, wsDir)
+	snap, err := s.loadWorkspaceFromDirWithMeta(wsID, wsDir, &meta)
 	if err != nil {
 		return nil, err
 	}
@@ -2136,8 +2205,11 @@ func buildProjectedFileWrite(rawSrcPath, source string, layout *prover.SidecarLa
 	if err != nil {
 		return projectedFileWrite{}, err
 	}
-	if updateLayout && layout == nil {
-		layout = prover.ExtractEmbeddedLayout(normSrc, source)
+	if layout == nil {
+		if extracted := prover.ExtractEmbeddedLayout(normSrc, source); extracted != nil && (updateLayout || extracted.HasContent()) {
+			layout = extracted
+			updateLayout = true
+		}
 	}
 	cleanSrc := prover.StripEmbeddedLayout(normSrc, source)
 	var scContent []byte
@@ -2475,12 +2547,13 @@ func ParseZipArchive(zipBytes []byte) (string, []WorkspaceFileEntry, error) {
 	if err != nil {
 		return "", nil, fmt.Errorf("invalid zip archive: %w", err)
 	}
-	if len(zr.File) > maxZipEntries {
-		return "", nil, fmt.Errorf("%w: zip archive contains too many entries (max %d)", ErrWorkspaceSizeLimit, maxZipEntries)
+	if len(zr.File) > maxRawZipCentralDirEntries {
+		return "", nil, fmt.Errorf("%w: zip archive contains too many raw entries (max %d)", ErrWorkspaceSizeLimit, maxRawZipCentralDirEntries)
 	}
 
 	var totalRead int64
 	var rawFiles []RawUploadFile
+	proofFileCount := 0
 
 	for _, zf := range zr.File {
 		if zf.FileInfo().IsDir() {
@@ -2491,8 +2564,15 @@ func ParseZipArchive(zipBytes []byte) (string, []WorkspaceFileEntry, error) {
 			return "", nil, errors.New("unsafe relative path '..' rejected in zip archive")
 		}
 		lower := strings.ToLower(entryName)
-		if !prover.HasSupportedExtension(entryName) && !strings.HasSuffix(lower, SidecarExt) {
+		isProof := prover.HasSupportedExtension(entryName)
+		if !isProof && !strings.HasSuffix(lower, SidecarExt) {
 			continue
+		}
+		if isProof {
+			proofFileCount++
+			if proofFileCount > maxZipEntries {
+				return "", nil, fmt.Errorf("%w: zip archive contains too many proof files (max %d)", ErrWorkspaceSizeLimit, maxZipEntries)
+			}
 		}
 
 		rc, openErr := zf.Open()
@@ -2587,7 +2667,7 @@ func (s *WorkspaceStore) CloneGitWorkspace(ctx context.Context, engine *vcs.Engi
 		abort()
 		return nil, nil, pErr
 	}
-	activeFile := "Main.lean"
+	activeFile := ""
 	if len(paths) > 0 {
 		activeFile = paths[0].relPOSIX
 		for _, item := range paths {

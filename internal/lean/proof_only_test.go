@@ -289,8 +289,8 @@ example (R : Prop) : R := by
 }
 
 func TestFullModeToggleAndExtractorScriptVerification(t *testing.T) {
+	requireLocalLean(t)
 	t.Cleanup(func() {
-		SetRemoteWorkerURL("")
 		_ = SetLeanMode(LeanModeProofOnly)
 	})
 
@@ -360,6 +360,7 @@ type syntaxRegistrySnapshot struct {
 var updateLeanSnapshot = flag.Bool("update-lean-snapshot", false, "write updated Lean syntax/attribute registry snapshot")
 
 func TestProofOnlySyntaxRegistrySnapshot(t *testing.T) {
+	requireLocalLean(t)
 	raw, err := dumpSyntaxRegistry()
 	if err != nil {
 		t.Fatalf("dumpSyntaxRegistry failed: %v", err)

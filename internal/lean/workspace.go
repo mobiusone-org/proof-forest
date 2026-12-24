@@ -24,12 +24,6 @@ func NormalizeWorkspacePath(raw string) (string, error) {
 	return prover.NormalizeWorkspacePath(raw)
 }
 
-// NormalizeSourceWorkspacePath validates a workspace-relative source file path across all
-// registered languages (e.g. `.lean`, `.v`, `.thy`), defaulting to `.lean` only when no extension is given.
-func NormalizeSourceWorkspacePath(raw string) (string, error) {
-	return prover.NormalizeSourceWorkspacePath(raw)
-}
-
 // NormalizeLeanWorkspacePath validates a workspace-relative `.lean` source file path.
 func NormalizeLeanWorkspacePath(raw string) (string, error) {
 	norm, err := NormalizeWorkspacePath(raw)
@@ -103,32 +97,23 @@ func isNonHeaderCommandToken(tok string) bool {
 }
 
 // HasLeanModuleHeader reports whether `cleanSource` begins with Lean 4's top-level `module` header
-// modifier (ignoring leading whitespace, `--` line comments, and nested `/- ... -/` block comments).
+// modifier (ignoring leading whitespace, comments, and string literals).
 func HasLeanModuleHeader(cleanSource string) bool {
-	lines := strings.Split(cleanSource, "\n")
-	blockDepth := 0
-	for _, rawLine := range lines {
-		trimmed := strings.TrimSpace(stripLineComments(rawLine, &blockDepth))
-		if trimmed == "" {
-			continue
-		}
-		fields := strings.Fields(trimmed)
-		return len(fields) > 0 && fields[0] == "module"
-	}
-	return false
+	stripped := prover.StripCommentsForScan(DefaultLeanFilename, cleanSource)
+	fields := strings.Fields(stripped)
+	return len(fields) > 0 && fields[0] == "module"
 }
 
 // ParseLeanImportHeader extracts top-level `import` declarations from the Lean file header,
-// accurately skipping `--` line comments and nested `/- ... -/` block comments and stopping
-// at subsequent `import` clauses or the first non-header command (even on the same line).
+// accurately skipping comments and string literals and stopping at the first non-header command.
 func ParseLeanImportHeader(cleanSource string) []StdlibImport {
-	lines := strings.Split(cleanSource, "\n")
+	stripped := prover.StripCommentsForScan(DefaultLeanFilename, cleanSource)
+	lines := strings.Split(stripped, "\n")
 	var imports []StdlibImport
-	blockDepth := 0
 
 	for idx, rawLine := range lines {
 		lineNo := idx + 1
-		trimmed := strings.TrimSpace(stripLineComments(rawLine, &blockDepth))
+		trimmed := strings.TrimSpace(rawLine)
 		if trimmed == "" {
 			continue
 		}
@@ -137,12 +122,15 @@ func ParseLeanImportHeader(cleanSource string) []StdlibImport {
 		pos := 0
 		reachedBody := false
 		for pos < len(fields) {
-			// Skip optional header modifiers (`module`, `prelude`, `public`, `meta`)
 			if fields[pos] == "module" || fields[pos] == "prelude" {
 				pos++
 				continue
 			}
+			isPublic := false
 			for pos < len(fields) && (fields[pos] == "public" || fields[pos] == "meta") {
+				if fields[pos] == "public" {
+					isPublic = true
+				}
 				pos++
 			}
 			if pos >= len(fields) {
@@ -165,13 +153,14 @@ func ParseLeanImportHeader(cleanSource string) []StdlibImport {
 				if isHeaderClauseStarter(tok) {
 					break
 				}
-				if isNonHeaderCommandToken(tok) {
+				if isNonHeaderCommandToken(tok) || strings.HasPrefix(tok, "\"") {
 					reachedBody = true
 					break
 				}
 				imports = append(imports, StdlibImport{
 					Module: tok,
 					Line:   lineNo,
+					Public: isPublic,
 				})
 				pos++
 			}
@@ -247,6 +236,8 @@ func ResolveWorkspaceImports(filename, cleanSource string, workspaceFiles map[st
 	var stdlibCollected []StdlibImport
 	var topoDeps []WorkspaceDep
 	depHashByMod := map[string]string{}
+	depClosureMods := map[string][]string{}
+	depClosureStd := map[string][]StdlibImport{}
 
 	const (
 		unvisited = 0
@@ -264,6 +255,10 @@ func ResolveWorkspaceImports(filename, cleanSource string, workspaceFiles map[st
 		stack = append(stack, entry.module)
 
 		var childHashes []string
+		seenSubMod := map[string]bool{}
+		var subMods []string
+		var ownStd []StdlibImport
+
 		for _, imp := range entry.imports {
 			if imp.Module == mainMod || visitState[imp.Module] == visiting {
 				cycleChain := append(append([]string{}, stack...), imp.Module)
@@ -282,25 +277,45 @@ func ResolveWorkspaceImports(filename, cleanSource string, workspaceFiles map[st
 				if h, ok := depHashByMod[imp.Module]; ok {
 					childHashes = append(childHashes, imp.Module+"="+h)
 				}
+				for _, trMod := range depClosureMods[imp.Module] {
+					if !seenSubMod[trMod] {
+						seenSubMod[trMod] = true
+						subMods = append(subMods, trMod)
+					}
+				}
+				if !seenSubMod[imp.Module] {
+					seenSubMod[imp.Module] = true
+					subMods = append(subMods, imp.Module)
+				}
+				ownStd = append(ownStd, depClosureStd[imp.Module]...)
 			} else {
-				stdlibCollected = append(stdlibCollected, StdlibImport{
+				si := StdlibImport{
 					Module: imp.Module,
 					Line:   importLineInMain,
-				})
+					Public: imp.Public,
+				}
+				ownStd = append(ownStd, si)
+				stdlibCollected = append(stdlibCollected, si)
 			}
 		}
 
 		stack = stack[:len(stack)-1]
 		visitState[entry.module] = visited
 
+		dedupOwnStd := dedupStdlibImports(ownStd)
+		depClosureMods[entry.module] = subMods
+		depClosureStd[entry.module] = dedupOwnStd
+
 		shortHash := computeWorkspaceDepHash(entry.module, entry.cleanSource, childHashes)
 		depHashByMod[entry.module] = shortHash
 
 		topoDeps = append(topoDeps, WorkspaceDep{
-			Module:   entry.module,
-			Filename: entry.relPath,
-			Source:   entry.cleanSource,
-			Hash:     shortHash,
+			Module:        entry.module,
+			Filename:      entry.relPath,
+			Source:        entry.cleanSource,
+			Hash:          shortHash,
+			StdlibImports: dedupOwnStd,
+			DepModules:    subMods,
 		})
 	}
 
@@ -328,45 +343,23 @@ func ResolveWorkspaceImports(filename, cleanSource string, workspaceFiles map[st
 	return res
 }
 
-// RecomputeWorkspaceDepHashes recomputes topological SHA-256 content hashes for each dependency
-// from its clean source and imported sibling hashes so `lean-worker` never relies on caller-supplied hashes.
-func RecomputeWorkspaceDepHashes(deps []WorkspaceDep) []WorkspaceDep {
-	if len(deps) == 0 {
-		return nil
-	}
-	out := make([]WorkspaceDep, len(deps))
-	hashByMod := make(map[string]string, len(deps))
-	for i, d := range deps {
-		cleanSrc := StripEmbeddedLayout(d.Source)
-		var childHashes []string
-		for _, imp := range ParseLeanImportHeader(cleanSrc) {
-			if h, ok := hashByMod[imp.Module]; ok {
-				childHashes = append(childHashes, imp.Module+"="+h)
-			}
-		}
-		shortHash := computeWorkspaceDepHash(d.Module, cleanSrc, childHashes)
-		hashByMod[d.Module] = shortHash
-		out[i] = WorkspaceDep{
-			Module:   d.Module,
-			Filename: d.Filename,
-			Source:   cleanSrc,
-			Hash:     shortHash,
-		}
-	}
-	return out
-}
-
 func dedupStdlibImports(in []StdlibImport) []StdlibImport {
 	if len(in) == 0 {
 		return nil
 	}
-	seen := make(map[string]bool, len(in))
+	idxByMod := make(map[string]int, len(in))
 	out := make([]StdlibImport, 0, len(in))
 	for _, it := range in {
-		if it.Module == "" || seen[it.Module] {
+		if it.Module == "" {
 			continue
 		}
-		seen[it.Module] = true
+		if prevIdx, exists := idxByMod[it.Module]; exists {
+			if it.Public {
+				out[prevIdx].Public = true
+			}
+			continue
+		}
+		idxByMod[it.Module] = len(out)
 		out = append(out, it)
 	}
 	return out

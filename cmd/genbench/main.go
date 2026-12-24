@@ -5,21 +5,24 @@ import (
 	"flag"
 	"fmt"
 	"os"
-	"github.com/mobiusone-org/proof-forest/internal/lean"
+	"path/filepath"
 	"strings"
+
+	"github.com/mobiusone-org/proof-forest/internal/lean"
 )
 
 func main() {
 	pipelines := flag.Int("pipelines", 16, "number of symbolic pipeline stage theorems in Section 4")
 	out := flag.String("out", "examples/ScaleVerification.lean", "output .lean file path")
 	flag.Parse()
+	defer lean.ShutdownWorkerPool()
 
 	src := generateScaleVerificationSource(*pipelines)
-	if err := os.WriteFile(*out, []byte(src), 0o644); err != nil {
-		fmt.Fprintf(os.Stderr, "failed to write %s: %v\n", *out, err)
-		os.Exit(1)
+	modFilename := filepath.Base(*out)
+	if modFilename == "" || modFilename == "." || modFilename == string(filepath.Separator) {
+		modFilename = "ScaleVerification.lean"
 	}
-	forest, err := lean.ElaborateLeanSource(context.Background(), lean.DispatchContext{}, lean.DefaultWorkerDispatcher(), *out, src, nil)
+	forest, err := lean.ElaborateLeanSource(context.Background(), lean.DispatchContext{}, lean.DefaultWorkerDispatcher(), modFilename, src, nil)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "failed to elaborate %s: %v\n", *out, err)
 		os.Exit(1)
@@ -31,11 +34,16 @@ func main() {
 			fmt.Fprintf(os.Stderr, "ERROR L%d:%d: %s\n", d.Line, d.Column, d.Message)
 		}
 	}
-	fmt.Printf("Generated %s: %d theorems, %d derivation nodes (%d open), %d lemmaLinks, %d errors, parsed in %d µs\n",
-		*out, forest.Stats.TotalTrees, forest.Stats.TotalNodes, forest.Stats.OpenGoals, len(forest.LemmaLinks), errCount, forest.ParseTimeUs)
 	if errCount > 0 {
+		fmt.Fprintf(os.Stderr, "aborting write to %s due to %d kernel error(s)\n", *out, errCount)
 		os.Exit(1)
 	}
+	if err := os.WriteFile(*out, []byte(src), 0o644); err != nil {
+		fmt.Fprintf(os.Stderr, "failed to write %s: %v\n", *out, err)
+		os.Exit(1)
+	}
+	fmt.Printf("Generated %s: %d theorems, %d derivation nodes (%d open), %d lemmaLinks, %d errors, parsed in %d µs\n",
+		*out, forest.Stats.TotalTrees, forest.Stats.TotalNodes, forest.Stats.OpenGoals, len(forest.LemmaLinks), errCount, forest.ParseTimeUs)
 }
 
 func generateScaleVerificationSource(numPipelines int) string {

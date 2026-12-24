@@ -6,10 +6,22 @@ import (
 	"os"
 	"strings"
 	"testing"
+
+	"github.com/mobiusone-org/proof-forest/internal/prover"
 )
+
+func requireLocalLean(t *testing.T) RuntimeStatus {
+	t.Helper()
+	rt := DetectLocalLeanToolchain()
+	if !rt.LeanDetected || rt.LeanPath == "" {
+		t.Skip("local Lean 4 toolchain not available; skipping kernel integration test")
+	}
+	return rt
+}
 
 func mustElaborateLean(t *testing.T, filename, source string, wsFiles map[string]string) *ProofForest {
 	t.Helper()
+	requireLocalLean(t)
 	f, err := ElaborateLeanSource(context.Background(), DispatchContext{}, DefaultWorkerDispatcher(), filename, source, wsFiles)
 	if err != nil {
 		t.Fatalf("ElaborateLeanSource(%s): %v", filename, err)
@@ -29,6 +41,7 @@ func mutateLean(req MutateRequest, wsFiles map[string]string) (*MutateResponse, 
 
 func mustMutateLean(t *testing.T, req MutateRequest) *MutateResponse {
 	t.Helper()
+	requireLocalLean(t)
 	res, err := mutateLean(req, nil)
 	if err != nil {
 		t.Fatalf("MutateLeanProof(%s): %v", req.Operation, err)
@@ -54,15 +67,14 @@ func TestElaborateImportsHiddenSorryAndEmbeddedLayout(t *testing.T) {
 			Y:            -168,
 		}},
 	}
-	drv := DriverForFilename("Demo.lean")
-	embedded := drv.EmbedLayoutComment(origLean, layout)
+	embedded := prover.EmbedLayoutComment("Demo.lean", origLean, layout)
 	if !strings.Contains(embedded, "/-! @proof-forest") {
 		t.Fatalf("expected embedded @proof-forest doc comment")
 	}
-	if stripped := drv.StripEmbeddedLayout(embedded); stripped != origLean {
+	if stripped := prover.StripEmbeddedLayout("Demo.lean", embedded); stripped != origLean {
 		t.Fatalf("round-trip strip mismatch:\ngot:  %q\nwant: %q", stripped, origLean)
 	}
-	extracted := drv.ExtractEmbeddedLayout(embedded)
+	extracted := prover.ExtractEmbeddedLayout("Demo.lean", embedded)
 	if extracted == nil || extracted.TreeOffsets["demo"].X != 320 {
 		t.Fatalf("failed to extract embedded layout: %+v", extracted)
 	}
@@ -1042,7 +1054,6 @@ func (f mockFuncDispatcher) Dispatch(ctx context.Context, meta DispatchContext, 
 func TestEmbeddedLayoutCodecCommentClosersAndLegacyScanner(t *testing.T) {
 	// 1. Lean notes/titles containing `-/` and `} -/` and `/-` never break outer `/-! ... -/` comment
 	leanSrc := "theorem safe_codec : True := by\n  trivial\n"
-	leanDrv := DriverForFilename("Codec.lean")
 	trickyLayout := &SidecarLayout{
 		Version:     1,
 		Title:       "Title with -/ and /- markers",
@@ -1060,7 +1071,7 @@ func TestEmbeddedLayoutCodecCommentClosersAndLegacyScanner(t *testing.T) {
 		},
 	}
 
-	embeddedLean := leanDrv.EmbedLayoutComment(leanSrc, trickyLayout)
+	embeddedLean := prover.EmbedLayoutComment("Codec.lean", leanSrc, trickyLayout)
 	// Count occurrences of raw "-/" — only the single outer comment terminator at the end may exist.
 	if gotClosers := strings.Count(embeddedLean, "-/"); gotClosers != 1 {
 		t.Fatalf("expected exactly 1 raw '-/' in embedded Lean output, got %d:\n%s", gotClosers, embeddedLean)
@@ -1068,10 +1079,10 @@ func TestEmbeddedLayoutCodecCommentClosersAndLegacyScanner(t *testing.T) {
 	if gotOpeners := strings.Count(embeddedLean, "/-"); gotOpeners != 1 {
 		t.Fatalf("expected exactly 1 raw '/-' (the outer '/-!') in embedded Lean output, got %d:\n%s", gotOpeners, embeddedLean)
 	}
-	if stripped := leanDrv.StripEmbeddedLayout(embeddedLean); stripped != leanSrc {
+	if stripped := prover.StripEmbeddedLayout("Codec.lean", embeddedLean); stripped != leanSrc {
 		t.Fatalf("Lean StripEmbeddedLayout mismatch:\ngot:  %q\nwant: %q", stripped, leanSrc)
 	}
-	extractedLean := leanDrv.ExtractEmbeddedLayout(embeddedLean)
+	extractedLean := prover.ExtractEmbeddedLayout("Codec.lean", embeddedLean)
 	if extractedLean == nil || len(extractedLean.Notes) != 1 {
 		t.Fatalf("Lean ExtractEmbeddedLayout failed: %+v", extractedLean)
 	}
@@ -1083,7 +1094,6 @@ func TestEmbeddedLayoutCodecCommentClosersAndLegacyScanner(t *testing.T) {
 
 	// 2. Rocq notes/titles containing `*)`, `} *)`, and `(*` never break outer `(* ... *)` comment
 	rocqSrc := "Theorem safe_rocq : True.\nProof. exact I. Qed.\n"
-	rocqDrv := DriverForFilename("Codec.v")
 	rocqLayout := &SidecarLayout{
 		Version: 1,
 		Title:   "Rocq *) and (* title",
@@ -1094,27 +1104,27 @@ func TestEmbeddedLayoutCodecCommentClosersAndLegacyScanner(t *testing.T) {
 			Color: "sky",
 		}},
 	}
-	embeddedRocq := rocqDrv.EmbedLayoutComment(rocqSrc, rocqLayout)
+	embeddedRocq := prover.EmbedLayoutComment("Codec.v", rocqSrc, rocqLayout)
 	if gotClosers := strings.Count(embeddedRocq, "*)"); gotClosers != 1 {
 		t.Fatalf("expected exactly 1 raw '*)' in embedded Rocq output, got %d:\n%s", gotClosers, embeddedRocq)
 	}
 	if gotOpeners := strings.Count(embeddedRocq, "(*"); gotOpeners != 1 {
 		t.Fatalf("expected exactly 1 raw '(*' in embedded Rocq output, got %d:\n%s", gotOpeners, embeddedRocq)
 	}
-	if stripped := rocqDrv.StripEmbeddedLayout(embeddedRocq); stripped != rocqSrc {
+	if stripped := prover.StripEmbeddedLayout("Codec.v", embeddedRocq); stripped != rocqSrc {
 		t.Fatalf("Rocq StripEmbeddedLayout mismatch:\ngot:  %q\nwant: %q", stripped, rocqSrc)
 	}
-	extractedRocq := rocqDrv.ExtractEmbeddedLayout(embeddedRocq)
+	extractedRocq := prover.ExtractEmbeddedLayout("Codec.v", embeddedRocq)
 	if extractedRocq == nil || len(extractedRocq.Notes) != 1 || extractedRocq.Notes[0].Body != rocqLayout.Notes[0].Body {
 		t.Fatalf("Rocq ExtractEmbeddedLayout mismatch: %+v", extractedRocq)
 	}
 
 	// 3. Legacy unescaped files containing `} -/` or `} *)` inside JSON string literals extract & strip cleanly
 	legacyLean := leanSrc + "\n/-! @proof-forest\n{\n  \"version\": 1,\n  \"notes\": [{\"id\": \"leg\", \"body\": \"legacy } -/ fragment\", \"color\": \"mint\"}]\n}\n-/\n"
-	if legExt := leanDrv.ExtractEmbeddedLayout(legacyLean); legExt == nil || len(legExt.Notes) != 1 || legExt.Notes[0].Body != "legacy } -/ fragment" {
+	if legExt := prover.ExtractEmbeddedLayout("Codec.lean", legacyLean); legExt == nil || len(legExt.Notes) != 1 || legExt.Notes[0].Body != "legacy } -/ fragment" {
 		t.Fatalf("legacy Lean `} -/` extraction failed: %+v", legExt)
 	}
-	if legStrip := leanDrv.StripEmbeddedLayout(legacyLean); legStrip != leanSrc {
+	if legStrip := prover.StripEmbeddedLayout("Codec.lean", legacyLean); legStrip != leanSrc {
 		t.Fatalf("legacy Lean `} -/` strip left residual fragment:\ngot:  %q\nwant: %q", legStrip, leanSrc)
 	}
 }
@@ -1423,6 +1433,7 @@ func TestLeanSyntaxOwnRawTacticBranchLabelsAndScopedLemmaRefs(t *testing.T) {
 		"",
 	}, "\n")
 
+	requireLocalLean(t)
 	forest, err := ElaborateLeanSource(context.Background(), DispatchContext{}, nil, "SyntaxSteps.lean", src, nil)
 	if err != nil {
 		t.Fatalf("ElaborateLeanSource failed: %v", err)

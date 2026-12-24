@@ -6,9 +6,59 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/mobiusone-org/proof-forest/internal/prover"
 )
+
+func isASCIIWhitespace(b byte) bool {
+	return b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+func runeIndentAtByte(cleanSource string, byteOffset int) int {
+	if byteOffset <= 0 {
+		return 0
+	}
+	if byteOffset > len(cleanSource) {
+		byteOffset = len(cleanSource)
+	}
+	lineStart := strings.LastIndexByte(cleanSource[:byteOffset], '\n') + 1
+	return utf8.RuneCountInString(cleanSource[lineStart:byteOffset])
+}
+
+func canonicalTreeIdentity(tree *DerivationTree) string {
+	if tree == nil {
+		return ""
+	}
+	if tree.QualifiedName != "" {
+		return tree.QualifiedName
+	}
+	return tree.Name
+}
+
+func findMatchingTree(forest *ProofForest, ref *DerivationTree) *DerivationTree {
+	if forest == nil || ref == nil {
+		return nil
+	}
+	for i := range forest.Trees {
+		if ref.ID != "" && forest.Trees[i].ID == ref.ID {
+			return &forest.Trees[i]
+		}
+	}
+	if ref.QualifiedName != "" {
+		for i := range forest.Trees {
+			if forest.Trees[i].QualifiedName == ref.QualifiedName {
+				return &forest.Trees[i]
+			}
+		}
+	}
+	for i := range forest.Trees {
+		if forest.Trees[i].Name == ref.Name {
+			return &forest.Trees[i]
+		}
+	}
+	return nil
+}
 
 // ErrStaleSourceHash indicates the client attempted to mutate an outdated ProofForest
 // whose source no longer matches the un-elaborated editor text.
@@ -183,33 +233,38 @@ func connectLemmaMutation(elabFn elaborateSourceFunc, cleanSource string, req Mu
 	if err != nil {
 		return nil, err
 	}
-	found := false
+	targetTree, _ := curForest.FindNode(req.NodeID)
+	callerNs := treeNamespace(curForest, targetTree)
+
+	var resolvedRef string
 	for i := range curForest.Trees {
-		if curForest.Trees[i].Name == lemmaName || shortDeclName(curForest.Trees[i].Name) == lemmaName {
-			found = true
+		tr := &curForest.Trees[i]
+		if (tr.QualifiedName != "" && tr.QualifiedName == lemmaName) || tr.Name == lemmaName || shortDeclName(tr.Name) == lemmaName {
+			resolvedRef = formatScopedTheoremRef(callerNs, tr)
 			break
 		}
 	}
-	if !found {
+	if resolvedRef == "" {
 		for i := range curForest.ImportedTheorems {
-			if curForest.ImportedTheorems[i].Name == lemmaName || shortDeclName(curForest.ImportedTheorems[i].Name) == lemmaName {
-				found = true
+			tr := &curForest.ImportedTheorems[i]
+			if (tr.QualifiedName != "" && tr.QualifiedName == lemmaName) || tr.Name == lemmaName || shortDeclName(tr.Name) == lemmaName {
+				resolvedRef = formatScopedTheoremRef(callerNs, tr)
 				break
 			}
 		}
 	}
-	if !found {
+	if resolvedRef == "" {
 		return nil, fmt.Errorf("theorem %q not found in proof forest", lemmaName)
 	}
 
 	req.Operation = "apply_tactic"
-	req.ActionID = "lemma_" + lemmaName
-	req.Tactic = "apply " + lemmaName
+	req.ActionID = "lemma_" + resolvedRef
+	req.Tactic = "apply " + resolvedRef
 	res, err := applyTacticMutationWithForest(elabFn, cleanSource, req, curForest)
 	if err != nil {
 		return nil, err
 	}
-	res.Summary = fmt.Sprintf("Connected `theorem %s` via `apply %s`", lemmaName, lemmaName)
+	res.Summary = fmt.Sprintf("Connected `theorem %s` via `apply %s`", resolvedRef, resolvedRef)
 	return res, nil
 }
 
@@ -253,10 +308,7 @@ func applyTacticMutationWithForest(elabFn elaborateSourceFunc, cleanSource strin
 		if !ok || subRange == nil {
 			return nil, errors.New("cannot replace errored tactic without a distinct syntax span")
 		}
-		resetIndent := subRange.StartCol - 1
-		if resetIndent < 0 {
-			resetIndent = 0
-		}
+		resetIndent := runeIndentAtByte(cleanSource, subRange.StartByte)
 		resetSrc, rErr := replaceByteRange(cleanSource, subRange.StartByte, subRange.EndByte, resetIndent, "sorry")
 		if rErr != nil {
 			return nil, rErr
@@ -271,9 +323,10 @@ func applyTacticMutationWithForest(elabFn elaborateSourceFunc, cleanSource strin
 
 	// Automatically hoist any referenced declaration that currently sits below `tree` in `.lean`,
 	// using the kernel command graph (`curForest.Commands`) returned by `ProofForestExtractor.lean`.
+	targetKey := canonicalTreeIdentity(tree)
 	hoistForest := curForest
 	if wasErrorNode {
-		if _, maybeHoist, preErr := ensureReferencedTheoremsPrecede(curForest, cleanSource, tree.Name, tree.Range, tree.StartLine, tacticText); preErr != nil {
+		if _, maybeHoist, preErr := ensureReferencedTheoremsPrecede(curForest, cleanSource, targetKey, tree.Range, tree.StartLine, tacticText); preErr != nil {
 			return nil, preErr
 		} else if maybeHoist {
 			hoistForest, err = elabFn(cleanSource)
@@ -282,7 +335,7 @@ func applyTacticMutationWithForest(elabFn elaborateSourceFunc, cleanSource strin
 			}
 		}
 	}
-	reorderedSource, reordered, hErr := ensureReferencedTheoremsPrecede(hoistForest, cleanSource, tree.Name, tree.Range, tree.StartLine, tacticText)
+	reorderedSource, reordered, hErr := ensureReferencedTheoremsPrecede(hoistForest, cleanSource, targetKey, tree.Range, tree.StartLine, tacticText)
 	if hErr != nil {
 		return nil, hErr
 	}
@@ -326,7 +379,7 @@ func applyTacticMutationWithForest(elabFn elaborateSourceFunc, cleanSource strin
 		return nil, err
 	}
 
-	if usedPreScaffold && treeHasError(nextForest, tree.Name) {
+	if usedPreScaffold && treeHasError(nextForest, tree) {
 		rawPatched, rErr := replaceByteRange(srcWithHole, span.startByte, span.endByte, span.indent, tacticText)
 		if rErr == nil {
 			fallbackForest, fErr := elabFn(rawPatched)
@@ -340,7 +393,7 @@ func applyTacticMutationWithForest(elabFn elaborateSourceFunc, cleanSource strin
 
 	// If the tactic succeeded without errors and left unsolved goals (without `sorry` tokens),
 	// scaffold explicit `sorry` / `· sorry` placeholders at each enclosing block tail.
-	if !treeHasError(nextForest, tree.Name) {
+	if !treeHasError(nextForest, tree) {
 		if scaffolded, changed := scaffoldUnsolvedDescendants(patched, nextForest, node.ID); changed {
 			nextForest, err = elabFn(scaffolded)
 			if err != nil {
@@ -349,7 +402,7 @@ func applyTacticMutationWithForest(elabFn elaborateSourceFunc, cleanSource strin
 		}
 	}
 
-	selectedID := pickNextFocusNode(nextForest, tree.Name, node.ID)
+	selectedID := pickNextFocusNode(nextForest, tree, node.ID)
 	return &MutateResponse{
 		Forest:         nextForest,
 		Summary:        summary,
@@ -477,14 +530,9 @@ func countForestErrorDiagnostics(forest *ProofForest) int {
 	return n
 }
 
-func treeHasError(forest *ProofForest, treeName string) bool {
-	if forest == nil {
-		return false
-	}
-	for _, t := range forest.Trees {
-		if t.Name == treeName {
-			return t.Verdict == "error"
-		}
+func treeHasError(forest *ProofForest, ref *DerivationTree) bool {
+	if t := findMatchingTree(forest, ref); t != nil {
+		return t.Verdict == "error"
 	}
 	return false
 }
@@ -508,7 +556,7 @@ func pruneNodeMutation(elabFn elaborateSourceFunc, cleanSource string, req Mutat
 		return nil, errors.New("cannot reset tactic whose syntax overlaps another branch")
 	}
 
-	patched, err := replaceByteRange(cleanSource, subRange.StartByte, subRange.EndByte, subRange.StartCol-1, "sorry")
+	patched, err := replaceByteRange(cleanSource, subRange.StartByte, subRange.EndByte, runeIndentAtByte(cleanSource, subRange.StartByte), "sorry")
 	if err != nil {
 		return nil, err
 	}
@@ -519,7 +567,7 @@ func pruneNodeMutation(elabFn elaborateSourceFunc, cleanSource string, req Mutat
 	}
 	selectedID := node.ID
 	if _, found := nextForest.FindNode(selectedID); found == nil {
-		selectedID = pickNextFocusNode(nextForest, tree.Name, "")
+		selectedID = pickNextFocusNode(nextForest, tree, "")
 	}
 
 	return &MutateResponse{
@@ -536,22 +584,29 @@ func addTheoremMutation(elabFn elaborateSourceFunc, cleanSource string, req Muta
 	}
 
 	name := strings.TrimSpace(req.DeclName)
+	prevTreeIDs := map[string]bool{}
+	if strings.TrimSpace(cleanSource) != "" {
+		curForest, cErr := elabFn(cleanSource)
+		if cErr != nil {
+			return nil, cErr
+		}
+		for _, tr := range curForest.Trees {
+			prevTreeIDs[tr.ID] = true
+		}
+		if kind == "theorem" {
+			eofNs := activeNamespaceAtEOF(cleanSource)
+			if hasDeclarationInNamespace(curForest, eofNs, name) {
+				return nil, fmt.Errorf("a declaration named %q already exists in this file", qualifyInNamespace(eofNs, name))
+			}
+		}
+	}
+
 	if kind == "theorem" {
 		if name == "" {
 			return nil, errors.New("theorem name is required")
 		}
 		if !isValidLeanIdent(name) {
 			return nil, fmt.Errorf("invalid Lean 4 identifier %q", name)
-		}
-		if strings.TrimSpace(cleanSource) != "" {
-			curForest, cErr := elabFn(cleanSource)
-			if cErr != nil {
-				return nil, cErr
-			}
-			eofNs := activeNamespaceAtEOF(cleanSource)
-			if hasDeclarationInNamespace(curForest, eofNs, name) {
-				return nil, fmt.Errorf("a declaration named %q already exists in this file", qualifyInNamespace(eofNs, name))
-			}
 		}
 	}
 
@@ -582,10 +637,13 @@ func addTheoremMutation(elabFn elaborateSourceFunc, cleanSource string, req Muta
 		return nil, err
 	}
 	var createdTreeID, selectedID string
-	if len(nextForest.Trees) > 0 {
-		last := nextForest.Trees[len(nextForest.Trees)-1]
-		createdTreeID = last.ID
-		selectedID = last.RootID
+	for i := len(nextForest.Trees) - 1; i >= 0; i-- {
+		cand := nextForest.Trees[i]
+		if !prevTreeIDs[cand.ID] && (kind == "example" || cand.Name == name) {
+			createdTreeID = cand.ID
+			selectedID = cand.RootID
+			break
+		}
 	}
 
 	label := name
@@ -635,20 +693,51 @@ func extractLemmaMutation(elabFn elaborateSourceFunc, cleanSource string, req Mu
 
 	explicitBinders := []string{}
 	argNames := []string{}
+	skippedNames := []string{}
+	usedBinderNames := map[string]bool{}
+	for _, h := range node.Hypotheses {
+		usedBinderNames[h.Name] = true
+	}
+	for _, tp := range node.TypeParams {
+		usedBinderNames[tp.Name] = true
+	}
+	referencesSkipped := func(expr string) bool {
+		for _, sk := range skippedNames {
+			if containsIdentifier(expr, sk) {
+				return true
+			}
+		}
+		return false
+	}
+
 	typeCorpus := node.Goal
 	for _, h := range node.Hypotheses {
 		if !isUsableIdent(h.Name) {
 			continue
 		}
-		if strings.Contains(h.Type, "✝") {
+		if strings.Contains(h.Type, "✝") || strings.Contains(h.Value, "✝") || referencesSkipped(h.Type) || (h.Value != "" && referencesSkipped(h.Value)) {
 			if containsIdentifier(node.Goal, h.Name) {
 				return nil, errors.New("cannot extract subgoal referencing inaccessible binder (✝); give the binder an explicit name first")
 			}
+			skippedNames = append(skippedNames, h.Name)
 			continue
 		}
 		explicitBinders = append(explicitBinders, fmt.Sprintf("(%s : %s)", h.Name, h.Type))
 		argNames = append(argNames, h.Name)
 		typeCorpus += " " + h.Type
+		if h.Value != "" {
+			eqHyp := h.Name + "_def"
+			for seq := 1; usedBinderNames[eqHyp]; seq++ {
+				eqHyp = fmt.Sprintf("%s_def_%d", h.Name, seq)
+			}
+			usedBinderNames[eqHyp] = true
+			explicitBinders = append(explicitBinders, fmt.Sprintf("(%s : %s = (%s))", eqHyp, h.Name, h.Value))
+			argNames = append(argNames, "rfl")
+			typeCorpus += " " + h.Value
+		}
+	}
+	if referencesSkipped(node.Goal) {
+		return nil, errors.New("cannot extract subgoal referencing inaccessible binder (✝); give the binder an explicit name first")
 	}
 
 	explicitSet := make(map[string]bool, len(argNames))
@@ -794,46 +883,43 @@ func resolveTacticTemplate(node *DerivationNode, req MutateRequest) (tacticText 
 	return rawTac, fmt.Sprintf("Applied `%s`", firstLine), nil
 }
 
-func pickNextFocusNode(forest *ProofForest, treeName, editedNodeID string) string {
+func pickNextFocusNode(forest *ProofForest, ref *DerivationTree, editedNodeID string) string {
 	if forest == nil {
 		return ""
 	}
 	isErr := func(n *DerivationNode) bool { return n.Status == "error" }
 	isOpen := func(n *DerivationNode) bool { return n.Status == "open" }
 
-	for i := range forest.Trees {
-		t := &forest.Trees[i]
-		if t.Name != treeName {
-			continue
-		}
-		byID := make(map[string]*DerivationNode, len(t.Nodes))
-		for _, n := range t.Nodes {
-			byID[n.ID] = n
-		}
-		if edited, ok := byID[editedNodeID]; ok {
-			if errNode := findFirstInSubtree(edited, byID, isErr); errNode != "" {
-				return errNode
-			}
-			if openDesc := findFirstInSubtree(edited, byID, isOpen); openDesc != "" {
-				return openDesc
-			}
-		}
-		for _, n := range t.Nodes {
-			if n.Status == "error" {
-				return n.ID
-			}
-		}
-		if root, ok := byID[t.RootID]; ok {
-			if nextOpen := findFirstInSubtree(root, byID, isOpen); nextOpen != "" {
-				return nextOpen
-			}
-		}
-		if _, ok := byID[editedNodeID]; ok {
-			return editedNodeID
-		}
-		return t.RootID
+	t := findMatchingTree(forest, ref)
+	if t == nil {
+		return editedNodeID
 	}
-	return editedNodeID
+	byID := make(map[string]*DerivationNode, len(t.Nodes))
+	for _, n := range t.Nodes {
+		byID[n.ID] = n
+	}
+	if edited, ok := byID[editedNodeID]; ok {
+		if errNode := findFirstInSubtree(edited, byID, isErr); errNode != "" {
+			return errNode
+		}
+		if openDesc := findFirstInSubtree(edited, byID, isOpen); openDesc != "" {
+			return openDesc
+		}
+	}
+	for _, n := range t.Nodes {
+		if n.Status == "error" {
+			return n.ID
+		}
+	}
+	if root, ok := byID[t.RootID]; ok {
+		if nextOpen := findFirstInSubtree(root, byID, isOpen); nextOpen != "" {
+			return nextOpen
+		}
+	}
+	if _, ok := byID[editedNodeID]; ok {
+		return editedNodeID
+	}
+	return t.RootID
 }
 
 func findFirstInSubtree(cur *DerivationNode, byID map[string]*DerivationNode, pred func(*DerivationNode) bool) string {
@@ -936,9 +1022,9 @@ func activeNamespaceAtEOF(cleanSource string) string {
 		name        string
 	}
 	var stack []scopeFrame
-	blockDepth := 0
-	for _, rawLine := range strings.Split(cleanSource, "\n") {
-		cleanLine := strings.TrimSpace(stripLineComments(rawLine, &blockDepth))
+	stripped := prover.StripCommentsForScan(DefaultLeanFilename, cleanSource)
+	for _, rawLine := range strings.Split(stripped, "\n") {
+		cleanLine := strings.TrimSpace(rawLine)
 		if cleanLine == "" {
 			continue
 		}
@@ -946,9 +1032,9 @@ func activeNamespaceAtEOF(cleanSource string) string {
 		for i := 0; i < len(fields); i++ {
 			switch fields[i] {
 			case "namespace":
-				if i+1 < len(fields) {
+				if i+1 < len(fields) && !strings.HasPrefix(fields[i+1], "\"") {
 					for _, seg := range strings.Split(fields[i+1], ".") {
-						if seg != "" {
+						if seg != "" && isValidLeanIdent(seg) {
 							stack = append(stack, scopeFrame{isNamespace: true, name: seg})
 						}
 					}
@@ -956,21 +1042,21 @@ func activeNamespaceAtEOF(cleanSource string) string {
 				}
 			case "section":
 				secName := ""
-				if i+1 < len(fields) && isValidLeanIdent(fields[i+1]) {
+				if i+1 < len(fields) && isValidLeanIdent(fields[i+1]) && !leanHeaderStopKeywords[fields[i+1]] {
 					secName = fields[i+1]
 					i++
 				}
 				stack = append(stack, scopeFrame{isNamespace: false, name: secName})
 			case "end":
-				if i+1 < len(fields) && !leanHeaderStopKeywords[fields[i+1]] {
+				if i+1 < len(fields) && !leanHeaderStopKeywords[fields[i+1]] && !strings.HasPrefix(fields[i+1], "\"") {
 					segs := strings.Split(fields[i+1], ".")
 					for k := len(segs) - 1; k >= 0; k-- {
-						if len(stack) > 0 && (stack[len(stack)-1].name == segs[k] || stack[len(stack)-1].name == "") {
+						if len(stack) > 0 && stack[len(stack)-1].name == segs[k] {
 							stack = stack[:len(stack)-1]
 						}
 					}
 					i++
-				} else if len(stack) > 0 {
+				} else if len(stack) > 0 && !stack[len(stack)-1].isNamespace && stack[len(stack)-1].name == "" {
 					stack = stack[:len(stack)-1]
 				}
 			}
@@ -1203,71 +1289,10 @@ func ensureReferencedTheoremsPrecede(forest *ProofForest, cleanSource, targetThm
 		}
 	}
 
-	if len(orderedHoist) == 0 {
+	if len(orderedHoist) == 0 || !commandsHaveValidByteRanges(cmds, len(cleanSource)) {
 		return cleanSource, false, nil
 	}
-
-	if commandsHaveValidByteRanges(cmds, len(cleanSource)) {
-		return reorderCommandsByByteRanges(cleanSource, cmds, targetIdx, orderedHoist), true, nil
-	}
-
-	srcLines := strings.Split(cleanSource, "\n")
-	spanStart := func(cmdIdx int) int {
-		s := cmds[cmdIdx].Range.StartLine - 1
-		if s < 0 {
-			s = 0
-		}
-		prevEndLine := 0
-		if cmdIdx > 0 {
-			prevEndLine = cmds[cmdIdx-1].Range.EndLine
-		}
-		for s > prevEndLine {
-			prev := strings.TrimSpace(srcLines[s-1])
-			if strings.HasPrefix(prev, "--") {
-				s--
-			} else {
-				break
-			}
-		}
-		return s
-	}
-
-	removedLine := make([]bool, len(srcLines))
-	var hoistedBlocks []string
-	for _, cIdx := range orderedHoist {
-		c := cmds[cIdx]
-		s := spanStart(cIdx)
-		e := c.Range.EndLine - 1
-		if e < s {
-			e = s
-		}
-		if e >= len(srcLines) {
-			e = len(srcLines) - 1
-		}
-		hoistedBlocks = append(hoistedBlocks, strings.Join(srcLines[s:e+1], "\n"))
-		for k := s; k <= e; k++ {
-			removedLine[k] = true
-		}
-		if e+1 < len(srcLines) && strings.TrimSpace(srcLines[e+1]) == "" {
-			removedLine[e+1] = true
-		}
-	}
-
-	targetInsertLine := spanStart(targetIdx)
-	var outLines []string
-	for i := 0; i < len(srcLines); i++ {
-		if i == targetInsertLine {
-			for _, blk := range hoistedBlocks {
-				outLines = append(outLines, blk, "")
-			}
-		}
-		if !removedLine[i] {
-			outLines = append(outLines, srcLines[i])
-		}
-	}
-
-	rebuilt := strings.TrimRight(strings.Join(outLines, "\n"), " \t\n") + "\n"
-	return rebuilt, true, nil
+	return reorderCommandsByByteRanges(cleanSource, cmds, targetIdx, orderedHoist), true, nil
 }
 
 // reorderCommandsByByteRanges hoists `orderedHoist` commands above `targetIdx` using exact byte spans,

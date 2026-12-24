@@ -163,7 +163,7 @@ func (d *localAdapterDispatcher) Dispatch(ctx context.Context, meta DispatchCont
 	d.mu.Unlock()
 
 	if held != nil {
-		return held.elaborateWithDeps(rt.LeanPath, act, aff, filename, cleanSource, res)
+		return held.elaborateWithDeps(ctx, rt.LeanPath, act, aff, filename, cleanSource, res)
 	}
 
 	if d.nonBlocking {
@@ -174,7 +174,7 @@ func (d *localAdapterDispatcher) Dispatch(ctx context.Context, meta DispatchCont
 		d.mu.Lock()
 		d.slot = sl
 		d.mu.Unlock()
-		return sl.elaborateWithDeps(rt.LeanPath, act, aff, filename, cleanSource, res)
+		return sl.elaborateWithDeps(ctx, rt.LeanPath, act, aff, filename, cleanSource, res)
 	}
 
 	// Single-binary mode: wait cooperatively for a local slot while honoring ctx cancellation.
@@ -191,7 +191,7 @@ func (d *localAdapterDispatcher) Dispatch(ctx context.Context, meta DispatchCont
 			d.mu.Lock()
 			d.slot = sl
 			d.mu.Unlock()
-			return sl.elaborateWithDeps(rt.LeanPath, act, aff, filename, cleanSource, res)
+			return sl.elaborateWithDeps(ctx, rt.LeanPath, act, aff, filename, cleanSource, res)
 		}
 		select {
 		case <-ctx.Done():

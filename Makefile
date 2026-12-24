@@ -24,7 +24,7 @@ help:
 
 verify-up:
 	docker compose up -d --build --remove-orphans
-	docker compose -f $(PROXY_COMPOSE) up -d --force-recreate --remove-orphans
+	docker compose -f $(PROXY_COMPOSE) up -d --build --force-recreate --remove-orphans
 	@echo ""
 	@echo "Ready:"
 	@echo "  [No-Auth HTTP ] http://127.0.0.1:8080"
@@ -32,7 +32,7 @@ verify-up:
 
 verify-up-multi:
 	docker compose -f compose.yaml -f $(MULTI_COMPOSE) up -d --build --remove-orphans
-	docker compose -f $(PROXY_COMPOSE) -f $(PROXY_MULTI_COMPOSE) up -d --force-recreate --remove-orphans
+	docker compose -f $(PROXY_COMPOSE) -f $(PROXY_MULTI_COMPOSE) up -d --build --force-recreate --remove-orphans
 	@echo ""
 	@echo "Ready (Multi-Worker: Lean 4.37.1 Proof-Only + Lean 4.36.0 Proof-Only + Lean 4.37.1 Full + Lean 4.37.1 Mathlib):"
 	@echo "  [No-Auth HTTP ] http://127.0.0.1:8080"

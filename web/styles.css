@@ -87,6 +87,7 @@
   --fs-lg: calc(1.125rem * var(--ui-scale));
   --fs-xl: calc(1.25rem * var(--ui-scale));
 
+  --topbar-h: max(3.125rem, calc(2rem * var(--ui-scale) + 0.75rem));
   --file-drawer-width: min(276px, 22vw);
   --drawer-width: min(460px, 36vw);
   --inspector-ratio: 45%;
@@ -1143,6 +1144,7 @@ summary:focus-visible,
 #inspector-pane {
   grid-column: drawer;
   grid-row: insp;
+  anchor-name: --tour-anchor-inspector;
 }
 
 #pane-resizer {
@@ -1333,10 +1335,6 @@ summary:focus-visible,
   transition: border-color var(--ws-stage-ease);
 }
 
-.ws-stage-banner[hidden] {
-  display: none;
-}
-
 .workspace-layout.is-code-first .ws-stage-banner-track {
   --source-bar-h: max(2.5rem, calc(2rem * var(--ui-scale) + 0.5rem + 1px), calc(1.3 * var(--fs-sm) + 0.9rem + 3px));
   --code-banner-gap: 0.75rem;
@@ -1458,10 +1456,6 @@ summary:focus-visible,
   &:active {
     background-color: var(--cta-bg-active);
   }
-}
-
-.ws-stage-action[hidden] {
-  display: none;
 }
 
 @container primary (max-width: 38em) {
@@ -1642,10 +1636,6 @@ summary:focus-visible,
   grid-auto-flow: column;
   grid-auto-columns: minmax(0, 1fr);
   gap: 4px;
-}
-
-.ws-vis-pill[hidden] {
-  display: none;
 }
 
 .ws-vis-radios > input:disabled + .ws-vis-pill {
@@ -4215,10 +4205,6 @@ hr.popover-sep {
   box-shadow: var(--shadow-float);
   pointer-events: none;
   transform: translate3d(0, var(--mini-tip-y, 8px), 0);
-
-  &[hidden] {
-    display: none;
-  }
 }
 
 .code-minimap-tip[data-tone="error"] {
@@ -5248,6 +5234,7 @@ progress.loading-spinner:indeterminate {
   gap: 6px;
   pointer-events: none;
   z-index: 15;
+  anchor-name: --tour-anchor-stage;
 }
 
 .stage-top-right {
@@ -6550,7 +6537,6 @@ dialog::backdrop {
     .lemma-ref-chip,
     .insp-branch-btn,
     .popover-undo-btn,
-    .ws-tmpl-btn,
     .ws-pop-icon-btn,
     .file-row-btn,
     .gutter-import-btn,
@@ -6797,7 +6783,6 @@ dialog::backdrop {
   .insp-rule-card,
   .insp-rule-badge,
   .popover-undo-btn,
-  .ws-tmpl-btn,
   .ws-pop-row,
   .layout-switch,
   .theme-switch,
@@ -7441,14 +7426,6 @@ dialog::backdrop {
 .dialog-head-actions > form {
   display: inline-flex;
   margin: 0;
-}
-
-.stage-top-left {
-  anchor-name: --tour-anchor-stage;
-}
-
-#inspector-pane {
-  anchor-name: --tour-anchor-inspector;
 }
 
 #board-toolbar {

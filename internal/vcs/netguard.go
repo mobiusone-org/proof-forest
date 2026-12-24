@@ -104,13 +104,6 @@ func (g *NetGuard) AddAllowedHosts(rawCSVs ...string) {
 	g.AllowedHosts = appendUniqueHostPatterns(g.AllowedHosts, rawCSVs...)
 }
 
-func (g *NetGuard) AddRestrictHosts(rawCSVs ...string) {
-	if g == nil {
-		return
-	}
-	g.RestrictHosts = appendUniqueHostPatterns(g.RestrictHosts, rawCSVs...)
-}
-
 // SetRestrictHostsCSV parses and assigns `PROOF_FOREST_GIT_RESTRICT_HOSTS`, failing closed on invalid entries.
 func (g *NetGuard) SetRestrictHostsCSV(rawCSV string) error {
 	if g == nil {
@@ -129,14 +122,16 @@ func (g *NetGuard) AddBlockedHosts(hosts ...string) {
 		return
 	}
 	for _, raw := range hosts {
-		h := normalizeHostPattern(raw)
+		h := NormalizeHostPattern(raw)
 		if h != "" {
 			g.BlockedHosts = append(g.BlockedHosts, h)
 		}
 	}
 }
 
-func normalizeHostPattern(raw string) string {
+// NormalizeHostPattern normalizes an exact hostname, IP literal, URL origin, or leading-dot `.domain`
+// suffix pattern (rejecting wildcards `*` and unspecified `0.0.0.0` / `::` addresses).
+func NormalizeHostPattern(raw string) string {
 	s := strings.TrimSpace(raw)
 	if s == "" {
 		return ""
@@ -166,7 +161,12 @@ func normalizeHostPattern(raw string) string {
 	return s
 }
 
-func matchHostPatterns(host string, patterns []string) bool {
+func normalizeHostPattern(raw string) string {
+	return NormalizeHostPattern(raw)
+}
+
+// MatchHostPatterns reports whether `host` matches any exact hostname or leading-dot `.domain` suffix in `patterns`.
+func MatchHostPatterns(host string, patterns []string) bool {
 	if host == "" || len(patterns) == 0 {
 		return false
 	}
@@ -181,6 +181,10 @@ func matchHostPatterns(host string, patterns []string) bool {
 		}
 	}
 	return false
+}
+
+func matchHostPatterns(host string, patterns []string) bool {
+	return MatchHostPatterns(host, patterns)
 }
 
 func (g *NetGuard) matchesAllowedHost(host string) bool {
@@ -239,6 +243,9 @@ func ParseRemoteURL(raw string) (ParsedRemote, error) {
 		sshUser := m[1]
 		rawHost := m[2]
 		host := strings.ToLower(strings.Trim(rawHost, "[]"))
+		if !isSafeSSHToken(sshUser) || !isSafeSSHHost(host) {
+			return ParsedRemote{}, fmt.Errorf("%w: unsafe SSH user or hostname in repository URL", ErrDisallowedRemote)
+		}
 		rawPath := strings.TrimPrefix(m[3], "/")
 		repoPath, err := cleanRemoteRepoPath(rawPath)
 		if err != nil {
@@ -276,8 +283,11 @@ func ParseRemoteURL(raw string) (ParsedRemote, error) {
 	}
 
 	host := strings.ToLower(strings.Trim(u.Hostname(), "[]"))
-	if host == "" {
-		return ParsedRemote{}, fmt.Errorf("%w: missing hostname in repository URL", ErrDisallowedRemote)
+	if host == "" || strings.HasPrefix(host, "-") {
+		return ParsedRemote{}, fmt.Errorf("%w: missing or unsafe hostname in repository URL", ErrDisallowedRemote)
+	}
+	if scheme == "ssh" && !isSafeSSHHost(host) {
+		return ParsedRemote{}, fmt.Errorf("%w: unsafe SSH hostname in repository URL", ErrDisallowedRemote)
 	}
 	port := u.Port()
 	if port != "" {
@@ -303,6 +313,9 @@ func ParseRemoteURL(raw string) (ParsedRemote, error) {
 		if u.User != nil && u.User.Username() != "" {
 			sshUser = u.User.Username()
 		}
+		if !isSafeSSHToken(sshUser) {
+			return ParsedRemote{}, fmt.Errorf("%w: unsafe SSH username in repository URL", ErrDisallowedRemote)
+		}
 		// Never retain password in SSH userinfo
 		cleanURL.User = url.User(sshUser)
 	}
@@ -325,6 +338,30 @@ func ParseRemoteURL(raw string) (ParsedRemote, error) {
 		RepoPath:     repoPath,
 		WebBaseURL:   fmt.Sprintf("%s://%s/%s", webScheme, formatHostForURL(host, webPort), repoPath),
 	}, nil
+}
+
+func isSafeSSHToken(s string) bool {
+	if s == "" || len(s) > 64 || strings.HasPrefix(s, "-") {
+		return false
+	}
+	for _, r := range s {
+		if !((r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '_' || r == '.' || r == '-') {
+			return false
+		}
+	}
+	return true
+}
+
+func isSafeSSHHost(host string) bool {
+	if host == "" || len(host) > 253 || strings.HasPrefix(host, "-") {
+		return false
+	}
+	for _, r := range host {
+		if !((r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '.' || r == '-' || r == ':') {
+			return false
+		}
+	}
+	return true
 }
 
 func formatHostForURL(host, port string) string {

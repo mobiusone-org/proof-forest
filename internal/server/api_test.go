@@ -1164,3 +1164,307 @@ func TestBackgroundSourceAutoSaveSkipsElaborationEvenWhenPublic(t *testing.T) {
 		t.Fatalf("expected refreshed zero-compute static public cache after explicit verify")
 	}
 }
+
+type countingForestCacheStore struct {
+	*WorkspaceStore
+	reads  atomic.Int64
+	writes atomic.Int64
+}
+
+func (c *countingForestCacheStore) ReadCachedWorkspaceForest(ctx context.Context, wsID, relPath, wantFilesSig, wantEnvSig string) (json.RawMessage, bool, error) {
+	c.reads.Add(1)
+	return c.WorkspaceStore.ReadCachedWorkspaceForest(ctx, wsID, relPath, wantFilesSig, wantEnvSig)
+}
+
+func (c *countingForestCacheStore) WriteCachedWorkspaceForest(ctx context.Context, wsID string, entry ForestCacheEntry) error {
+	c.writes.Add(1)
+	return c.WorkspaceStore.WriteCachedWorkspaceForest(ctx, wsID, entry)
+}
+
+type versionedMockAdapter struct {
+	version string
+	calls   atomic.Int64
+}
+
+func (a *versionedMockAdapter) Info(_ context.Context) prover.WorkerInfoResponse {
+	info := funcAdapter(nil).Info(context.Background())
+	info.LeanVersion = a.version
+	info.Environment.EngineVersion = a.version
+	return info
+}
+
+func (a *versionedMockAdapter) Elaborate(_ context.Context, _ prover.DispatchContext, in prover.ElaborateInput) (*prover.ProofForest, error) {
+	a.calls.Add(1)
+	return syntheticForest(in.Filename, in.Source), nil
+}
+
+func (a *versionedMockAdapter) Mutate(ctx context.Context, meta prover.DispatchContext, in prover.MutateInput) (*prover.MutateResponse, error) {
+	return funcAdapter(a.Elaborate).Mutate(ctx, meta, in)
+}
+
+type errAuthenticator struct {
+	err error
+}
+
+func (e errAuthenticator) Mode() string { return AuthModeProxy }
+func (e errAuthenticator) ResolveActor(_ *http.Request) RequestActor {
+	return RequestActor{Key: "actor:err"}
+}
+func (e errAuthenticator) ResolvePrincipal(_ *http.Request) (Principal, error) {
+	return Principal{}, e.err
+}
+
+func TestWriteBehindForestCacheCoalescingShutdownAndAttackSurface(t *testing.T) {
+	rootFS, webSub := fixtureAssetsFS(t)
+	wsDir := t.TempDir()
+	authCfg := AuthConfig{Mode: AuthModeProxy, AllowPublicPlayground: true}
+	storeCfg := DefaultStoreConfig(AuthModeProxy)
+
+	baseStore, err := NewWorkspaceStore(rootFS, wsDir, storeCfg)
+	if err != nil {
+		t.Fatalf("NewWorkspaceStore: %v", err)
+	}
+	t.Cleanup(func() { _ = baseStore.Close() })
+	cStore := &countingForestCacheStore{WorkspaceStore: baseStore}
+
+	auth, err := NewAuthenticator(authCfg)
+	if err != nil {
+		t.Fatalf("NewAuthenticator: %v", err)
+	}
+	adV1 := &versionedMockAdapter{version: "Lean 4.36.0"}
+	srv1, err := NewWithWorkspaces(
+		rootFS,
+		"",
+		WithStore(cStore),
+		WithAuthenticator(auth),
+		WithProverAdapter(adV1),
+		WithEnableForestCache(true),
+		WithForestCacheFlushInterval(1*time.Hour), // Disable timer ticks during burst test
+	)
+	if err != nil {
+		t.Fatalf("NewWithWorkspaces srv1: %v", err)
+	}
+	srv1.AddAllowedHosts("proof.example.edu")
+	mux1 := http.NewServeMux()
+	srv1.RegisterRoutes(mux1, webSub)
+
+	// 1. Private workspace rapid edits coalesce in memory with ZERO immediate Store writes.
+	recCreate := httptest.NewRecorder()
+	mux1.ServeHTTP(recCreate, newProxyReq(t, http.MethodPost, "/api/workspaces", "alice", map[string]any{
+		"title": "Alice Private Cache Coalescing",
+	}))
+	if recCreate.Code != http.StatusCreated {
+		t.Fatalf("create workspace: %d %s", recCreate.Code, recCreate.Body.String())
+	}
+	var wsSnap WorkspaceSnapshot
+	_ = json.Unmarshal(recCreate.Body.Bytes(), &wsSnap)
+	if wsSnap.Visibility != VisibilityPrivate {
+		t.Fatalf("expected private workspace by default, got %q", wsSnap.Visibility)
+	}
+
+	var finalSrc string
+	for i := 1; i <= 3; i++ {
+		finalSrc = fmt.Sprintf("theorem step_%d : True := trivial\n", i)
+		recPut := httptest.NewRecorder()
+		mux1.ServeHTTP(recPut, newProxyReq(t, http.MethodPut, "/api/workspaces/"+wsSnap.ID+"/files", "alice", map[string]any{
+			"files": []map[string]any{{
+				"path":         "Main.lean",
+				"source":       finalSrc,
+				"updateLayout": false,
+			}},
+			"activeFile": "Main.lean",
+			"elaborate":  true,
+		}))
+		if recPut.Code != http.StatusOK {
+			t.Fatalf("PUT edit %d failed: %d %s", i, recPut.Code, recPut.Body.String())
+		}
+	}
+	if got := cStore.writes.Load(); got != 0 {
+		t.Fatalf("expected 0 immediate ForestCacheStore writes during rapid edits, got %d", got)
+	}
+
+	// Evict L1 cache to prove Read-Your-Own-Writes serves directly from in-memory write-behind buffer.
+	srv1.cache = prover.NewForestCache(256, 32<<20)
+
+	callsBeforeRYOW := adV1.calls.Load()
+	recRYOW := httptest.NewRecorder()
+	mux1.ServeHTTP(recRYOW, newProxyReq(t, http.MethodGet, "/api/workspaces/"+wsSnap.ID, "alice", nil))
+	if recRYOW.Code != http.StatusOK {
+		t.Fatalf("GET RYOW failed: %d %s", recRYOW.Code, recRYOW.Body.String())
+	}
+	if adV1.calls.Load() != callsBeforeRYOW {
+		t.Fatalf("expected Read-Your-Own-Writes hit from pending write-behind buffer without kernel call")
+	}
+
+	// Non-owner / playground overlay elaborate on a shared workspace must NEVER stage persistent cache writes.
+	recShare := httptest.NewRecorder()
+	mux1.ServeHTTP(recShare, newProxyReq(t, http.MethodPatch, "/api/workspaces/"+wsSnap.ID, "alice", map[string]any{
+		"visibility": VisibilityMembers,
+	}))
+	if recShare.Code != http.StatusOK {
+		t.Fatalf("PATCH members failed: %d %s", recShare.Code, recShare.Body.String())
+	}
+	recOverlay := httptest.NewRecorder()
+	mux1.ServeHTTP(recOverlay, newProxyReq(t, http.MethodPost, "/api/elaborate", "bob", map[string]any{
+		"workspaceId":    wsSnap.ID,
+		"filename":       "Main.lean",
+		"source":         "theorem bob_overlay_poison : False := sorry\n",
+		"workspaceFiles": map[string]string{"Main.lean": "theorem bob_overlay_poison : False := sorry\n"},
+	}))
+	if recOverlay.Code != http.StatusOK {
+		t.Fatalf("POST overlay elaborate failed: %d %s", recOverlay.Code, recOverlay.Body.String())
+	}
+
+	// Graceful node shutdown flushes all coalesced edits for Main.lean in ONE single Store write.
+	shutCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	if err := srv1.Shutdown(shutCtx); err != nil {
+		t.Fatalf("srv1.Shutdown: %v", err)
+	}
+	if got := cStore.writes.Load(); got != 1 {
+		t.Fatalf("expected 4 rapid edits to coalesce into exactly 1 persistent cache write on Shutdown, got %d", got)
+	}
+
+	// 2. Simulated node restart (`srv2` with fresh empty L1 cache) hits persisted `.forest-cache` with 0 kernel calls,
+	//    and confirm bob's overlay never poisoned alice's cached workspace.
+	adRestart := &versionedMockAdapter{version: "Lean 4.36.0"}
+	srv2, err := NewWithWorkspaces(
+		rootFS,
+		wsDir,
+		WithStoreConfig(storeCfg),
+		WithAuthenticator(auth),
+		WithProverAdapter(adRestart),
+		WithEnableForestCache(true),
+		WithForestCacheFlushInterval(1*time.Hour),
+	)
+	if err != nil {
+		t.Fatalf("NewWithWorkspaces srv2: %v", err)
+	}
+	defer func() { _ = srv2.Shutdown(context.Background()) }()
+	srv2.AddAllowedHosts("proof.example.edu")
+	mux2 := http.NewServeMux()
+	srv2.RegisterRoutes(mux2, webSub)
+
+	recAfterRestart := httptest.NewRecorder()
+	mux2.ServeHTTP(recAfterRestart, newProxyReq(t, http.MethodGet, "/api/workspaces/"+wsSnap.ID, "alice", nil))
+	if recAfterRestart.Code != http.StatusOK {
+		t.Fatalf("GET after restart failed: %d %s", recAfterRestart.Code, recAfterRestart.Body.String())
+	}
+	var restartSnap WorkspaceSnapshot
+	_ = json.Unmarshal(recAfterRestart.Body.Bytes(), &restartSnap)
+	if restartSnap.Forest == nil || restartSnap.Forest.Source != finalSrc {
+		t.Fatalf("expected persisted forest for %q after restart, got %+v", finalSrc, restartSnap.Forest)
+	}
+	if got := adRestart.calls.Load(); got != 0 {
+		t.Fatalf("expected 0 kernel calls on persisted L2 cache hit after restart, got %d", got)
+	}
+
+	// 3. Prover toolchain upgrade (`Lean 4.36.0` -> `Lean 4.37.0`) invalidates `EnvSignature` automatically.
+	adUpgraded := &versionedMockAdapter{version: "Lean 4.37.0"}
+	srv3, err := NewWithWorkspaces(
+		rootFS,
+		wsDir,
+		WithStoreConfig(storeCfg),
+		WithAuthenticator(auth),
+		WithProverAdapter(adUpgraded),
+		WithEnableForestCache(true),
+		WithForestCacheFlushInterval(1*time.Hour),
+	)
+	if err != nil {
+		t.Fatalf("NewWithWorkspaces srv3: %v", err)
+	}
+	srv3.AddAllowedHosts("proof.example.edu")
+	mux3 := http.NewServeMux()
+	srv3.RegisterRoutes(mux3, webSub)
+
+	recUpgraded := httptest.NewRecorder()
+	mux3.ServeHTTP(recUpgraded, newProxyReq(t, http.MethodGet, "/api/workspaces/"+wsSnap.ID, "alice", nil))
+	if recUpgraded.Code != http.StatusOK {
+		t.Fatalf("GET after toolchain upgrade failed: %d %s", recUpgraded.Code, recUpgraded.Body.String())
+	}
+	if got := adUpgraded.calls.Load(); got != 1 {
+		t.Fatalf("expected EnvSignature mismatch on toolchain upgrade to re-run kernel once, got %d", got)
+	}
+
+	// 4. Epoch-based zombie write defense: deleting a workspace before write-behind flush must drop pending entries
+	//    and never resurrect `.forest-cache/<wsID>` on Shutdown.
+	recDel := httptest.NewRecorder()
+	mux3.ServeHTTP(recDel, newProxyReq(t, http.MethodDelete, "/api/workspaces/"+wsSnap.ID, "alice", nil))
+	if recDel.Code != http.StatusOK {
+		t.Fatalf("DELETE workspace failed: %d %s", recDel.Code, recDel.Body.String())
+	}
+	if err := srv3.Shutdown(context.Background()); err != nil {
+		t.Fatalf("srv3.Shutdown: %v", err)
+	}
+	if _, statErr := os.Stat(filepath.Join(wsDir, ".forest-cache", wsSnap.ID)); !os.IsNotExist(statErr) {
+		t.Fatalf("expected deleted workspace .forest-cache directory not to be resurrected on Shutdown, stat err=%v", statErr)
+	}
+
+	// 5. Background auto-save (`updateLayout: false`, `elaborate: false`) rescues pasted embedded `@proof-forest` layout.
+	recCreate2 := httptest.NewRecorder()
+	mux2.ServeHTTP(recCreate2, newProxyReq(t, http.MethodPost, "/api/workspaces", "alice", map[string]any{
+		"title": "Embedded Layout Rescue",
+	}))
+	var ws2 WorkspaceSnapshot
+	_ = json.Unmarshal(recCreate2.Body.Bytes(), &ws2)
+
+	pastedWithLayout := "theorem rescued : True := trivial\n\n/-! @proof-forest\n{\"version\":1,\"orientation\":\"topdown\",\"treeOffsets\":{\"tree_ok\":{\"x\":77,\"y\":-33}}}\n-/\n"
+	recRescue := httptest.NewRecorder()
+	mux2.ServeHTTP(recRescue, newProxyReq(t, http.MethodPut, "/api/workspaces/"+ws2.ID+"/files", "alice", map[string]any{
+		"files": []map[string]any{{
+			"path":         "Main.lean",
+			"source":       pastedWithLayout,
+			"updateLayout": false,
+		}},
+		"activeFile": "Main.lean",
+		"elaborate":  false,
+		"setActive":  false,
+	}))
+	if recRescue.Code != http.StatusOK {
+		t.Fatalf("PUT embedded layout auto-save failed: %d %s", recRescue.Code, recRescue.Body.String())
+	}
+	var rescueRes struct {
+		Workspace WorkspaceSnapshot `json:"workspace"`
+	}
+	_ = json.Unmarshal(recRescue.Body.Bytes(), &rescueRes)
+	if len(rescueRes.Workspace.Files) != 1 {
+		t.Fatalf("expected 1 file in rescued workspace, got %d", len(rescueRes.Workspace.Files))
+	}
+	gotEntry := rescueRes.Workspace.Files[0]
+	if strings.Contains(gotEntry.Source, "@proof-forest") {
+		t.Fatalf("expected embedded @proof-forest comment stripped from persisted source, got %q", gotEntry.Source)
+	}
+	if gotEntry.Layout == nil || gotEntry.Layout.TreeOffsets["tree_ok"].X != 77 {
+		t.Fatalf("expected embedded layout extracted into sidecar on updateLayout=false, got %+v", gotEntry.Layout)
+	}
+
+	// 6. Custom Authenticator `*APIError` and `ErrAuthRequired` propagation in guardAPI.
+	srvCustomAuth, muxCustomAuth := newTestServer(t, t.TempDir(), WithAuthenticator(errAuthenticator{
+		err: &APIError{
+			Status:      http.StatusPaymentRequired,
+			Message:     "Seat subscription expired",
+			Code:        "seat_expired",
+			ActionLabel: "Renew Seat",
+			ActionURL:   "/billing/renew",
+		},
+	}))
+	srvCustomAuth.AddAllowedHosts("proof.example.edu")
+	recSeat := httptest.NewRecorder()
+	muxCustomAuth.ServeHTTP(recSeat, newProxyReq(t, http.MethodGet, "/api/workspaces", "alice", nil))
+	if recSeat.Code != http.StatusPaymentRequired {
+		t.Fatalf("expected custom Authenticator APIError HTTP 402, got %d: %s", recSeat.Code, recSeat.Body.String())
+	}
+	var seatErr APIErrorResponse
+	_ = json.Unmarshal(recSeat.Body.Bytes(), &seatErr)
+	if seatErr.Code != "seat_expired" || seatErr.ActionURL != "/billing/renew" {
+		t.Fatalf("unexpected custom Authenticator APIError payload: %+v", seatErr)
+	}
+
+	srvAuthReq, muxAuthReq := newTestServer(t, t.TempDir(), WithAuthenticator(errAuthenticator{err: ErrAuthRequired}))
+	srvAuthReq.AddAllowedHosts("proof.example.edu")
+	recUnauth := httptest.NewRecorder()
+	muxAuthReq.ServeHTTP(recUnauth, newProxyReq(t, http.MethodGet, "/api/workspaces", "", nil))
+	if recUnauth.Code != http.StatusUnauthorized {
+		t.Fatalf("expected ErrAuthRequired from Authenticator to return HTTP 401, got %d", recUnauth.Code)
+	}
+}

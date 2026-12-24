@@ -3,21 +3,9 @@
 // environment filtering, and 1-click Quick Switcher pinning without perturbing active workspace state.
 
 import { isAbortError } from './api.js';
+import { createSvgSpriteIcon as createSpriteIcon } from './math.js';
 
 const PAGE_LIMIT = 50;
-
-function createSpriteIcon(href, sizePx = 13) {
-  const ns = 'http://www.w3.org/2000/svg';
-  const svg = document.createElementNS(ns, 'svg');
-  svg.setAttribute('class', 'ui-icon');
-  svg.setAttribute('width', String(sizePx));
-  svg.setAttribute('height', String(sizePx));
-  svg.setAttribute('aria-hidden', 'true');
-  const use = document.createElementNS(ns, 'use');
-  use.setAttribute('href', href);
-  svg.appendChild(use);
-  return svg;
-}
 
 function formatShortDate(iso) {
   if (!iso) return '';

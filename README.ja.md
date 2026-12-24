@@ -75,7 +75,7 @@ go build -o proof-forest .
 
 ### アーキテクチャ概要
 
-- **外部依存ゼロの単一バイナリ＆埋め込み公開パッケージ**: Go 標準ライブラリ（`CGO_ENABLED=0`）のサーバとバニラ ES モジュールのフロントエンドのみで動作し、`github.com/mobiusone-org/proof-forest/proofforest` パッケージからカスタム `Store`・VCS `Vault`・`Authenticator` を注入して外部 Go モジュールへ埋め込むことも可能です。
+- **外部依存ゼロの単一バイナリ＆埋め込み公開パッケージ**: Go 標準ライブラリ（`CGO_ENABLED=0`）のサーバとバニラ ES モジュールのフロントエンドのみで動作し、`github.com/mobiusone-org/proof-forest/proofforest` パッケージからカスタム `Store`（および任意の `ForestCacheStore` / `GitWorkspaceStore`）・VCS `Vault`・`Authenticator` を注入して外部 Go モジュールへ埋め込むことも可能です。
 - **サンドボックス化された Lean 4 検証**: 既定では外部通信遮断・読み取り専用ルート FS の `lean-worker` コンテナ上で **`proof-only` モード**として動作し、`#eval`・任意 IO・メタ拡張を遮断しつつユーザ定義 `axiom` への依存を検出します。ローカル単一ユーザ環境でフルメタプログラミング機能や Mathlib を使う場合は `LEAN_WORKER_TARGET=worker-full PROOF_FOREST_LEAN_MODE=full docker compose up -d --build` または `LEAN_WORKER_TARGET=worker-mathlib PROOF_FOREST_LEAN_MODE=full docker compose up -d --build`（単一バイナリ時は `-lean-mode full`）を指定してください。Mathlib 利用時は `import Mathlib.Tactic` 等の個別指定や 1 行目に `module` を置く `module` + `import Mathlib` が省メモリ・高速で推奨されます。非 `meta` 定義の `#eval` 等を含む従来互換の `import Mathlib` も利用でき、メモリに余裕がある環境では `LEAN_WORKER_MEM_LIMIT=8g`（`compose.multi.yaml` 利用時は `LEAN_MATHLIB_MEM_LIMIT=8g`）の指定でキャッシュ常駐性を高められます。
 - **高速描画**: 2D R-Tree 空間インデックス・マルチ解像度 Canvas2D ミップタイルキャッシュ・仮想化されたソース／コードミニマップ描画により、1,000 ノード超の導出木群や数千行規模のファイルでも 60〜120 FPS を維持します（左下 `METRICS` で確認可能）。
 
@@ -111,6 +111,7 @@ docker compose -f deploy/proxy-auth/compose.yaml up -d --build
 | `PROOF_FOREST_ALLOW_PUBLIC_LISTING` / `PROOF_FOREST_MAX_PUBLIC_LISTED` | `true` / `100` | 共有モードでのサーバ内ポータル共有（`members` / `public`）の許可（講義・試験等で `false` にすると `private` のみに制限）とポータル掲載上限 |
 | `PROOF_FOREST_ALLOW_INSECURE_NONE` / `PROOF_FOREST_ALLOW_INSECURE_HTTP` | `false` | 非ループバックでの `AUTH_MODE=none` 許可 ／ 非ループバック `proxy` での平文 HTTP 許可 |
 | `PROOF_FOREST_WORKSPACES_DIR` | `./workspaces` | ワークスペース永続化ディレクトリ（通常ワークスペースあたり最大 `250` ファイル／`32 MiB`） |
+| `PROOF_FOREST_CACHE_FLUSH_INTERVAL` | `15s` | 全永続ワークスペース対象の遅延書き出し `.forest-cache` 定期フラッシュ間隔（`0s` で即時同期書き出し。`SIGINT` / `SIGTERM` 終了時にも未書き出し分をフラッシュ） |
 | `PROOF_FOREST_MAX_WORKSPACES_PER_USER` / `PROOF_FOREST_LEGACY_OWNER` | `64` / *(空)* | 共有モードでのユーザ別最大ワークスペース数 ／ 既存の所有者未設定ワークスペースを引き継ぐユーザ ID |
 | `PROOF_FOREST_LEAN_MODE` | `proof-only` | `proof-only`（`#eval`・IO・メタ拡張遮断）または `full`（ローカル単一ユーザ専用） |
 | `PROOF_FOREST_WORKERS` / `PROOF_FOREST_DEFAULT_ENV` | *(`LEAN_WORKER_URL` またはローカル)* / *(先頭環境)* | Worker API v1 エンドポイントのカンマ区切りリスト（`environment.id` ごとに環境カタログ／レプリカプールを自動構成）と既定環境 ID |

@@ -2371,7 +2371,10 @@ export class SourceStudio {
 
   _resolveSymbolAtOffset(src, caret) {
     if (!src) return null;
-    const isIdChar = (ch) => Boolean(ch && /[A-Za-z0-9_'.?₀-₉α-ωΑ-Ω]/.test(ch));
+    const isIdPart = this.profile?.isIdentPart;
+    const isIdChar = (ch) => Boolean(
+      ch && (ch === '.' || (isIdPart ? isIdPart(ch) : /[A-Za-z0-9_'.?!₀-₉ₐ-ₜ⁰-⁹α-ωΑ-Ω]/.test(ch))),
+    );
     let left = caret;
     if (left > 0 && !isIdChar(src[left]) && isIdChar(src[left - 1])) {
       left--;
@@ -2460,7 +2463,7 @@ export class SourceStudio {
     }
     let skipIdx = 0;
 
-    const re = /[A-Za-z_α-ωΑ-Ω][A-Za-z0-9_'.?₀-₉α-ωΑ-Ω]*/g;
+    const re = /[A-Za-z_α-ωΑ-Ω][A-Za-z0-9_'.?!₀-₉ₐ-ₜ⁰-⁹α-ωΑ-Ω]*/g;
     let m;
     while ((m = re.exec(sliceText)) !== null) {
       const absStart = winStartOffset + m.index;

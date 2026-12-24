@@ -254,22 +254,19 @@ func SourceReferencesRootModule(filename, source, rootName string) bool {
 			case "module", "prelude", "public", "meta", "all":
 				continue
 			case "import":
-				for i+1 < len(fields) {
-					next := fields[i+1]
-					if next == "all" {
-						i++
-						continue
-					}
-					if next == "import" || next == "public" || next == "meta" {
-						break
-					}
-					if strings.HasPrefix(next, needleDot) && len(next) > len(needleDot) {
-						return true
-					}
-					if strings.ContainsAny(next, ":()[]{}=;#@") {
-						return false
-					}
+				if i+1 < len(fields) && fields[i+1] == "all" {
 					i++
+				}
+				if i+1 >= len(fields) {
+					return false
+				}
+				modTok := fields[i+1]
+				i++
+				if strings.ContainsAny(modTok, ":()[]{}=;#@") {
+					return false
+				}
+				if strings.HasPrefix(modTok, needleDot) && len(modTok) > len(needleDot) {
+					return true
 				}
 			default:
 				return false
@@ -307,6 +304,14 @@ func SourceReferencesRootModule(filename, source, rootName string) bool {
 	}
 }
 
+// StripCommentsForScan removes line and nested block comments while replacing double-quoted string
+// literal contents (and escaped characters) with spaces (preserving newlines) so comment delimiters
+// or keywords inside string literals (e.g. `"/-"`, `"end"`, `"import"`) never corrupt header/scope scanners.
+func StripCommentsForScan(filename, source string) string {
+	spec := LanguageForFilename(filename)
+	return stripCommentsForScan(source, spec.LineComment, spec.BlockOpen, spec.BlockClose)
+}
+
 func stripCommentsForScan(source, lineComment, blockOpen, blockClose string) string {
 	var b strings.Builder
 	b.Grow(len(source))
@@ -330,6 +335,36 @@ func stripCommentsForScan(source, lineComment, blockOpen, blockClose string) str
 				b.WriteByte('\n')
 			}
 			i++
+			continue
+		}
+		if source[i] == '"' {
+			b.WriteByte('"')
+			i++
+			escaped := false
+			for i < len(source) {
+				ch := source[i]
+				i++
+				if ch == '\n' {
+					b.WriteByte('\n')
+					escaped = false
+					continue
+				}
+				if escaped {
+					b.WriteByte(' ')
+					escaped = false
+					continue
+				}
+				if ch == '\\' {
+					b.WriteByte(' ')
+					escaped = true
+					continue
+				}
+				if ch == '"' {
+					b.WriteByte('"')
+					break
+				}
+				b.WriteByte(' ')
+			}
 			continue
 		}
 		if blockOpen != "" && strings.HasPrefix(source[i:], blockOpen) {

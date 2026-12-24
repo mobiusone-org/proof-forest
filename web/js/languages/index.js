@@ -16,8 +16,9 @@ export {
 
 import { lean4Profile, LEAN4_ABBREVIATIONS } from './lean4.js';
 import { rocqProfile } from './rocq.js';
+import { isabelleProfile } from './isabelle.js';
 
-const PROFILES = [lean4Profile, rocqProfile];
+const PROFILES = [lean4Profile, rocqProfile, isabelleProfile];
 const BY_ID = new Map(PROFILES.map((p) => [p.id.toLowerCase(), p]));
 const BY_EXT = new Map();
 for (const profile of PROFILES) {

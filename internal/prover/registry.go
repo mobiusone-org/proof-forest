@@ -46,6 +46,13 @@ type resolvedEnvGroup struct {
 	slots   int
 }
 
+type registryCacheState struct {
+	snap              RegistrySnapshot
+	groups            []resolvedEnvGroup
+	unreachableURLs   []string
+	policyBlockedExts map[string]bool
+}
+
 // Registry manages one or more prover environments (either local in-process adapters or remote HTTP worker
 // containers discovered via `/v1/info`) and routes workspace requests by `environmentId` or file extension.
 type Registry struct {
@@ -53,17 +60,15 @@ type Registry struct {
 	localAdapters       []Adapter
 	remoteURLs          []string
 	defaultEnvID        string
-	expectedPolicy      string // optional server-enforced policy check (e.g. "proof-only" when unrestricted workers are disallowed)
 	allowUnrestricted   bool
 	remoteHTTPTimeout   func() time.Duration
 	probeClientOverride func(url string) (WorkerInfoResponse, bool)
 
-	probeMu      sync.Mutex
-	cacheMu      sync.Mutex
-	cacheEpoch   uint64
-	cachedUntil  time.Time
-	cachedGroups []resolvedEnvGroup
-	cachedSnap   RegistrySnapshot
+	probeMu     sync.Mutex
+	cacheMu     sync.Mutex
+	cacheEpoch  uint64
+	cachedUntil time.Time
+	cached      registryCacheState
 }
 
 // NewRegistry creates an empty prover Registry.
@@ -124,21 +129,6 @@ func (r *Registry) SetAllowUnrestricted(allow bool) {
 	r.InvalidateCache()
 }
 
-// AllowUnrestricted reports whether unrestricted workers are permitted by this registry.
-func (r *Registry) AllowUnrestricted() bool {
-	r.mu.RLock()
-	defer r.mu.RUnlock()
-	return r.allowUnrestricted
-}
-
-// SetExpectedPolicy optionally locks all workers to a specific execution policy (e.g. "proof-only").
-func (r *Registry) SetExpectedPolicy(policy string) {
-	r.mu.Lock()
-	r.expectedPolicy = strings.TrimSpace(policy)
-	r.mu.Unlock()
-	r.InvalidateCache()
-}
-
 // SetRemoteHTTPTimeoutFunc configures the dynamic HTTP client timeout function for remote worker pools.
 func (r *Registry) SetRemoteHTTPTimeoutFunc(fn func() time.Duration) {
 	r.mu.Lock()
@@ -156,15 +146,15 @@ func (r *Registry) InvalidateCache() {
 
 // Snapshot returns the cached (or freshly probed and coalesced) environment catalog and aggregate capacity.
 func (r *Registry) Snapshot(ctx context.Context) RegistrySnapshot {
-	snap, _ := r.snapshotAndGroups(ctx)
-	return snap
+	st := r.snapshotState(ctx)
+	return st.snap
 }
 
 // EffectiveCapacity returns the total detected worker slot count across active environments (minimum 1).
 func (r *Registry) EffectiveCapacity() int {
 	r.cacheMu.Lock()
-	slots := r.cachedSnap.TotalSlots
-	valid := !r.cachedUntil.IsZero()
+	slots := r.cached.snap.TotalSlots
+	valid := time.Now().Before(r.cachedUntil)
 	r.cacheMu.Unlock()
 	if valid && slots > 0 {
 		return slots
@@ -176,7 +166,44 @@ func (r *Registry) EffectiveCapacity() int {
 	return 1
 }
 
-func (r *Registry) snapshotAndGroups(ctx context.Context) (RegistrySnapshot, []resolvedEnvGroup) {
+// EffectiveCapacityForEnvironment returns the worker slot count for a specific resolved environment ID
+// (falling back to EffectiveCapacity() when envID is empty or unknown).
+func (r *Registry) EffectiveCapacityForEnvironment(envID string) int {
+	want := strings.TrimSpace(envID)
+	if want == "" {
+		return r.EffectiveCapacity()
+	}
+	st := r.snapshotState(context.Background())
+	for _, g := range st.groups {
+		if g.info.ID == want && g.slots > 0 {
+			return g.slots
+		}
+	}
+	return r.EffectiveCapacity()
+}
+
+func cloneRegistryCacheState(st registryCacheState) registryCacheState {
+	out := st
+	out.groups = append([]resolvedEnvGroup(nil), st.groups...)
+	out.unreachableURLs = append([]string(nil), st.unreachableURLs...)
+	if len(st.policyBlockedExts) > 0 {
+		out.policyBlockedExts = make(map[string]bool, len(st.policyBlockedExts))
+		for k, v := range st.policyBlockedExts {
+			out.policyBlockedExts[k] = v
+		}
+	}
+	return out
+}
+
+func (r *Registry) snapshotState(ctx context.Context) registryCacheState {
+	r.cacheMu.Lock()
+	if time.Now().Before(r.cachedUntil) {
+		st := cloneRegistryCacheState(r.cached)
+		r.cacheMu.Unlock()
+		return st
+	}
+	r.cacheMu.Unlock()
+
 	r.mu.RLock()
 	hasRemote := len(r.remoteURLs) > 0
 	r.mu.RUnlock()
@@ -185,23 +212,14 @@ func (r *Registry) snapshotAndGroups(ctx context.Context) (RegistrySnapshot, []r
 		return r.buildLocalSnapshot(ctx)
 	}
 
-	r.cacheMu.Lock()
-	if time.Now().Before(r.cachedUntil) {
-		snap := r.cachedSnap
-		groups := append([]resolvedEnvGroup(nil), r.cachedGroups...)
-		r.cacheMu.Unlock()
-		return snap, groups
-	}
-	r.cacheMu.Unlock()
-
 	r.probeMu.Lock()
 	defer r.probeMu.Unlock()
 
 	r.mu.RLock()
 	remoteURLs := append([]string(nil), r.remoteURLs...)
+	locals := append([]Adapter(nil), r.localAdapters...)
 	prefDefault := r.defaultEnvID
 	allowUnres := r.allowUnrestricted
-	expPolicy := r.expectedPolicy
 	timeoutFn := r.remoteHTTPTimeout
 	probeFn := r.probeClientOverride
 	r.mu.RUnlock()
@@ -215,10 +233,9 @@ func (r *Registry) snapshotAndGroups(ctx context.Context) (RegistrySnapshot, []r
 
 	r.cacheMu.Lock()
 	if time.Now().Before(r.cachedUntil) {
-		snap := r.cachedSnap
-		groups := append([]resolvedEnvGroup(nil), r.cachedGroups...)
+		st := cloneRegistryCacheState(r.cached)
 		r.cacheMu.Unlock()
-		return snap, groups
+		return st
 	}
 	epoch := r.cacheEpoch
 	r.cacheMu.Unlock()
@@ -230,18 +247,22 @@ func (r *Registry) snapshotAndGroups(ctx context.Context) (RegistrySnapshot, []r
 	}
 	var order []string
 	byID := map[string]*envAccum{}
+	var unreachableURLs []string
+	policyBlockedExts := map[string]bool{}
+	coveredExts := map[string]bool{}
 	anyOK := false
 
 	for _, u := range remoteURLs {
 		wInfo, ok := probeFn(u)
 		if !ok {
+			unreachableURLs = append(unreachableURLs, u)
 			continue
 		}
 		env := wInfo.Environment
 		if !allowUnres && env.ExecutionPolicy == PolicyUnrestricted {
-			continue
-		}
-		if expPolicy != "" && env.ExecutionPolicy != "" && env.ExecutionPolicy != expPolicy {
+			for _, ext := range env.Extensions {
+				policyBlockedExts[strings.ToLower(strings.TrimSpace(ext))] = true
+			}
 			continue
 		}
 		anyOK = true
@@ -258,13 +279,16 @@ func (r *Registry) snapshotAndGroups(ctx context.Context) (RegistrySnapshot, []r
 		}
 		acc.urls = append(acc.urls, u)
 		acc.slots += slots
+		for _, ext := range env.Extensions {
+			coveredExts[strings.ToLower(strings.TrimSpace(ext))] = true
+		}
 	}
 
 	var groups []resolvedEnvGroup
 	totalSlots := 0
 	for _, id := range order {
 		acc := byID[id]
-		pool := NewRemotePoolAdapter(acc.urls, acc.info, timeoutFn)
+		pool := newGuardedRemotePoolAdapter(acc.urls, acc.info, timeoutFn, !allowUnres, probeFn)
 		groups = append(groups, resolvedEnvGroup{
 			info:    acc.info,
 			adapter: pool,
@@ -272,6 +296,43 @@ func (r *Registry) snapshotAndGroups(ctx context.Context) (RegistrySnapshot, []r
 		})
 		totalSlots += acc.slots
 	}
+
+	// Include local adapters for languages/extensions not covered by any remote worker.
+	for _, ad := range locals {
+		wInfo := NormalizeLegacyWorkerInfo(ad.Info(ctx))
+		env := wInfo.Environment
+		if !allowUnres && env.ExecutionPolicy == PolicyUnrestricted {
+			for _, ext := range env.Extensions {
+				policyBlockedExts[strings.ToLower(strings.TrimSpace(ext))] = true
+			}
+			continue
+		}
+		uncovered := len(env.Extensions) == 0
+		for _, ext := range env.Extensions {
+			if !coveredExts[strings.ToLower(strings.TrimSpace(ext))] {
+				uncovered = true
+				break
+			}
+		}
+		if !uncovered || byID[env.ID] != nil {
+			continue
+		}
+		env.Available = wInfo.OK
+		slots := wInfo.WorkerSlots
+		if wInfo.OK {
+			anyOK = true
+			if slots <= 0 {
+				slots = 1
+			}
+			totalSlots += slots
+		}
+		groups = append(groups, resolvedEnvGroup{
+			info:    env,
+			adapter: ad,
+			slots:   slots,
+		})
+	}
+
 	sortResolvedEnvGroups(groups)
 	envs := make([]EnvironmentInfo, len(groups))
 	for i, g := range groups {
@@ -284,27 +345,36 @@ func (r *Registry) snapshotAndGroups(ctx context.Context) (RegistrySnapshot, []r
 		ttl = registryStatusCacheTTL
 	}
 
+	st := registryCacheState{
+		snap:              snap,
+		groups:            groups,
+		unreachableURLs:   unreachableURLs,
+		policyBlockedExts: policyBlockedExts,
+	}
 	r.cacheMu.Lock()
 	if r.cacheEpoch == epoch {
-		r.cachedSnap = snap
-		r.cachedGroups = groups
+		r.cached = st
 		r.cachedUntil = time.Now().Add(ttl)
 	}
 	r.cacheMu.Unlock()
 
-	return snap, groups
+	return cloneRegistryCacheState(st)
 }
 
-func (r *Registry) buildLocalSnapshot(ctx context.Context) (RegistrySnapshot, []resolvedEnvGroup) {
+func (r *Registry) buildLocalSnapshot(ctx context.Context) registryCacheState {
+	r.cacheMu.Lock()
+	epoch := r.cacheEpoch
+	r.cacheMu.Unlock()
+
 	r.mu.RLock()
 	locals := append([]Adapter(nil), r.localAdapters...)
 	prefDefault := r.defaultEnvID
 	allowUnres := r.allowUnrestricted
-	expPolicy := r.expectedPolicy
 	r.mu.RUnlock()
 
 	var groups []resolvedEnvGroup
 	var envs []EnvironmentInfo
+	policyBlockedExts := map[string]bool{}
 	totalSlots := 0
 	anyOK := false
 
@@ -312,9 +382,9 @@ func (r *Registry) buildLocalSnapshot(ctx context.Context) (RegistrySnapshot, []
 		wInfo := NormalizeLegacyWorkerInfo(ad.Info(ctx))
 		env := wInfo.Environment
 		if !allowUnres && env.ExecutionPolicy == PolicyUnrestricted {
-			continue
-		}
-		if expPolicy != "" && env.ExecutionPolicy != "" && env.ExecutionPolicy != expPolicy {
+			for _, ext := range env.Extensions {
+				policyBlockedExts[strings.ToLower(strings.TrimSpace(ext))] = true
+			}
 			continue
 		}
 		env.Available = wInfo.OK
@@ -339,7 +409,18 @@ func (r *Registry) buildLocalSnapshot(ctx context.Context) (RegistrySnapshot, []
 	}
 
 	snap := assembleRegistrySnapshot(envs, prefDefault, totalSlots, anyOK)
-	return snap, groups
+	st := registryCacheState{
+		snap:              snap,
+		groups:            groups,
+		policyBlockedExts: policyBlockedExts,
+	}
+	r.cacheMu.Lock()
+	if r.cacheEpoch == epoch {
+		r.cached = st
+		r.cachedUntil = time.Now().Add(registryStatusFailureTTL)
+	}
+	r.cacheMu.Unlock()
+	return cloneRegistryCacheState(st)
 }
 
 func languageCatalogRank(lang string) int {
@@ -521,7 +602,8 @@ func assembleRegistrySnapshot(envs []EnvironmentInfo, prefDefault string, totalS
 //   - If `envID` is empty, it selects the default registered environment handling `filename`'s extension,
 //     or falls back to a `StubAdapter` when no worker is registered for that language.
 func (r *Registry) Resolve(ctx context.Context, envID, filename string) (Adapter, EnvironmentInfo, error) {
-	snap, groups := r.snapshotAndGroups(ctx)
+	st := r.snapshotState(ctx)
+	snap, groups := st.snap, st.groups
 	wantID := strings.TrimSpace(envID)
 
 	rawExt := strings.ToLower(filepath.Ext(strings.TrimSpace(filename)))
@@ -563,23 +645,35 @@ func (r *Registry) Resolve(ctx context.Context, envID, filename string) (Adapter
 		}
 	}
 
-	// If remote workers were configured for `.lean` but are currently unreachable (0 groups),
-	// return an unavailable remote pool on the configured URLs so elaboration surfaces a clean worker error.
-	r.mu.RLock()
-	remURLs := append([]string(nil), r.remoteURLs...)
-	timeoutFn := r.remoteHTTPTimeout
-	r.mu.RUnlock()
-	if len(remURLs) > 0 && ext == ".lean" {
+	// Fail closed if all configured workers for `ext` were rejected by `allowUnrestricted == false`
+	// and zero unreachable worker URLs remain.
+	if st.policyBlockedExts[ext] && len(st.unreachableURLs) == 0 {
+		return nil, EnvironmentInfo{}, fmt.Errorf("%w: all configured %s workers require unrestricted execution policy", ErrEnvironmentNotFound, ext)
+	}
+
+	// If genuinely unreachable remote workers remain (excluding any URLs already rejected for policy),
+	// return a policy-guarded remote pool so elaboration surfaces a clean worker error without ever
+	// dispatching to an unrestricted worker.
+	if len(st.unreachableURLs) > 0 {
+		r.mu.RLock()
+		timeoutFn := r.remoteHTTPTimeout
+		allowUnres := r.allowUnrestricted
+		probeFn := r.probeClientOverride
+		r.mu.RUnlock()
+		spec := LanguageForFilename(filename)
+		if rawExt == "" {
+			spec = Lean4Spec
+		}
 		fallbackEnv := EnvironmentInfo{
-			ID:              "lean4-remote",
-			Language:        "lean4",
-			DisplayName:     "Lean 4",
+			ID:              spec.ID + "-remote",
+			Language:        spec.ID,
+			DisplayName:     spec.DisplayName,
 			EngineMode:      "no-kernel",
-			Extensions:      []string{".lean"},
+			Extensions:      append([]string(nil), spec.Extensions...),
 			ExecutionPolicy: PolicyProofOnly,
 			Available:       false,
 		}
-		return NewRemotePoolAdapter(remURLs, fallbackEnv, timeoutFn), fallbackEnv, nil
+		return newGuardedRemotePoolAdapter(st.unreachableURLs, fallbackEnv, timeoutFn, !allowUnres, probeFn), fallbackEnv, nil
 	}
 
 	spec := LanguageForFilename(filename)

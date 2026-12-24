@@ -32,6 +32,7 @@ structure GoalHoleOut where
 structure HypOut where
   name           : String
   type           : String
+  value          : String := ""
   typeHead       : String := ""
   conclusionHead : String := ""
   isNew          : Bool := false
@@ -158,21 +159,25 @@ structure StepRecord where
   ruleKind          : String
   isSorry           : Bool
   sourceLine        : Nat
+  indent            : Nat := 0
   range             : Option SyntaxRangeOut
   ctxBefore         : ContextInfo
   mctxBefore        : MetavarContext
   mctxAfter         : MetavarContext
 
-structure DepMod where
+structure StdImport where
   module   : String := ""
-  filename : String := ""
-  source   : String := ""
-  hash     : String := ""
+  line     : Nat := 1
+  isPublic : Option Bool := none
   deriving FromJson
 
-structure StdImport where
-  module : String := ""
-  line   : Nat := 1
+structure DepMod where
+  module        : String := ""
+  filename      : String := ""
+  source        : String := ""
+  hash          : String := ""
+  stdlibImports : Option (List StdImport) := none
+  depModules    : Option (List String) := none
   deriving FromJson
 
 structure ReqMsg where
@@ -207,6 +212,13 @@ def utf16Col1At (fileMap : FileMap) (line : Nat) (bytePos : String.Pos.Raw) : Na
   else
     let slice := String.Pos.Raw.extract fileMap.source lineStart bytePos
     slice.toList.foldl (fun acc c => acc + (if c.toNat >= 0x10000 then 2 else 1)) 1
+
+def runeCol0At (fileMap : FileMap) (line : Nat) (bytePos : String.Pos.Raw) : Nat :=
+  let lineStart := fileMap.ofPosition { line := line, column := 0 }
+  if bytePos.byteIdx <= lineStart.byteIdx then 0
+  else
+    let slice := String.Pos.Raw.extract fileMap.source lineStart bytePos
+    slice.toList.length
 
 def syntaxRangeOf (fileMap : FileMap) (stx : Syntax) (canonicalOnly : Bool := true) : Option SyntaxRangeOut := do
   let sp ← stx.getPos? canonicalOnly
@@ -277,28 +289,39 @@ def messageToDiagnostic (fileMap : FileMap) (msg : Message) : IO DiagnosticOut :
     message   := txt.trimAscii.toString
   }
 
+def isTacticHeadDelim (c : Char) : Bool :=
+  c == ' ' || c == '\t' || c == '[' || c == '(' || c == '{' || c == '⟨'
+
+def splitTacticHead (s : String) : String × String :=
+  let cs := s.toList
+  let headCs := cs.takeWhile (fun c => !isTacticHeadDelim c)
+  let restCs := cs.drop headCs.length
+  (String.ofList headCs, (String.ofList restCs).trimAscii.toString)
+
 def classifyTactic (kind : Name) (raw : String) : String × String × Bool :=
   let kStr := kind.toString
   let trimmed := firstLineClean raw
-  let head := (trimmed.splitOn " ").headD trimmed
+  let (head, restArg) := splitTacticHead trimmed
   if kStr.endsWith "tacticSorry" || head == "sorry" || head == "admit" then
     ("sorry", "open", true)
   else if head == "intro" || head == "intros" || head == "rintro" then
     ("→I", "intro", false)
   else if head == "have" then
-    let parts := trimmed.splitOn " "
-    let hName := if parts.length > 1 then parts[1]! else "h"
-    (s!"Have ({hName})", "structural", false)
+    let (hTok, _) := splitTacticHead restArg
+    let label :=
+      if hTok.isEmpty || hTok.startsWith ":" then
+        if restArg.startsWith "⟨" then "Have (⟨…⟩)" else "Have"
+      else
+        s!"Have ({truncateChars hTok 16})"
+    (label, "structural", false)
   else if head == "suffices" then
     ("Suffices", "structural", false)
   else if head == "induction" || head == "induction'" then
-    let parts := trimmed.splitOn " "
-    let v := if parts.length > 1 then parts[1]! else ""
-    (if v.isEmpty then "Ind" else s!"Ind ({v})", "structural", false)
+    let (v, _) := splitTacticHead restArg
+    (if v.isEmpty then "Ind" else s!"Ind ({truncateChars v 16})", "structural", false)
   else if head == "cases" || head == "rcases" || head == "cases'" then
-    let parts := trimmed.splitOn " "
-    let v := if parts.length > 1 then parts[1]! else ""
-    (if v.isEmpty then "Cases" else s!"Cases ({v})", "structural", false)
+    let (v, _) := splitTacticHead restArg
+    (if v.isEmpty then "Cases" else s!"Cases ({truncateChars v 16})", "structural", false)
   else if head == "obtain" then
     ("Obtain", "structural", false)
   else if head == "match" then
@@ -320,15 +343,14 @@ def classifyTactic (kind : Name) (raw : String) : String × String × Bool :=
   else if head == "exfalso" then
     ("⊥E", "structural", false)
   else if head == "apply" then
-    let arg := truncateChars ((trimmed.drop 6).trimAscii.toString) 20
-    (s!"App ({arg})", "apply", false)
+    let arg := truncateChars restArg 20
+    (if arg.isEmpty then "App" else s!"App ({arg})", "apply", false)
   else if head == "refine" || head == "refine'" then
-    let dropLen := if head == "refine'" then 7 else 6
-    let arg := truncateChars ((trimmed.drop dropLen).trimAscii.toString) 20
+    let arg := truncateChars restArg 20
     (if arg.isEmpty then head else s!"{head} ({arg})", "apply", false)
   else if head == "exact" then
-    let arg := truncateChars ((trimmed.drop 6).trimAscii.toString) 18
-    (s!"exact {arg}", "axiom", false)
+    let arg := truncateChars restArg 18
+    (if arg.isEmpty then "exact" else s!"exact {arg}", "axiom", false)
   else if head == "rfl" || kStr.endsWith "tacticRfl" then
     ("rfl", "axiom", false)
   else if head == "assumption" || head == "trivial" || head == "contradiction" then
@@ -463,7 +485,9 @@ partial def collectBlockHoles
             let primary := unsolved.filter fun g => !coupledSet.contains g
             let targets := if primary.isEmpty then unsolved else primary
             let useBullets := targets.length >= 2 || hasDirectCdotChild children
-            let indent := rng.startCol - 1
+            let indent := match ti.stx.getPos? true with
+              | some sp => runeCol0At fileMap rng.startLine sp
+              | none    => rng.startCol - 1
             let mut idx := 0
             for g in targets do
               let hole : GoalHoleOut := {
@@ -484,7 +508,7 @@ partial def dropLeadingIndentCols (cs : List Char) (rem : Nat) : List Char :=
   match cs, rem with
   | _, 0 => cs
   | ' ' :: rest, r + 1 => dropLeadingIndentCols rest r
-  | '\t' :: rest, r + 1 => dropLeadingIndentCols rest (r - 1)
+  | '\t' :: rest, r + 1 => dropLeadingIndentCols rest r
   | _, _ => cs
 
 def trimRightHorizontalWs (s : String) : String :=
@@ -797,6 +821,10 @@ partial def collectSteps
         else if let some tg := targetGoalOpt then
           let rngCase := syntaxRangeOf fileMap ti.stx true
           let lnCase := rngCase.map (·.startLine) |>.getD 0
+          let indCase := match ti.stx.getPos? true, rngCase with
+            | some sp, some r => runeCol0At fileMap r.startLine sp
+            | _, some r       => r.startCol - 1
+            | _, none         => 0
           let otherBefore := ti.goalsBefore.filter (· != tg)
           let spawnedAfter := dedupMVars (ti.goalsAfter.filter (fun g => !otherBefore.contains g && g != tg))
           let cleanCase := if caseLbl.isEmpty then firstLineClean rawReprint else caseLbl
@@ -812,6 +840,7 @@ partial def collectSteps
             ruleKind          := "structural"
             isSorry           := false
             sourceLine        := lnCase
+            indent            := indCase
             range             := rngCase
             ctxBefore         := ctx
             mctxBefore        := ti.mctxBefore
@@ -822,16 +851,17 @@ partial def collectSteps
       let line := match rngOpt with
         | some r => r.startLine
         | none => 0
-      let baseIndent := match rngOpt with
-        | some r => r.startCol - 1
-        | none => 0
+      let baseIndent := match ti.stx.getPos? true, rngOpt with
+        | some sp, some r => runeCol0At fileMap r.startLine sp
+        | _, some r       => r.startCol - 1
+        | _, none         => 0
       let defaultOwn := match ti.stx.getPos? true, ti.stx.getTailPos? true with
         | some sp, some ep =>
           let s := dedentSourceSlice fileMap sp ep baseIndent
           if s.isEmpty then (if rawReprint.isEmpty then "" else rawReprint) else s
         | _, _ => rawReprint
       let cleanTac := firstLineClean (if defaultOwn.isEmpty then rawReprint else defaultOwn)
-      let head := (cleanTac.splitOn " ").headD cleanTac
+      let (head, _) := splitTacticHead cleanTac
 
       match ti.goalsBefore with
       | [] => pure []
@@ -849,6 +879,7 @@ partial def collectSteps
           ruleKind          := ruleKind
           isSorry           := isSorry
           sourceLine        := line
+          indent            := baseIndent
           range             := rngOpt
           ctxBefore         := ctx
           mctxBefore        := ti.mctxBefore
@@ -938,9 +969,15 @@ def formatGoalState
               if baseNm.isEmpty || baseNm == "[anonymous]" then "x✝" else s!"{baseNm}✝"
             else
               ldecl.userName.toString
+          let valStr ← match ldecl.value? with
+            | some v =>
+              let vInst ← instantiateMVars v
+              pure (← ppExpr vInst).pretty
+            | none => pure ""
           hyps := hyps ++ [{
             name           := dispNm
             type           := tpFmt.pretty
+            value          := valStr
             typeHead       := exprGoalHead tp
             conclusionHead := exprConclusionHead tp
             isNew          := !baseFVars.contains ldecl.fvarId
@@ -2221,20 +2258,22 @@ unsafe def elaborateToJson
         return ← mkEarlyErrorResponse mode t0 req preDiags
 
     let mut chainKey := if isFullModule then s!"{modePfx}:init:mod" else s!"{modePfx}:init"
-    if !req.stdlibImports.isEmpty then
+    let baseInitEnv := curEnv
+    let loadStdEnvFor (useModHdr : Bool) (forcePublicAll : Bool) (imps : List StdImport) : IO (Environment × String × List DiagnosticOut) := do
+      if imps.isEmpty then
+        let k0 := if useModHdr then s!"{modePfx}:init:mod" else s!"{modePfx}:init"
+        return (baseInitEnv, k0, [])
       let stdHeaderSrc :=
-        let body := req.stdlibImports.foldl (fun acc si =>
-          let kw := if isFullModule then "public import" else "import"
+        let body := imps.foldl (fun acc si =>
+          let kw := if useModHdr && (forcePublicAll || si.isPublic.getD false) then "public import" else "import"
           let line := s!"{kw} {si.module.trimAscii.toString}"
           if acc.isEmpty then line else acc ++ "\n" ++ line
         ) ""
-        if isFullModule then "module\n" ++ body else body
+        if useModHdr then "module\n" ++ body else body
       let stdCacheKey := s!"{modePfx}:std:{stdHeaderSrc}"
-      chainKey := stdCacheKey
       match (← lookupEnvCache cacheRef stdCacheKey) with
-      | some (cachedStdEnv, cachedStdNotKinds, _) =>
-        curEnv := cachedStdEnv
-        curUserNotKinds := cachedStdNotKinds
+      | some (cachedStdEnv, _, _) =>
+        return (cachedStdEnv, stdCacheKey, [])
       | none =>
         prepareForUncachedHeaderLoad cacheRef
         enableInitializersExecution
@@ -2243,101 +2282,198 @@ unsafe def elaborateToJson
         if mode == .proofOnly then
           let stdPolicyErrs := validateHeaderProofOnly stdCtx.fileMap stdHdr []
           if !stdPolicyErrs.isEmpty || !stdCtx.atEnd stdAfterHdr.pos then
-            return ← mkEarlyErrorResponse mode t0 req (if stdPolicyErrs.isEmpty then [{
+            let errs := if stdPolicyErrs.isEmpty then [{
               line := 1, column := 1, severity := "error",
               message := "proof-only mode: invalid stdlib import header"
-            }] else stdPolicyErrs)
+            }] else stdPolicyErrs
+            return (baseInitEnv, stdCacheKey, errs)
         let (stdEnv, stdMsgs) ← processHeader stdHdr {} stdParseMsgs stdCtx
-        curEnv := stdEnv
         recordHeaderLoad cacheRef stdEnv
         let hasStdErr := stdMsgs.toList.any (fun msg => msg.severity == .error)
         if hasStdErr then
+          let mut errs : List DiagnosticOut := []
           for msg in stdMsgs.toList do
             let sev := match msg.severity with
               | .error => "error"
               | .warning => "warning"
               | .information => "info"
             let txt ← msg.data.toString
-            let mappedLine := match req.stdlibImports[msg.pos.line - 1]? with
+            let mappedLine := match imps[msg.pos.line - 1]? with
               | some si => si.line
               | none => 1
-            preDiags := preDiags ++ [{
+            errs := errs ++ [{
               line     := mappedLine
               column   := 1
               severity := sev
               message  := txt.trimAscii.toString
             }]
-          return ← mkEarlyErrorResponse mode t0 req preDiags
-        else
-          insertEnvCache cacheRef stdCacheKey stdEnv {}
+          return (stdEnv, stdCacheKey, errs)
+        insertEnvCache cacheRef stdCacheKey stdEnv {}
+        return (stdEnv, stdCacheKey, [])
 
-    -- 2. Layer workspace dependencies in topological order with prefix LRU caching & identical policy checks
+    if !req.stdlibImports.isEmpty then
+      let (stdEnv, stdKey, stdErrs) ← loadStdEnvFor isFullModule false req.stdlibImports
+      if !stdErrs.isEmpty then
+        return ← mkEarlyErrorResponse mode t0 req stdErrs
+      curEnv := stdEnv
+      chainKey := stdKey
+
+    -- 2. Layer workspace dependencies in topological order while enforcing DAG import isolation:
+    --    * Each dependency receives ONLY user notations (`ownNotKindsByMod`) from its own transitive `depModules`.
+    --    * Whenever a dependency sits after an unrelated sibling (`priorMods` not in `dep.depModules`),
+    --      we first verify `dep` in an isolated Environment containing strictly its own `stdlibImports` and
+    --      `depModules` (cached under `iso:<mod>:<hash>`), ensuring missing imports never pass by leaking
+    --      declarations, instances, or `@[simp]` lemmas from unimported sibling files.
     let mut chainHasErr := !preDiags.isEmpty
+    let mut priorMods : List String := []
+    let mut ownNotKindsByMod : List (String × List Name) := []
+    let buildNotKindsFor (byMod : List (String × List Name)) (allowedMods : List String) : NameSet :=
+      byMod.foldl (fun acc (m, ks) =>
+        if allowedMods.contains m then ks.foldl (fun a k => a.insert k) acc else acc
+      ) {}
+
     for dep in req.deps do
+      let depMods := dep.depModules.getD []
+      let depStdImps := dep.stdlibImports.getD []
+      let depAllowedMods := if depMods.isEmpty && priorMods.isEmpty then [] else depMods
+      let hasUnimportedSibling := priorMods.any (fun pm => !depMods.contains pm)
+
+      -- 2a. Independent DAG closure check when unimported siblings precede `dep`
+      if !chainHasErr && hasUnimportedSibling then
+        let isoKey := s!"{modePfx}:iso:{dep.module}:{dep.hash}"
+        if (← lookupEnvCache cacheRef isoKey).isNone then
+          let depCtxIso := Parser.mkInputContext dep.source dep.filename
+          let (depHdrIso, _, depHdrMsgsIso) ← Parser.parseHeader depCtxIso
+          if !depHdrMsgsIso.toList.any (·.severity == .error) then
+            let depIsoMod := mode == .full && !depHdrIso.raw[0].isNone
+            let (isoStdEnv, _, isoStdErrs) ← loadStdEnvFor depIsoMod false depStdImps
+            if !isoStdErrs.isEmpty then
+              chainHasErr := true
+              for sd in isoStdErrs do
+                preDiags := preDiags ++ [{
+                  line := 1, column := 1, severity := "error",
+                  message := s!"In imported {dep.filename}:{sd.line}: {sd.message}"
+                }]
+            else
+              let mut isoEnv := isoStdEnv
+              let mut isoSubNotKinds : List (String × List Name) := []
+              for subDep in req.deps do
+                if depMods.contains subDep.module then
+                  let subDepMods := subDep.depModules.getD []
+                  let subCtx := Parser.mkInputContext subDep.source subDep.filename
+                  let (subHdr, subPs, _) ← Parser.parseHeader subCtx
+                  let subLegacyPub := depIsoMod && subHdr.raw[0].isNone
+                  let subBase := if depIsoMod then isoEnv.setExporting false else isoEnv
+                  let subAllowedNK : NameSet := isoSubNotKinds.foldl (fun acc (m, ks) =>
+                    if subDepMods.contains m then ks.foldl (fun a k => a.insert k) acc else acc
+                  ) {}
+                  let (subEnvOut, subOutNK, _, _) ←
+                    runModuleCommandsStepwise mode subCtx subPs (subBase.setMainModule (strToLeanName subDep.module)) subAllowedNK subLegacyPub
+                  let subNewNK := if mode == .proofOnly then subOutNK.toList.filter (fun k => !subAllowedNK.contains k) else []
+                  isoSubNotKinds := isoSubNotKinds ++ [(subDep.module, subNewNK)]
+                  isoEnv := subEnvOut
+              let (_, depPsIso, _) ← Parser.parseHeader depCtxIso
+              let isoAllowedNK : NameSet := isoSubNotKinds.foldl (fun acc (_, ks) =>
+                ks.foldl (fun a k => a.insert k) acc
+              ) {}
+              let isoBase := if depIsoMod then isoEnv.setExporting false else isoEnv
+              let (isoEnvOut, _, isoBundles, isoExtraDiags) ←
+                runModuleCommandsStepwise mode depCtxIso depPsIso (isoBase.setMainModule (strToLeanName dep.module)) isoAllowedNK false
+              let mut isoErrs : List (Nat × String) := []
+              for ed in isoExtraDiags do
+                if ed.severity == "error" then
+                  isoErrs := isoErrs ++ [(ed.line, ed.message)]
+              for ib in isoBundles do
+                for im in ib.messages do
+                  if im.severity == .error then
+                    let itxt ← im.data.toString
+                    isoErrs := isoErrs ++ [(im.pos.line, itxt.trimAscii.toString)]
+              if !isoErrs.isEmpty then
+                chainHasErr := true
+                for (ln, msgTxt) in isoErrs do
+                  preDiags := preDiags ++ [{
+                    line     := 1
+                    column   := 1
+                    severity := "error"
+                    message  := s!"In imported {dep.filename}:{ln}: {msgTxt}"
+                  }]
+              else
+                insertEnvCache cacheRef isoKey isoEnvOut isoAllowedNK []
+
+      -- 2b. Composite prefix chain assembly for `req.module`
       chainKey := s!"{chainKey}|dep:{dep.module}:{dep.hash}"
       let cachedDepOpt ← if !chainHasErr then lookupEnvCache cacheRef chainKey else pure none
       match cachedDepOpt with
       | some (cachedDepEnv, cachedDepNotKinds, cachedImpThms) =>
+        let priorNK := buildNotKindsFor ownNotKindsByMod priorMods
+        let newNK := if mode == .proofOnly then cachedDepNotKinds.toList.filter (fun k => !priorNK.contains k) else []
+        ownNotKindsByMod := ownNotKindsByMod ++ [(dep.module, newNK)]
         curEnv := cachedDepEnv
         curUserNotKinds := cachedDepNotKinds
         curImportedThms := cachedImpThms
       | none =>
-        let depCtx := Parser.mkInputContext dep.source dep.filename
-        let (depHdr, depParserState, depHdrMsgs) ← Parser.parseHeader depCtx
-        if depHdrMsgs.toList.any (·.severity == .error) then
-          chainHasErr := true
-          for hm in depHdrMsgs.toList do
-            if hm.severity == .error then
-              let htxt ← hm.data.toString
-              preDiags := preDiags ++ [{
-                line     := 1
-                column   := 1
-                severity := "error"
-                message  := s!"In imported {dep.filename}:{hm.pos.line}: {htxt.trimAscii.toString}"
-              }]
-        else
-          let depHdrPolicy := if mode == .proofOnly then validateHeaderProofOnly depCtx.fileMap depHdr wsDepNames else []
-          if !depHdrPolicy.isEmpty then
+        if !chainHasErr then
+          let depCtx := Parser.mkInputContext dep.source dep.filename
+          let (depHdr, depParserState, depHdrMsgs) ← Parser.parseHeader depCtx
+          if depHdrMsgs.toList.any (·.severity == .error) then
             chainHasErr := true
-            for pd in depHdrPolicy do
-              preDiags := preDiags ++ [{
-                line     := 1
-                column   := 1
-                severity := "error"
-                message  := s!"In imported {dep.filename}:{pd.line}: {pd.message}"
-              }]
-          else
-            let depLegacyPublic := isFullModule && depHdr.raw[0].isNone
-            let depBaseEnv := if isFullModule then curEnv.setExporting false else curEnv
-            let depEnvIn := depBaseEnv.setMainModule (strToLeanName dep.module)
-            let (depEnvOut, depNotKindsOut, depBundles, depExtraDiags) ←
-              runModuleCommandsStepwise mode depCtx depParserState depEnvIn curUserNotKinds depLegacyPublic
-            curEnv := depEnvOut
-            curUserNotKinds := depNotKindsOut
-            let mut depErrTexts : List (Nat × String) := []
-            for ed in depExtraDiags do
-              if ed.severity == "error" then
-                depErrTexts := depErrTexts ++ [(ed.line, ed.message)]
-            for db in depBundles do
-              for dm in db.messages do
-                if dm.severity == .error then
-                  let dtxt ← dm.data.toString
-                  depErrTexts := depErrTexts ++ [(dm.pos.line, dtxt.trimAscii.toString)]
-            if !depErrTexts.isEmpty then
-              chainHasErr := true
-              for (ln, msgTxt) in depErrTexts do
+            for hm in depHdrMsgs.toList do
+              if hm.severity == .error then
+                let htxt ← hm.data.toString
                 preDiags := preDiags ++ [{
                   line     := 1
                   column   := 1
                   severity := "error"
-                  message  := s!"In imported {dep.filename}:{ln}: {msgTxt}"
+                  message  := s!"In imported {dep.filename}:{hm.pos.line}: {htxt.trimAscii.toString}"
                 }]
-            else if !chainHasErr then
-              let depThms ← extractImportedTheoremsFromBundles dep.module dep.filename depCtx.fileMap depBundles
-              for dt in depThms do
-                if !(curImportedThms.any (fun existing => existing.name == dt.name)) then
-                  curImportedThms := curImportedThms ++ [dt]
-              insertEnvCache cacheRef chainKey curEnv curUserNotKinds curImportedThms
+          else
+            let depAllowedWsNames : List Name := depAllowedMods.map strToLeanName
+            let depHdrPolicy := if mode == .proofOnly then validateHeaderProofOnly depCtx.fileMap depHdr depAllowedWsNames else []
+            if !depHdrPolicy.isEmpty then
+              chainHasErr := true
+              for pd in depHdrPolicy do
+                preDiags := preDiags ++ [{
+                  line     := 1
+                  column   := 1
+                  severity := "error"
+                  message  := s!"In imported {dep.filename}:{pd.line}: {pd.message}"
+                }]
+            else
+              let depLegacyPublic := isFullModule && depHdr.raw[0].isNone
+              let depBaseEnv := if isFullModule then curEnv.setExporting false else curEnv
+              let depEnvIn := depBaseEnv.setMainModule (strToLeanName dep.module)
+              let depAllowedNK := buildNotKindsFor ownNotKindsByMod depAllowedMods
+              let (depEnvOut, depOutNK, depBundles, depExtraDiags) ←
+                runModuleCommandsStepwise mode depCtx depParserState depEnvIn depAllowedNK depLegacyPublic
+              let newNK := if mode == .proofOnly then depOutNK.toList.filter (fun k => !depAllowedNK.contains k) else []
+              ownNotKindsByMod := ownNotKindsByMod ++ [(dep.module, newNK)]
+              curEnv := depEnvOut
+              curUserNotKinds := buildNotKindsFor ownNotKindsByMod (priorMods ++ [dep.module])
+              let mut depErrTexts : List (Nat × String) := []
+              for ed in depExtraDiags do
+                if ed.severity == "error" then
+                  depErrTexts := depErrTexts ++ [(ed.line, ed.message)]
+              for db in depBundles do
+                for dm in db.messages do
+                  if dm.severity == .error then
+                    let dtxt ← dm.data.toString
+                    depErrTexts := depErrTexts ++ [(dm.pos.line, dtxt.trimAscii.toString)]
+              if !depErrTexts.isEmpty then
+                chainHasErr := true
+                for (ln, msgTxt) in depErrTexts do
+                  preDiags := preDiags ++ [{
+                    line     := 1
+                    column   := 1
+                    severity := "error"
+                    message  := s!"In imported {dep.filename}:{ln}: {msgTxt}"
+                  }]
+              else if !chainHasErr then
+                let depThms ← extractImportedTheoremsFromBundles dep.module dep.filename depCtx.fileMap depBundles
+                for dt in depThms do
+                  if !(curImportedThms.any (fun existing => existing.name == dt.name)) then
+                    curImportedThms := curImportedThms ++ [dt]
+                insertEnvCache cacheRef chainKey curEnv curUserNotKinds curImportedThms
+      priorMods := priorMods ++ [dep.module]
 
     if chainHasErr then
       return ← mkEarlyErrorResponse mode t0 req preDiags
@@ -2488,7 +2624,7 @@ unsafe def elaborateToJson
                       kind      := "sorry"
                       startByte := r.startByte
                       endByte   := r.endByte
-                      indent    := r.startCol - 1
+                      indent    := st.indent
                     }
                   else none
 
@@ -2742,7 +2878,11 @@ unsafe def workerLoop (args : List String) : IO Unit := do
     if line.isEmpty then break
     let trimmed := line.trimAscii.toString
     if !trimmed.isEmpty then
-      let respJson ← match Json.parse trimmed >>= fromJson? with
+      let parsedJson := Json.parse trimmed
+      let fallbackId : Nat := match parsedJson with
+        | .ok j => (j.getObjValAs? Nat "id").toOption.getD 0
+        | .error _ => 0
+      let respJson ← match parsedJson >>= fromJson? with
         | .ok (req : ReqMsg) =>
           try
             elaborateToJson mode cacheRef req
@@ -2752,7 +2892,10 @@ unsafe def workerLoop (args : List String) : IO Unit := do
               ("error", Json.str e.toString)
             ]
         | .error err =>
-          pure <| Json.mkObj [("error", Json.str err)]
+          pure <| Json.mkObj [
+            ("id", toJson fallbackId),
+            ("error", Json.str err)
+          ]
       ipcOut.putStrLn respJson.compress
       ipcOut.flush
 

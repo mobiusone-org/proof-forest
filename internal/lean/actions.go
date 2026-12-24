@@ -152,6 +152,33 @@ func computeSubtreeRange(tree *DerivationTree, node *DerivationNode) (*SyntaxRan
 	return &outRange, outRange.EndByte >= outRange.StartByte
 }
 
+func treeNamespaceFromQualified(tree *DerivationTree) string {
+	if tree == nil {
+		return ""
+	}
+	if tree.QualifiedName != "" && tree.Name != "" && strings.HasSuffix(tree.QualifiedName, "."+tree.Name) {
+		return strings.TrimSuffix(tree.QualifiedName, "."+tree.Name)
+	}
+	return ""
+}
+
+func formatScopedTheoremRef(callerNs string, target *DerivationTree) string {
+	if target == nil {
+		return ""
+	}
+	if target.OriginModule != "" {
+		if target.QualifiedName != "" {
+			return target.QualifiedName
+		}
+		return target.Name
+	}
+	targetNs := treeNamespaceFromQualified(target)
+	if target.QualifiedName != "" && targetNs != "" && targetNs != callerNs && !strings.HasPrefix(callerNs, targetNs+".") {
+		return target.QualifiedName
+	}
+	return target.Name
+}
+
 func collectNodeLemmaRefs(node *DerivationNode, ownerTree *DerivationTree, localTrees []DerivationTree, imported []DerivationTree) []TheoremRefTarget {
 	raw := strings.TrimSpace(node.RawTactic)
 	if raw == "" {
@@ -166,24 +193,52 @@ func collectNodeLemmaRefs(node *DerivationNode, ownerTree *DerivationTree, local
 		return nil
 	}
 
+	ownerNs := treeNamespaceFromQualified(ownerTree)
 	seen := map[string]bool{}
 	var out []TheoremRefTarget
 
 	for _, w := range words {
-		if ownerTree != nil && w == ownerTree.Name {
+		if ownerTree != nil && (w == ownerTree.QualifiedName || (w == ownerTree.Name && !strings.Contains(w, "."))) {
 			continue
 		}
+		matchedExactQual := false
 		for _, loc := range localTrees {
-			if loc.ID == ownerTree.ID || loc.Name == "" || strings.HasPrefix(loc.Name, "example") {
+			if (ownerTree != nil && loc.ID == ownerTree.ID) || loc.Name == "" || strings.HasPrefix(loc.Name, "example") {
 				continue
 			}
-			shortLoc := shortDeclName(loc.Name)
-			if w == loc.Name || w == shortLoc {
+			if loc.QualifiedName != "" && w == loc.QualifiedName {
+				matchedExactQual = true
 				key := "local:" + loc.ID
 				if !seen[key] {
 					seen[key] = true
 					out = append(out, TheoremRefTarget{
-						Name:      loc.Name,
+						Name:      loc.QualifiedName,
+						TreeID:    loc.ID,
+						StartLine: loc.StartLine,
+					})
+				}
+			}
+		}
+		if matchedExactQual {
+			continue
+		}
+		for _, loc := range localTrees {
+			if (ownerTree != nil && loc.ID == ownerTree.ID) || loc.Name == "" || strings.HasPrefix(loc.Name, "example") {
+				continue
+			}
+			locNs := treeNamespaceFromQualified(&loc)
+			inVisibleScope := locNs == "" || locNs == ownerNs || strings.HasPrefix(ownerNs, locNs+".")
+			shortLoc := shortDeclName(loc.Name)
+			if inVisibleScope && (w == loc.Name || w == shortLoc) {
+				key := "local:" + loc.ID
+				if !seen[key] {
+					seen[key] = true
+					disp := loc.Name
+					if loc.QualifiedName != "" && locNs != ownerNs {
+						disp = loc.QualifiedName
+					}
+					out = append(out, TheoremRefTarget{
+						Name:      disp,
 						TreeID:    loc.ID,
 						StartLine: loc.StartLine,
 					})
@@ -195,7 +250,7 @@ func collectNodeLemmaRefs(node *DerivationNode, ownerTree *DerivationTree, local
 				continue
 			}
 			shortExt := shortDeclName(ext.Name)
-			if w == ext.Name || w == shortExt {
+			if (ext.QualifiedName != "" && w == ext.QualifiedName) || w == ext.Name || w == shortExt {
 				key := "ext:" + ext.OriginFile + ":" + ext.Name
 				if !seen[key] {
 					seen[key] = true
@@ -671,8 +726,9 @@ func synthesizeLeanActions(tree *DerivationTree, node *DerivationNode, priorTheo
 		}
 	}
 
+	callerNs := treeNamespaceFromQualified(tree)
 	for _, thm := range priorTheorems {
-		if thm.Name == "" || thm.Name == tree.Name || strings.HasPrefix(thm.Name, "example") {
+		if thm.Name == "" || thm.ID == tree.ID || strings.HasPrefix(thm.Name, "example") {
 			continue
 		}
 		_, concl := inspectArrowSignature(thm.Statement)
@@ -683,16 +739,17 @@ func synthesizeLeanActions(tree *DerivationTree, node *DerivationNode, priorTheo
 		directMatch := conclusionCompatibleWithScope(thm.ConclusionHead, effGoalHead, concl, goalNorm, quantVars, true)
 		negFalseMatch := !directMatch && isFalseGoal && isNegOrNeConclusion(thm.ConclusionHead, concl)
 		if directMatch || negFalseMatch {
-			desc := fmt.Sprintf("Apply theorem %s : %s", thm.Name, thm.Statement)
+			refName := formatScopedTheoremRef(callerNs, &thm)
+			desc := fmt.Sprintf("Apply theorem %s : %s", refName, thm.Statement)
 			if thm.OriginModule != "" {
-				desc = fmt.Sprintf("Apply imported theorem %s (from %s) : %s", thm.Name, thm.OriginModule, thm.Statement)
+				desc = fmt.Sprintf("Apply imported theorem %s (from %s) : %s", refName, thm.OriginModule, thm.Statement)
 			}
 			actions = append(actions, RuleAction{
-				ID:          "lemma_" + thm.Name,
+				ID:          "lemma_" + refName,
 				RuleSymbol:  "Lem",
-				Label:       fmt.Sprintf("Lem (%s)", truncateStr(thm.Name, 20)),
+				Label:       fmt.Sprintf("Lem (%s)", truncateStr(refName, 20)),
 				Category:    "apply",
-				Tactic:      "apply " + thm.Name,
+				Tactic:      "apply " + refName,
 				Description: desc,
 				Recommended: directMatch && concl == goalNorm && canRecommend,
 			})
@@ -1250,12 +1307,14 @@ func extractBinderVarNames(binderHead string) []string {
 	}
 	depth := 0
 	groupStart := -1
+	var openDelim rune
 	hasGroups := false
 	for i, r := range s {
 		switch r {
 		case '(', '{', '[':
 			if depth == 0 {
 				groupStart = i + len(string(r))
+				openDelim = r
 				hasGroups = true
 			}
 			depth++
@@ -1264,7 +1323,13 @@ func extractBinderVarNames(binderHead string) []string {
 				depth--
 				if depth == 0 && groupStart >= 0 {
 					inner := s[groupStart:i]
-					if colon := strings.Index(inner, ":"); colon >= 0 {
+					colon := strings.Index(inner, ":")
+					// Instance binders like `[DecidableEq α]` without `:` have no named variable before `:`.
+					if openDelim == '[' && colon < 0 {
+						groupStart = -1
+						continue
+					}
+					if colon >= 0 {
 						inner = inner[:colon]
 					}
 					for _, f := range strings.Fields(inner) {
@@ -1337,6 +1402,27 @@ func eqSideHeadCompatible(conclSide, goalSide string, quantVars map[string]bool)
 	return cFields[0] == gFields[0] || shortDeclName(cFields[0]) == shortDeclName(gFields[0])
 }
 
+func isShortTypeVarToken(tok string) bool {
+	if tok == "" {
+		return false
+	}
+	runes := []rune(tok)
+	if len(runes) > 3 {
+		return false
+	}
+	r0 := runes[0]
+	isTypeLead := (r0 >= 'A' && r0 <= 'Z') || (r0 >= 'α' && r0 <= 'ω') || (r0 >= 'Α' && r0 <= 'Ω')
+	if !isTypeLead {
+		return false
+	}
+	for _, r := range runes[1:] {
+		if !((r >= '0' && r <= '9') || (r >= '₀' && r <= '₉') || r == '\'') {
+			return false
+		}
+	}
+	return true
+}
+
 func conclusionCompatibleWithScope(conclHead, goalHead, concl, goal string, quantVars map[string]bool, isPolymorphicTheorem bool) bool {
 	c := normalizeFormula(concl)
 	g := normalizeFormula(goal)
@@ -1378,7 +1464,7 @@ func conclusionCompatibleWithScope(conclHead, goalHead, concl, goal string, quan
 		if cInf != gInf {
 			if isPolymorphicTheorem && cInf == "" {
 				cToks := strings.Fields(c)
-				if len(cToks) == 1 && len(cToks[0]) <= 2 && cToks[0][0] >= 'A' && cToks[0][0] <= 'Z' {
+				if len(cToks) == 1 && isShortTypeVarToken(cToks[0]) {
 					return true
 				}
 			}
@@ -1398,7 +1484,7 @@ func conclusionCompatibleWithScope(conclHead, goalHead, concl, goal string, quan
 		if quantVars[cHead[0]] {
 			return true
 		}
-		if isPolymorphicTheorem && len(cHead) == 1 && len(cHead[0]) <= 2 && cHead[0][0] >= 'A' && cHead[0][0] <= 'Z' {
+		if isPolymorphicTheorem && len(cHead) == 1 && isShortTypeVarToken(cHead[0]) {
 			return true
 		}
 	}

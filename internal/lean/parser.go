@@ -23,8 +23,10 @@ func StripEmbeddedLayout(source string) string {
 }
 
 const (
-	defaultForestCacheMaxEntries = prover.DefaultForestCacheMaxEntries
-	defaultForestCacheMaxBytes   = prover.DefaultForestCacheMaxBytes
+	// Compact hot-window cache for single-pass interactive `Mutate` base AST reuse inside the worker
+	// (avoiding a duplicate 32 MiB cache alongside `Server.cache` in single-binary mode).
+	defaultForestCacheMaxEntries = 24
+	defaultForestCacheMaxBytes   = 6 << 20
 )
 
 func newForestCache(maxEntries, maxBytes int) *prover.ForestCache {
@@ -39,7 +41,8 @@ func buildForestCacheKey(backendKey, filename, cleanSource string, res Workspace
 	b.WriteByte(0)
 	b.WriteString(filename)
 	b.WriteByte(0)
-	b.WriteString(cleanSource)
+	srcSum := sha256.Sum256([]byte(cleanSource))
+	b.WriteString(hex.EncodeToString(srcSum[:]))
 	for _, dep := range res.Deps {
 		b.WriteByte(0)
 		b.WriteString(dep.Module)
@@ -55,13 +58,6 @@ func buildForestCacheKey(backendKey, filename, cleanSource string, res Workspace
 }
 
 func usesKernelBackend(d WorkerDispatcher) bool {
-	for d != nil {
-		if u, ok := d.(interface{ UnwrapWorkerDispatcher() WorkerDispatcher }); ok {
-			d = u.UnwrapWorkerDispatcher()
-			continue
-		}
-		break
-	}
 	if kb, ok := d.(interface{ isKernelBackend() bool }); ok {
 		return kb.isKernelBackend()
 	}
@@ -99,12 +95,8 @@ func elaborateLeanSource(ctx context.Context, meta DispatchContext, dispatcher W
 	sourceHash := ComputeSourceHash(clean)
 	res := ResolveWorkspaceImports(filename, clean, workspaceFiles)
 
-	workerURL := strings.Join(GetRemoteWorkerURLs(), ",")
 	activeMode := GetLeanMode()
 	backendTag := "local:" + activeMode
-	if workerURL != "" {
-		backendTag = "remote:" + workerURL + ":" + activeMode
-	}
 
 	cleanActor := strings.TrimSpace(meta.ActorKey)
 	useCacheRead := usesKernelBackend(dispatcher)
@@ -208,13 +200,11 @@ func elaborateLeanSource(ctx context.Context, meta DispatchContext, dispatcher W
 	if len(res.CycleDiagnostics) > 0 {
 		engineMode := activeEngineMode
 		leanVer := ""
-		if workerURL == "" {
-			if rt := DetectLocalLeanToolchain(); rt.LeanDetected {
-				leanVer = rt.LeanVersion
-				engineMode = rt.EngineMode
-			} else {
-				engineMode = "no-kernel"
-			}
+		if rt := DetectLocalLeanToolchain(); rt.LeanDetected {
+			leanVer = rt.LeanVersion
+			engineMode = rt.EngineMode
+		} else {
+			engineMode = "no-kernel"
 		}
 		return finalize(&ProofForest{
 			EngineMode:  engineMode,
@@ -241,9 +231,6 @@ func elaborateLeanSource(ctx context.Context, meta DispatchContext, dispatcher W
 		}
 		if errors.Is(err, ErrLeanToolchainNotFound) {
 			return mkErrorForest(err, "no-kernel", "", err.Error()), nil
-		}
-		if workerURL != "" {
-			return mkErrorForest(err, activeEngineMode, "", "Lean worker error: "+err.Error()), nil
 		}
 		rt := DetectLocalLeanToolchain()
 		return mkErrorForest(err, rt.EngineMode, rt.LeanVersion, "Lean kernel error: "+err.Error()), nil
@@ -286,42 +273,6 @@ func enrichMemoryLimitError(err error, cleanSource string, res WorkspaceResoluti
 		return fmt.Errorf("%w Hint: %s", err, hint)
 	}
 	return fmt.Errorf("%w. Hint: %s", err, hint)
-}
-
-// stripLineComments strips nested `/- ... -/` block comments and `--` line comments from rawLine,
-// updating *blockDepth across lines while emitting a separating space when a block comment closes.
-func stripLineComments(rawLine string, blockDepth *int) string {
-	var b strings.Builder
-	for i := 0; i < len(rawLine); {
-		if *blockDepth > 0 {
-			if i+1 < len(rawLine) && rawLine[i] == '/' && rawLine[i+1] == '-' {
-				*blockDepth++
-				i += 2
-				continue
-			}
-			if i+1 < len(rawLine) && rawLine[i] == '-' && rawLine[i+1] == '/' {
-				*blockDepth--
-				i += 2
-				if *blockDepth == 0 {
-					b.WriteByte(' ')
-				}
-				continue
-			}
-			i++
-			continue
-		}
-		if i+1 < len(rawLine) && rawLine[i] == '/' && rawLine[i+1] == '-' {
-			*blockDepth++
-			i += 2
-			continue
-		}
-		if i+1 < len(rawLine) && rawLine[i] == '-' && rawLine[i+1] == '-' {
-			break
-		}
-		b.WriteByte(rawLine[i])
-		i++
-	}
-	return b.String()
 }
 
 func stepBracketDepth(r rune, depth int) (int, bool) {

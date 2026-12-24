@@ -290,7 +290,12 @@ export class ExtensionHost {
   }
 
   emitState(type, payload) {
-    const sig = JSON.stringify(payload ?? null);
+    let sig = null;
+    try {
+      sig = JSON.stringify(payload ?? null);
+    } catch {
+      return this.emit(type, payload);
+    }
     if (this._lastStateSig.get(type) === sig) {
       return { handled: false };
     }

@@ -399,9 +399,12 @@ func resolveClientActorKey(r *http.Request, trustedNets []*net.IPNet) string {
 				parts := strings.Split(xff, ",")
 				// Walk right-to-left and pick the rightmost IP not inside `trustedNets`.
 				// Stop immediately on any malformed hop rather than continuing into client-controlled prefixes.
+				var leftmostTrusted net.IP
+				allValid := true
 				for i := len(parts) - 1; i >= 0; i-- {
 					ip := parseForwardedIPToken(parts[i])
 					if ip == nil {
+						allValid = false
 						break
 					}
 					inTrusted := false
@@ -414,7 +417,15 @@ func resolveClientActorKey(r *http.Request, trustedNets []*net.IPNet) string {
 					if !inTrusted {
 						return "ip:" + ip.String()
 					}
+					leftmostTrusted = ip
 				}
+				// If every hop in X-Forwarded-For was a valid IP inside `trustedNets` (e.g. a LAN/bridge client
+				// when RFC1918 ranges are trusted), use the leftmost proxy-recorded peer IP rather than falling
+				// through to a potentially unstripped client `X-Real-IP` header.
+				if allValid && leftmostTrusted != nil {
+					return "ip:" + leftmostTrusted.String()
+				}
+				return directPeerActor(r).Key
 			}
 		}
 		if xriVals := r.Header.Values("X-Real-IP"); len(xriVals) == 1 {
@@ -489,11 +500,11 @@ func SanitizeDisplayLabel(raw string) string {
 
 func sanitizePrincipalUserID(raw string) (string, error) {
 	u := strings.TrimSpace(raw)
-	if u == "" || len(u) > 128 {
+	if u == "" || len(u) > 128 || !utf8.ValidString(u) {
 		return "", ErrInvalidPrincipal
 	}
 	for _, r := range u {
-		if r <= 0x20 || r == 0x7f {
+		if r <= 0x20 || r == 0x7f || r == ',' {
 			return "", ErrInvalidPrincipal
 		}
 	}
@@ -521,6 +532,10 @@ type publicAuthenticator struct {
 
 func (*publicAuthenticator) Mode() string { return AuthModePublic }
 
+func (a *publicAuthenticator) IsTrustedProxyPeer(remoteAddr string) bool {
+	return isTrustedProxyPeer(remoteAddr, a.trustedNets)
+}
+
 func (a *publicAuthenticator) ResolveActor(r *http.Request) RequestActor {
 	return RequestActor{Key: resolveClientActorKey(r, a.trustedNets)}
 }
@@ -546,6 +561,10 @@ type proxyAuthenticator struct {
 func (*proxyAuthenticator) Mode() string        { return AuthModeProxy }
 func (a *proxyAuthenticator) LoginURL() string  { return a.loginURL }
 func (a *proxyAuthenticator) LogoutURL() string { return a.logoutURL }
+
+func (a *proxyAuthenticator) IsTrustedProxyPeer(remoteAddr string) bool {
+	return isTrustedProxyPeer(remoteAddr, a.trustedNets)
+}
 
 func (a *proxyAuthenticator) ResolvePrincipal(r *http.Request) (Principal, error) {
 	trustedPeer := r != nil && isTrustedProxyPeer(r.RemoteAddr, a.trustedNets)

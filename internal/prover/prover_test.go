@@ -201,6 +201,15 @@ func TestLayoutCommentCodecsAndModulePrefixDetection(t *testing.T) {
 	if SourceReferencesRootModule("Wrapper/A.lean", "/- import Wrapper.B -/\n-- import Wrapper.B\ntheorem x : True := Wrapper.foo\n", "Wrapper") {
 		t.Fatalf("expected commented-out Lean import or body identifier not to trigger root module prefix")
 	}
+	if SourceReferencesRootModule("Wrapper/A.lean", "import Std\nopen Wrapper.Sub\nnamespace Wrapper.Sub\ndef msg := \"/- not a comment\"\ntheorem t : True := trivial\n", "Wrapper") {
+		t.Fatalf("expected `open Wrapper.Sub` / `namespace Wrapper.Sub` after `import Std` not to be misread as an import header")
+	}
+	if !SourceReferencesRootModule("Pkg/A.lean", "def pre := 1 -- no header\n", "Pkg") == false {
+		t.Fatalf("unexpected header match")
+	}
+	if !SourceReferencesRootModule("Pkg/A.lean", "module\n-- \"/- fake block open\"\npublic import all Pkg.Core\n", "Pkg") {
+		t.Fatalf("expected string-like text in line comment not to break subsequent public import all Pkg.Core")
+	}
 	if !SourceReferencesRootModule("CoqPkg/A.v", "(* hdr *)\nFrom CoqPkg Require Import Base.\n", "CoqPkg") {
 		t.Fatalf("expected Rocq `From CoqPkg Require` to detect root module prefix")
 	}
@@ -350,9 +359,83 @@ func TestWorkerHTTPActorHeaderPropagationAndTrailingJSONRejection(t *testing.T) 
 		}
 	}
 
-	// 3. Header sanitization drops CR/LF control characters.
+	// 3. Header sanitization drops CR/LF control characters while deterministically hashing non-ASCII actor keys.
 	if got := sanitizeDispatchHeaderToken("user:alice\r\nInjected: 1"); got != "" {
 		t.Fatalf("expected control-character actor token to be rejected, got %q", got)
+	}
+	nonASCII1 := sanitizeDispatchHeaderToken("user:佐藤@lab.example.jp")
+	nonASCII2 := sanitizeDispatchHeaderToken("user:鈴木@lab.example.jp")
+	if !strings.HasPrefix(nonASCII1, "sha256:") || nonASCII1 == nonASCII2 || nonASCII1 != sanitizeDispatchHeaderToken("user:佐藤@lab.example.jp") {
+		t.Fatalf("expected stable distinct sha256 actor tokens for non-ASCII principals, got %q vs %q", nonASCII1, nonASCII2)
+	}
+
+	// 4. Policy guard prevents fallback resolution onto unrestricted remote workers when AllowUnrestricted=false,
+	//    and dead-replica failover routes around unreachable replicas.
+	policyReg := NewRegistry()
+	policyReg.SetAllowUnrestricted(false)
+	unresLive := false
+	policyReg.probeClientOverride = func(u string) (WorkerInfoResponse, bool) {
+		if !unresLive {
+			return WorkerInfoResponse{}, false
+		}
+		return WorkerInfoResponse{
+			OK:              true,
+			ProtocolVersion: ProtocolVersion,
+			WorkerActive:    true,
+			WorkerSlots:     1,
+			Environment: EnvironmentInfo{
+				ID:              "lean4-full",
+				Language:        "lean4",
+				DisplayName:     "Lean 4 Full",
+				EngineMode:      "lean4-kernel",
+				Extensions:      []string{".lean"},
+				ExecutionPolicy: PolicyUnrestricted,
+				Capabilities:    Capabilities{Diagnostics: true, Forest: true, Mutate: true},
+			},
+		}, true
+	}
+	policyReg.SetRemoteWorkerURLs("http://unres-only:8421")
+	// Even if worker was unreachable during initial Resolve and comes up unrestricted right before HTTP call,
+	// guarded RemotePoolAdapter must fail closed without dispatching `/v1/elaborate`.
+	guardedAd, _, gErr := policyReg.Resolve(context.Background(), "", "Main.lean")
+	if gErr != nil {
+		t.Fatalf("unexpected error on initial unreachable resolve: %v", gErr)
+	}
+	unresLive = true
+	if _, elabErr := guardedAd.Elaborate(context.Background(), DispatchContext{}, ElaborateInput{
+		Filename: "Main.lean",
+		Source:   "#eval 1\n",
+	}); !errors.Is(elabErr, ErrEnvironmentNotFound) {
+		t.Fatalf("expected guarded pool to block late-booting unrestricted worker with ErrEnvironmentNotFound, got %v", elabErr)
+	}
+	policyReg.InvalidateCache()
+	if _, _, blockErr := policyReg.Resolve(context.Background(), "", "Main.lean"); !errors.Is(blockErr, ErrEnvironmentNotFound) {
+		t.Fatalf("expected Resolve to fail closed when all .lean workers are unrestricted, got %v", blockErr)
+	}
+
+	// 5. Dead replica failover: if worker-0 fails connection, pool fails over to healthy worker-1.
+	defaultWorkerHTTPClient.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Host == "dead-0:8421" {
+			return nil, errors.New("connection refused")
+		}
+		rec := httptest.NewRecorder()
+		handler1.ServeHTTP(rec, r)
+		return rec.Result(), nil
+	})
+	failoverPool := NewRemotePoolAdapter([]string{"http://dead-0:8421", "http://worker-1:8421"}, env, nil)
+	if _, foErr := failoverPool.Elaborate(context.Background(), DispatchContext{ActorKey: "user:failover"}, ElaborateInput{
+		AffinityKey: "pin-to-0",
+		Filename:    "Main.lean",
+		Source:      "theorem t : True := trivial\n",
+	}); foErr != nil {
+		t.Fatalf("expected failover from dead replica to healthy replica, got %v", foErr)
+	}
+
+	// 6. Cache key injectivity across NUL/delimiter boundary tricks.
+	k1 := BuildWorkspaceForestCacheKey("env1", "Main.lean", "src\x00Dep.lean=000000000000000000000000", nil)
+	k2 := BuildWorkspaceForestCacheKey("env1", "Main.lean", "src", map[string]string{"Dep.lean": "x"})
+	if k1 == k2 {
+		t.Fatalf("expected distinct cache keys across NUL-injected source vs sibling map")
 	}
 }
 

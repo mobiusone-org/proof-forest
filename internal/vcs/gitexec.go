@@ -17,10 +17,11 @@ import (
 )
 
 const (
-	DefaultMaxGitWorkspaceBytes int64 = 128 << 20 // 128 MiB working tree + .git pack limit
-	DefaultMaxGitProofFiles     int   = 250
-	sidecarExcludeMarker              = "# proof-forest:ignore-sidecars"
-	sidecarExcludePattern             = "*.proof-forest.json"
+	DefaultMaxGitWorkspaceBytes   int64 = 128 << 20 // 128 MiB working tree + .git pack limit
+	DefaultMaxGitProofSourceBytes int64 = 32 << 20  // 32 MiB proof source + sidecar limit (matches WorkspaceStore save cap)
+	DefaultMaxGitProofFiles       int   = 250
+	sidecarExcludeMarker                = "# proof-forest:ignore-sidecars"
+	sidecarExcludePattern               = "*.proof-forest.json"
 )
 
 var (
@@ -85,7 +86,7 @@ func NewEngine(guard *NetGuard, allowAmbient bool, supportedExts []string) *Engi
 		guard = DefaultNetGuard("")
 	}
 	if len(supportedExts) == 0 {
-		supportedExts = []string{".lean", ".v"}
+		supportedExts = []string{".lean", ".v", ".thy"}
 	}
 	return &Engine{
 		Guard:                guard,
@@ -129,9 +130,11 @@ func (e *Engine) runGit(ctx context.Context, workDir string, cred ResolvedCreden
 	allowFile := e != nil && e.Guard != nil && e.Guard.AllowFileProtocol
 
 	fullArgs := []string{
+		"--literal-pathspecs",
 		"-c", "core.hooksPath=/dev/null",
 		"-c", "core.symlinks=false",
 		"-c", "submodule.recurse=false",
+		"-c", "http.followRedirects=false",
 		"-c", "protocol.allow=never",
 		"-c", "protocol.https.allow=always",
 		"-c", "protocol.ssh.allow=always",
@@ -200,7 +203,17 @@ func (e *Engine) runGit(ctx context.Context, workDir string, cred ResolvedCreden
 		switch {
 		case cred.Kind == AuthPAT && cred.Token != "":
 			askpassPath := filepath.Join(scratchDir, "askpass.sh")
-			script := "#!/bin/sh\ncase \"$1\" in\n  *Username*) printf '%s\\n' \"$PF_GIT_HTTP_USER\" ;;\n  *) printf '%s\\n' \"$PF_GIT_HTTP_PASS\" ;;\nesac\n"
+			script := "#!/bin/sh\n" +
+				"if [ -n \"$PF_GIT_TARGET_HOST\" ]; then\n" +
+				"  case \"$1\" in\n" +
+				"    *\"@$PF_GIT_TARGET_HOST'\"*|*\"@$PF_GIT_TARGET_HOST:\"*|*\"://$PF_GIT_TARGET_HOST'\"*|*\"://$PF_GIT_TARGET_HOST:\"*) ;;\n" +
+				"    *\"://\"*) exit 1 ;;\n" +
+				"  esac\n" +
+				"fi\n" +
+				"case \"$1\" in\n" +
+				"  *Username*) printf '%s\\n' \"$PF_GIT_HTTP_USER\" ;;\n" +
+				"  *) printf '%s\\n' \"$PF_GIT_HTTP_PASS\" ;;\n" +
+				"esac\n"
 			if wErr := os.WriteFile(askpassPath, []byte(script), 0o700); wErr != nil {
 				return gitExecResult{}, fmt.Errorf("failed to prepare askpass helper: %w", wErr)
 			}
@@ -210,6 +223,7 @@ func (e *Engine) runGit(ctx context.Context, workDir string, cred ResolvedCreden
 				"SSH_ASKPASS="+askpassPath,
 				"PF_GIT_HTTP_USER="+httpUser,
 				"PF_GIT_HTTP_PASS="+cred.Token,
+				"PF_GIT_TARGET_HOST="+strings.ToLower(strings.Trim(cred.Host, "[]")),
 			)
 		case (cred.Kind == AuthSSHKey || cred.Kind == AuthDeployKey) && len(cred.SSHPrivateKey) > 0:
 			keyPath := filepath.Join(scratchDir, "id_key")
@@ -249,7 +263,7 @@ func (e *Engine) runGit(ctx context.Context, workDir string, cred ResolvedCreden
 	}
 	if runErr != nil {
 		if errors.Is(runCtx.Err(), context.DeadlineExceeded) {
-			return res, errors.New("git operation timed out")
+			return res, fmt.Errorf("git operation timed out: %w", context.DeadlineExceeded)
 		}
 		return res, classifyGitError(res.stderr, res.stdout, runErr)
 	}
@@ -335,6 +349,11 @@ func (e *Engine) VerifyWorktreeSafety(wsDir string, maxBytes int64, maxProofFile
 	}
 
 	var totalBytes int64
+	var proofSourceBytes int64
+	maxProofBytes := DefaultMaxGitProofSourceBytes
+	if maxBytes > 0 && maxBytes < maxProofBytes {
+		maxProofBytes = maxBytes
+	}
 	proofCount := 0
 
 	err := filepath.WalkDir(wsDir, func(cur string, d fs.DirEntry, walkErr error) error {
@@ -374,9 +393,21 @@ func (e *Engine) VerifyWorktreeSafety(wsDir string, maxBytes int64, maxProofFile
 			return fmt.Errorf("%w: repository exceeds %d MiB limit", ErrUnsafeWorktree, maxBytes>>20)
 		}
 		if !inGitInternal && e.hasProofExt(d.Name()) {
+			if info.Size() > 4<<20 {
+				return fmt.Errorf("%w: proof file %q exceeds 4 MiB per-file limit", ErrUnsafeWorktree, filepath.ToSlash(rel))
+			}
+			proofSourceBytes += info.Size()
+			if proofSourceBytes > maxProofBytes {
+				return fmt.Errorf("%w: proof sources exceed %d MiB workspace limit", ErrUnsafeWorktree, maxProofBytes>>20)
+			}
 			proofCount++
 			if proofCount > maxProofFiles {
 				return fmt.Errorf("%w: repository exceeds maximum of %d proof files", ErrUnsafeWorktree, maxProofFiles)
+			}
+		} else if !inGitInternal && strings.HasSuffix(strings.ToLower(d.Name()), ".proof-forest.json") {
+			proofSourceBytes += info.Size()
+			if proofSourceBytes > maxProofBytes {
+				return fmt.Errorf("%w: proof sources exceed %d MiB workspace limit", ErrUnsafeWorktree, maxProofBytes>>20)
 			}
 		}
 		return nil
@@ -386,7 +417,7 @@ func (e *Engine) VerifyWorktreeSafety(wsDir string, maxBytes int64, maxProofFile
 
 func (e *Engine) hasProofExt(name string) bool {
 	lower := strings.ToLower(name)
-	exts := []string{".lean", ".v"}
+	exts := []string{".lean", ".v", ".thy"}
 	if e != nil && len(e.SupportedProofExts) > 0 {
 		exts = e.SupportedProofExts
 	}
@@ -970,19 +1001,28 @@ func (e *Engine) Sync(ctx context.Context, wsDir string, opts SyncOptions) (*Syn
 		return nil, mErr
 	}
 
-	// Ensure `origin` exists and passes SSRF validation before network contact
+	// Ensure `origin` matches any caller-supplied `opts.RemoteURL` override (preventing cross-host
+	// credential confusion and applying HTTPS->SSH deploy-key switches) and passes SSRF validation.
+	overrideRemote := strings.TrimSpace(opts.RemoteURL)
 	remRes, rErr := e.runGit(ctx, wsDir, ResolvedCredential{}, nil, "remote", "get-url", "origin")
-	if rErr != nil || strings.TrimSpace(remRes.stdout) == "" {
-		if strings.TrimSpace(opts.RemoteURL) == "" {
-			return nil, errors.New("no remote 'origin' configured for this workspace")
-		}
-		if _, sErr := e.SetRemote(ctx, wsDir, opts.RemoteURL); sErr != nil {
+	curOrigin := strings.TrimSpace(remRes.stdout)
+	if overrideRemote != "" {
+		canonical, sErr := e.SetRemote(ctx, wsDir, overrideRemote)
+		if sErr != nil {
 			return nil, sErr
 		}
-		remRes.stdout = opts.RemoteURL
+		curOrigin = canonical
+	} else if rErr != nil || curOrigin == "" {
+		return nil, errors.New("no remote 'origin' configured for this workspace")
+	} else {
+		if _, vErr := e.Guard.ValidateRemote(ctx, curOrigin); vErr != nil {
+			return nil, vErr
+		}
 	}
-	if _, vErr := e.Guard.ValidateRemote(ctx, strings.TrimSpace(remRes.stdout)); vErr != nil {
-		return nil, vErr
+	if opts.Cred.Kind == AuthPAT && opts.Cred.Token != "" && opts.Cred.Host != "" {
+		if parsedOrigin, pErr := ParseRemoteURL(curOrigin); pErr != nil || !strings.EqualFold(parsedOrigin.Host, opts.Cred.Host) {
+			return nil, fmt.Errorf("%w: resolved credential host does not match origin remote", ErrDisallowedRemote)
+		}
 	}
 
 	stBefore, err := e.Status(ctx, wsDir)
@@ -1116,6 +1156,10 @@ func (e *Engine) Discard(ctx context.Context, wsDir string, paths []string) (*Wo
 			if _, err := e.runGit(ctx, wsDir, ResolvedCredential{}, nil, "reset", "--hard", "HEAD"); err != nil {
 				return nil, err
 			}
+		} else {
+			if _, err := e.runGit(ctx, wsDir, ResolvedCredential{}, nil, "rm", "-rf", "--cached", "--ignore-unmatch", "--", "."); err != nil {
+				return nil, err
+			}
 		}
 		if _, err := e.runGit(ctx, wsDir, ResolvedCredential{}, nil, "clean", "-fd"); err != nil {
 			return nil, err
@@ -1126,18 +1170,39 @@ func (e *Engine) Discard(ctx context.Context, wsDir string, paths []string) (*Wo
 	cleanPaths := make([]string, 0, len(paths))
 	for _, p := range paths {
 		t := strings.TrimSpace(strings.TrimLeft(filepath.ToSlash(p), "/"))
-		if t == "" || strings.HasPrefix(t, "-") || strings.Contains(t, "..") || t == ".git" || strings.HasPrefix(t, ".git/") {
+		if t == "" || strings.HasPrefix(t, "-") || strings.ContainsRune(t, 0) || strings.Contains(t, "..") || t == ".git" || strings.HasPrefix(t, ".git/") {
 			return nil, fmt.Errorf("invalid discard target path %q", p)
+		}
+		for _, seg := range strings.Split(t, "/") {
+			if seg == "" || seg == "." || seg == ".." || seg == ".git" {
+				return nil, fmt.Errorf("invalid discard target path %q", p)
+			}
 		}
 		cleanPaths = append(cleanPaths, t)
 	}
 
 	if hasHead {
-		args := append([]string{"checkout", "HEAD", "--"}, cleanPaths...)
-		_, _ = e.runGit(ctx, wsDir, ResolvedCredential{}, nil, args...)
+		resetArgs := append([]string{"reset", "-q", "HEAD", "--"}, cleanPaths...)
+		if _, err := e.runGit(ctx, wsDir, ResolvedCredential{}, nil, resetArgs...); err != nil {
+			return nil, err
+		}
+		for _, cp := range cleanPaths {
+			if _, catErr := e.runGit(ctx, wsDir, ResolvedCredential{}, nil, "cat-file", "-e", "HEAD:"+cp); catErr == nil {
+				if _, coErr := e.runGit(ctx, wsDir, ResolvedCredential{}, nil, "checkout", "HEAD", "--", cp); coErr != nil {
+					return nil, coErr
+				}
+			}
+		}
+	} else {
+		rmArgs := append([]string{"rm", "-rf", "--cached", "--ignore-unmatch", "--"}, cleanPaths...)
+		if _, err := e.runGit(ctx, wsDir, ResolvedCredential{}, nil, rmArgs...); err != nil {
+			return nil, err
+		}
 	}
 	cleanArgs := append([]string{"clean", "-fd", "--"}, cleanPaths...)
-	_, _ = e.runGit(ctx, wsDir, ResolvedCredential{}, nil, cleanArgs...)
+	if _, err := e.runGit(ctx, wsDir, ResolvedCredential{}, nil, cleanArgs...); err != nil {
+		return nil, err
+	}
 
 	return e.Status(ctx, wsDir)
 }

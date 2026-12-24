@@ -57,6 +57,7 @@ import {
   setTypographyScale,
   getTypographyMetrics,
   clamp,
+  createSvgSpriteIcon,
 } from './math.js';
 import { WorkspaceController, buildFolderTree } from './workspace.js';
 import { WorkspaceDashboardController } from './dashboard.js';
@@ -602,6 +603,54 @@ async function openWorkspaceWithDraftGuard(id) {
   return true;
 }
 
+async function forkWorkspaceWithDraftGuard(id) {
+  const cleanId = String(id || '').trim();
+  if (!cleanId) return;
+  if (cleanId === ws.current.id) {
+    await handleForkCurrent();
+    return;
+  }
+  const hasPlaygroundDraft = !ws.canWriteCurrent && ws.hasUnsavedPlaygroundEdits();
+  if (hasPlaygroundDraft) {
+    const ok = await askConfirmation({
+      title: 'Discard Unsaved Playground Draft?',
+      desc: `Forking another workspace will discard your unsaved browser edits in "${ws.current.title}".`,
+      note: 'Use Fork / Save Copy on the current workspace first if you want to keep those edits.',
+      confirmLabel: 'Discard & Fork',
+    });
+    if (!ok) return;
+  }
+  try {
+    const forked = await ws.forkWorkspaceById(cleanId);
+    syncBrowserWorkspaceQueryParam();
+    announceStatus(`Forked workspace "${forked.title}"`);
+  } catch (err) {
+    reportClientError(err, 'Fork failed');
+  }
+}
+
+async function confirmAndDeleteWorkspace(id, title) {
+  const cleanId = String(id || '').trim();
+  if (!cleanId) return false;
+  const label = title || cleanId;
+  const ok = await askConfirmation({
+    title: 'Delete Server Workspace?',
+    desc: `Permanently delete "${label}" and all its source files from server workspaces?`,
+    note: 'Built-in samples remain available under Samples.',
+    confirmLabel: 'Delete Workspace',
+  });
+  if (!ok) return false;
+  try {
+    await ws.deleteWorkspace(cleanId);
+    syncBrowserWorkspaceQueryParam();
+    announceStatus(`Deleted workspace ${label}`);
+    return true;
+  } catch (err) {
+    reportClientError(err);
+    return false;
+  }
+}
+
 function findFirstOpenGoalNode() {
   if (!state.scene) return null;
   const selId = state.ui.selectedNodeId;
@@ -763,6 +812,24 @@ const ws = new WorkspaceController({
 
   onWorkspaceMissing(missingWsId) {
     void maybeRecoverMissingWorkspace(missingWsId);
+  },
+
+  onEmbeddedLayoutExtracted(rec) {
+    if (!rec || rec.path !== ws.current.activePath) return;
+    if (leanEditor && leanEditor.value !== rec.source) {
+      const prevSel = Math.min(rec.source.length, leanEditor.selectionStart || 0);
+      leanEditor.value = rec.source;
+      leanEditor.setSelectionRange(prevSel, prevSel);
+      sourceStudio?.handleViewportResize?.();
+    }
+    if (rec.layout) {
+      state.layout = normalizeLayout(rec.layout);
+      syncOrientationButtons(state.orientation);
+      if (state.forest) {
+        rebuildScene();
+        renderSceneNow();
+      }
+    }
   },
 
   onSaveError(err) {
@@ -1078,43 +1145,9 @@ async function init() {
       }
     },
     onForkWorkspace: async (id) => {
-      if (!id) return;
-      const hasPlaygroundDraft = !ws.canWriteCurrent && ws.hasUnsavedPlaygroundEdits();
-      if (hasPlaygroundDraft && id !== ws.current.id) {
-        const ok = await askConfirmation({
-          title: 'Discard Unsaved Playground Draft?',
-          desc: `Forking another workspace will discard your unsaved browser edits in "${ws.current.title}".`,
-          note: 'Use Fork / Save Copy on the current workspace first if you want to keep those edits.',
-          confirmLabel: 'Discard & Fork',
-        });
-        if (!ok) return;
-      }
-      try {
-        const forked = await ws.forkWorkspaceById(id);
-        syncBrowserWorkspaceQueryParam();
-        announceStatus(`Forked workspace "${forked.title}"`);
-      } catch (err) {
-        reportClientError(err, 'Fork failed');
-      }
+      await forkWorkspaceWithDraftGuard(id);
     },
-    onDeleteWorkspace: async (id, title) => {
-      const ok = await askConfirmation({
-        title: 'Delete Server Workspace?',
-        desc: `Permanently delete "${title}" and all its source files from server workspaces?`,
-        note: 'Built-in samples remain available under Samples.',
-        confirmLabel: 'Delete Workspace',
-      });
-      if (!ok) return false;
-      try {
-        await ws.deleteWorkspace(id);
-        syncBrowserWorkspaceQueryParam();
-        announceStatus(`Deleted workspace ${title}`);
-        return true;
-      } catch (err) {
-        reportClientError(err);
-        return false;
-      }
-    },
+    onDeleteWorkspace: async (id, title) => confirmAndDeleteWorkspace(id, title),
     onCreateBlank: () => {
       btnWsNewBlank?.click();
     },
@@ -2565,26 +2598,40 @@ function installModernWebFallbacks() {
   }
 }
 
+let confirmDialogQueue = Promise.resolve();
+
 function askConfirmation({ title, desc, note = '', confirmLabel = 'Delete', destructive = true }) {
-  confirmDialogTitle.textContent = title;
-  confirmDialogDesc.textContent = desc;
-  if (confirmDialogNote) {
-    confirmDialogNote.textContent = note;
-    confirmDialogNote.hidden = !note;
-  }
-  btnConfirmAccept.textContent = confirmLabel;
-  btnConfirmAccept.classList.toggle('danger', Boolean(destructive));
-  btnConfirmAccept.classList.toggle('primary', !destructive);
-  confirmDialog.returnValue = '';
-  return new Promise((resolve) => {
-    const onClose = () => {
-      const accepted = confirmDialog.returnValue === 'confirm';
-      confirmDialog.returnValue = '';
-      resolve(accepted);
-    };
-    confirmDialog.addEventListener('close', onClose, { once: true });
-    confirmDialog.showModal();
-  });
+  const runDialog = () =>
+    new Promise((resolve) => {
+      const present = () => {
+        confirmDialogTitle.textContent = title;
+        confirmDialogDesc.textContent = desc;
+        if (confirmDialogNote) {
+          confirmDialogNote.textContent = note;
+          confirmDialogNote.hidden = !note;
+        }
+        btnConfirmAccept.textContent = confirmLabel;
+        btnConfirmAccept.classList.toggle('danger', Boolean(destructive));
+        btnConfirmAccept.classList.toggle('primary', !destructive);
+        confirmDialog.returnValue = '';
+        const onClose = () => {
+          const accepted = confirmDialog.returnValue === 'confirm';
+          confirmDialog.returnValue = '';
+          resolve(accepted);
+        };
+        confirmDialog.addEventListener('close', onClose, { once: true });
+        confirmDialog.showModal();
+      };
+      if (confirmDialog.open) {
+        confirmDialog.addEventListener('close', present, { once: true });
+      } else {
+        present();
+      }
+    });
+
+  const next = confirmDialogQueue.then(runDialog, runDialog);
+  confirmDialogQueue = next.then(() => undefined, () => undefined);
+  return next;
 }
 
 const manualFallbackPopovers = new Map();
@@ -3646,19 +3693,6 @@ function syncExplorerDirtyIndicators() {
   });
 }
 
-function createSvgSpriteIcon(symbolHref, sizePx) {
-  const ns = 'http://www.w3.org/2000/svg';
-  const svg = document.createElementNS(ns, 'svg');
-  svg.setAttribute('class', 'ui-icon');
-  svg.setAttribute('width', String(sizePx));
-  svg.setAttribute('height', String(sizePx));
-  svg.setAttribute('aria-hidden', 'true');
-  const use = document.createElementNS(ns, 'use');
-  use.setAttribute('href', symbolHref);
-  svg.appendChild(use);
-  return svg;
-}
-
 function buildWorkspaceListItemEl(item, { section = 'recent', pinIndex = -1, pinCount = 0 } = {}) {
   const isCurrent = item.id === ws.current.id;
   const itemWritable = Boolean(item.canWrite && ws.session.canPersist);
@@ -4048,29 +4082,13 @@ function wireFileExplorerAndCloudMenu() {
       closeWorkspaceRenameForm();
       hidePopoverSafe(workspacePopover);
       if (!id) return;
-      const hasPlaygroundDraft = !ws.canWriteCurrent && ws.hasUnsavedPlaygroundEdits();
-      if (id === ws.current.id && !hasPlaygroundDraft) {
-        return;
-      }
-      if (hasPlaygroundDraft) {
-        const isResetSame = id === ws.current.id;
-        const ok = await askConfirmation({
-          title: isResetSame ? 'Discard Local Draft?' : 'Discard Unsaved Playground Draft?',
-          desc: isResetSame
-            ? `Reload "${ws.current.title}" from the server and discard your unsaved browser edits?`
-            : `Switching workspaces will discard your unsaved browser edits in "${ws.current.title}".`,
-          note: ws.session.canPersist
-            ? 'Use Fork / Save Copy first if you want to keep your edits on the server.'
-            : 'Use Export (.zip / .lean) first if you want to keep a copy.',
-          confirmLabel: isResetSame ? 'Discard Draft' : 'Discard & Switch',
-        });
-        if (!ok) return;
-      }
       try {
-        await ws.openWorkspace(id);
-        announceStatus(`Opened workspace ${ws.current.title}`);
+        const opened = await openWorkspaceWithDraftGuard(id);
+        if (opened) {
+          announceStatus(`Opened workspace ${ws.current.title}`);
+        }
       } catch (err) {
-        announceStatus(err.message);
+        reportClientError(err);
       }
       return;
     }
@@ -4081,28 +4099,7 @@ function wireFileExplorerAndCloudMenu() {
       const id = forkRowBtn.dataset.wsFork;
       closeWorkspaceRenameForm();
       hidePopoverSafe(workspacePopover);
-      if (!id) return;
-      if (id === ws.current.id) {
-        await handleForkCurrent();
-        return;
-      }
-      const hasPlaygroundDraft = !ws.canWriteCurrent && ws.hasUnsavedPlaygroundEdits();
-      if (hasPlaygroundDraft) {
-        const ok = await askConfirmation({
-          title: 'Discard Unsaved Playground Draft?',
-          desc: `Forking another workspace will discard your unsaved browser edits in "${ws.current.title}".`,
-          note: 'Use Fork / Save Copy on the current workspace first if you want to keep those edits.',
-          confirmLabel: 'Discard & Fork',
-        });
-        if (!ok) return;
-      }
-      try {
-        const forked = await ws.forkWorkspaceById(id);
-        syncBrowserWorkspaceQueryParam();
-        announceStatus(`Forked workspace "${forked.title}"`);
-      } catch (err) {
-        announceStatus(`Fork failed: ${err.message}`);
-      }
+      await forkWorkspaceWithDraftGuard(id);
       return;
     }
 
@@ -4111,20 +4108,7 @@ function wireFileExplorerAndCloudMenu() {
       const id = delBtn.dataset.wsDel;
       const title = delBtn.dataset.wsTitle || id;
       hidePopoverSafe(workspacePopover);
-      const ok = await askConfirmation({
-        title: 'Delete Server Workspace?',
-        desc: `Permanently delete "${title}" and all its source files from server workspaces?`,
-        note: 'Built-in samples remain available under Built-in Samples.',
-        confirmLabel: 'Delete Workspace',
-      });
-      if (ok) {
-        try {
-          await ws.deleteWorkspace(id);
-          announceStatus(`Deleted workspace ${title}`);
-        } catch (err) {
-          announceStatus(err.message);
-        }
-      }
+      await confirmAndDeleteWorkspace(id, title);
       return;
     }
   });
@@ -4894,6 +4878,7 @@ function applyEmptyWorkspaceState() {
 }
 
 function applyVerifyingSource(filename, source, { resetTimer = false } = {}) {
+  const prof = resolveLanguageProfile({ filename });
   resetUnrenderedBoardState({
     filename,
     source,
@@ -4903,7 +4888,7 @@ function applyVerifyingSource(filename, source, { resetTimer = false } = {}) {
     resetStageTimer: resetTimer,
     openGoalBadge: 'VERIFYING',
   });
-  inspectorBody.innerHTML = '<p class="empty-hint">Verifying proof in Lean 4 kernel…</p>';
+  inspectorBody.innerHTML = `<p class="empty-hint">Verifying proof in ${escapeHTML(prof.displayName)} kernel…</p>`;
   if (renderer.stageVisible) {
     renderSceneNow();
   }
@@ -8771,6 +8756,11 @@ function cancelInFlightEditorElaboration() {
     liveElabAbort.abort();
     liveElabAbort = null;
   }
+  if (restoreElabAbort) {
+    restoreElabAbort.abort();
+    restoreElabAbort = null;
+  }
+  inFlightRestoreSnap = null;
   const btnElaborate = document.getElementById('btn-elaborate');
   btnElaborate?.removeAttribute('aria-busy');
   btnElaborate?.classList.remove('is-busy');
@@ -9037,6 +9027,7 @@ function syncHistoryButtons() {
 async function restoreSnapshot(snap) {
   if (!snap) return;
   cancelInFlightEditorElaboration();
+  ws._clearAutoSaveTimer?.({ resetWindow: true });
   const targetWsId = ws.current.id;
   const targetFilename = ws.current.activePath || snap.filename;
 
@@ -9086,17 +9077,17 @@ async function restoreSnapshot(snap) {
     return;
   }
 
-  if (restoreElabAbort) {
-    restoreElabAbort.abort();
-    restoreElabAbort = null;
-  }
-
   const activeNow = ws.activeFile;
   if (
     activeNow?.forest &&
     (!ws.session.canExecute || activeNow.elaboratedSource === snap.source)
   ) {
     inFlightRestoreSnap = null;
+    const restoredSrc = activeNow.forest.source ?? snap.source;
+    if (activeNow.source !== restoredSrc) {
+      activeNow.source = restoredSrc;
+      ws.current.sourceRev++;
+    }
     state.layout = restoredLayout;
     applyForest(activeNow.forest, false, snap.selectedNodeId);
     activeNow.layout = normalizeLayout(state.layout, state.orientation);
@@ -11446,7 +11437,7 @@ async function refreshExportPreview() {
   const exportDialogDesc = document.getElementById('export-dialog-desc');
   const modeSidecarLabel = document.getElementById('mode-sidecar-label');
   const modeEmbeddedLabel = document.getElementById('mode-embedded-label');
-  const embedTag = ext === '.v' ? '(** @proof-forest *)' : (ext === '.thy' ? '(* @proof-forest *)' : '/-! @proof-forest -/');
+  const embedTag = (ext === '.v' || ext === '.thy') ? '(* @proof-forest *)' : '/-! @proof-forest -/';
 
   if (exportDialogDesc) {
     exportDialogDesc.innerHTML = `Download the entire multi-file workspace directory as a <code>.zip</code> archive or export the active <code>${escapeHTML(ext)}</code> file with full whiteboard layout preservation.`;

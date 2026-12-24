@@ -13,10 +13,12 @@ import (
 	"io"
 	"net/http"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 )
 
 var (
@@ -223,15 +225,23 @@ const HeaderProofForestActor = "X-Proof-Forest-Actor"
 
 func sanitizeDispatchHeaderToken(raw string) string {
 	s := strings.TrimSpace(raw)
-	if s == "" || len(s) > 192 {
+	if s == "" || !utf8.ValidString(s) {
 		return ""
 	}
+	nonASCII := false
 	for _, r := range s {
-		if r < 0x20 || r >= 0x7f {
+		if r < 0x20 || r == 0x7f {
 			return ""
 		}
+		if r > 0x7e {
+			nonASCII = true
+		}
 	}
-	return s
+	if !nonASCII && len(s) <= 192 {
+		return s
+	}
+	sum := sha256.Sum256([]byte(s))
+	return "sha256:" + hex.EncodeToString(sum[:])
 }
 
 func decodeWorkerJSONBody(w http.ResponseWriter, r *http.Request, dst any, maxBytesMsg, invalidMsg string) (errMsg, errCode string, status int) {
@@ -385,6 +395,12 @@ func writeWorkerElaborateError(w http.ResponseWriter, err error) {
 			Error:     err.Error(),
 			ErrorCode: "toolchain_missing",
 		})
+	case errors.Is(err, ErrWorkerUnavailable):
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_ = json.NewEncoder(w).Encode(WorkerElaborateResponse{
+			Error:     err.Error(),
+			ErrorCode: "worker_unavailable",
+		})
 	default:
 		w.WriteHeader(http.StatusInternalServerError)
 		_ = json.NewEncoder(w).Encode(WorkerElaborateResponse{
@@ -430,7 +446,13 @@ func writeWorkerMutateError(w http.ResponseWriter, err error) {
 			ErrorCode:   "memory_limit",
 			MemoryLimit: true,
 		})
-	case errors.Is(err, ErrToolchainNotFound) || errors.Is(err, ErrWorkerUnavailable):
+	case errors.Is(err, ErrToolchainNotFound):
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_ = json.NewEncoder(w).Encode(WorkerMutateResponse{
+			Error:     err.Error(),
+			ErrorCode: "toolchain_missing",
+		})
+	case errors.Is(err, ErrWorkerUnavailable):
 		w.WriteHeader(http.StatusServiceUnavailable)
 		_ = json.NewEncoder(w).Encode(WorkerMutateResponse{
 			Error:     err.Error(),
@@ -595,13 +617,25 @@ func HashAffinityIndex(key string, count int) int {
 // RemotePoolAdapter dispatches `Elaborate` and `Mutate` requests across one or more remote HTTP
 // worker replicas sharing the same environment, with workspace soft affinity and HTTP 503 Busy failover.
 type RemotePoolAdapter struct {
-	urls          []string
-	clientTimeout func() time.Duration
-	expectedEnv   EnvironmentInfo
-	calls         atomic.Int64
+	urls                 []string
+	clientTimeout        func() time.Duration
+	expectedEnv          EnvironmentInfo
+	disallowUnrestricted bool
+	probeFn              func(string) (WorkerInfoResponse, bool)
+	calls                atomic.Int64
 }
 
 func NewRemotePoolAdapter(urls []string, expectedEnv EnvironmentInfo, timeoutFn func() time.Duration) *RemotePoolAdapter {
+	return newGuardedRemotePoolAdapter(urls, expectedEnv, timeoutFn, false, nil)
+}
+
+func newGuardedRemotePoolAdapter(
+	urls []string,
+	expectedEnv EnvironmentInfo,
+	timeoutFn func() time.Duration,
+	disallowUnrestricted bool,
+	probeFn func(string) (WorkerInfoResponse, bool),
+) *RemotePoolAdapter {
 	clean := make([]string, 0, len(urls))
 	seen := map[string]bool{}
 	for _, raw := range urls {
@@ -612,9 +646,11 @@ func NewRemotePoolAdapter(urls []string, expectedEnv EnvironmentInfo, timeoutFn 
 		}
 	}
 	return &RemotePoolAdapter{
-		urls:          clean,
-		expectedEnv:   expectedEnv,
-		clientTimeout: timeoutFn,
+		urls:                 clean,
+		expectedEnv:          expectedEnv,
+		clientTimeout:        timeoutFn,
+		disallowUnrestricted: disallowUnrestricted,
+		probeFn:              probeFn,
 	}
 }
 
@@ -706,7 +742,7 @@ func (p *RemotePoolAdapter) Elaborate(ctx context.Context, meta DispatchContext,
 			return nil, err
 		}
 		var lastErr error
-		allBusy := true
+		sawBusy := false
 		for k := 0; k < len(p.urls); k++ {
 			targetURL := p.urls[(startIdx+k)%len(p.urls)]
 			forest, callErr := p.callSingleElaborate(ctx, targetURL, actorHeader, bodyBytes)
@@ -714,12 +750,16 @@ func (p *RemotePoolAdapter) Elaborate(ctx context.Context, meta DispatchContext,
 				return forest, nil
 			}
 			lastErr = callErr
-			if !errors.Is(callErr, ErrWorkerBusy) {
-				allBusy = false
-				return nil, callErr
+			if errors.Is(callErr, ErrWorkerBusy) {
+				sawBusy = true
+				continue
 			}
+			if errors.Is(callErr, ErrWorkerUnavailable) {
+				continue
+			}
+			return nil, callErr
 		}
-		if !allBusy || time.Now().After(deadline) {
+		if !sawBusy || time.Now().After(deadline) {
 			return nil, lastErr
 		}
 		timer := time.NewTimer(20 * time.Millisecond)
@@ -730,6 +770,29 @@ func (p *RemotePoolAdapter) Elaborate(ctx context.Context, meta DispatchContext,
 		case <-timer.C:
 		}
 	}
+}
+
+func (p *RemotePoolAdapter) verifyWorkerExecutionPolicy(workerURL string) error {
+	if !p.disallowUnrestricted {
+		return nil
+	}
+	if p.expectedEnv.ExecutionPolicy == PolicyUnrestricted {
+		return fmt.Errorf("%w: unrestricted execution policy is disallowed", ErrEnvironmentNotFound)
+	}
+	if p.expectedEnv.EngineMode == "" || p.expectedEnv.EngineMode == "no-kernel" {
+		probe := p.probeFn
+		if probe == nil {
+			probe = ProbeWorkerInfo
+		}
+		info, ok := probe(workerURL)
+		if !ok {
+			return fmt.Errorf("%w: %s", ErrWorkerUnavailable, workerURL)
+		}
+		if info.Environment.ExecutionPolicy == PolicyUnrestricted {
+			return fmt.Errorf("%w: worker %s requires unrestricted execution policy", ErrEnvironmentNotFound, workerURL)
+		}
+	}
+	return nil
 }
 
 func wrapSentinelOnce(sentinel error, detail string) error {
@@ -755,6 +818,9 @@ func wrapSentinelOnce(sentinel error, detail string) error {
 }
 
 func (p *RemotePoolAdapter) callSingleElaborate(ctx context.Context, workerURL, actorHeader string, bodyBytes []byte) (*ProofForest, error) {
+	if policyErr := p.verifyWorkerExecutionPolicy(workerURL); policyErr != nil {
+		return nil, policyErr
+	}
 	// Detach request cancellation once dispatched so client HTTP disconnects do not tear down an in-flight
 	// worker slot mid-IPC (preserving warm subprocess caches inside the worker, bounded by `client.Timeout`).
 	reqCtx := context.WithoutCancel(ctx)
@@ -802,11 +868,17 @@ func (p *RemotePoolAdapter) callSingleElaborate(ctx context.Context, workerURL, 
 	if env.ErrorCode == "toolchain_missing" {
 		return nil, wrapSentinelOnce(ErrToolchainNotFound, env.Error)
 	}
+	if env.ErrorCode == "worker_unavailable" {
+		return nil, wrapSentinelOnce(ErrWorkerUnavailable, env.Error)
+	}
 	if resp.StatusCode == http.StatusGatewayTimeout || env.TimedOut || env.ErrorCode == "timeout" {
 		return nil, wrapSentinelOnce(ErrWorkerTimeout, env.Error)
 	}
 	if env.MemoryLimit || env.ErrorCode == "memory_limit" {
 		return nil, wrapSentinelOnce(ErrWorkerMemoryLimit, env.Error)
+	}
+	if resp.StatusCode >= http.StatusInternalServerError && env.ErrorCode == "" {
+		return nil, wrapSentinelOnce(ErrWorkerUnavailable, env.Error)
 	}
 	if env.Error != "" {
 		return nil, errors.New(env.Error)
@@ -819,6 +891,9 @@ func (p *RemotePoolAdapter) callSingleElaborate(ctx context.Context, workerURL, 
 	}
 	if env.Forest == nil {
 		return nil, fmt.Errorf("%w: empty forest from remote worker", ErrWorkerUnavailable)
+	}
+	if p.disallowUnrestricted && env.Forest.EngineMode == "lean4-kernel" {
+		return nil, fmt.Errorf("%w: remote worker reported unrestricted engineMode %q", ErrEnvironmentNotFound, env.Forest.EngineMode)
 	}
 	if p.expectedEnv.EngineMode != "" && p.expectedEnv.EngineMode != "no-kernel" {
 		if env.Forest.EngineMode == "" {
@@ -860,7 +935,7 @@ func (p *RemotePoolAdapter) Mutate(ctx context.Context, meta DispatchContext, in
 			return nil, err
 		}
 		var lastErr error
-		allBusy := true
+		sawBusy := false
 		for k := 0; k < len(p.urls); k++ {
 			targetURL := p.urls[(startIdx+k)%len(p.urls)]
 			res, callErr := p.callSingleMutate(ctx, targetURL, actorHeader, bodyBytes)
@@ -868,12 +943,16 @@ func (p *RemotePoolAdapter) Mutate(ctx context.Context, meta DispatchContext, in
 				return res, nil
 			}
 			lastErr = callErr
-			if !errors.Is(callErr, ErrWorkerBusy) {
-				allBusy = false
-				return nil, callErr
+			if errors.Is(callErr, ErrWorkerBusy) {
+				sawBusy = true
+				continue
 			}
+			if errors.Is(callErr, ErrWorkerUnavailable) {
+				continue
+			}
+			return nil, callErr
 		}
-		if !allBusy || time.Now().After(deadline) {
+		if !sawBusy || time.Now().After(deadline) {
 			return nil, lastErr
 		}
 		timer := time.NewTimer(20 * time.Millisecond)
@@ -887,6 +966,9 @@ func (p *RemotePoolAdapter) Mutate(ctx context.Context, meta DispatchContext, in
 }
 
 func (p *RemotePoolAdapter) callSingleMutate(ctx context.Context, workerURL, actorHeader string, bodyBytes []byte) (*MutateResponse, error) {
+	if policyErr := p.verifyWorkerExecutionPolicy(workerURL); policyErr != nil {
+		return nil, policyErr
+	}
 	// Detach request cancellation once dispatched so client HTTP disconnects do not tear down an in-flight
 	// worker slot mid-IPC (bounded by `client.Timeout`).
 	reqCtx := context.WithoutCancel(ctx)
@@ -908,6 +990,10 @@ func (p *RemotePoolAdapter) callSingleMutate(ctx context.Context, workerURL, act
 		return nil, fmt.Errorf("%w: %w", ErrWorkerUnavailable, err)
 	}
 	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusServiceUnavailable {
+		p.calls.Add(1)
+	}
 
 	var env WorkerMutateResponse
 	decodeErr := json.NewDecoder(resp.Body).Decode(&env)
@@ -939,6 +1025,9 @@ func (p *RemotePoolAdapter) callSingleMutate(ctx context.Context, workerURL, act
 	}
 	if env.Result == nil || env.Result.Forest == nil {
 		return nil, fmt.Errorf("%w: empty mutation result from remote worker", ErrWorkerUnavailable)
+	}
+	if p.disallowUnrestricted && env.Result.Forest.EngineMode == "lean4-kernel" {
+		return nil, fmt.Errorf("%w: remote worker reported unrestricted engineMode %q", ErrEnvironmentNotFound, env.Result.Forest.EngineMode)
 	}
 	return env.Result, nil
 }
@@ -1034,33 +1123,63 @@ func (c *ForestCache) Put(key string, forest *ProofForest) {
 	}
 }
 
-// BuildWorkspaceForestCacheKey computes a deterministic SHA-256 cache key across `(envTag, filename, cleanSource)`
-// and all clean sibling workspace files so cross-file imports never return stale cached forests.
+func writeLenPrefixedHashField(h interface{ Write([]byte) (int, error) }, s string) {
+	var lenBuf [32]byte
+	prefix := strconv.AppendInt(lenBuf[:0], int64(len(s)), 10)
+	prefix = append(prefix, ':')
+	_, _ = h.Write(prefix)
+	_, _ = h.Write([]byte(s))
+	_, _ = h.Write([]byte{0})
+}
+
+// BuildWorkspaceForestCacheKey computes an injective, collision-resistant SHA-256 cache key across
+// `(envTag, normalizedFilename, cleanSource)` and all clean sibling workspace files so crafted
+// NUL/delimiter sequences or cross-file edits can never collide across distinct workspace states.
 func BuildWorkspaceForestCacheKey(envTag, filename, cleanSource string, files map[string]string) string {
-	var b strings.Builder
-	b.WriteString(envTag)
-	b.WriteByte(0)
-	b.WriteString(filename)
-	b.WriteByte(0)
-	b.WriteString(cleanSource)
+	normTarget := filename
+	if norm, err := NormalizeSourceWorkspacePath(filename); err == nil {
+		normTarget = norm
+	}
+	h := sha256.New()
+	writeLenPrefixedHashField(h, "pf-key-v2")
+	writeLenPrefixedHashField(h, envTag)
+	writeLenPrefixedHashField(h, normTarget)
+	srcSum := sha256.Sum256([]byte(cleanSource))
+	_, _ = h.Write(srcSum[:])
+
 	if len(files) > 0 {
-		keys := make([]string, 0, len(files))
-		for k := range files {
-			keys = append(keys, k)
+		type siblingDigest struct {
+			path string
+			sum  [32]byte
 		}
-		sort.Strings(keys)
-		for _, k := range keys {
-			if k == filename {
+		var siblings []siblingDigest
+		for k, raw := range files {
+			normKey := k
+			if nk, err := NormalizeSourceWorkspacePath(k); err == nil {
+				normKey = nk
+			}
+			if normKey == normTarget {
 				continue
 			}
-			cleanDep := StripEmbeddedLayout(k, files[k])
-			sum := sha256.Sum256([]byte(cleanDep))
-			b.WriteByte(0)
-			b.WriteString(k)
-			b.WriteByte('=')
-			b.WriteString(hex.EncodeToString(sum[:12]))
+			cleanDep := StripEmbeddedLayout(normKey, raw)
+			siblings = append(siblings, siblingDigest{
+				path: normKey,
+				sum:  sha256.Sum256([]byte(cleanDep)),
+			})
 		}
+		sort.Slice(siblings, func(i, j int) bool {
+			return siblings[i].path < siblings[j].path
+		})
+		var cntBuf [32]byte
+		cntBytes := strconv.AppendInt(cntBuf[:0], int64(len(siblings)), 10)
+		cntBytes = append(cntBytes, ':')
+		_, _ = h.Write(cntBytes)
+		for _, sib := range siblings {
+			writeLenPrefixedHashField(h, sib.path)
+			_, _ = h.Write(sib.sum[:])
+		}
+	} else {
+		_, _ = h.Write([]byte("0:"))
 	}
-	sum := sha256.Sum256([]byte(b.String()))
-	return hex.EncodeToString(sum[:])
+	return hex.EncodeToString(h.Sum(nil))
 }

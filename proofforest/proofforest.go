@@ -49,9 +49,11 @@ const (
 )
 
 // NewServer constructs a Proof Forest `Server` backed by the embedded built-in `ExamplesFS()`.
-// Custom `Store`, `Vault`, `Authenticator`, `Registry`, and `StatusDecoratorFunc` implementations
-// can be injected via `ServerOption`s; when `WithStore` is omitted, pass `WithWorkspacesDir` to
-// select the local filesystem persistence directory.
+// Custom `Store`, `ForestCacheStore`, `GitWorkspaceStore`, `Vault`, `Authenticator`, `Registry`,
+// and `StatusDecoratorFunc` implementations can be injected via `ServerOption`s; when `WithStore`
+// is omitted, pass `WithWorkspacesDir` to select the local filesystem persistence directory.
+// Call `Server.Shutdown(ctx)` during process termination to flush coalesced write-behind
+// `.forest-cache` entries and release any server-owned temporary directories.
 func NewServer(opts ...ServerOption) (*Server, error) {
 	return server.NewWithWorkspaces(examples.FS(), "", opts...)
 }
@@ -71,18 +73,19 @@ func RegisterDefaultRoutes(mux *http.ServeMux, srv *Server) {
 }
 
 var (
-	WithWorkspacesDir     = server.WithWorkspacesDir
-	WithStore             = server.WithStore
-	WithStoreConfig       = server.WithStoreConfig
-	WithAuthenticator     = server.WithAuthenticator
-	WithProverRegistry    = server.WithProverRegistry
-	WithProverAdapter     = server.WithProverAdapter
-	WithEnableForestCache = server.WithEnableForestCache
-	WithQueueConfig       = server.WithQueueConfig
-	WithVCSConfig         = server.WithVCSConfig
-	WithVCSVault          = server.WithVCSVault
-	WithUIExtensionURL    = server.WithUIExtensionURL
-	WithStatusDecorator   = server.WithStatusDecorator
+	WithWorkspacesDir            = server.WithWorkspacesDir
+	WithStore                    = server.WithStore
+	WithStoreConfig              = server.WithStoreConfig
+	WithAuthenticator            = server.WithAuthenticator
+	WithProverRegistry           = server.WithProverRegistry
+	WithProverAdapter            = server.WithProverAdapter
+	WithEnableForestCache        = server.WithEnableForestCache
+	WithForestCacheFlushInterval = server.WithForestCacheFlushInterval
+	WithQueueConfig              = server.WithQueueConfig
+	WithVCSConfig                = server.WithVCSConfig
+	WithVCSVault                 = server.WithVCSVault
+	WithUIExtensionURL           = server.WithUIExtensionURL
+	WithStatusDecorator          = server.WithStatusDecorator
 )
 
 // ─── Authentication & Authorization ──────────────────────────────────────────
@@ -128,6 +131,9 @@ var (
 
 type (
 	Store                    = server.Store
+	ForestCacheStore         = server.ForestCacheStore
+	ForestCacheEntry         = server.ForestCacheEntry
+	GitWorkspaceStore        = server.GitWorkspaceStore
 	WorkspaceStore           = server.WorkspaceStore
 	StoreConfig              = server.StoreConfig
 	WorkspaceTemplate        = server.WorkspaceTemplate
@@ -145,22 +151,26 @@ type (
 	APIErrorResponse         = server.APIErrorResponse
 )
 
-const SidecarExt = server.SidecarExt
+const (
+	SidecarExt                      = server.SidecarExt
+	DefaultForestCacheFlushInterval = server.DefaultForestCacheFlushInterval
+)
 
 var (
-	NewWorkspaceStore               = server.NewWorkspaceStore
-	DefaultStoreConfig              = server.DefaultStoreConfig
-	DefaultTemplates                = server.DefaultTemplates
-	BuildSystemSampleSnapshots      = server.BuildSystemSampleSnapshots
-	ValidateWorkspaceID             = server.ValidateWorkspaceID
-	ComputeWorkspaceForestSignature = server.ComputeWorkspaceForestSignature
-	SourceMapFromEntries            = server.SourceMapFromEntries
-	SidecarRelPathForSource         = server.SidecarRelPathForSource
-	PairRawUploadFiles              = server.PairRawUploadFiles
-	PairRawUploadFilesWithOptions   = server.PairRawUploadFilesWithOptions
-	BuildZipArchive                 = server.BuildZipArchive
-	ParseZipArchive                 = server.ParseZipArchive
-	SanitizeActionURL               = server.SanitizeActionURL
+	NewWorkspaceStore                  = server.NewWorkspaceStore
+	DefaultStoreConfig                 = server.DefaultStoreConfig
+	DefaultTemplates                   = server.DefaultTemplates
+	BuildSystemSampleSnapshots         = server.BuildSystemSampleSnapshots
+	ValidateWorkspaceID                = server.ValidateWorkspaceID
+	ComputeWorkspaceForestSignature    = server.ComputeWorkspaceForestSignature
+	ComputeWorkspaceForestEnvSignature = server.ComputeWorkspaceForestEnvSignature
+	SourceMapFromEntries               = server.SourceMapFromEntries
+	SidecarRelPathForSource            = server.SidecarRelPathForSource
+	PairRawUploadFiles                 = server.PairRawUploadFiles
+	PairRawUploadFilesWithOptions      = server.PairRawUploadFilesWithOptions
+	BuildZipArchive                    = server.BuildZipArchive
+	ParseZipArchive                    = server.ParseZipArchive
+	SanitizeActionURL                  = server.SanitizeActionURL
 )
 
 var (
@@ -233,13 +243,17 @@ const (
 	SyncPush       = vcs.SyncPush
 	SyncFF         = vcs.SyncFF
 	SyncRebase     = vcs.SyncRebase
+
+	DefaultMaxGitProofSourceBytes = vcs.DefaultMaxGitProofSourceBytes
 )
 
 var (
-	NewFileVault            = vcs.NewFileVault
-	NewCredentialBroker     = vcs.NewCredentialBroker
-	LoadSharedRulesFromJSON = vcs.LoadSharedRulesFromJSON
-	NormalizeCredentialHost = vcs.NormalizeCredentialHost
+	NewFileVault             = vcs.NewFileVault
+	NewCredentialBroker      = vcs.NewCredentialBroker
+	LoadSharedRulesFromJSON  = vcs.LoadSharedRulesFromJSON
+	NormalizeCredentialHost  = vcs.NormalizeCredentialHost
+	NormalizeHostPattern     = vcs.NormalizeHostPattern
+	MatchHostPatterns        = vcs.MatchHostPatterns
 	GenerateEd25519DeployKey = vcs.GenerateEd25519DeployKey
 )
 
@@ -275,6 +289,7 @@ type (
 	ProofForest        = prover.ProofForest
 	DerivationTree     = prover.DerivationTree
 	DerivationNode     = prover.DerivationNode
+	Hypothesis         = prover.Hypothesis
 	Diagnostic         = prover.Diagnostic
 	ForestStats        = prover.ForestStats
 	SidecarLayout      = prover.SidecarLayout
@@ -300,6 +315,8 @@ var (
 	LanguageByID                 = prover.LanguageByID
 	LanguageForFilename          = prover.LanguageForFilename
 	ComputeSourceHash            = prover.ComputeSourceHash
+	BuildWorkspaceForestCacheKey = prover.BuildWorkspaceForestCacheKey
+	StripCommentsForScan         = prover.StripCommentsForScan
 	NormalizeWorkspacePath       = prover.NormalizeWorkspacePath
 	NormalizeSourceWorkspacePath = prover.NormalizeSourceWorkspacePath
 	StripEmbeddedLayout          = prover.StripEmbeddedLayout

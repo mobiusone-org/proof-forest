@@ -136,6 +136,7 @@ RUN useradd -m -u 10001 -s /sbin/nologin leanuser
 ENV LEAN_VERSION="${LEAN_VERSION}" \
     LEAN_SYSROOT="/opt/lean" \
     PROOF_FOREST_EXTRACTOR_BIN="/opt/lean/bin/proof-forest-extractor" \
+    PROOF_FOREST_LEAN_MODE="full" \
     LEAN_WORKER_PROCS="2" \
     PATH="/opt/lean/bin:${PATH}"
 

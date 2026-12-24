@@ -24,6 +24,9 @@ func TestNetGuardBlocksUnsafeRemotesAndRefs(t *testing.T) {
 
 	for _, unsafeURL := range []string{
 		"-u./evil",
+		"ssh://-oProxyCommand=evil@github.com/org/repo.git",
+		"ssh://%2doProxyCommand=evil@github.com/org/repo.git",
+		"ssh://git@-evil.internal/org/repo.git",
 		"file:///etc/passwd",
 		"http://github.com/org/repo.git",
 		"https://127.0.0.1/org/repo.git",
@@ -138,6 +141,38 @@ func TestGitBasicCloneCommitAndSyncSmoke(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(wsB, "Basic.lean")); err != nil {
 		t.Fatalf("expected Basic.lean in cloned worktree: %v", err)
+	}
+
+	// Verify Sync RemoteURL override updates existing origin and blocks cross-host credential mismatch,
+	// and Discard removes staged newly-added files cleanly.
+	bareDir2 := filepath.Join(t.TempDir(), "upstream2.git")
+	if out, err := exec.Command("git", "init", "--bare", bareDir2).CombinedOutput(); err != nil {
+		t.Fatalf("git init --bare 2: %v (%s)", err, string(out))
+	}
+	remoteURL2 := "file://" + bareDir2
+	if _, err := engine.Sync(ctx, wsA, SyncOptions{Mode: SyncPush, RemoteURL: remoteURL2}); err != nil {
+		t.Fatalf("Push with RemoteURL override: %v", err)
+	}
+	if gotOrigin := engine.RemoteURL(ctx, wsA); gotOrigin != remoteURL2 {
+		t.Fatalf("expected origin updated to %q, got %q", remoteURL2, gotOrigin)
+	}
+
+	stagedNew := filepath.Join(wsA, "StagedNew.lean")
+	if err := os.WriteFile(stagedNew, []byte("theorem staged : True := trivial\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := exec.Command("git", "-C", wsA, "add", "StagedNew.lean").CombinedOutput(); err != nil {
+		t.Fatalf("git add: %v (%s)", err, string(out))
+	}
+	stAfterDiscard, err := engine.Discard(ctx, wsA, []string{"StagedNew.lean"})
+	if err != nil {
+		t.Fatalf("Discard staged new file: %v", err)
+	}
+	if !stAfterDiscard.Clean {
+		t.Fatalf("expected clean worktree after discarding staged new file, got %+v", stAfterDiscard)
+	}
+	if _, err := os.Stat(stagedNew); !os.IsNotExist(err) {
+		t.Fatalf("expected StagedNew.lean to be deleted on discard, err=%v", err)
 	}
 }
 

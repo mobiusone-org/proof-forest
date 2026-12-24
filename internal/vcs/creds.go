@@ -322,7 +322,7 @@ func (v *FileVault) ResolveUserCredential(ctx context.Context, ownerID, host str
 			aad := fmt.Sprintf("user:%s:%s:%s:%s", rec.ID, rec.OwnerID, rec.Host, rec.Kind)
 			secretBytes, dErr := v.decryptSecret(rec.EncryptedSecret, aad)
 			if dErr != nil {
-				continue
+				return nil, fmt.Errorf("failed to decrypt stored Git credential for %s: %w", host, dErr)
 			}
 			return &StoredUserCredential{
 				CredentialSummary: CredentialSummary{
@@ -629,13 +629,6 @@ func NewCredentialBroker(cfg BrokerConfig) (*CredentialBroker, error) {
 		allowAmbient: cfg.AllowAmbient,
 		sharedRules:  cfg.SharedRules,
 	}, nil
-}
-
-func (b *CredentialBroker) Vault() Vault {
-	if b == nil {
-		return nil
-	}
-	return b.vault
 }
 
 func (b *CredentialBroker) AllowAmbient() bool {

@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"net/http"
 	"net/http/httptest"
 	"os"
 	"strings"
@@ -41,100 +40,14 @@ func stubWorkerForest() *ProofForest {
 	}
 }
 
-func TestWorkerPoolSoftAffinityBusyFallbackAndRSSHygiene(t *testing.T) {
-	// 1. Remote replica soft affinity + HTTP 503 Busy fallback across 2 mock `lean-worker` replicas
-	var rep0Hits, rep1Hits atomic.Int32
-	var rep0ForceBusy atomic.Bool
-
-	makeMockWorker := func(hits *atomic.Int32, forceBusy *atomic.Bool) *httptest.Server {
-		return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			w.Header().Set("Content-Type", "application/json")
-			if r.URL.Path == "/healthz" {
-				_ = json.NewEncoder(w).Encode(map[string]any{
-					"ok":           true,
-					"workerActive": true,
-					"workerSlots":  1,
-					"busySlots":    0,
-					"leanMode":     "proof-only",
-					"engineMode":   "lean4-proof-only",
-				})
-				return
-			}
-			if forceBusy != nil && forceBusy.Load() {
-				w.WriteHeader(http.StatusServiceUnavailable)
-				_ = json.NewEncoder(w).Encode(WorkerElaborateResponse{
-					Error: "all Lean 4 worker slots are busy",
-					Busy:  true,
-				})
-				return
-			}
-			hits.Add(1)
-			var req WorkerElaborateRequest
-			_ = json.NewDecoder(r.Body).Decode(&req)
-			_ = json.NewEncoder(w).Encode(WorkerElaborateResponse{
-				Forest: stubWorkerForest(),
-			})
-		}))
-	}
-
-	srv0 := makeMockWorker(&rep0Hits, &rep0ForceBusy)
-	defer srv0.Close()
-	srv1 := makeMockWorker(&rep1Hits, nil)
-	defer srv1.Close()
-
+func TestWorkerPoolBusyRejectionAndRSSHygiene(t *testing.T) {
+	rt := requireLocalLean(t)
 	t.Cleanup(func() {
-		SetRemoteWorkerURL("")
 		SetWorkerProcs(0)
 	})
-	SetRemoteWorkerURL(srv0.URL + "," + srv1.URL)
 
-	st := DetectLeanToolchain()
-	if !st.LeanDetected || st.WorkerSlots != 2 {
-		t.Fatalf("expected aggregate WorkerSlots=2 across 2 remote replicas, got %+v", st)
-	}
-
-	// Repeated elaborations for the same workspace stick deterministically to the same replica
-	disp := DefaultWorkerDispatcher()
-	for i := 0; i < 4; i++ {
-		_, err := ElaborateLeanSource(
-			context.Background(),
-			DispatchContext{WorkspaceID: "ws-sticky-check"},
-			disp,
-			fmt.Sprintf("Sticky%d.lean", i),
-			fmt.Sprintf("theorem sticky_%d : True := by trivial\n", i),
-			nil,
-		)
-		if err != nil {
-			t.Fatalf("sticky elaborate %d failed: %v", i, err)
-		}
-	}
-	if !(rep0Hits.Load() == 4 && rep1Hits.Load() == 0) && !(rep0Hits.Load() == 0 && rep1Hits.Load() == 4) {
-		t.Fatalf("expected all 4 same-workspace calls to stick to 1 replica, got rep0=%d rep1=%d", rep0Hits.Load(), rep1Hits.Load())
-	}
-
-	// If replica 0 returns HTTP 503 Busy, traffic seamlessly falls back to replica 1
-	rep0ForceBusy.Store(true)
-	beforeRep1 := rep1Hits.Load()
-	for i := 0; i < 3; i++ {
-		_, err := ElaborateLeanSource(
-			context.Background(),
-			DispatchContext{WorkspaceID: fmt.Sprintf("ws-any-%d", i)},
-			disp,
-			fmt.Sprintf("Fallback%d.lean", i),
-			fmt.Sprintf("theorem fb_%d : True := by trivial\n", i),
-			nil,
-		)
-		if err != nil {
-			t.Fatalf("fallback elaborate %d failed: %v", i, err)
-		}
-	}
-	if rep1Hits.Load()-beforeRep1 != 3 {
-		t.Fatalf("expected all 3 calls to fall back to replica 1 when replica 0 returned 503, got delta=%d", rep1Hits.Load()-beforeRep1)
-	}
-	SetRemoteWorkerURL("")
-
-	// 2. Local multi-process pool:
-	//   (a) TryElaborateLocal returns ErrWorkerBusy immediately when the sole slot is occupied
+	// Local multi-process pool:
+	//   (a) Non-blocking `tryElaborate` (used by `NewDaemonAdapter`) returns ErrWorkerBusy immediately when the sole slot is occupied
 	//   (b) Mid-flight RSS overrun triggers ErrWorkerMemoryLimit
 	//   (c) Post-request RSS soft recycle cleanly restarts the subprocess for subsequent calls
 	SetWorkerProcs(1)
@@ -176,12 +89,12 @@ func TestWorkerPoolSoftAffinityBusyFallbackAndRSSHygiene(t *testing.T) {
 	simulateHardRSS.Store(true)
 	hardErrCh := make(chan error, 1)
 	go func() {
-		_, hErr := TryElaborateLocal("ws-local", "HardRSS.lean", heavySrc.String(), WorkspaceResolution{MainModule: "HardRSS"})
+		_, hErr := globalWorkerPool.tryElaborate(context.Background(), rt.LeanPath, "", "ws-local", "HardRSS.lean", heavySrc.String(), WorkspaceResolution{MainModule: "HardRSS"})
 		hardErrCh <- hErr
 	}()
 
 	<-inRSSPoll
-	_, busyErr := TryElaborateLocal("ws-local", "WhileBusy.lean", "theorem wb : True := by trivial\n", WorkspaceResolution{MainModule: "WhileBusy"})
+	_, busyErr := globalWorkerPool.tryElaborate(context.Background(), rt.LeanPath, "", "ws-local", "WhileBusy.lean", "theorem wb : True := by trivial\n", WorkspaceResolution{MainModule: "WhileBusy"})
 	if !errors.Is(busyErr, ErrWorkerBusy) {
 		t.Fatalf("expected immediate ErrWorkerBusy while sole worker slot is active, got %v", busyErr)
 	}
@@ -193,7 +106,7 @@ func TestWorkerPoolSoftAffinityBusyFallbackAndRSSHygiene(t *testing.T) {
 	simulateHardRSS.Store(false)
 
 	simulateHighRSS.Store(true)
-	f1, err := TryElaborateLocal("ws-local", "Recycle1.lean", "theorem rec1 : True := by trivial\n", WorkspaceResolution{MainModule: "Recycle1"})
+	f1, err := globalWorkerPool.tryElaborate(context.Background(), rt.LeanPath, "", "ws-local", "Recycle1.lean", "theorem rec1 : True := by trivial\n", WorkspaceResolution{MainModule: "Recycle1"})
 	if err != nil || len(f1.Trees) != 1 {
 		t.Fatalf("expected Recycle1 to succeed before soft recycle, got f=%+v err=%v", f1, err)
 	}
@@ -202,7 +115,7 @@ func TestWorkerPoolSoftAffinityBusyFallbackAndRSSHygiene(t *testing.T) {
 		t.Fatalf("expected worker subprocess to be recycled after exceeding soft RSS threshold")
 	}
 	simulateHighRSS.Store(false)
-	f2, err := TryElaborateLocal("ws-local", "Recycle2.lean", "theorem rec2 : True := by trivial\n", WorkspaceResolution{MainModule: "Recycle2"})
+	f2, err := globalWorkerPool.tryElaborate(context.Background(), rt.LeanPath, "", "ws-local", "Recycle2.lean", "theorem rec2 : True := by trivial\n", WorkspaceResolution{MainModule: "Recycle2"})
 	if err != nil || len(f2.Trees) != 1 || f2.Trees[0].Verdict != "verified" {
 		t.Fatalf("expected transparent restart on Recycle2, got f=%+v err=%v", f2, err)
 	}
@@ -300,13 +213,19 @@ func TestSinglePassMutationElaborationsAndForestLRU(t *testing.T) {
 			mDone.Forest.Trees[0].Verdict, mDone.Forest.Stats, mDone.Forest.Source)
 	}
 
-	// 2. Bounded `forestCache` retains entries within capacity and evicts oldest entries past capacity
+	// 2. Bounded `forestCache` (24-entry hot mutation window) retains entries within capacity and evicts oldest past capacity
 	cache := newForestCache(defaultForestCacheMaxEntries, defaultForestCacheMaxBytes)
-	for i := 0; i < 48; i++ {
+	for i := 0; i < 16; i++ {
 		cache.Put(fmt.Sprintf("k-%d", i), stubWorkerForest())
 	}
 	if cache.Get("k-0") == nil {
-		t.Fatalf("expected k-0 to remain warm in 256-entry forestCache after 48 inserts")
+		t.Fatalf("expected k-0 to remain warm in %d-entry forestCache after 16 inserts", defaultForestCacheMaxEntries)
+	}
+	for i := 16; i < 30; i++ {
+		cache.Put(fmt.Sprintf("k-%d", i), stubWorkerForest())
+	}
+	if cache.Get("k-1") != nil || cache.Get("k-29") == nil {
+		t.Fatalf("expected oldest unpromoted entry k-1 evicted and k-29 retained in %d-entry forestCache", defaultForestCacheMaxEntries)
 	}
 	smallCache := newForestCache(4, defaultForestCacheMaxBytes)
 	for i := 0; i < 6; i++ {
@@ -328,14 +247,14 @@ func TestWorkerTimeoutScalingShutdownRaceAndHealthPayload(t *testing.T) {
 	if got := RecommendedHTTPWriteTimeout(); got != 75*time.Second {
 		t.Fatalf("expected default RecommendedHTTPWriteTimeout=75s, got %s", got)
 	}
-	if got := effectiveRemoteHTTPTimeout(); got != 65*time.Second {
-		t.Fatalf("expected default effectiveRemoteHTTPTimeout=65s, got %s", got)
+	if got := RecommendedRemoteHTTPTimeout(); got != 65*time.Second {
+		t.Fatalf("expected default RecommendedRemoteHTTPTimeout=65s, got %s", got)
 	}
 
 	// 2. Scaling when LEAN_WORKER_TIMEOUT > 60s
 	SetWorkerRequestTimeout(90 * time.Second)
-	if got := effectiveRemoteHTTPTimeout(); got != 100*time.Second {
-		t.Fatalf("expected effectiveRemoteHTTPTimeout=100s (90s+10s), got %s", got)
+	if got := RecommendedRemoteHTTPTimeout(); got != 100*time.Second {
+		t.Fatalf("expected RecommendedRemoteHTTPTimeout=100s (90s+10s), got %s", got)
 	}
 	if got := RecommendedHTTPWriteTimeout(); got != 110*time.Second {
 		t.Fatalf("expected RecommendedHTTPWriteTimeout=110s (90s+20s), got %s", got)
@@ -390,8 +309,11 @@ func TestWorkerTimeoutScalingShutdownRaceAndHealthPayload(t *testing.T) {
 }
 
 func TestRocqStubProverDriverDiagnostics(t *testing.T) {
-	drv := DriverForFilename("Example.v")
-	forest, err := drv.Elaborate(context.Background(), DispatchContext{}, "Example.v", "Theorem t : True. Proof. exact I. Qed.\n", nil)
+	stub := prover.NewStubAdapter(prover.RocqSpec)
+	forest, err := stub.Elaborate(context.Background(), DispatchContext{}, prover.ElaborateInput{
+		Filename: "Example.v",
+		Source:   "Theorem t : True. Proof. exact I. Qed.\n",
+	})
 	if err != nil {
 		t.Fatalf("Rocq stub Elaborate returned unexpected error: %v", err)
 	}
@@ -402,8 +324,118 @@ func TestRocqStubProverDriverDiagnostics(t *testing.T) {
 	if !strings.Contains(msg, "planned for a future release") || strings.Contains(msg, "not configured") {
 		t.Fatalf("expected roadmap diagnostic message without 'not configured', got %q", msg)
 	}
-	if _, mErr := drv.Mutate(context.Background(), DispatchContext{}, MutateRequest{}, nil); mErr == nil || strings.Contains(mErr.Error(), "not configured") {
+	if _, mErr := stub.Mutate(context.Background(), DispatchContext{}, prover.MutateInput{}); mErr == nil || strings.Contains(mErr.Error(), "not configured") {
 		t.Fatalf("expected roadmap mutation error without 'not configured', got %v", mErr)
+	}
+}
+
+func TestNamespaceCollisionDisambiguationBinderParsingAndDAGClosure(t *testing.T) {
+	// 1. Disambiguating same-named theorems across namespaces (`bar` vs `Ns.bar`)
+	f := &ProofForest{
+		EngineMode: "lean4-proof-only",
+		Trees: []DerivationTree{
+			{
+				ID:            "tree_bar_root",
+				Name:          "bar",
+				QualifiedName: "bar",
+				DeclKind:      "theorem",
+				Statement:     "True",
+				Verdict:       "error",
+				RootID:        "tree_bar_root_r",
+				Nodes: []*DerivationNode{{
+					ID:     "tree_bar_root_r",
+					TreeID: "tree_bar_root",
+					Goal:   "True",
+					Status: "error",
+				}},
+			},
+			{
+				ID:            "tree_Ns_bar",
+				Name:          "bar",
+				QualifiedName: "Ns.bar",
+				DeclKind:      "theorem",
+				Statement:     "True",
+				Verdict:       "incomplete",
+				RootID:        "tree_Ns_bar_r",
+				Nodes: []*DerivationNode{{
+					ID:        "tree_Ns_bar_r",
+					TreeID:    "tree_Ns_bar",
+					Goal:      "True",
+					RawTactic: "exact Other.helper",
+					Status:    "closed",
+				}},
+			},
+			{
+				ID:            "tree_Other_helper",
+				Name:          "helper",
+				QualifiedName: "Other.helper",
+				DeclKind:      "theorem",
+				Statement:     "True",
+				Verdict:       "verified",
+				RootID:        "tree_Other_helper_r",
+				Nodes: []*DerivationNode{{
+					ID:     "tree_Other_helper_r",
+					TreeID: "tree_Other_helper",
+					Goal:   "True",
+					Status: "closed",
+				}},
+			},
+		},
+	}
+	if treeHasError(f, &f.Trees[1]) {
+		t.Fatalf("expected Ns.bar not to inherit root bar's error verdict")
+	}
+	if gotFocus := pickNextFocusNode(f, &f.Trees[1], "nonexistent"); gotFocus != "tree_Ns_bar_r" {
+		t.Fatalf("expected focus fallback to stay inside Ns.bar, got %q", gotFocus)
+	}
+	enrichForestForEditing(f)
+	if len(f.LemmaLinks) != 1 || f.LemmaLinks[0].FromTreeID != "tree_Other_helper" || f.LemmaLinks[0].ToTreeID != "tree_Ns_bar" {
+		t.Fatalf("expected qualified reference Other.helper to produce LemmaLink, got %+v", f.LemmaLinks)
+	}
+	if gotRef := formatScopedTheoremRef("Ns", &f.Trees[2]); gotRef != "Other.helper" {
+		t.Fatalf("expected cross-namespace theorem reference to be qualified as Other.helper, got %q", gotRef)
+	}
+
+	// 2. Instance binder `[DecidableEq α]` without `:` does not emit `"DecidableEq"` as variable name
+	vars := extractBinderVarNames("{α : Type} [DecidableEq α] [inst : Ord α] (x y : α)")
+	wantVars := "α,inst,x,y"
+	if got := strings.Join(vars, ","); got != wantVars {
+		t.Fatalf("extractBinderVarNames got %q, want %q", got, wantVars)
+	}
+
+	// 3. `activeNamespaceAtEOF` ignores string literals containing `"/-"` or `"end"` and anonymous `section` vs named `end`
+	nsSrc := "namespace Outer\ndef s := \"/- end Outer\"\nsection\ndef x := 1\nend\n"
+	if gotNs := activeNamespaceAtEOF(nsSrc); gotNs != "Outer" {
+		t.Fatalf("expected activeNamespaceAtEOF=%q, got %q", "Outer", gotNs)
+	}
+
+	// 4. `runeIndentAtByte` counts Unicode runes rather than UTF-16 code units on non-BMP math lines
+	nonBMPLine := "  | mk 𝕜₁ 𝕜₂ => sorry\n"
+	sorryIdx := strings.Index(nonBMPLine, "sorry")
+	if gotIndent := runeIndentAtByte(nonBMPLine, sorryIdx); gotIndent != 16 {
+		t.Fatalf("expected 16-rune indent before sorry on non-BMP line, got %d", gotIndent)
+	}
+
+	// 5. `ResolveWorkspaceImports` records exact per-dependency transitive DAG closures
+	res := ResolveWorkspaceImports("Main.lean", "import A\nimport B\n", map[string]string{
+		"Base.lean": "import Std\ndef b := 1\n",
+		"A.lean":    "import Base\ndef a := b\n",
+		"B.lean":    "def indep := 2\n",
+	})
+	if len(res.Deps) != 3 {
+		t.Fatalf("expected 3 topological deps, got %+v", res.Deps)
+	}
+	for _, d := range res.Deps {
+		switch d.Module {
+		case "A":
+			if len(d.DepModules) != 1 || d.DepModules[0] != "Base" || len(d.StdlibImports) != 1 || d.StdlibImports[0].Module != "Std" {
+				t.Fatalf("unexpected A closure: %+v", d)
+			}
+		case "B":
+			if len(d.DepModules) != 0 || len(d.StdlibImports) != 0 {
+				t.Fatalf("expected independent sibling B to have empty closure, got %+v", d)
+			}
+		}
 	}
 }
 
@@ -491,6 +523,7 @@ theorem survives_stdout_noise : True := by
 }
 
 func TestLeanAdapterConformanceProofOnlyFullAndOverHTTP(t *testing.T) {
+	requireLocalLean(t)
 	t.Cleanup(func() {
 		_ = SetLeanMode(LeanModeProofOnly)
 		SetEnvironmentIdentity("", "")

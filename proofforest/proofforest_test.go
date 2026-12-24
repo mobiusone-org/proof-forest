@@ -106,6 +106,7 @@ func TestPublicEmbeddingPackageAssetsAndOptions(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewServer: %v", err)
 	}
+	t.Cleanup(func() { _ = srv.Shutdown(context.Background()) })
 	srv.AddAllowedHosts("embedded.example.test")
 
 	mux := http.NewServeMux()
@@ -178,14 +179,18 @@ import (
 	pf "github.com/mobiusone-org/proof-forest/proofforest"
 )
 
-// Compile-time verification that an external module can implement Store, Vault, and Authenticator
-// from scratch using ONLY exported symbols in github.com/mobiusone-org/proof-forest/proofforest.
+// Compile-time verification that an external module can implement Store, optional ForestCacheStore,
+// Vault, and Authenticator from scratch using ONLY exported symbols in github.com/mobiusone-org/proof-forest/proofforest.
 type externalStore struct {
-	samples map[string]pf.WorkspaceSnapshot
-	order   []string
+	samples     map[string]pf.WorkspaceSnapshot
+	order       []string
+	cacheWrites int
 }
 
-var _ pf.Store = (*externalStore)(nil)
+var (
+	_ pf.Store            = (*externalStore)(nil)
+	_ pf.ForestCacheStore = (*externalStore)(nil)
+)
 
 func (s *externalStore) AllowPublicListing() bool { return true }
 func (s *externalStore) GetWorkspaceMeta(_ context.Context, wsID string) (pf.WorkspaceMeta, bool, error) {
@@ -193,13 +198,6 @@ func (s *externalStore) GetWorkspaceMeta(_ context.Context, wsID string) (pf.Wor
 		return snap.WorkspaceMeta, true, nil
 	}
 	return pf.WorkspaceMeta{}, false, nil
-}
-func (s *externalStore) ListWorkspaces(ctx context.Context, p pf.Principal) ([]pf.WorkspaceMeta, error) {
-	res, err := s.QueryWorkspaces(ctx, p, pf.WorkspaceQueryOptions{})
-	if err != nil {
-		return nil, err
-	}
-	return res.Workspaces, nil
 }
 func (s *externalStore) QueryWorkspaces(_ context.Context, p pf.Principal, _ pf.WorkspaceQueryOptions) (*pf.WorkspaceQueryResult, error) {
 	out := make([]pf.WorkspaceMeta, 0, len(s.order))
@@ -214,16 +212,17 @@ func (s *externalStore) GetUserWorkspacePrefs(_ context.Context, _ string) (pf.U
 func (s *externalStore) UpdateUserWorkspacePrefs(ctx context.Context, uid string, _ pf.UserWorkspacePrefsUpdate) (pf.UserWorkspacePrefs, error) {
 	return s.GetUserWorkspacePrefs(ctx, uid)
 }
-func (s *externalStore) ReadCachedWorkspaceForest(_ context.Context, _, _ string) (json.RawMessage, bool, error) {
+func (s *externalStore) ReadCachedWorkspaceForest(_ context.Context, _, _, _, _ string) (json.RawMessage, bool, error) {
 	return nil, false, nil
 }
-func (s *externalStore) WriteCachedWorkspaceForest(_ context.Context, _, _, _, _ string, _ *pf.ProofForest) error {
+func (s *externalStore) WriteCachedWorkspaceForest(_ context.Context, _ string, _ pf.ForestCacheEntry) error {
+	s.cacheWrites++
 	return nil
 }
 func (s *externalStore) SyncWorkspaceOwnerDisplay(_ context.Context, _, _, lbl string) (string, error) {
 	return lbl, nil
 }
-func (s *externalStore) CreateWorkspace(_ context.Context, _, _ string) (*pf.WorkspaceSnapshot, error) {
+func (s *externalStore) CreateWorkspaceWithEnvironment(_ context.Context, _, _, _, _, _ string) (*pf.WorkspaceSnapshot, error) {
 	return nil, &pf.APIError{
 		Status:      http.StatusForbidden,
 		Message:     "Quota exceeded on external cloud store",
@@ -231,9 +230,6 @@ func (s *externalStore) CreateWorkspace(_ context.Context, _, _ string) (*pf.Wor
 		ActionLabel: "Manage Plan",
 		ActionURL:   "/account/plan",
 	}
-}
-func (s *externalStore) CreateWorkspaceWithEnvironment(ctx context.Context, ownerID, title, _, _, _ string) (*pf.WorkspaceSnapshot, error) {
-	return s.CreateWorkspace(ctx, ownerID, title)
 }
 func (s *externalStore) ForkWorkspace(_ context.Context, _, _, _, _ string, _ []pf.BatchFileUpdate) (*pf.WorkspaceSnapshot, error) {
 	return nil, pf.ErrWorkspaceConflict
@@ -245,16 +241,10 @@ func (s *externalStore) LoadWorkspace(_ context.Context, wsID string) (*pf.Works
 	}
 	return nil, pf.ErrWorkspaceNotFound
 }
-func (s *externalStore) UpdateWorkspaceMeta(_ context.Context, _, _, _, _ string) (*pf.WorkspaceSnapshot, error) {
+func (s *externalStore) UpdateWorkspaceMetaWithEnvironment(_ context.Context, _, _, _, _ string, _ *string) (*pf.WorkspaceSnapshot, error) {
 	return nil, pf.ErrStoreUnavailable
 }
-func (s *externalStore) UpdateWorkspaceMetaWithEnvironment(ctx context.Context, wsID, t, a, v string, _ *string) (*pf.WorkspaceSnapshot, error) {
-	return s.UpdateWorkspaceMeta(ctx, wsID, t, a, v)
-}
 func (s *externalStore) DeleteWorkspace(_ context.Context, _ string) error { return nil }
-func (s *externalStore) SaveSourceOnly(_ context.Context, _, _, _ string, _ bool) (*pf.WorkspaceSnapshot, string, error) {
-	return nil, "", pf.ErrWorkspaceConflict
-}
 func (s *externalStore) SaveFiles(_ context.Context, _ string, _ []pf.BatchFileUpdate, _ string, _ bool) (*pf.WorkspaceSnapshot, []string, error) {
 	return nil, nil, pf.ErrWorkspaceConflict
 }
@@ -272,15 +262,6 @@ func (s *externalStore) ReadSourceMap(_ context.Context, wsID string) (map[strin
 }
 func (s *externalStore) ImportEntries(_ context.Context, _, _, _ string, _ []pf.WorkspaceFileEntry) (*pf.WorkspaceSnapshot, error) {
 	return nil, pf.ErrStoreUnavailable
-}
-func (s *externalStore) CloneGitWorkspace(_ context.Context, _ *pf.VCSEngine, _, _ string, _ pf.CloneOptions) (*pf.WorkspaceSnapshot, *pf.WorktreeStatus, error) {
-	return nil, nil, pf.ErrGitUnavailable
-}
-func (s *externalStore) InspectWorkspaceGit(_ context.Context, _ string, _ func(string, pf.WorkspaceMeta) (*pf.WorktreeStatus, error)) (*pf.WorktreeStatus, error) {
-	return &pf.WorktreeStatus{Initialized: false, Clean: true, SidecarTracked: true}, nil
-}
-func (s *externalStore) MutateWorkspaceGit(_ context.Context, _ string, _ bool, _ func(string, *pf.WorkspaceMeta) (*pf.WorktreeStatus, error)) (*pf.WorkspaceSnapshot, *pf.WorktreeStatus, error) {
-	return nil, nil, pf.ErrGitUnavailable
 }
 
 type externalVault struct {
@@ -336,6 +317,7 @@ func TestDownstreamEmbedding(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer func() { _ = srv.Shutdown(context.Background()) }()
 	mux := http.NewServeMux()
 	pf.RegisterDefaultRoutes(mux, srv)
 

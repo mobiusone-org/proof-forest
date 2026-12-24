@@ -40,6 +40,9 @@ func RunAdapterConformanceSuite(t *testing.T, ad Adapter, fx ConformanceFixture)
 	if strings.TrimSpace(env.ID) == "" || strings.TrimSpace(env.Language) == "" || len(env.Extensions) == 0 {
 		t.Fatalf("invalid EnvironmentInfo declaration: %+v", env)
 	}
+	if err := ValidateEnvironmentDisplayName(env.DisplayName); err != nil {
+		t.Fatalf("invalid EnvironmentInfo.DisplayName: %v", err)
+	}
 	if env.ExecutionPolicy != PolicyProofOnly && env.ExecutionPolicy != PolicyUnrestricted {
 		t.Fatalf("expected ExecutionPolicy %q or %q, got %q", PolicyProofOnly, PolicyUnrestricted, env.ExecutionPolicy)
 	}

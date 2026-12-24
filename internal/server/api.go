@@ -924,27 +924,52 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		envs := snap.Environments
 		defaultEnvID := snap.DefaultEnvID
 		primaryMode := snap.PrimaryMode
+		isSelectableForPrincipal := func(env prover.EnvironmentInfo) bool {
+			return !env.Restricted && (p.Authenticated || env.ExecutionPolicy != prover.PolicyUnrestricted)
+		}
 		if !p.Authenticated {
-			filtered := make([]prover.EnvironmentInfo, 0, len(envs))
-			defaultStillAllowed := false
+			decorated := make([]prover.EnvironmentInfo, 0, len(envs))
+			var defaultEnv *prover.EnvironmentInfo
 			for _, env := range envs {
-				if env.ExecutionPolicy == prover.PolicyUnrestricted {
-					continue
+				cp := env
+				if cp.ExecutionPolicy == prover.PolicyUnrestricted {
+					cp.Restricted = true
+					if strings.TrimSpace(cp.RestrictionBadge) == "" {
+						cp.RestrictionBadge = "SIGN IN"
+					}
+					if strings.TrimSpace(cp.RestrictionMessage) == "" {
+						cp.RestrictionMessage = fmt.Sprintf("Sign in to use %s.", cp.QualifiedDisplayName())
+					}
 				}
-				filtered = append(filtered, env)
-				if env.ID == defaultEnvID {
-					defaultStillAllowed = true
+				decorated = append(decorated, cp)
+				if cp.ID == defaultEnvID && isSelectableForPrincipal(cp) {
+					matched := decorated[len(decorated)-1]
+					defaultEnv = &matched
 				}
 			}
-			envs = filtered
-			if !defaultStillAllowed {
-				defaultEnvID = ""
-				primaryMode = "no-kernel"
+			envs = decorated
+			primaryMode = "no-kernel"
+			if defaultEnv != nil && defaultEnv.Available {
+				primaryMode = defaultEnv.EngineMode
+			} else {
+				if defaultEnv == nil {
+					defaultEnvID = ""
+				}
 				for _, env := range envs {
-					if env.Available {
-						defaultEnvID = env.ID
+					if env.Available && isSelectableForPrincipal(env) {
+						if defaultEnvID == "" {
+							defaultEnvID = env.ID
+						}
 						primaryMode = env.EngineMode
 						break
+					}
+				}
+				if defaultEnvID == "" {
+					for _, env := range envs {
+						if isSelectableForPrincipal(env) {
+							defaultEnvID = env.ID
+							break
+						}
 					}
 				}
 			}
@@ -952,29 +977,36 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		st.EngineMode = primaryMode
 		st.DefaultEnvironmentID = defaultEnvID
 		st.Environments = envs
+		leanModeFor := func(policy string) string {
+			if policy == prover.PolicyUnrestricted {
+				return "full"
+			}
+			return prover.PolicyProofOnly
+		}
 		for _, env := range envs {
+			if !isSelectableForPrincipal(env) {
+				continue
+			}
 			if env.Language == "lean4" && env.Available {
 				st.LeanDetected = true
 				if st.LeanVersion == "" {
 					st.LeanVersion = env.EngineVersion
 				}
 				if st.LeanMode == "" {
-					if env.ExecutionPolicy == prover.PolicyUnrestricted {
-						st.LeanMode = "full"
-					} else {
-						st.LeanMode = prover.PolicyProofOnly
-					}
+					st.LeanMode = leanModeFor(env.ExecutionPolicy)
+				}
+				if st.LeanVersion != "" && st.LeanMode != "" {
+					break
 				}
 			}
 		}
 		if st.LeanMode == "" && len(envs) > 0 {
 			for _, env := range envs {
+				if !isSelectableForPrincipal(env) {
+					continue
+				}
 				if env.Language == "lean4" {
-					if env.ExecutionPolicy == prover.PolicyUnrestricted {
-						st.LeanMode = "full"
-					} else {
-						st.LeanMode = prover.PolicyProofOnly
-					}
+					st.LeanMode = leanModeFor(env.ExecutionPolicy)
 					break
 				}
 			}
@@ -1490,7 +1522,7 @@ func (s *Server) mutateSource(ctx context.Context, meta prover.DispatchContext, 
 		return nil, prover.EnvironmentInfo{}, rErr
 	}
 	if !env.Capabilities.Mutate {
-		return nil, env, fmt.Errorf("%w: %s", prover.ErrMutateUnsupported, env.DisplayName)
+		return nil, env, fmt.Errorf("%w: %s", prover.ErrMutateUnsupported, env.QualifiedDisplayName())
 	}
 
 	release, qErr := s.queue.Acquire(ctx, meta.ActorKey)

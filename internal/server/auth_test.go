@@ -1639,7 +1639,7 @@ func TestUIExtensionURLAndStatusExtensibilityContracts(t *testing.T) {
 			{
 				ID:                 "lean4-mathlib",
 				Language:           "lean4",
-				DisplayName:        "Lean 4 + Mathlib",
+				DisplayName:        "Lean 4.37.1",
 				EngineMode:         "lean4-kernel",
 				Extensions:         []string{".lean"},
 				ExecutionPolicy:    prover.PolicyUnrestricted,

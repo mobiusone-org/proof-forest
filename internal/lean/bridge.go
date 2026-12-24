@@ -232,9 +232,9 @@ func SetSubprocessLimits(maxRSSBytes, recycleRSSBytes int64, maxReqs int) {
 	configMu.Unlock()
 }
 
-// SetEnvironmentIdentity configures an optional explicit catalog environment ID and display label
-// (or via `PROOF_FOREST_ENV_ID` / `PROOF_FOREST_ENV_LABEL`) so multiple Lean versions or library
-// variants (e.g. Std vs Mathlib) can run side-by-side as distinct selectable environments.
+// SetEnvironmentIdentity configures an optional explicit catalog environment ID and base toolchain
+// display label (e.g. `"Lean 4.37.1"`, without policy or library suffixes; or via `PROOF_FOREST_ENV_ID` /
+// `PROOF_FOREST_ENV_LABEL`) so multiple Lean versions or library variants run side-by-side cleanly.
 func SetEnvironmentIdentity(envID, displayLabel string) {
 	configMu.Lock()
 	configuredEnvID = strings.TrimSpace(envID)

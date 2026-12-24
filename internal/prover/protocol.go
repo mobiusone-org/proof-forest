@@ -72,7 +72,12 @@ type Capabilities struct {
 
 // EnvironmentInfo describes a selectable prover runtime environment (engine, version, variant, policy, capabilities).
 // Safe to expose directly in `/api/status` (contains no internal URLs, filesystem paths, or slot counts).
-// `Restricted`, `RestrictionBadge`, and `RestrictionMessage` are optional session/gateway-decorated fields for `/api/status`.
+//
+// `DisplayName` carries ONLY the base prover toolchain name (and version when known), e.g. `"Lean 4.37.1"`,
+// `"Rocq 9.0"`, or `"Isabelle"`. Execution policy (`Proof-Only`, `Full`), library profile (`Mathlib`), and
+// availability/restriction state (`Offline`, `Source Only`, `Restricted`) MUST NOT be embedded in `DisplayName`;
+// they are represented by `ExecutionPolicy`, `ID`, `Available`, `EngineMode`, and `Restricted` / `RestrictionBadge`,
+// and composed deterministically via `VariantLabel()` and `QualifiedDisplayName()`.
 type EnvironmentInfo struct {
 	ID                 string       `json:"id"`
 	Language           string       `json:"language"`
@@ -86,6 +91,94 @@ type EnvironmentInfo struct {
 	Restricted         bool         `json:"restricted,omitempty"`
 	RestrictionBadge   string       `json:"restrictionBadge,omitempty"`
 	RestrictionMessage string       `json:"restrictionMessage,omitempty"`
+}
+
+func hasEnvIDToken(id, want string) bool {
+	for _, tok := range strings.FieldsFunc(strings.ToLower(id), func(r rune) bool {
+		return (r < 'a' || r > 'z') && (r < '0' || r > '9')
+	}) {
+		if tok == want {
+			return true
+		}
+	}
+	return false
+}
+
+// BaseDisplayName returns the canonical base toolchain label (`<Prover> [Version]`, e.g. `"Lean 4.37.1"`, `"Rocq 9.0"`),
+// falling back to `EngineVersion`, language `DisplayName`, or `ID` when `DisplayName` is empty.
+func (e EnvironmentInfo) BaseDisplayName() string {
+	if name := strings.TrimSpace(e.DisplayName); name != "" {
+		return name
+	}
+	if strings.EqualFold(e.Language, "lean4") && strings.TrimSpace(e.EngineVersion) != "" {
+		return FormatShortLeanDisplayName(e.EngineVersion)
+	}
+	if ver := strings.TrimSpace(e.EngineVersion); ver != "" {
+		return ver
+	}
+	if spec, ok := LanguageByID(e.Language); ok && spec.DisplayName != "" {
+		return spec.DisplayName
+	}
+	if id := strings.TrimSpace(e.ID); id != "" {
+		return id
+	}
+	return "Prover"
+}
+
+// VariantLabel returns the profile or execution-tier qualifier (`"Mathlib"`, `"Full"`, or `""`) derived strictly
+// from structured fields (`ID`, `Language`, `ExecutionPolicy`) without inspecting `DisplayName`.
+func (e EnvironmentInfo) VariantLabel() string {
+	if hasEnvIDToken(e.ID, "mathlib") {
+		return "Mathlib"
+	}
+	if hasEnvIDToken(e.ID, "full") || (e.ExecutionPolicy == PolicyUnrestricted && strings.EqualFold(e.Language, "lean4")) {
+		return "Full"
+	}
+	return ""
+}
+
+// QualifiedDisplayName composes `BaseDisplayName()` with `VariantLabel()` (e.g. `"Lean 4.37.1 · Mathlib"`,
+// `"Lean 4.37.1 · Full"`, `"Lean 4.37.1"`, `"Rocq 9.0"`) for contexts without a separate policy badge pill.
+func (e EnvironmentInfo) QualifiedDisplayName() string {
+	base := e.BaseDisplayName()
+	if strings.TrimSpace(e.DisplayName) == "" && strings.TrimSpace(e.EngineVersion) == "" && strings.TrimSpace(e.Language) == "" {
+		return base
+	}
+	if v := e.VariantLabel(); v != "" {
+		return base + " · " + v
+	}
+	return base
+}
+
+// ValidateEnvironmentDisplayName verifies that `DisplayName` follows the canonical base-toolchain contract
+// (non-empty and free of execution-policy, library-profile, or runtime-state suffixes).
+func ValidateEnvironmentDisplayName(raw string) error {
+	clean := strings.TrimSpace(raw)
+	if clean == "" {
+		return errors.New("EnvironmentInfo.DisplayName must not be empty")
+	}
+	lower := strings.ToLower(clean)
+	for _, forbidden := range []string{
+		"proof-only",
+		"proof only",
+		"unrestricted",
+		"mathlib",
+		"(std)",
+		"(full",
+		"· full",
+		"+ full",
+		" full",
+		"source only",
+		"source-only",
+		"(offline)",
+		"· offline",
+		"(restricted)",
+	} {
+		if strings.Contains(lower, forbidden) {
+			return fmt.Errorf("EnvironmentInfo.DisplayName %q must contain only base engine/version (found %q)", raw, forbidden)
+		}
+	}
+	return nil
 }
 
 // WorkerInfoResponse is the wire payload returned by `GET /v1/info` and `GET /healthz`.
@@ -175,7 +268,7 @@ func (s *StubAdapter) Info(_ context.Context) WorkerInfoResponse {
 		Environment: EnvironmentInfo{
 			ID:              s.Spec.ID + "-stub",
 			Language:        s.Spec.ID,
-			DisplayName:     s.Spec.DisplayName + " (Source Only)",
+			DisplayName:     s.Spec.DisplayName,
 			EngineMode:      "no-kernel",
 			Extensions:      []string{ext},
 			ExecutionPolicy: PolicyProofOnly,

@@ -18,6 +18,7 @@ const MAX_DRAFT_AGE_MS = 7 * 24 * 60 * 60 * 1000;
 export const LAYOUT_AUTOSAVE_DEBOUNCE_MS = 800;
 export const SOURCE_AUTOSAVE_DEBOUNCE_MS = 1_500;
 export const SOURCE_AUTOSAVE_MAX_WAIT_MS = 10_000;
+export const INTENTIONAL_NAV_GRACE_MS = 5_000;
 const DEFAULT_STARTER_LEAN_SOURCE =
   '-- Lean 4 Proof Forest Workspace\n\ntheorem starter_goal (P Q : Prop) (hp : P) (hpq : P → Q) : Q := by\n  sorry\n';
 
@@ -180,6 +181,7 @@ export class WorkspaceController {
     this._pendingAutoSaveAfterFlight = false;
     this._draftTimer = null;
     this._draftPersistedOk = true;
+    this._intentionalNavUntil = 0;
     this._signingOut = false;
     this._inFlightSaves = 0;
     this._inFlightSavePromises = new Set();
@@ -342,11 +344,68 @@ export class WorkspaceController {
 
   prepareForSignOut() {
     this._signingOut = true;
+    this.clearIntentionalNavigation();
     this._clearAutoSaveTimer({ resetWindow: true });
     this.clearBrowserDraft();
     try {
       localStorage.removeItem(PREFERRED_ENV_STORAGE_KEY);
     } catch {}
+  }
+
+  get isIntentionalNavigationActive() {
+    return this._intentionalNavUntil > 0 && Date.now() < this._intentionalNavUntil;
+  }
+
+  clearIntentionalNavigation() {
+    this._intentionalNavUntil = 0;
+  }
+
+  markIntentionalNavigation(graceMs = INTENTIONAL_NAV_GRACE_MS) {
+    this.flushBrowserDraftSync();
+    const duration = Math.max(0, Number(graceMs) || 0);
+    this._intentionalNavUntil = duration > 0 ? Date.now() + duration : 0;
+    return Boolean(this.isDraftPersistedInStorage);
+  }
+
+  shouldPreventBeforeUnload({ flushDraft = true } = {}) {
+    const intentional = this.isIntentionalNavigationActive;
+    if (flushDraft) {
+      this.flushBrowserDraftSync();
+    }
+    if (this.canWriteCurrent) {
+      return this.hasAnyUnsaved() && (!intentional || !this.isDraftPersistedInStorage);
+    }
+    return this.hasUnsavedPlaygroundEdits() && !this.isDraftPersistedInStorage;
+  }
+
+  async prepareForNavigation({ flushServerSave = true, onBeforeNavigate = null } = {}) {
+    const syncBeforeNav = () => {
+      this.markIntentionalNavigation();
+      if (typeof onBeforeNavigate === 'function') {
+        try {
+          onBeforeNavigate();
+        } catch {}
+      }
+    };
+    syncBeforeNav();
+    if (
+      flushServerSave &&
+      !this._signingOut &&
+      this.session.canExecute &&
+      this.canWriteCurrent &&
+      this.hasAnyUnsaved()
+    ) {
+      try {
+        await this.flushPendingSave();
+      } catch {
+        // Fall back to the localStorage draft persisted by markIntentionalNavigation().
+      }
+      syncBeforeNav();
+    }
+    return {
+      savedOnServer: !this.hasAnyUnsaved(),
+      draftPersisted: Boolean(this.isDraftPersistedInStorage),
+    };
   }
 
   _clearAutoSaveTimer({ resetWindow = false } = {}) {
@@ -1431,6 +1490,7 @@ export class WorkspaceController {
   }
 
   flushAutoSaveOnHide() {
+    this.clearIntentionalNavigation();
     this.flushBrowserDraftSync({ captureLive: true });
     if (this._signingOut || !this.session.canExecute || !this.canWriteCurrent) {
       return;
@@ -1877,6 +1937,7 @@ export class WorkspaceController {
       if (isAbortError(err)) return;
       if (this._elabAbort !== ctl || this.current.id !== targetWsId) return;
       this._notifyIfWorkspaceMissing(targetWsId, err);
+      this.cb.onElaborateError?.(err);
       if (!this.current.activePath || this.current.activePath === rec.path) {
         this.cb.onActivateFile(rec, {
           fitAfter: false,

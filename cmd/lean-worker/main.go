@@ -37,7 +37,7 @@ func main() {
 	addr := flag.String("addr", "0.0.0.0:8421", "HTTP listen address inside worker container")
 	leanModeFlag := flag.String("lean-mode", "", "Worker mode: proof-only (default) | full")
 	envIDFlag := flag.String("env-id", "", "Optional environment ID advertised in /v1/info (or set PROOF_FOREST_ENV_ID)")
-	envLabelFlag := flag.String("env-label", "", "Optional environment display label advertised in /v1/info (or set PROOF_FOREST_ENV_LABEL)")
+	envLabelFlag := flag.String("env-label", "", "Optional base toolchain display name (e.g. 'Lean 4.37.1', without policy/profile suffixes; or set PROOF_FOREST_ENV_LABEL)")
 	extractorBin := flag.String("extractor-bin", "", "Optional precompiled proof-forest-extractor binary path")
 	procsFlag := flag.Int("procs", 0, "Number of persistent Lean extractor subprocesses (or set LEAN_WORKER_PROCS)")
 	healthcheck := flag.Bool("healthcheck", false, "Probe local /v1/info and exit 0 if healthy")

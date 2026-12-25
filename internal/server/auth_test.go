@@ -248,6 +248,7 @@ func TestExhaustiveAPIRouteAuthorizationMatrix(t *testing.T) {
 		"DELETE /api/workspaces/{ws}/file":         PolicyWorkspaceOwner,
 		"GET /api/workspaces/{ws}/export-zip":      PolicyWorkspaceRead,
 		"GET /api/workspaces/{ws}/git/status":      PolicyWorkspaceExecuteRead,
+		"GET /api/workspaces/{ws}/git/head-file":   PolicyWorkspaceOwner,
 		"POST /api/workspaces/{ws}/git/init":       PolicyWorkspaceOwner,
 		"POST /api/workspaces/{ws}/git/config":     PolicyWorkspaceOwner,
 		"POST /api/workspaces/{ws}/git/deploy-key": PolicyWorkspaceOwner,

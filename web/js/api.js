@@ -521,6 +521,11 @@ export const api = {
     }),
   getWorkspaceGitStatus: (wsId, { silent = false } = {}) =>
     requestJSON(`/api/workspaces/${encodeURIComponent(wsId)}/git/status`, { silent }),
+  getWorkspaceGitHeadFile: (wsId, path, { silent = true } = {}) =>
+    requestJSON(
+      `/api/workspaces/${encodeURIComponent(wsId)}/git/head-file?path=${encodeURIComponent(path)}`,
+      { silent },
+    ),
   initWorkspaceGit: (wsId, payload = {}) =>
     requestJSON(`/api/workspaces/${encodeURIComponent(wsId)}/git/init`, {
       method: 'POST',

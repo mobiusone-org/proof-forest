@@ -22,9 +22,13 @@ import {
   validateRenameTarget,
   buildRenameEdits,
   collectCaretOccurrences,
+  collectOutlineItems,
   computeSmartBracketEdit,
   computeSmartBackspaceEdit,
   computeSmartEnterEdit,
+  findMatchingBracketOffsets,
+  resolveHoverAtOffset,
+  resolveWorkspaceDefinition,
 } from './ide.js';
 import { clamp } from './math.js';
 import { CodeMinimap } from './code-minimap.js';
@@ -47,6 +51,9 @@ const HIGHLIGHT_NAMES = [
   'pf-syn-import-link',
   'pf-syn-occurrence',
   'pf-syn-rename-target',
+  'pf-syn-search-match',
+  'pf-syn-search-current',
+  'pf-syn-bracket-match',
   'pf-diag-warning',
   'pf-diag-error',
 ];
@@ -622,6 +629,11 @@ export class SourceStudio {
     this.outlineLabelEl = outlineLabelEl;
     this.outlinePopover = outlinePopover;
     this.outlineListEl = outlineListEl;
+    this.outlineFilterInputEl =
+      outlinePopover?.querySelector?.('#source-outline-filter') ||
+      (typeof document !== 'undefined' ? document.getElementById('source-outline-filter') : null);
+    this.hoverPopover =
+      typeof document !== 'undefined' ? document.getElementById('editor-hover-popover') : null;
     this.nextIssueBtn = nextIssueBtn;
     this.issueLabelEl = issueLabelEl;
     this.caretAnchorEl = caretAnchorEl;
@@ -654,6 +666,7 @@ export class SourceStudio {
     this.onIdeStatus = onIdeStatus || (() => {});
     this.onContextMenu = onContextMenu || null;
     this.onDismissContextMenu = onDismissContextMenu || (() => {});
+    this.onBeforeNavigateJump = null;
 
     this.symbolIndex = new WorkspaceSymbolIndex();
     this.profile = resolveLanguageProfile({ language: 'lean4', filename: 'Main.lean' });
@@ -697,7 +710,21 @@ export class SourceStudio {
     this._gutterDiagSev = new Map();
     this._gutterImports = new Map();
     this._gutterSpanByLine = [];
+    this._gitDiffMarkers = new Map();
     this._gutterWinStart = 0;
+
+    this._searchRanges = [];
+    this._searchActiveIndex = -1;
+    this._outlineQuery = '';
+    this._outlineSelectedIndex = -1;
+    this._outlineItems = [];
+    this._cachedOutlineFile = '';
+    this._cachedOutlineSrc = null;
+    this._cachedOutlineSpans = null;
+    this._cachedOutlineAllItems = [];
+    this._hoverTimer = 0;
+    this._hoverAnchorStart = -1;
+    this._hoverAnchorEnd = -1;
 
     this._suggestState = null;
     this._suggestIndex = 0;
@@ -854,6 +881,11 @@ export class SourceStudio {
 
     if (this.renameInputEl) {
       attachMathAbbreviationInput(this.renameInputEl, {
+        getProfile: () => this.profile,
+      });
+    }
+    if (this.outlineFilterInputEl) {
+      attachMathAbbreviationInput(this.outlineFilterInputEl, {
         getProfile: () => this.profile,
       });
     }
@@ -1467,28 +1499,68 @@ export class SourceStudio {
       });
     });
 
-    // Outline popover item selection & fallback anchor positioning
+    // Outline popover item selection, live filtering & fallback anchor positioning
     this.outlinePopover?.addEventListener('toggle', (e) => {
       if (e.newState === 'open') {
+        this._hideHoverPopover();
+        this._outlineQuery = '';
+        this._outlineSelectedIndex = 0;
+        if (this.outlineFilterInputEl) {
+          this.outlineFilterInputEl.value = '';
+        }
+        this._outlineListDirty = true;
         this._flushOutlineListDOM();
         positionDropdownPopoverFallback(this.outlineBtn, this.outlinePopover, {
           align: 'start',
           placement: 'below',
           gap: 6,
-          fallbackWidth: 260,
+          fallbackWidth: 280,
         });
+        this.outlineFilterInputEl?.focus?.({ preventScroll: true });
+      }
+    });
+
+    this.outlineFilterInputEl?.addEventListener('input', () => {
+      this._outlineQuery = this.outlineFilterInputEl.value || '';
+      this._outlineSelectedIndex = 0;
+      this._outlineListDirty = true;
+      this._flushOutlineListDOM();
+    });
+
+    this.outlineFilterInputEl?.addEventListener('keydown', (e) => {
+      if (isImeComposingEvent(e)) return;
+      if (e.key === 'ArrowDown') {
+        e.preventDefault();
+        if (this._outlineItems.length > 0) {
+          this._outlineSelectedIndex = (this._outlineSelectedIndex + 1) % this._outlineItems.length;
+          this._syncOutlineKeyboardSelectionDOM();
+        }
+      } else if (e.key === 'ArrowUp') {
+        e.preventDefault();
+        if (this._outlineItems.length > 0) {
+          this._outlineSelectedIndex =
+            (this._outlineSelectedIndex - 1 + this._outlineItems.length) % this._outlineItems.length;
+          this._syncOutlineKeyboardSelectionDOM();
+        }
+      } else if (e.key === 'Enter') {
+        e.preventDefault();
+        const chosen = this._outlineItems[Math.max(0, this._outlineSelectedIndex)];
+        if (chosen) {
+          this._activateOutlineItem(chosen.treeId, chosen.startLine);
+        }
+      } else if (e.key === 'Escape') {
+        e.preventDefault();
+        this._closeOutlinePopover();
+        this.textarea?.focus?.({ preventScroll: true });
       }
     });
 
     this.outlineListEl?.addEventListener('click', (e) => {
-      const btn = e.target.closest('[data-outline-tree]');
+      const btn = e.target.closest('[data-outline-line]');
       if (!btn) return;
-      const treeId = btn.dataset.outlineTree;
+      const treeId = btn.dataset.outlineTree || '';
       const startLine = Number(btn.dataset.outlineLine) || 1;
-      this._closeOutlinePopover();
-      this.setFocusedContext({ treeId, sourceLine: startLine, scroll: true });
-      this.focusLineColumn(startLine, 1, { scroll: false, focusTextarea: false });
-      this.onSelectTree(treeId, { panCanvas: true });
+      this._activateOutlineItem(treeId, startLine);
     });
 
     // Next open goal / diagnostic button
@@ -1501,6 +1573,31 @@ export class SourceStudio {
 
   _closeOutlinePopover() {
     hidePopoverElement(this.outlinePopover);
+  }
+
+  openOutlinePopover() {
+    if (!this.outlinePopover || !this.outlineBtn || this.outlineBtn.hidden) return false;
+    this._hideHoverPopover();
+    if (this._isPopoverOpen(this.outlinePopover)) {
+      this.outlineFilterInputEl?.focus?.({ preventScroll: true });
+      return true;
+    }
+    try {
+      this.outlinePopover.showPopover?.();
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  _activateOutlineItem(treeId, startLine) {
+    this.onBeforeNavigateJump?.();
+    this._closeOutlinePopover();
+    this.setFocusedContext({ treeId: treeId || null, sourceLine: startLine, scroll: true });
+    this.focusLineColumn(startLine, 1, { scroll: false, focusTextarea: true });
+    if (treeId) {
+      this.onSelectTree(treeId, { panCanvas: true });
+    }
   }
 
   _indentSelection(outdent = false) {
@@ -1558,6 +1655,12 @@ export class SourceStudio {
       if (!(isFocused && onlyTrailingDiff)) {
         this.textarea.value = src;
       }
+    }
+    if (nextFile !== prevFile) {
+      this._gitDiffMarkers = new Map();
+      this._hideHoverPopover();
+    } else if (sourceChanged) {
+      this._hideHoverPopover();
     }
     if (this._activeRenamePlan && (nextFile !== prevFile || sourceChanged)) {
       this._closeRenamePopover({ restoreFocus: false });
@@ -1913,6 +2016,7 @@ export class SourceStudio {
 
   syncScroll({ immediateMinimap = false } = {}) {
     if (!this.textarea) return;
+    this._hideHoverPopover();
     const st = this.textarea.scrollTop;
     const sl = this.textarea.scrollLeft;
     this._lastSyncedScrollLeft = sl;
@@ -2359,10 +2463,12 @@ export class SourceStudio {
     const target = this.resolveDefinitionAtOffset(this.textarea?.selectionStart ?? 0);
     if (!target) return false;
     if (target.kind === 'import') {
+      this.onBeforeNavigateJump?.();
       this.onOpenImportPath(target.path);
       return true;
     }
     if (target.kind === 'symbol' && target.ref) {
+      this.onBeforeNavigateJump?.();
       this.onJumpTheoremRef(target.ref);
       return true;
     }
@@ -2371,74 +2477,25 @@ export class SourceStudio {
 
   _resolveSymbolAtOffset(src, caret) {
     if (!src) return null;
-    const isIdPart = this.profile?.isIdentPart;
-    const isIdChar = (ch) => Boolean(
-      ch && (ch === '.' || (isIdPart ? isIdPart(ch) : /[A-Za-z0-9_'.?!₀-₉ₐ-ₜ⁰-⁹α-ωΑ-Ω]/.test(ch))),
-    );
-    let left = caret;
-    if (left > 0 && !isIdChar(src[left]) && isIdChar(src[left - 1])) {
-      left--;
-    }
-    if (!isIdChar(src[left])) return null;
-
-    while (left > 0 && isIdChar(src[left - 1])) left--;
-    let right = left;
-    while (right < src.length && isIdChar(src[right])) right++;
-
-    const rawSym = src.slice(left, right).replace(/^\.+|\.+$/g, '');
-    if (!rawSym) return null;
-
-    // 1. Cross-file imported workspace theorem
-    for (const ext of this.externalTheorems) {
-      if (matchesTheoremName(ext.name, rawSym) || (ext.shortName && ext.shortName === rawSym)) {
-        return {
-          name: ext.name,
-          filePath: ext.filePath,
-          treeId: '',
-          startLine: ext.startLine || 1,
-        };
-      }
-    }
-
-    // 2. Same-file theorem declaration
-    for (const sp of this.spans) {
-      if (matchesTheoremName(sp.name, rawSym)) {
-        return {
-          name: sp.name,
-          filePath: '',
-          treeId: sp.id,
-          startLine: sp.startLine || 1,
-        };
-      }
-    }
-
-    // 3. Same-file or imported workspace `def` / `inductive` / constructor declaration
-    const shortRaw = rawSym.includes('.') ? rawSym.slice(rawSym.lastIndexOf('.') + 1) : rawSym;
-    const analysis = this.symbolIndex.getFileAnalysis(this.filename, src, this.profile);
-    const localDecl = analysis.declarations.find((d) => d.shortName === shortRaw);
-    if (localDecl) {
-      return {
-        name: localDecl.shortName,
-        filePath: '',
-        treeId: '',
-        startLine: localDecl.startLine || 1,
-      };
-    }
-    const wsFiles = this.getWorkspaceFiles();
-    if (wsFiles) {
-      for (const impA of this.symbolIndex.getImportedAnalyses(this.filename, src, wsFiles, this.profile)) {
-        const impDecl = impA.declarations.find((d) => !d.isPrivate && d.shortName === shortRaw);
-        if (impDecl) {
-          return {
-            name: impDecl.shortName,
-            filePath: impA.filePath,
-            treeId: '',
-            startLine: impDecl.startLine || 1,
-          };
-        }
-      }
-    }
-    return null;
+    const resolved = resolveWorkspaceDefinition({
+      source: src,
+      offset: caret,
+      filePath: this.filename,
+      profile: this.profile,
+      forest: this.getForest(),
+      spans: this.spans,
+      externalTheorems: this.externalTheorems,
+      workspaceFiles: this.getWorkspaceFiles(),
+      symbolIndex: this.symbolIndex,
+    });
+    if (!resolved || resolved.kind === 'import') return null;
+    return {
+      name: resolved.name,
+      filePath: resolved.filePath || '',
+      treeId: resolved.treeId || '',
+      startLine: resolved.startLine || 1,
+      column: resolved.column || 1,
+    };
   }
 
   _collectExternalSymbolRangesInWindow(sliceText, winStartOffset, tokens, firstTokIdx) {
@@ -2613,9 +2670,23 @@ export class SourceStudio {
 
     const { occRanges, occKind } = this._computeActiveOccurrenceRanges(src);
     this._syncActiveOccurrenceLines(occKind, occRanges);
-    this._lastFallbackOccSig = `${occKind}:${occRanges.map((r) => `${r.start}-${r.end}`).join(',')}`;
+    const bracketPair = this._computeBracketMatchPair(src);
+    const bracketSig = bracketPair ? `${bracketPair.openOffset}-${bracketPair.closeOffset}` : '';
+    this._lastFallbackOccSig = `${occKind}:${this._searchActiveIndex}:${bracketSig}:${occRanges.map((r) => `${r.start}-${r.end}`).join(',')}`;
+
+    const bracketSpans = bracketPair
+      ? [
+          { start: bracketPair.openOffset, end: bracketPair.openOffset + 1 },
+          { start: bracketPair.closeOffset, end: bracketPair.closeOffset + 1 },
+        ]
+      : [];
+    const activeSearchRange =
+      occKind === 'search' && this._searchActiveIndex >= 0 && this._searchActiveIndex < occRanges.length
+        ? occRanges[this._searchActiveIndex]
+        : null;
 
     const winOccs = occRanges.filter((o) => o.end > winStartOffset && o.start < winEndOffset);
+    const winBrackets = bracketSpans.filter((b) => b.end > winStartOffset && b.start < winEndOffset);
     const winDiags = diagRanges.filter((d) => d.end > winStartOffset && d.start < winEndOffset);
     const boundaries = new Set([0, textLen]);
     const addSpan = (absS, absE) => {
@@ -2631,6 +2702,7 @@ export class SourceStudio {
     for (const imp of importLinks) addSpan(imp.startOffset, imp.endOffset);
     for (const ext of extRanges) addSpan(ext.start, ext.end);
     for (const occ of winOccs) addSpan(occ.start, occ.end);
+    for (const br of winBrackets) addSpan(br.start, br.end);
     for (const dr of winDiags) addSpan(dr.start, dr.end);
 
     const sortedBounds = [...boundaries].sort((a, b) => a - b);
@@ -2652,6 +2724,10 @@ export class SourceStudio {
         importLinks.some((imp) => imp.startOffset < absSegEnd && imp.endOffset > absSegStart) ||
         extRanges.some((ext) => ext.start < absSegEnd && ext.end > absSegStart);
       const isOcc = winOccs.some((occ) => occ.start < absSegEnd && occ.end > absSegStart);
+      const isActiveSearch = Boolean(
+        activeSearchRange && activeSearchRange.start < absSegEnd && activeSearchRange.end > absSegStart,
+      );
+      const isBracket = winBrackets.some((br) => br.start < absSegEnd && br.end > absSegStart);
       let diagSev = '';
       for (const dr of winDiags) {
         if (dr.start < absSegEnd && dr.end > absSegStart) {
@@ -2664,7 +2740,7 @@ export class SourceStudio {
       }
 
       const textSlice = mirrorText.slice(segStart, segEnd);
-      if (!tok && !isLink && !isOcc && !diagSev) {
+      if (!tok && !isLink && !isOcc && !isBracket && !diagSev) {
         frag.append(textSlice);
         continue;
       }
@@ -2672,7 +2748,14 @@ export class SourceStudio {
       const classes = [];
       if (tok) classes.push(`syn-${tok.kind}`);
       if (isLink) classes.push('syn-import-link');
-      if (isOcc) classes.push(occKind === 'rename' ? 'syn-rename-target' : 'syn-occurrence');
+      if (isBracket) classes.push('syn-bracket-match');
+      if (isOcc) {
+        if (occKind === 'search') {
+          classes.push(isActiveSearch ? 'syn-search-current' : 'syn-search-match');
+        } else {
+          classes.push(occKind === 'rename' ? 'syn-rename-target' : 'syn-occurrence');
+        }
+      }
       if (diagSev === 'error') classes.push('diag-squiggle-err');
       else if (diagSev === 'warning') classes.push('diag-squiggle-warn');
       el.className = classes.join(' ');
@@ -2868,6 +2951,13 @@ export class SourceStudio {
       if (sev === 'error') cls += ' has-error';
       else if (sev === 'warning') cls += ' has-warning';
 
+      const diffKind = !sev ? this._gitDiffMarkers.get(line1) : undefined;
+      if (diffKind) {
+        if (row.dataset.gitDiff !== diffKind) row.dataset.gitDiff = diffKind;
+      } else if (row.dataset.gitDiff) {
+        delete row.dataset.gitDiff;
+      }
+
       if (row.className !== cls) row.className = cls;
       const lineStr = String(line1);
       if (row.dataset.line !== lineStr) {
@@ -2905,17 +2995,81 @@ export class SourceStudio {
     }
   }
 
+  setGitDiffMarkers(markersMap) {
+    this._gitDiffMarkers = markersMap instanceof Map ? markersMap : new Map();
+    if (this.isSourceVisible()) {
+      this._paintGutterWindow();
+    }
+  }
+
+  setSearchHighlights(ranges = [], activeIndex = -1) {
+    this._searchRanges = Array.isArray(ranges) ? ranges : [];
+    this._searchActiveIndex = typeof activeIndex === 'number' ? activeIndex : -1;
+    this._renderOccurrenceHighlights();
+  }
+
+  _getUnfilteredOutlineEntries(src = this.textarea?.value || '') {
+    if (
+      this._cachedOutlineSrc === src &&
+      this._cachedOutlineFile === this.filename &&
+      this._cachedOutlineSpans === this.spans
+    ) {
+      return this._cachedOutlineAllItems;
+    }
+    const items = collectOutlineItems({
+      source: src,
+      filePath: this.filename,
+      profile: this.profile,
+      spans: this.spans,
+      symbolIndex: this.symbolIndex,
+      query: '',
+    });
+    this._cachedOutlineFile = this.filename;
+    this._cachedOutlineSrc = src;
+    this._cachedOutlineSpans = this.spans;
+    this._cachedOutlineAllItems = items;
+    this._outlineListDirty = true;
+    return items;
+  }
+
+  _collectAllOutlineEntries() {
+    const all = this._getUnfilteredOutlineEntries();
+    const q = String(this._outlineQuery || '').trim().toLowerCase();
+    if (!q) return all;
+    return all.filter(
+      (it) =>
+        it.name.toLowerCase().includes(q) ||
+        it.declKind.toLowerCase().includes(q) ||
+        (it.statement && it.statement.toLowerCase().includes(q)),
+    );
+  }
+
+  _syncOutlineKeyboardSelectionDOM() {
+    if (!this.outlineListEl) return;
+    const rows = this.outlineListEl.querySelectorAll('[data-outline-idx]');
+    rows.forEach((row, idx) => {
+      if (idx === this._outlineSelectedIndex) {
+        row.setAttribute('aria-current', 'true');
+        row.scrollIntoView?.({ block: 'nearest' });
+      } else {
+        row.removeAttribute('aria-current');
+      }
+    });
+  }
+
   _flushOutlineListDOM() {
     if (!this.outlineListEl) return;
     const activeSpan = this._getActiveSpan();
     const activeId = activeSpan ? activeSpan.id : '';
+    const items = this._collectAllOutlineEntries();
+    this._outlineItems = items;
 
-    if (!this._outlineListDirty) {
+    if (!this._outlineListDirty && !this._outlineQuery) {
       if (this._renderedOutlineActiveId !== activeId) {
-        const items = this.outlineListEl.children;
-        for (let i = 0; i < items.length; i++) {
-          const btn = items[i];
-          if (btn.dataset.outlineTree === activeId && activeId) {
+        const children = this.outlineListEl.children;
+        for (let i = 0; i < children.length; i++) {
+          const btn = children[i];
+          if (btn.dataset?.outlineTree === activeId && activeId) {
             btn.setAttribute('aria-current', 'true');
           } else {
             btn.removeAttribute('aria-current');
@@ -2927,38 +3081,60 @@ export class SourceStudio {
     }
 
     const frag = document.createDocumentFragment();
-    for (const sp of this.spans) {
-      const btn = document.createElement('button');
-      btn.type = 'button';
-      btn.className = 'outline-pop-item';
-      btn.dataset.outlineTree = sp.id;
-      btn.dataset.outlineLine = String(sp.startLine);
-      if (activeId && sp.id === activeId) {
-        btn.setAttribute('aria-current', 'true');
-      }
+    if (items.length === 0) {
+      const empty = document.createElement('p');
+      empty.className = 'outline-empty-hint';
+      empty.textContent = this._outlineQuery ? 'No matching declarations' : 'No declarations in file';
+      frag.appendChild(empty);
+    } else {
+      items.forEach((it, idx) => {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'outline-pop-item';
+        btn.dataset.outlineIdx = String(idx);
+        btn.dataset.outlineTree = it.treeId || '';
+        btn.dataset.outlineLine = String(it.startLine);
+        const isCurrent = this._outlineQuery
+          ? idx === Math.max(0, this._outlineSelectedIndex)
+          : Boolean((activeId && it.treeId === activeId) || (!activeId && idx === this._outlineSelectedIndex));
+        if (isCurrent) {
+          btn.setAttribute('aria-current', 'true');
+        }
 
-      const left = document.createElement('span');
-      left.className = 'outline-item-main';
+        const left = document.createElement('span');
+        left.className = 'outline-item-main';
 
-      const dot = document.createElement('span');
-      dot.className = 'outline-status-dot';
-      dot.dataset.tone = sp.tone;
-      dot.setAttribute('aria-hidden', 'true');
+        const dot = document.createElement('span');
+        dot.className = 'outline-status-dot';
+        dot.dataset.tone = it.tone || 'decl';
+        dot.setAttribute('aria-hidden', 'true');
 
-      const name = document.createElement('span');
-      name.className = 'outline-item-name';
-      name.textContent = sp.name;
+        const kindBadge = document.createElement('span');
+        kindBadge.className = 'outline-kind-badge';
+        kindBadge.textContent = it.kind || it.declKind;
 
-      left.append(dot, name);
+        const name = document.createElement('span');
+        name.className = 'outline-item-name';
+        name.textContent = it.name;
 
-      const range = document.createElement('span');
-      range.className = 'outline-item-range';
-      range.textContent = sp.startLine === sp.endLine
-        ? `L${sp.startLine}`
-        : `L${sp.startLine}–${sp.endLine}`;
+        left.append(dot, kindBadge, name);
 
-      btn.append(left, range);
-      frag.appendChild(btn);
+        if (it.statement) {
+          const stmtEl = document.createElement('span');
+          stmtEl.className = 'outline-item-stmt';
+          stmtEl.textContent = `: ${it.statement}`;
+          left.appendChild(stmtEl);
+        }
+
+        const range = document.createElement('span');
+        range.className = 'outline-item-range';
+        range.textContent = it.startLine === it.endLine
+          ? `L${it.startLine}`
+          : `L${it.startLine}–${it.endLine}`;
+
+        btn.append(left, range);
+        frag.appendChild(btn);
+      });
     }
     this.outlineListEl.replaceChildren(frag);
     this._outlineListDirty = false;
@@ -2967,21 +3143,37 @@ export class SourceStudio {
 
   _renderOutlineUI() {
     if (!this.outlineBtn) return;
-    const count = this.spans.length;
+    const allItems = this._getUnfilteredOutlineEntries();
+    const count = allItems.length;
     if (count === 0) {
+      this._closeOutlinePopover();
       this.outlineBtn.hidden = true;
       return;
     }
     this.outlineBtn.hidden = false;
 
     const activeSpan = this._getActiveSpan();
+    let activeSym = activeSpan;
+    if (!activeSym && this.activeSourceLine > 0) {
+      for (let i = allItems.length - 1; i >= 0; i--) {
+        const it = allItems[i];
+        if (it.kind !== 'ns' && it.kind !== 'sec' && this.activeSourceLine >= it.startLine && this.activeSourceLine <= it.endLine) {
+          activeSym = it;
+          break;
+        }
+      }
+    }
     if (this.outlineDotEl) {
-      this.outlineDotEl.dataset.tone = activeSpan ? activeSpan.tone : 'idle';
+      this.outlineDotEl.dataset.tone = activeSym ? (activeSym.tone || 'decl') : 'idle';
     }
     if (this.outlineLabelEl) {
-      this.outlineLabelEl.textContent = activeSpan
-        ? `${activeSpan.name}`
-        : `${count} ${count === 1 ? 'theorem' : 'theorems'}`;
+      if (activeSym) {
+        this.outlineLabelEl.textContent = `${activeSym.name}`;
+      } else if (this.spans.length > 0 && this.spans.length === count) {
+        this.outlineLabelEl.textContent = `${count} ${count === 1 ? 'theorem' : 'theorems'}`;
+      } else {
+        this.outlineLabelEl.textContent = `${count} ${count === 1 ? 'symbol' : 'symbols'}`;
+      }
     }
 
     if (this.outlineListEl && this._isPopoverOpen(this.outlinePopover)) {
@@ -3068,6 +3260,12 @@ export class SourceStudio {
         occRanges: this._activeRenamePlan.primaryFileEdit.ranges,
       };
     }
+    if (this._searchRanges?.length > 0) {
+      return {
+        occKind: 'search',
+        occRanges: this._searchRanges,
+      };
+    }
     if (!this.textarea || typeof document === 'undefined' || document.activeElement !== this.textarea) {
       this._cachedOccSrc = null;
       this._cachedOccRanges = [];
@@ -3125,34 +3323,91 @@ export class SourceStudio {
     return changed;
   }
 
+  _computeBracketMatchPair(src) {
+    if (
+      !this.textarea ||
+      typeof document === 'undefined' ||
+      document.activeElement !== this.textarea ||
+      !src.length
+    ) {
+      return null;
+    }
+    const selStart = this.textarea.selectionStart ?? 0;
+    const selEnd = this.textarea.selectionEnd ?? selStart;
+    if (selStart !== selEnd) return null;
+    const analysis = this.symbolIndex.getFileAnalysis(this.filename, src, this.profile);
+    return findMatchingBracketOffsets(src, selStart, analysis.inertSpans);
+  }
+
   _renderOccurrenceHighlights(src = this.textarea?.value || '') {
     if (SUPPORTS_CUSTOM_HIGHLIGHTS && this._mirrorTextNode) {
       CSS.highlights.delete('pf-syn-occurrence');
       CSS.highlights.delete('pf-syn-rename-target');
+      CSS.highlights.delete('pf-syn-search-match');
+      CSS.highlights.delete('pf-syn-search-current');
+      CSS.highlights.delete('pf-syn-bracket-match');
+
       const { occKind, occRanges } = this._computeActiveOccurrenceRanges(src);
       const occLinesChanged = this._syncActiveOccurrenceLines(occKind, occRanges);
       const textLen = this._mirrorTextNode.length;
+      const winStart = this._winStartOffset;
+      const winEnd = this._winEndOffset;
+
+      const makeDomRange = (absS, absE) => {
+        if (absE <= winStart || absS >= winEnd || !textLen) return null;
+        const s = Math.max(0, Math.min(textLen, absS - winStart));
+        const e = Math.max(s, Math.min(textLen, absE - winStart));
+        if (e <= s) return null;
+        const rng = new Range();
+        rng.setStart(this._mirrorTextNode, s);
+        rng.setEnd(this._mirrorTextNode, e);
+        return rng;
+      };
+
+      const bracketPair = this._computeBracketMatchPair(src);
+      if (bracketPair) {
+        const bRanges = [
+          makeDomRange(bracketPair.openOffset, bracketPair.openOffset + 1),
+          makeDomRange(bracketPair.closeOffset, bracketPair.closeOffset + 1),
+        ].filter(Boolean);
+        if (bRanges.length > 0) {
+          const bHl = new Highlight(...bRanges);
+          bHl.priority = 2;
+          CSS.highlights.set('pf-syn-bracket-match', bHl);
+        }
+      }
+
       if (!textLen || !occRanges.length) {
         if (occLinesChanged && this.isSourceVisible()) this.minimap?.render();
         return;
       }
-      const winStart = this._winStartOffset;
-      const winEnd = this._winEndOffset;
-      const domRanges = [];
-      for (const r of occRanges) {
-        if (r.end <= winStart || r.start >= winEnd) continue;
-        const s = Math.max(0, Math.min(textLen, r.start - winStart));
-        const e = Math.max(s, Math.min(textLen, r.end - winStart));
-        if (e <= s) continue;
-        const rng = new Range();
-        rng.setStart(this._mirrorTextNode, s);
-        rng.setEnd(this._mirrorTextNode, e);
-        domRanges.push(rng);
-      }
-      if (domRanges.length) {
-        const hl = new Highlight(...domRanges);
-        hl.priority = occKind === 'rename' ? 2 : 1;
-        CSS.highlights.set(occKind === 'rename' ? 'pf-syn-rename-target' : 'pf-syn-occurrence', hl);
+
+      if (occKind === 'search') {
+        const matchRanges = [];
+        let activeRange = null;
+        occRanges.forEach((r, idx) => {
+          const dr = makeDomRange(r.start, r.end);
+          if (!dr) return;
+          if (idx === this._searchActiveIndex) activeRange = dr;
+          else matchRanges.push(dr);
+        });
+        if (matchRanges.length) {
+          const mHl = new Highlight(...matchRanges);
+          mHl.priority = 2;
+          CSS.highlights.set('pf-syn-search-match', mHl);
+        }
+        if (activeRange) {
+          const cHl = new Highlight(activeRange);
+          cHl.priority = 3;
+          CSS.highlights.set('pf-syn-search-current', cHl);
+        }
+      } else {
+        const domRanges = occRanges.map((r) => makeDomRange(r.start, r.end)).filter(Boolean);
+        if (domRanges.length) {
+          const hl = new Highlight(...domRanges);
+          hl.priority = occKind === 'rename' ? 2 : 1;
+          CSS.highlights.set(occKind === 'rename' ? 'pf-syn-rename-target' : 'pf-syn-occurrence', hl);
+        }
       }
       if (occLinesChanged && this.isSourceVisible()) {
         this.minimap?.render();
@@ -3163,7 +3418,9 @@ export class SourceStudio {
     if (!SUPPORTS_CUSTOM_HIGHLIGHTS && this.highlightPre) {
       const { occKind, occRanges } = this._computeActiveOccurrenceRanges(src);
       const occLinesChanged = this._syncActiveOccurrenceLines(occKind, occRanges);
-      const nextSig = `${occKind}:${occRanges.map((r) => `${r.start}-${r.end}`).join(',')}`;
+      const bracketPair = this._computeBracketMatchPair(src);
+      const bracketSig = bracketPair ? `${bracketPair.openOffset}-${bracketPair.closeOffset}` : '';
+      const nextSig = `${occKind}:${this._searchActiveIndex}:${bracketSig}:${occRanges.map((r) => `${r.start}-${r.end}`).join(',')}`;
       if (nextSig !== this._lastFallbackOccSig) {
         this._renderSyntaxAndDiagnostics();
       }
@@ -3236,8 +3493,189 @@ export class SourceStudio {
         if (this._isRenameOpen() && !this.renamePopover?.contains(e.target)) {
           this._closeRenamePopover({ restoreFocus: false });
         }
+        this._hideHoverPopover();
       });
     }
+
+    this._bindHoverEvents();
+  }
+
+  _clearHoverTimer() {
+    if (this._hoverTimer) {
+      clearTimeout(this._hoverTimer);
+      this._hoverTimer = 0;
+    }
+  }
+
+  _hideHoverPopover() {
+    this._clearHoverTimer();
+    this._hoverAnchorStart = -1;
+    this._hoverAnchorEnd = -1;
+    hidePopoverElement(this.hoverPopover);
+  }
+
+  _bindHoverEvents() {
+    if (!this.textarea || !this.hoverPopover) return;
+    this.textarea.addEventListener('pointermove', (e) => {
+      if (e.buttons !== 0 || this._isSuggestOpen() || this._isRenameOpen()) {
+        this._hideHoverPopover();
+        return;
+      }
+      const clientX = e.clientX;
+      const clientY = e.clientY;
+      this._clearHoverTimer();
+      this._hoverTimer = setTimeout(() => {
+        this._hoverTimer = 0;
+        this._evaluateHoverAtPoint(clientX, clientY);
+      }, 180);
+    });
+    for (const ev of ['pointerleave', 'pointerdown', 'keydown', 'blur', 'wheel', 'contextmenu']) {
+      this.textarea.addEventListener(ev, () => this._hideHoverPopover(), { passive: true });
+    }
+  }
+
+  _evaluateHoverAtPoint(clientX, clientY) {
+    if (!this.textarea || !this.hoverPopover || !this.isSourceVisible()) return;
+    if (
+      this._isSuggestOpen() ||
+      this._isRenameOpen() ||
+      this._isPopoverOpen(this.outlinePopover) ||
+      (typeof document !== 'undefined' &&
+        (document.querySelector('dialog[open]') ||
+          document.querySelector('.proof-popover:popover-open, .settings-popover:popover-open')))
+    ) {
+      this._hideHoverPopover();
+      return;
+    }
+    const src = this.textarea.value || '';
+    if (!src.length) {
+      this._hideHoverPopover();
+      return;
+    }
+    const hitOffset = this.offsetFromClientPoint(clientX, clientY);
+    const line1 = offsetToLine(this.lineStarts, hitOffset);
+    const lineEnd = line1 < this.lineStarts.length ? this.lineStarts[line1] - 1 : src.length;
+    if (hitOffset >= lineEnd) {
+      this._hideHoverPopover();
+      return;
+    }
+    // Reject hover in the blank right margin past the end of `line1`
+    const endAnchor = this._measureCaretViewportAnchor(lineEnd);
+    const maxRightPx = endAnchor.x + (this._cachedCharWidth || 10) * 1.5;
+    if (clientX > maxRightPx) {
+      this._hideHoverPopover();
+      return;
+    }
+
+    if (
+      this._isPopoverOpen(this.hoverPopover) &&
+      hitOffset >= this._hoverAnchorStart &&
+      hitOffset < this._hoverAnchorEnd
+    ) {
+      return;
+    }
+
+    const info = resolveHoverAtOffset({
+      source: src,
+      offset: hitOffset,
+      filePath: this.filename,
+      profile: this.profile,
+      forest: this.getForest(),
+      spans: this.spans,
+      externalTheorems: this.externalTheorems,
+      diagnostics: this.diagnostics,
+      workspaceFiles: this.getWorkspaceFiles(),
+      symbolIndex: this.symbolIndex,
+    });
+
+    if (!info || (!info.symbol && (!info.diagnostics || info.diagnostics.length === 0))) {
+      this._hideHoverPopover();
+      return;
+    }
+
+    this._hoverAnchorStart = info.range.start;
+    this._hoverAnchorEnd = info.range.end;
+    this._renderHoverDOM(info);
+    this.hoverPopover.scrollTop = 0;
+    const { x, y, lineHeight } = this._measureCaretViewportAnchor(info.range.start);
+    showAnchoredPopoverAtPoint(this.hoverPopover, this.caretAnchorEl, '--editor-caret-anchor', {
+      x,
+      y,
+      blockSize: lineHeight,
+      gap: 5,
+      fallbackWidth: 340,
+      fallbackHeight: 150,
+    });
+  }
+
+  _renderHoverDOM(info) {
+    if (!this.hoverPopover) return;
+    const frag = document.createDocumentFragment();
+
+    if (info.diagnostics?.length > 0) {
+      const dList = document.createElement('div');
+      dList.className = 'hover-diag-list';
+      for (const d of info.diagnostics) {
+        const row = document.createElement('div');
+        row.className = 'hover-diag-item';
+        const badge = document.createElement('span');
+        const sev = d.severity === 'error' ? 'error' : (d.severity === 'warning' ? 'warning' : 'info');
+        badge.className = `diag-badge sev-${sev}`;
+        badge.textContent = sev;
+        const txt = document.createElement('span');
+        txt.textContent = d.message;
+        row.append(badge, txt);
+        dList.appendChild(row);
+      }
+      frag.appendChild(dList);
+    }
+
+    if (info.symbol) {
+      const sBlock = document.createElement('div');
+      sBlock.className = 'hover-sym-block';
+
+      const head = document.createElement('div');
+      head.className = 'hover-sym-head';
+
+      const kindPill = document.createElement('span');
+      kindPill.className = 'editor-rename-badge';
+      kindPill.textContent = info.symbol.badge || 'SYMBOL';
+      head.appendChild(kindPill);
+
+      if (info.symbol.verdict) {
+        const vPill = document.createElement('span');
+        vPill.className = 'hover-verdict-pill';
+        vPill.dataset.verdict = info.symbol.verdict;
+        vPill.textContent =
+          info.symbol.verdict === 'axiomatic' && info.symbol.usedAxioms?.length
+            ? `axiomatic (${info.symbol.usedAxioms.join(', ')})`
+            : info.symbol.verdict;
+        head.appendChild(vPill);
+      }
+
+      if (info.symbol.originFile) {
+        const loc = document.createElement('span');
+        loc.textContent = info.symbol.defLine
+          ? `${info.symbol.originFile}:L${info.symbol.defLine}`
+          : info.symbol.originFile;
+        head.appendChild(loc);
+      } else if (info.symbol.defLine > 0) {
+        const loc = document.createElement('span');
+        loc.textContent = `L${info.symbol.defLine}`;
+        head.appendChild(loc);
+      }
+
+      const sig = document.createElement('pre');
+      sig.className = 'hover-sym-sig';
+      const code = document.createElement('code');
+      code.textContent = info.symbol.signature || info.symbol.name;
+      sig.appendChild(code);
+
+      sBlock.append(head, sig);
+      frag.appendChild(sBlock);
+    }
+
+    this.hoverPopover.replaceChildren(frag);
   }
 
   _isPopoverOpen(popEl) {

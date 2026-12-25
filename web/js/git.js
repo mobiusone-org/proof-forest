@@ -22,6 +22,7 @@ export class GitController {
     hideWorkspacePopover,
     onFileBadgesChanged,
     onGitStatusChanged,
+    onViewFileDiff,
     onBeforeNavigate,
   }) {
     this.ws = ws;
@@ -30,6 +31,7 @@ export class GitController {
     this.hideWorkspacePopover = hideWorkspacePopover || (() => {});
     this.onFileBadgesChanged = onFileBadgesChanged || (() => {});
     this.onGitStatusChanged = onGitStatusChanged || (() => {});
+    this.onViewFileDiff = onViewFileDiff || null;
     this.onBeforeNavigate = onBeforeNavigate || null;
 
     this.status = null;
@@ -203,6 +205,14 @@ export class GitController {
     });
 
     this.changesList?.addEventListener('click', (e) => {
+      const diffBtn = e.target.closest('[data-git-diff-file]');
+      if (diffBtn) {
+        const diffPath = diffBtn.dataset.gitDiffFile;
+        if (diffPath && typeof this.onViewFileDiff === 'function') {
+          this.onViewFileDiff(diffPath);
+        }
+        return;
+      }
       const btn = e.target.closest('[data-git-open-file]');
       if (!btn) return;
       const targetPath = btn.dataset.gitOpenFile;
@@ -447,7 +457,11 @@ export class GitController {
     if (st?.initialized && Array.isArray(st.files)) {
       for (const f of st.files) {
         const meta = KIND_BADGE[f.kind] || KIND_BADGE.modified;
-        this.fileStatusByPath.set(f.path, meta);
+        this.fileStatusByPath.set(f.path, {
+          ...meta,
+          kind: f.kind || 'modified',
+          origPath: f.origPath || '',
+        });
       }
     }
     this._renderDrawerPanel();
@@ -626,10 +640,15 @@ export class GitController {
         const nameEl = jumpTarget
           ? `<button type="button" class="git-change-file-btn" data-git-open-file="${escapeHTML(jumpTarget)}" title="Open ${escapeHTML(jumpTarget)}">${escapeHTML(f.path)}</button>`
           : `<span class="git-change-file-static" title="${escapeHTML(f.path)}">${escapeHTML(f.path)}</span>`;
+        const canDiff = Boolean(jumpTarget && f.kind !== 'deleted' && this.ws.current.files.has(jumpTarget));
+        const diffBtnEl = canDiff
+          ? `<button type="button" class="git-change-diff-btn" data-git-diff-file="${escapeHTML(jumpTarget)}" aria-label="View Git diff for ${escapeHTML(jumpTarget)}" title="View diff against HEAD">Diff</button>`
+          : '';
         return `
           <li class="git-change-item">
             <span class="git-status-pill" data-tone="${badge.tone}" title="${badge.label}">${badge.code}</span>
             ${nameEl}
+            ${diffBtnEl}
           </li>
         `;
       }).join('');

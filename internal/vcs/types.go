@@ -144,3 +144,11 @@ type SyncResult struct {
 	Summary string          `json:"summary"`
 	Status  *WorktreeStatus `json:"status,omitempty"`
 }
+
+type HeadFileResult struct {
+	Initialized bool   `json:"initialized"`
+	HeadCommit  string `json:"headCommit,omitempty"`
+	Path        string `json:"path"`
+	Exists      bool   `json:"exists"`
+	Content     string `json:"content,omitempty"`
+}

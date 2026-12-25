@@ -1201,3 +1201,52 @@ func TestSourceAutoSaveAndStaleIndicatorContracts(t *testing.T) {
 		}
 	}
 }
+
+func TestCodeViewNavigationSearchHoverAndGitDiffContracts(t *testing.T) {
+	indexHTML, err := fs.ReadFile(embeddedAssets, "web/index.html")
+	if err != nil {
+		t.Fatalf("read embedded index.html: %v", err)
+	}
+	htmlStr := string(indexHTML)
+	for _, snippet := range []string{
+		`id="btn-source-nav-back"`,
+		`id="btn-source-nav-forward"`,
+		`id="source-outline-filter"`,
+		`id="editor-find-bar"`,
+		`id="editor-hover-popover"`,
+		`id="code-palette-dialog"`,
+		`id="git-diff-dialog"`,
+	} {
+		if !strings.Contains(htmlStr, snippet) {
+			t.Fatalf("expected web/index.html to contain %s", snippet)
+		}
+	}
+
+	stylesCSS, err := fs.ReadFile(embeddedAssets, "web/styles.css")
+	if err != nil {
+		t.Fatalf("read embedded styles.css: %v", err)
+	}
+	cssStr := string(stylesCSS)
+	for _, snippet := range []string{
+		`[data-git-diff="added"]`,
+		`[data-git-diff="modified"]`,
+		`[data-git-diff="deleted"]::after`,
+		`::highlight(pf-syn-search-current)`,
+		`::highlight(pf-syn-bracket-match)`,
+		`.editor-hover-popover`,
+	} {
+		if !strings.Contains(cssStr, snippet) {
+			t.Fatalf("expected web/styles.css to contain %s", snippet)
+		}
+	}
+
+	for _, embeddedJS := range []string{
+		"web/js/diff.js",
+		"web/js/code-nav.js",
+	} {
+		raw, rErr := fs.ReadFile(embeddedAssets, embeddedJS)
+		if rErr != nil || len(raw) == 0 {
+			t.Fatalf("expected %s to be embedded in web assets: err=%v len=%d", embeddedJS, rErr, len(raw))
+		}
+	}
+}

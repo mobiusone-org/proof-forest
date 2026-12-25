@@ -275,3 +275,53 @@ func TestNetGuardRestrictHostsAndDNSRebindingPinning(t *testing.T) {
 		t.Fatalf("expected no TCP dial when SSRF IP detected, dialed %q", dialedAddr)
 	}
 }
+
+func TestReadHeadFileSubdirAndTrackedSymlinkGuard(t *testing.T) {
+	if !DetectGit() {
+		t.Skip("git binary not installed")
+	}
+
+	ctx := context.Background()
+	wsDir := t.TempDir()
+	eng := &Engine{AllowAmbientAuth: false}
+	if err := eng.Init(ctx, wsDir, InitOptions{SidecarTracked: true}); err != nil {
+		t.Fatalf("Init: %v", err)
+	}
+
+	// Unborn HEAD returns Initialized=true, Exists=false
+	unborn, err := eng.ReadHeadFile(ctx, wsDir, "Sub/Lemma.lean", 0)
+	if err != nil || !unborn.Initialized || unborn.Exists {
+		t.Fatalf("expected unborn HEAD Exists=false, got res=%+v err=%v", unborn, err)
+	}
+
+	if err := os.MkdirAll(filepath.Join(wsDir, "Sub"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	wantSrc := "theorem sub_ok : True := trivial\n"
+	if err := os.WriteFile(filepath.Join(wsDir, "Sub", "Lemma.lean"), []byte(wantSrc), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// Commit a regular nested file AND a 120000 symlink directly via git plumbing/CLI
+	if err := os.Symlink("Sub/Lemma.lean", filepath.Join(wsDir, "Link.lean")); err != nil {
+		t.Skipf("symlink creation unsupported: %v", err)
+	}
+	for _, cmdArgs := range [][]string{
+		{"add", "Sub/Lemma.lean", "Link.lean"},
+		{"-c", "user.name=Test", "-c", "user.email=test@example.edu", "commit", "-m", "init"},
+	} {
+		if _, gErr := eng.runGit(ctx, wsDir, ResolvedCredential{}, nil, cmdArgs...); gErr != nil {
+			t.Fatalf("git %v: %v", cmdArgs, gErr)
+		}
+	}
+	_ = os.Remove(filepath.Join(wsDir, "Link.lean"))
+
+	subRes, err := eng.ReadHeadFile(ctx, wsDir, "Sub/Lemma.lean", 0)
+	if err != nil || !subRes.Exists || subRes.Content != wantSrc || subRes.HeadCommit == "" {
+		t.Fatalf("expected Sub/Lemma.lean content=%q, got res=%+v err=%v", wantSrc, subRes, err)
+	}
+
+	linkRes, err := eng.ReadHeadFile(ctx, wsDir, "Link.lean", 0)
+	if err != nil || linkRes.Exists {
+		t.Fatalf("expected tracked 120000 symlink at HEAD to return Exists=false, got res=%+v err=%v", linkRes, err)
+	}
+}

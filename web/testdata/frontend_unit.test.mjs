@@ -484,3 +484,5 @@ describe('ExtensionHost.actions.prepareForNavigation and beforeunload guard', ()
     assert.equal(ws.shouldPreventBeforeUnload(), true);
   });
 });
+
+import './ide_and_diff.test.mjs';

@@ -559,3 +559,121 @@ func TestCustomVaultAndStoreErrorContextContracts(t *testing.T) {
 			customStore.seenCtxKeys, customVault.seenCtxKeys)
 	}
 }
+
+func TestGitHeadFileEndpointOwnerIsolationAndTraversalGuard(t *testing.T) {
+	if !vcs.DetectGit() {
+		t.Skip("git binary not installed")
+	}
+
+	rootFS, webSub := fixtureAssetsFS(t)
+	proxyAuth, err := NewAuthenticator(AuthConfig{Mode: AuthModeProxy})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	srv, err := NewWithWorkspaces(
+		rootFS,
+		t.TempDir(),
+		WithAuthenticator(proxyAuth),
+		WithStoreConfig(StoreConfig{SharedMode: true}),
+		WithProverAdapter(defaultMockAdapter()),
+		WithVCSConfig(VCSConfig{
+			AllowFileProtocol: true,
+			MasterKeyRaw:      "test-master-key",
+		}),
+	)
+	if err != nil {
+		t.Fatalf("NewWithWorkspaces: %v", err)
+	}
+	srv.AddAllowedHosts("proof.example.edu")
+	mux := http.NewServeMux()
+	srv.RegisterRoutes(mux, webSub)
+
+	recCreate := httptest.NewRecorder()
+	mux.ServeHTTP(recCreate, newProxyReq(t, http.MethodPost, "/api/workspaces", "alice@example.edu", map[string]string{
+		"title": "Alice Diff Workspace",
+	}))
+	if recCreate.Code != http.StatusCreated {
+		t.Fatalf("create workspace: %d %s", recCreate.Code, recCreate.Body.String())
+	}
+	var snap WorkspaceSnapshot
+	_ = json.Unmarshal(recCreate.Body.Bytes(), &snap)
+
+	committedSrc := "theorem head_base : True := trivial\n"
+	mux.ServeHTTP(httptest.NewRecorder(), newProxyReq(t, http.MethodPut, "/api/workspaces/"+snap.ID+"/files", "alice@example.edu", map[string]any{
+		"files": []map[string]any{
+			{"path": "Main.lean", "source": committedSrc},
+		},
+	}))
+
+	// Before git init: initialized=false, exists=false
+	recPreInit := httptest.NewRecorder()
+	mux.ServeHTTP(recPreInit, newProxyReq(t, http.MethodGet, "/api/workspaces/"+snap.ID+"/git/head-file?path=Main.lean", "alice@example.edu", nil))
+	if recPreInit.Code != http.StatusOK {
+		t.Fatalf("pre-init head-file: %d %s", recPreInit.Code, recPreInit.Body.String())
+	}
+	var preRes vcs.HeadFileResult
+	_ = json.Unmarshal(recPreInit.Body.Bytes(), &preRes)
+	if preRes.Initialized || preRes.Exists {
+		t.Fatalf("expected uninitialized result before git init, got %+v", preRes)
+	}
+
+	// Init Git (unborn HEAD -> initialized=true, exists=false)
+	mux.ServeHTTP(httptest.NewRecorder(), newProxyReq(t, http.MethodPost, "/api/workspaces/"+snap.ID+"/git/init", "alice@example.edu", map[string]any{}))
+	recUnborn := httptest.NewRecorder()
+	mux.ServeHTTP(recUnborn, newProxyReq(t, http.MethodGet, "/api/workspaces/"+snap.ID+"/git/head-file?path=Main.lean", "alice@example.edu", nil))
+	var unbornRes vcs.HeadFileResult
+	_ = json.Unmarshal(recUnborn.Body.Bytes(), &unbornRes)
+	if !unbornRes.Initialized || unbornRes.Exists {
+		t.Fatalf("expected unborn HEAD result (initialized=true, exists=false), got %+v", unbornRes)
+	}
+
+	// Commit baseline, then modify Main.lean and create untracked Extra.lean
+	mux.ServeHTTP(httptest.NewRecorder(), newProxyReq(t, http.MethodPost, "/api/workspaces/"+snap.ID+"/git/commit", "alice@example.edu", map[string]any{
+		"message": "Commit baseline",
+	}))
+	mux.ServeHTTP(httptest.NewRecorder(), newProxyReq(t, http.MethodPut, "/api/workspaces/"+snap.ID+"/files", "alice@example.edu", map[string]any{
+		"files": []map[string]any{
+			{"path": "Main.lean", "source": "theorem head_base : True := by trivial\n"},
+			{"path": "Extra.lean", "source": "theorem untracked_new : True := trivial\n"},
+		},
+	}))
+
+	recHead := httptest.NewRecorder()
+	mux.ServeHTTP(recHead, newProxyReq(t, http.MethodGet, "/api/workspaces/"+snap.ID+"/git/head-file?path=Main.lean", "alice@example.edu", nil))
+	if recHead.Code != http.StatusOK {
+		t.Fatalf("head-file Main.lean: %d %s", recHead.Code, recHead.Body.String())
+	}
+	var headRes vcs.HeadFileResult
+	_ = json.Unmarshal(recHead.Body.Bytes(), &headRes)
+	if !headRes.Initialized || !headRes.Exists || headRes.HeadCommit == "" || headRes.Content != committedSrc {
+		t.Fatalf("expected original committed HEAD content %q, got %+v", committedSrc, headRes)
+	}
+
+	recUntracked := httptest.NewRecorder()
+	mux.ServeHTTP(recUntracked, newProxyReq(t, http.MethodGet, "/api/workspaces/"+snap.ID+"/git/head-file?path=Extra.lean", "alice@example.edu", nil))
+	var untrackedRes vcs.HeadFileResult
+	_ = json.Unmarshal(recUntracked.Body.Bytes(), &untrackedRes)
+	if !untrackedRes.Initialized || untrackedRes.Exists || untrackedRes.HeadCommit == "" {
+		t.Fatalf("expected exists=false for untracked file with headCommit set, got %+v", untrackedRes)
+	}
+
+	// Reject traversal, .git, and non-proof metadata files with 400 Bad Request
+	for _, badPath := range []string{"", "../Main.lean", ".git/config", ".proof-forest-project.json"} {
+		recBad := httptest.NewRecorder()
+		mux.ServeHTTP(recBad, newProxyReq(t, http.MethodGet, "/api/workspaces/"+snap.ID+"/git/head-file?path="+badPath, "alice@example.edu", nil))
+		if recBad.Code != http.StatusBadRequest {
+			t.Fatalf("expected 400 for path=%q, got %d (%s)", badPath, recBad.Code, recBad.Body.String())
+		}
+	}
+
+	// Non-owner cannot inspect owner Git HEAD worktree blobs even when workspace is shared (`members`/`public`)
+	mux.ServeHTTP(httptest.NewRecorder(), newProxyReq(t, http.MethodPatch, "/api/workspaces/"+snap.ID, "alice@example.edu", map[string]string{
+		"visibility": VisibilityPublic,
+	}))
+	recBob := httptest.NewRecorder()
+	mux.ServeHTTP(recBob, newProxyReq(t, http.MethodGet, "/api/workspaces/"+snap.ID+"/git/head-file?path=Main.lean", "bob@example.edu", nil))
+	if recBob.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for non-owner head-file read, got %d (%s)", recBob.Code, recBob.Body.String())
+	}
+}

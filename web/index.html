@@ -923,17 +923,43 @@
               <svg class="ui-icon" width="13" height="13" aria-hidden="true"><use href="#ico-code"></use></svg>
               <span>Source</span>
             </span>
+            <div class="source-nav-btns" role="group" aria-label="Navigation history">
+              <button type="button" id="btn-source-nav-back" class="flat-btn compact icon-only-btn source-nav-btn" disabled aria-label="Navigate back" title="Navigate back (Ctrl + -)">
+                <svg class="ui-icon" width="12" height="12" aria-hidden="true"><use href="#ico-chevron-left"></use></svg>
+              </button>
+              <button type="button" id="btn-source-nav-forward" class="flat-btn compact icon-only-btn source-nav-btn" disabled aria-label="Navigate forward" title="Navigate forward (Ctrl + Shift + -)">
+                <svg class="ui-icon" width="12" height="12" aria-hidden="true"><use href="#ico-chevron-right"></use></svg>
+              </button>
+            </div>
             <span id="source-active-file" class="section-meta" hidden></span>
-            <button type="button" id="btn-source-outline" class="flat-btn compact source-outline-btn" popovertarget="source-outline-popover" hidden title="Jump to theorem declaration in current file">
+            <button type="button" id="btn-source-outline" class="flat-btn compact source-outline-btn" popovertarget="source-outline-popover" hidden title="Jump to declaration in current file (Cmd/Ctrl + Shift + O)">
               <span id="source-outline-dot" class="outline-status-dot" data-tone="proven" aria-hidden="true"></span>
               <span id="source-outline-label" class="source-outline-label">theorems</span>
               <svg class="ui-icon outline-caret" width="10" height="10" aria-hidden="true"><use href="#ico-chevron"></use></svg>
             </button>
-            <div id="source-outline-popover" popover="auto" class="settings-popover outline-popover" role="region" aria-label="Theorem declarations in current file">
+            <div id="source-outline-popover" popover="auto" class="settings-popover outline-popover" role="region" aria-label="Declarations in current file">
+              <search class="outline-search-bar">
+                <label for="source-outline-filter" class="visually-hidden">Filter declarations in current file</label>
+                <input
+                  type="search"
+                  id="source-outline-filter"
+                  class="flat-input compact-input code-input outline-filter-input"
+                  placeholder="Filter symbols…"
+                  spellcheck="false"
+                  autocapitalize="none"
+                  autocorrect="off"
+                >
+              </search>
               <div id="source-outline-list" class="outline-pop-list"></div>
             </div>
           </div>
           <div class="section-bar-right editor-bar-actions">
+            <button type="button" id="btn-source-find" class="flat-btn compact icon-only-btn" aria-label="Find and replace in current file" title="Find &amp; Replace in file (Cmd/Ctrl + F)">
+              <svg class="ui-icon" width="12" height="12" aria-hidden="true"><use href="#ico-search"></use></svg>
+            </button>
+            <button type="button" id="btn-code-palette" class="flat-btn compact icon-only-btn" aria-label="Quick Open and workspace search" title="Quick Open, Symbols &amp; Workspace Search (Cmd/Ctrl + P)">
+              <svg class="ui-icon" width="12" height="12" aria-hidden="true"><use href="#ico-files"></use></svg>
+            </button>
             <button type="button" id="btn-source-next-issue" class="flat-btn compact source-issue-btn" hidden title="Jump to next open goal or diagnostic (Alt + Down)">
               <span id="source-issue-label">1 open</span>
             </button>
@@ -943,6 +969,51 @@
             </button>
           </div>
         </div>
+
+        <search id="editor-find-bar" class="editor-find-bar" hidden aria-label="Find and replace in current file">
+          <div class="editor-find-row">
+            <button type="button" id="btn-find-toggle-replace" class="flat-btn compact icon-only-btn find-expand-btn" aria-expanded="false" aria-controls="editor-replace-row" aria-label="Toggle replace controls" title="Toggle Replace">
+              <svg class="ui-icon find-expand-caret" width="10" height="10" aria-hidden="true"><use href="#ico-chevron-right"></use></svg>
+            </button>
+            <label for="editor-find-input" class="visually-hidden">Find text in current file</label>
+            <input
+              type="search"
+              id="editor-find-input"
+              class="flat-input compact-input code-input editor-find-input"
+              placeholder="Find in file…"
+              spellcheck="false"
+              autocapitalize="none"
+              autocorrect="off"
+            >
+            <button type="button" id="btn-find-case" class="flat-btn compact find-opt-btn" aria-pressed="false" aria-label="Match case" title="Match Case">Aa</button>
+            <button type="button" id="btn-find-word" class="flat-btn compact find-opt-btn" aria-pressed="false" aria-label="Match whole word" title="Match Whole Word">ab</button>
+            <span id="editor-find-count" class="editor-find-count" aria-live="off">0 / 0</span>
+            <button type="button" id="btn-find-prev" class="flat-btn compact icon-only-btn" aria-label="Previous match" title="Previous Match (Shift + Enter)">
+              <svg class="ui-icon" width="11" height="11" aria-hidden="true"><use href="#ico-arrow-up"></use></svg>
+            </button>
+            <button type="button" id="btn-find-next" class="flat-btn compact icon-only-btn" aria-label="Next match" title="Next Match (Enter)">
+              <svg class="ui-icon" width="11" height="11" aria-hidden="true"><use href="#ico-arrow-down"></use></svg>
+            </button>
+            <button type="button" id="btn-find-close" class="flat-btn compact icon-only-btn" aria-label="Close find bar" title="Close (Esc)">
+              <svg class="ui-icon" width="11" height="11" aria-hidden="true"><use href="#ico-close"></use></svg>
+            </button>
+          </div>
+          <div id="editor-replace-row" class="editor-find-row editor-replace-row" hidden>
+            <span class="find-replace-spacer" aria-hidden="true"></span>
+            <label for="editor-replace-input" class="visually-hidden">Replacement text</label>
+            <input
+              type="text"
+              id="editor-replace-input"
+              class="flat-input compact-input code-input editor-find-input"
+              placeholder="Replace with…"
+              spellcheck="false"
+              autocapitalize="none"
+              autocorrect="off"
+            >
+            <button type="button" id="btn-replace-one" class="flat-btn compact">Replace</button>
+            <button type="button" id="btn-replace-all" class="flat-btn compact">All</button>
+          </div>
+        </search>
         <div class="editor-wrap" id="editor-wrap">
           <div id="line-gutter" class="line-gutter"></div>
           <div class="editor-code-stack">
@@ -1005,6 +1076,8 @@
             <div id="editor-rename-feedback" class="editor-rename-feedback" hidden></div>
           </form>
         </div>
+
+        <div id="editor-hover-popover" popover="manual" class="editor-ide-popover editor-hover-popover" role="tooltip"></div>
       </section>
     </main>
   </div>
@@ -1261,7 +1334,9 @@
             <div class="shortcut-row"><dt><kbd data-mod-kbd="alt">⌥</kbd> + <kbd>↓</kbd> / <kbd>↑</kbd></dt><dd>Jump to next / previous open goal or error</dd></div>
             <div class="shortcut-row"><dt><kbd>Ctrl</kbd> + <kbd>Space</kbd></dt><dd>Sequent-aware code completion</dd></div>
             <div class="shortcut-row"><dt><kbd>F2</kbd></dt><dd>Rename hypothesis or workspace theorem</dd></div>
-            <div class="shortcut-row"><dt><kbd>F12</kbd> / <kbd data-mod-kbd="mod-click">⌘+Click</kbd></dt><dd>Go to theorem definition or imported file</dd></div>
+            <div class="shortcut-row"><dt><kbd data-mod-kbd="mod">⌘</kbd> + <kbd>P</kbd> / <kbd data-mod-kbd="shift-p">⇧P</kbd> / <kbd data-mod-kbd="shift-f">⇧F</kbd></dt><dd>Quick Open file (<code>:line</code>), workspace symbols, or text search</dd></div>
+            <div class="shortcut-row"><dt><kbd data-mod-kbd="mod">⌘</kbd> + <kbd>F</kbd></dt><dd>Find &amp; replace in current file</dd></div>
+            <div class="shortcut-row"><dt><kbd>F12</kbd> / <kbd data-mod-kbd="mod-click">⌘+Click</kbd></dt><dd>Go to definition or imported file (<kbd data-mod-kbd="shift-f12">⇧F12</kbd> references)</dd></div>
             <div class="shortcut-row"><dt><kbd>Right-Click</kbd></dt><dd>Open source &amp; proof action menu (<kbd data-mod-kbd="shift-right-click">⇧Right-Click</kbd> browser menu)</dd></div>
             <div class="shortcut-row"><dt><kbd>Tab</kbd> / <kbd data-mod-kbd="shift-tab">⇧Tab</kbd></dt><dd>Indent / outdent lines (<kbd>Esc</kbd> unlocks focus Tab)</dd></div>
           </dl>
@@ -1669,6 +1744,83 @@
         <span id="ws-browser-summary" class="ws-browser-summary"></span>
         <button type="button" id="btn-ws-browser-more" class="flat-btn compact" hidden>Load more</button>
       </div>
+    </div>
+  </dialog>
+
+  <!-- Unified Quick Open, Workspace Symbol Search, Cross-File Text Search & References Modal -->
+  <dialog id="code-palette-dialog" class="code-palette-dialog" closedby="any" aria-labelledby="code-palette-title">
+    <div class="dialog-inner code-palette-inner">
+      <div class="dialog-head code-palette-head">
+        <h1 id="code-palette-title" class="code-palette-title">Quick Open</h1>
+        <div class="toolbar-segmented code-palette-tabs" role="group" aria-label="Search mode">
+          <button type="button" class="seg-btn" id="palette-tab-files" data-palette-mode="files" aria-pressed="true">Files</button>
+          <button type="button" class="seg-btn" id="palette-tab-symbols" data-palette-mode="symbols" aria-pressed="false">Symbols</button>
+          <button type="button" class="seg-btn" id="palette-tab-text" data-palette-mode="text" aria-pressed="false">Text</button>
+          <button type="button" class="seg-btn" id="palette-tab-refs" data-palette-mode="refs" aria-pressed="false" hidden>References</button>
+        </div>
+        <form method="dialog">
+          <button type="submit" value="close" class="flat-btn compact" aria-label="Close navigation palette">
+            <svg class="ui-icon" width="13" height="13" aria-hidden="true"><use href="#ico-close"></use></svg>
+            <span>Close</span>
+          </button>
+        </form>
+      </div>
+
+      <search class="code-palette-search-row">
+        <div class="code-palette-input-wrap">
+          <svg class="ui-icon code-palette-search-ico" width="13" height="13" aria-hidden="true"><use href="#ico-search"></use></svg>
+          <label for="code-palette-input" class="visually-hidden">Filter files, symbols, or search text</label>
+          <input
+            type="search"
+            id="code-palette-input"
+            class="flat-input code-input code-palette-input"
+            placeholder="Filter files by name, or type :line to jump…"
+            spellcheck="false"
+            autocapitalize="none"
+            autocorrect="off"
+            autofocus
+          >
+        </div>
+        <div id="code-palette-text-opts" class="code-palette-text-opts" hidden>
+          <button type="button" id="btn-palette-case" class="flat-btn compact find-opt-btn" aria-pressed="false" aria-label="Match case" title="Match Case">Aa</button>
+          <button type="button" id="btn-palette-word" class="flat-btn compact find-opt-btn" aria-pressed="false" aria-label="Match whole word" title="Match Whole Word">ab</button>
+        </div>
+      </search>
+
+      <div class="code-palette-body">
+        <ul id="code-palette-list" class="code-palette-list" role="list"></ul>
+        <p id="code-palette-empty" class="empty-hint code-palette-empty" hidden></p>
+      </div>
+
+      <div class="code-palette-foot">
+        <span id="code-palette-summary" class="code-palette-summary"></span>
+        <span class="code-palette-kbd-hint" aria-hidden="true"><kbd>↑↓</kbd> select · <kbd>↵</kbd> open · <kbd>Esc</kbd> close</span>
+      </div>
+    </div>
+  </dialog>
+
+  <!-- Read-Only Git HEAD Unified Diff Preview Modal -->
+  <dialog id="git-diff-dialog" class="git-diff-dialog" closedby="any" aria-labelledby="git-diff-title">
+    <div class="dialog-inner git-diff-inner">
+      <div class="dialog-head git-diff-head">
+        <div class="git-diff-title-group">
+          <h1 id="git-diff-title" class="git-diff-title">Git Diff</h1>
+          <span id="git-diff-stats" class="git-diff-stats"></span>
+        </div>
+        <div class="dialog-btn-row">
+          <button type="button" id="btn-git-diff-open-file" class="flat-btn compact">
+            <svg class="ui-icon" width="12" height="12" aria-hidden="true"><use href="#ico-goto"></use></svg>
+            <span>Open in Editor</span>
+          </button>
+          <form method="dialog">
+            <button type="submit" value="close" class="flat-btn compact" autofocus aria-label="Close diff preview">
+              <svg class="ui-icon" width="13" height="13" aria-hidden="true"><use href="#ico-close"></use></svg>
+              <span>Close</span>
+            </button>
+          </form>
+        </div>
+      </div>
+      <div id="git-diff-body" class="git-diff-body" role="region" aria-labelledby="git-diff-title" tabindex="0"></div>
     </div>
   </dialog>
 

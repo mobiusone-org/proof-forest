@@ -14,6 +14,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 )
 
 const (
@@ -1236,4 +1237,111 @@ func removeUntouchedStarterBeforeInitialPull(wsDir string) {
 	if strings.TrimSpace(string(raw)) == untouchedStarterPrefix {
 		_ = os.Remove(mainPath)
 	}
+}
+
+// ReadHeadFile reads the clean UTF-8 content of a tracked proof source file at `HEAD` without touching
+// the working tree, enforcing proof-extension filtering and `DefaultMaxGitProofSourceBytes` size bounds.
+func (e *Engine) ReadHeadFile(ctx context.Context, wsDir, rawPath string, maxBytes int64) (*HeadFileResult, error) {
+	t := strings.TrimSpace(strings.TrimLeft(filepath.ToSlash(rawPath), "/"))
+	if t == "" || strings.HasPrefix(t, "-") || strings.ContainsRune(t, 0) || strings.Contains(t, "..") || t == ".git" || strings.HasPrefix(t, ".git/") {
+		return nil, fmt.Errorf("invalid proof source path %q", rawPath)
+	}
+	for _, seg := range strings.Split(t, "/") {
+		if seg == "" || seg == "." || seg == ".." || seg == ".git" {
+			return nil, fmt.Errorf("invalid proof source path %q", rawPath)
+		}
+	}
+	if !e.hasProofExt(t) {
+		return nil, fmt.Errorf("unsupported proof source extension for %q", rawPath)
+	}
+
+	if !IsGitWorktree(wsDir) {
+		return &HeadFileResult{
+			Initialized: false,
+			Path:        t,
+			Exists:      false,
+		}, nil
+	}
+
+	headRes, hErr := e.runGit(ctx, wsDir, ResolvedCredential{}, nil, "rev-parse", "--verify", "--quiet", "--short=12", "HEAD")
+	if hErr != nil {
+		// Unborn HEAD (repository initialized with zero commits yet)
+		return &HeadFileResult{
+			Initialized: true,
+			Path:        t,
+			Exists:      false,
+		}, nil
+	}
+	headHash := strings.TrimSpace(headRes.stdout)
+
+	// Inspect mode, type, OID, and byte size in a single `ls-tree` call (rejecting symlinks `120000`, submodules, and trees).
+	lsRes, lErr := e.runGit(ctx, wsDir, ResolvedCredential{}, nil, "ls-tree", "-z", "-l", "--full-tree", "HEAD", "--", t)
+	if lErr != nil {
+		return &HeadFileResult{
+			Initialized: true,
+			HeadCommit:  headHash,
+			Path:        t,
+			Exists:      false,
+		}, nil
+	}
+	entry := strings.TrimSuffix(lsRes.stdout, "\x00")
+	if idx := strings.IndexByte(entry, 0); idx >= 0 {
+		entry = entry[:idx]
+	}
+	metaPart, entryPath, hasTab := strings.Cut(entry, "\t")
+	metaFields := strings.Fields(metaPart)
+	if !hasTab || entryPath != t || len(metaFields) != 4 {
+		return &HeadFileResult{
+			Initialized: true,
+			HeadCommit:  headHash,
+			Path:        t,
+			Exists:      false,
+		}, nil
+	}
+	mode, objType, blobOID, sizeStr := metaFields[0], metaFields[1], metaFields[2], metaFields[3]
+	if objType != "blob" || (mode != "100644" && mode != "100755") {
+		return &HeadFileResult{
+			Initialized: true,
+			HeadCommit:  headHash,
+			Path:        t,
+			Exists:      false,
+		}, nil
+	}
+	blobBytes, pErr := strconv.ParseInt(sizeStr, 10, 64)
+	if pErr != nil || blobBytes < 0 {
+		return nil, fmt.Errorf("invalid git blob size for %q", t)
+	}
+	limit := DefaultMaxGitProofSourceBytes
+	if maxBytes > 0 && maxBytes < limit {
+		limit = maxBytes
+	}
+	if blobBytes > limit {
+		return nil, ErrUnsafeWorktree
+	}
+
+	blobRes, bErr := e.runGit(ctx, wsDir, ResolvedCredential{}, nil, "cat-file", "blob", blobOID)
+	if bErr != nil {
+		return &HeadFileResult{
+			Initialized: true,
+			HeadCommit:  headHash,
+			Path:        t,
+			Exists:      false,
+		}, nil
+	}
+	if !utf8.ValidString(blobRes.stdout) {
+		return &HeadFileResult{
+			Initialized: true,
+			HeadCommit:  headHash,
+			Path:        t,
+			Exists:      false,
+		}, nil
+	}
+
+	return &HeadFileResult{
+		Initialized: true,
+		HeadCommit:  headHash,
+		Path:        t,
+		Exists:      true,
+		Content:     blobRes.stdout,
+	}, nil
 }

@@ -464,6 +464,7 @@ func (s *Server) RegisterRoutes(mux *http.ServeMux, webFS fs.FS) {
 	api("GET /api/workspaces/{ws}/export-zip", PolicyWorkspaceRead, s.handleExportWorkspaceZip)
 
 	api("GET /api/workspaces/{ws}/git/status", PolicyWorkspaceExecuteRead, s.handleWorkspaceGitStatus)
+	api("GET /api/workspaces/{ws}/git/head-file", PolicyWorkspaceOwner, s.handleWorkspaceGitHeadFile)
 	api("POST /api/workspaces/{ws}/git/init", PolicyWorkspaceOwner, s.handleWorkspaceGitInit)
 	api("POST /api/workspaces/{ws}/git/config", PolicyWorkspaceOwner, s.handleWorkspaceGitConfig)
 	api("POST /api/workspaces/{ws}/git/deploy-key", PolicyWorkspaceOwner, s.handleWorkspaceGitDeployKey)

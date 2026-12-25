@@ -67,7 +67,8 @@ Open `http://127.0.0.1:8420` in your browser.
 | **`Board` / `Code` (`⌘\`) · Fullscreen (`\`)** | Switch whiteboard-first / code-first view · Toggle fullscreen whiteboard (`E` / `B` toggle side panes) |
 | **`\to` + `Space` / `Tab`** | Expand Lean 4 math abbreviations in `Source`, `Inspector`, and dialogs (`?` opens full reference & Quick Tour) |
 | **Right-click in `Source`** | Open symbol navigation / rename, whiteboard focus, subgoal extraction / note, and clipboard menu (`⇧ + Right-click` opens browser menu) |
-| **`Ctrl + Space` · `F2` · `F12` / `⌘ + Click` in `Source`** | Context-aware completion · Scoped or cross-file rename · Jump to definition or imported file |
+| **`Ctrl + Space` · `F2` · `F12` / `⌘ + Click` (`⇧F12`) in `Source`** | Context-aware completion · Scoped or cross-file rename · Jump to definition / imported file (or list references) |
+| **`⌘P` (`⌘⇧P` / `⌘⇧F`) · `⌘F` in `Source`** | Quick Open file / `:line`, workspace symbols, or cross-file text search · In-file find & replace |
 | **`⌘/` · `Alt + ↑/↓` · `⌘↵` · `⌘S` in `Source`** | Toggle comment · Previous / next open goal or diagnostic · Elaborate · Save & elaborate |
 | **`⌘Z` / `⌘⇧Z`** | Undo / Redo proof steps and layout edits |
 

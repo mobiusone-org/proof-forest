@@ -258,6 +258,45 @@ func (s *Server) handleWorkspaceGitStatus(w http.ResponseWriter, r *http.Request
 	writeJSON(w, http.StatusOK, s.decorateGitStatusForPrincipal(r.Context(), wsID, p.UserID, canWrite, st))
 }
 
+func (s *Server) handleWorkspaceGitHeadFile(w http.ResponseWriter, r *http.Request) {
+	rawPath := strings.TrimSpace(r.URL.Query().Get("path"))
+	normPath, pErr := prover.NormalizeSourceWorkspacePath(rawPath)
+	if pErr != nil {
+		writeError(w, http.StatusBadRequest, pErr.Error())
+		return
+	}
+	gs, ok := s.gitStore()
+	if s.vcsEngine == nil || !ok {
+		writeJSON(w, http.StatusOK, &vcs.HeadFileResult{
+			Initialized: false,
+			Path:        normPath,
+			Exists:      false,
+		})
+		return
+	}
+	wsID := r.PathValue("ws")
+	var headFile *vcs.HeadFileResult
+	_, err := gs.InspectWorkspaceGit(r.Context(), wsID, func(wsDir string, _ WorkspaceMeta) (*vcs.WorktreeStatus, error) {
+		res, rErr := s.vcsEngine.ReadHeadFile(r.Context(), wsDir, normPath, s.vcsEngine.MaxWorkspaceBytes)
+		if rErr != nil {
+			return nil, rErr
+		}
+		if res != nil && res.Exists && res.Content != "" {
+			res.Content = prover.StripEmbeddedLayout(normPath, res.Content)
+		}
+		headFile = res
+		return &vcs.WorktreeStatus{}, nil
+	})
+	if err != nil {
+		writeVCSError(w, err)
+		return
+	}
+	if headFile == nil {
+		headFile = &vcs.HeadFileResult{Initialized: false, Path: normPath, Exists: false}
+	}
+	writeJSON(w, http.StatusOK, headFile)
+}
+
 func (s *Server) handleWorkspaceGitInit(w http.ResponseWriter, r *http.Request) {
 	gs, ok := s.gitStore()
 	if s.vcsEngine == nil || !ok {

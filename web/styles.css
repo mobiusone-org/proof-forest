@@ -3646,11 +3646,13 @@ hr.popover-sep {
 }
 
 [popover].outline-popover {
+  inline-size: min(calc(23.5rem * var(--ui-scale)), 90dvw);
+  min-inline-size: 0;
   max-inline-size: min(calc(25rem * var(--ui-scale)), 90dvw);
   max-block-size: min(calc(21rem * var(--ui-scale)), 62dvh);
-  overflow-y: auto;
-  padding: 5px;
-  gap: 2px;
+  overflow: hidden;
+  padding: 0;
+  gap: 0;
 }
 
 @supports (position-area: block-end) {
@@ -3667,6 +3669,11 @@ hr.popover-sep {
 }
 
 .outline-pop-list {
+  flex: 1 1 auto;
+  min-block-size: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 5px;
   display: flex;
   flex-direction: column;
   gap: 2px;
@@ -7972,9 +7979,8 @@ select.flat-input.compact-input.ws-browser-select {
 .ws-browser-body {
   display: flex;
   flex-direction: column;
-  flex: 1 1 auto;
-  min-block-size: 15rem;
-  max-block-size: 50dvh;
+  flex: 0 0 auto;
+  block-size: min(calc(22rem * var(--ui-scale)), 50dvh);
   overflow-y: auto;
   overscroll-behavior: contain;
   scrollbar-width: thin;
@@ -7992,6 +7998,10 @@ select.flat-input.compact-input.ws-browser-select {
   display: flex;
   flex-direction: column;
   gap: 5px;
+}
+
+.ws-browser-list:empty {
+  display: none;
 }
 
 .ws-browser-row {
@@ -8298,4 +8308,766 @@ select.flat-input.compact-input.ws-browser-select {
   border-block-start: 1px solid var(--border-subtle);
   font-size: var(--fs-xs);
   color: var(--text-muted);
+}
+
+/* ==========================================================================
+   Code View Navigation, Search, Hover, Expanded Outline & 2px Gutter Git Diff
+   ========================================================================== */
+
+.source-nav-btns {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.flat-btn.compact.icon-only-btn {
+  min-inline-size: calc(1.68rem * var(--ui-scale));
+  min-block-size: calc(1.68rem * var(--ui-scale));
+  padding: 0;
+  justify-content: center;
+}
+
+:is(.outline-filter-input, .editor-find-input, .code-palette-input) {
+  -webkit-appearance: none;
+  appearance: none;
+}
+
+:is(.outline-filter-input, .editor-find-input, .code-palette-input)::-webkit-search-decoration {
+  -webkit-appearance: none;
+}
+
+/* Subtle 2px Right-Edge Git Diff Gutter Indicator (0px extra gutter width, uses existing 2px border) */
+.gutter-line:not(.has-error):not(.has-warning)[data-git-diff="added"] {
+  border-inline-end-color: color-mix(in oklab, var(--mint) 78%, transparent);
+}
+
+.gutter-line:not(.has-error):not(.has-warning)[data-git-diff="modified"] {
+  border-inline-end-color: color-mix(in oklab, var(--sky) 84%, transparent);
+}
+
+.gutter-line:not(.has-error):not(.has-warning)[data-git-diff="deleted"]::after {
+  content: "";
+  position: absolute;
+  inset-block-start: -1px;
+  inset-inline-end: -2px;
+  inline-size: 5px;
+  block-size: 3px;
+  border-start-start-radius: 2px;
+  border-end-start-radius: 2px;
+  background: var(--danger);
+  pointer-events: none;
+}
+
+@media (forced-colors: active) {
+  .gutter-line:not(.has-error):not(.has-warning)[data-git-diff="added"],
+  .gutter-line:not(.has-error):not(.has-warning)[data-git-diff="modified"] {
+    border-inline-end-color: Highlight;
+  }
+  .gutter-line:not(.has-error):not(.has-warning)[data-git-diff="deleted"]::after {
+    background: Highlight;
+    forced-color-adjust: none;
+  }
+}
+
+/* Custom Highlight API & DOM Fallback: Search Hits & Matching Brackets */
+::highlight(pf-syn-search-match) {
+  background-color: color-mix(in oklab, var(--amber) 24%, transparent);
+}
+
+::highlight(pf-syn-search-current) {
+  background-color: color-mix(in oklab, var(--mint) 36%, transparent);
+  text-decoration: underline solid var(--mint);
+}
+
+::highlight(pf-syn-bracket-match) {
+  background-color: color-mix(in oklab, var(--sky) 26%, transparent);
+  text-decoration: underline solid var(--sky);
+}
+
+.syn-search-match {
+  background: color-mix(in oklab, var(--amber) 24%, transparent);
+  border-radius: 2px;
+}
+
+.syn-search-current {
+  background: color-mix(in oklab, var(--mint) 36%, transparent);
+  outline: 1px solid var(--mint);
+  border-radius: 2px;
+}
+
+.syn-bracket-match {
+  background: color-mix(in oklab, var(--sky) 26%, transparent);
+  border-radius: 2px;
+}
+
+/* Expanded Outline Popover Filter & Declaration Kind Badges */
+.outline-search-bar {
+  flex: none;
+  padding: 6px;
+  margin: 0;
+  background: var(--bg-surface);
+  border-block-end: 1px solid var(--border-subtle);
+}
+
+.flat-input.compact-input.outline-filter-input {
+  inline-size: 100%;
+  min-block-size: calc(1.78rem * var(--ui-scale));
+  font-size: var(--fs-xs);
+}
+
+.outline-status-dot[data-tone="decl"] {
+  background: var(--sky);
+  opacity: 0.72;
+}
+
+.outline-status-dot[data-tone="scope"] {
+  background: var(--text-muted);
+  opacity: 0.55;
+}
+
+.outline-kind-badge {
+  flex: none;
+  font-family: var(--font-mono);
+  font-size: calc(0.64rem * var(--ui-scale));
+  font-weight: 600;
+  text-transform: uppercase;
+  padding: 0 0.25rem;
+  border-radius: 3px;
+  background: var(--bg-hover);
+  color: var(--text-muted);
+}
+
+.outline-item-stmt {
+  font-family: var(--font-mono);
+  font-size: var(--fs-2xs);
+  color: var(--text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-inline-size: 13rem;
+}
+
+.outline-empty-hint {
+  margin: auto;
+  padding: 1.25rem 0.85rem;
+  text-align: center;
+  font-size: var(--fs-xs);
+  color: var(--text-muted);
+}
+
+/* Non-Modal Inline Editor Find & Replace Bar */
+.editor-find-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 5px 8px;
+  border-block-end: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
+}
+
+.editor-find-bar[hidden],
+.editor-replace-row[hidden] {
+  display: none;
+}
+
+.editor-find-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+
+.editor-find-bar .flat-input.compact-input.editor-find-input {
+  flex: 1 1 9rem;
+  min-inline-size: 6.5rem;
+  min-block-size: calc(1.72rem * var(--ui-scale));
+  padding-block: 0.16rem;
+  font-size: var(--fs-xs);
+}
+
+.editor-find-bar .flat-btn.compact:not(.icon-only-btn) {
+  min-block-size: calc(1.72rem * var(--ui-scale));
+}
+
+.editor-find-bar .flat-btn.compact.icon-only-btn {
+  min-inline-size: calc(1.72rem * var(--ui-scale));
+  min-block-size: calc(1.72rem * var(--ui-scale));
+}
+
+.find-opt-btn {
+  font-family: var(--font-mono);
+  font-size: var(--fs-2xs);
+  font-weight: 700;
+  padding-inline: 0.36rem;
+}
+
+.find-opt-btn[aria-pressed="true"] {
+  background: var(--mint-tint);
+  color: var(--mint);
+  border-color: color-mix(in oklab, var(--mint) 48%, var(--border-subtle));
+}
+
+.editor-find-count {
+  min-inline-size: 3.6rem;
+  text-align: center;
+  font-family: var(--font-mono);
+  font-size: var(--fs-2xs);
+  font-variant-numeric: tabular-nums;
+  color: var(--text-muted);
+}
+
+.editor-find-count[data-empty="true"] {
+  color: var(--danger);
+}
+
+.find-expand-btn[aria-expanded="true"] .find-expand-caret {
+  transform: rotate(90deg);
+}
+
+.find-replace-spacer {
+  inline-size: calc(1.72rem * var(--ui-scale));
+  flex: none;
+}
+
+/* Lightweight Zero-Server Hover Card */
+[popover].editor-hover-popover {
+  inline-size: max-content;
+  min-inline-size: min(calc(11rem * var(--ui-scale)), 88dvw);
+  max-inline-size: min(calc(28rem * var(--ui-scale)), 88dvw);
+  max-block-size: min(calc(15rem * var(--ui-scale)), 45dvh);
+  overflow-y: auto;
+  padding: 7px 9px;
+  pointer-events: none;
+  gap: 5px;
+}
+
+.hover-diag-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.hover-diag-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  font-size: var(--fs-xs);
+  line-height: 1.4;
+  color: var(--text-primary);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.hover-sym-block {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.hover-sym-block + .hover-diag-list,
+.hover-diag-list + .hover-sym-block {
+  padding-block-start: 5px;
+  border-block-start: 1px solid var(--border-subtle);
+}
+
+.hover-sym-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-size: var(--fs-2xs);
+  color: var(--text-muted);
+}
+
+.hover-sym-sig {
+  margin: 0;
+  font-family: var(--font-mono);
+  font-size: var(--fs-xs);
+  line-height: 1.45;
+  color: var(--text-primary);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.hover-verdict-pill {
+  font-family: var(--font-mono);
+  font-size: calc(0.65rem * var(--ui-scale));
+  font-weight: 700;
+  text-transform: uppercase;
+  padding: 0 0.3rem;
+  border-radius: 4px;
+}
+
+.hover-verdict-pill[data-verdict="verified"] {
+  background: var(--mint-tint);
+  color: var(--mint);
+}
+
+.hover-verdict-pill[data-verdict="incomplete"] {
+  background: var(--amber-tint);
+  color: var(--amber);
+}
+
+.hover-verdict-pill[data-verdict="axiomatic"] {
+  background: color-mix(in oklab, var(--axiomatic) 18%, transparent);
+  color: var(--axiomatic);
+}
+
+.hover-verdict-pill[data-verdict="error"] {
+  background: var(--danger-tint);
+  color: var(--danger);
+}
+
+/* Diagnostics Drawer Scope Header (Current File vs Workspace Problems) & File Tree Badges */
+.diag-drawer:has(> .diag-drawer-head) {
+  padding: 0;
+  gap: 0;
+}
+
+.diag-drawer-head {
+  position: sticky;
+  inset-block-start: 0;
+  z-index: 1;
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 5px 10px;
+  border-block-end: 1px solid var(--border-subtle);
+  background: var(--bg-elevated);
+}
+
+.diag-scope-tabs {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+}
+
+.diag-scope-btn {
+  padding: 1px 7px;
+  font-size: var(--fs-2xs);
+  border-radius: 4px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-muted);
+  cursor: pointer;
+}
+
+.diag-scope-btn[aria-pressed="true"] {
+  background: var(--bg-hover);
+  border-color: var(--border-subtle);
+  color: var(--text-primary);
+  font-weight: 600;
+}
+
+.diag-drawer-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.diag-drawer:has(> .diag-drawer-head) > .diag-drawer-list {
+  padding: 6px 10px;
+}
+
+.diag-drawer-list > .outline-empty-hint {
+  padding: 0.75rem 0.5rem;
+}
+
+.diag-file-tag {
+  flex: none;
+  font-family: var(--font-mono);
+  font-size: var(--fs-2xs);
+  color: var(--text-secondary);
+}
+
+.file-problem-pill {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0 0.24rem;
+  border-radius: 4px;
+  font-family: var(--font-mono);
+  font-size: calc(0.66rem * var(--ui-scale));
+  font-weight: 700;
+  line-height: 1.35;
+}
+
+.file-problem-pill[data-tone="error"] {
+  background: var(--danger-tint);
+  color: var(--danger);
+}
+
+.file-problem-pill[data-tone="open"] {
+  background: var(--amber-tint);
+  color: var(--amber);
+}
+
+/* Unified Navigation & Search Palette Dialog */
+dialog.code-palette-dialog:modal,
+dialog.code-palette-dialog[open] {
+  max-inline-size: min(calc(42rem * var(--ui-scale)), 94dvw);
+  inline-size: min(calc(42rem * var(--ui-scale)), 94dvw);
+  max-block-size: min(calc(33rem * var(--ui-scale)), 84dvh);
+  padding: 0;
+}
+
+.dialog-inner.code-palette-inner {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  max-block-size: min(calc(33rem * var(--ui-scale)), 84dvh);
+  padding: 14px 16px;
+  overflow: hidden;
+}
+
+.dialog-head.code-palette-head {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
+  align-items: center;
+  gap: 8px;
+}
+
+.dialog-head > .code-palette-title {
+  margin: 0;
+  font-size: var(--fs-md);
+  font-weight: 700;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.dialog-head.code-palette-head > form {
+  justify-self: end;
+}
+
+@media (max-width: 38em) {
+  .dialog-head.code-palette-head {
+    grid-template-columns: minmax(0, 1fr) auto;
+  }
+  .code-palette-tabs {
+    grid-column: 1 / -1;
+    justify-self: start;
+  }
+}
+
+.toolbar-segmented:not(.toolbar-island).code-palette-tabs > .seg-btn {
+  flex: 0 1 auto;
+  min-block-size: calc(1.8rem * var(--ui-scale));
+  padding: 0.2rem 0.65rem;
+  font-size: var(--fs-xs);
+  border-inline-start: 0;
+}
+
+.toolbar-segmented:not(.toolbar-island).code-palette-tabs > .seg-btn:not([hidden]) ~ .seg-btn:not([hidden]) {
+  border-inline-start: 1px solid var(--border-subtle);
+}
+
+.code-palette-search-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.code-palette-input-wrap {
+  position: relative;
+  flex: 1 1 auto;
+  min-inline-size: 0;
+  display: flex;
+  align-items: center;
+}
+
+.code-palette-search-ico {
+  position: absolute;
+  inset-inline-start: calc(0.62rem * var(--ui-scale));
+  inset-block-start: 50%;
+  translate: 0 -50%;
+  color: var(--text-muted);
+  pointer-events: none;
+  z-index: 1;
+}
+
+.flat-input.code-palette-input {
+  inline-size: 100%;
+  min-block-size: calc(2rem * var(--ui-scale));
+  padding-block: 0.25rem;
+  padding-inline: calc(1.95rem * var(--ui-scale)) 0.65rem;
+  font-size: var(--fs-sm);
+}
+
+.code-palette-text-opts {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.code-palette-text-opts > .flat-btn.compact {
+  min-inline-size: calc(2rem * var(--ui-scale));
+  min-block-size: calc(2rem * var(--ui-scale));
+  justify-content: center;
+}
+
+.code-palette-text-opts[hidden] {
+  display: none;
+}
+
+.code-palette-body {
+  display: flex;
+  flex-direction: column;
+  flex: 0 0 auto;
+  block-size: min(calc(19.5rem * var(--ui-scale)), 50dvh);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  border: 1px solid var(--border-subtle);
+  border-radius: 8px;
+  background: var(--bg-code);
+}
+
+.code-palette-list {
+  list-style: none;
+  margin: 0;
+  padding: 4px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.code-palette-list[hidden],
+.code-palette-list:empty {
+  display: none;
+}
+
+.code-palette-item-btn {
+  inline-size: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 6px 9px;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--text-primary);
+  text-align: left;
+  cursor: pointer;
+}
+
+.code-palette-item-btn:hover,
+.code-palette-item-btn[aria-current="true"] {
+  background: var(--bg-hover);
+}
+
+.code-palette-item-btn[aria-current="true"] {
+  outline: 1px solid color-mix(in oklab, var(--mint) 48%, var(--border-mid));
+  outline-offset: -1px;
+}
+
+.code-palette-item-main {
+  min-inline-size: 0;
+  flex: 1 1 auto;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+}
+
+.code-palette-item-label {
+  font-family: var(--font-mono);
+  font-size: var(--fs-xs);
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.code-palette-item-sub {
+  min-inline-size: 0;
+  flex: 1 1 auto;
+  font-family: var(--font-mono);
+  font-size: var(--fs-2xs);
+  color: var(--text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.code-palette-match-hl {
+  background: color-mix(in oklab, var(--mint) 28%, transparent);
+  color: var(--text-primary);
+  border-radius: 2px;
+  padding-inline: 1px;
+}
+
+.code-palette-item-loc {
+  flex: none;
+  font-family: var(--font-mono);
+  font-size: var(--fs-2xs);
+  color: var(--text-muted);
+}
+
+.code-palette-empty {
+  margin: auto;
+  padding: 2rem 1.25rem;
+  max-inline-size: 26rem;
+  text-align: center;
+  font-size: var(--fs-sm);
+}
+
+.code-palette-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: var(--fs-2xs);
+  color: var(--text-muted);
+}
+
+/* Read-Only Git HEAD Unified Diff Preview Modal & Git Panel Diff Trigger */
+.git-change-diff-btn {
+  flex: none;
+  padding: 1px 5px;
+  border-radius: 4px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-elevated);
+  font-family: var(--font-mono);
+  font-size: calc(0.64rem * var(--ui-scale));
+  color: var(--text-muted);
+  cursor: pointer;
+}
+
+.git-change-diff-btn:hover {
+  color: var(--text-primary);
+  border-color: var(--border-mid);
+}
+
+dialog.git-diff-dialog:modal,
+dialog.git-diff-dialog[open] {
+  max-inline-size: min(calc(52rem * var(--ui-scale)), 95dvw);
+  inline-size: min(calc(52rem * var(--ui-scale)), 95dvw);
+  max-block-size: min(calc(38rem * var(--ui-scale)), 86dvh);
+  padding: 0;
+}
+
+.dialog-inner.git-diff-inner {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  max-block-size: min(calc(38rem * var(--ui-scale)), 86dvh);
+  padding: 14px 16px;
+  overflow: hidden;
+}
+
+.git-diff-title-group {
+  flex: 1 1 auto;
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  min-inline-size: 0;
+}
+
+.dialog-head .git-diff-title {
+  margin: 0;
+  font-family: var(--font-mono);
+  font-size: var(--fs-md);
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.git-diff-stats {
+  flex: none;
+  font-family: var(--font-mono);
+  font-size: var(--fs-xs);
+  color: var(--text-muted);
+}
+
+.git-diff-stat-add {
+  color: var(--mint);
+  font-weight: 700;
+}
+
+.git-diff-stat-del {
+  color: var(--danger);
+  font-weight: 700;
+}
+
+.git-diff-body {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto;
+  min-block-size: min(calc(18rem * var(--ui-scale)), 52dvh);
+  max-block-size: 62dvh;
+  overflow: auto;
+  overscroll-behavior: contain;
+  border: 1px solid var(--border-subtle);
+  border-radius: 8px;
+  background: var(--bg-code);
+  font-family: var(--font-mono);
+  font-size: var(--fs-xs);
+  line-height: 1.45;
+}
+
+.git-diff-empty {
+  margin: auto;
+  padding: 2rem 1.25rem;
+  text-align: center;
+  font-size: var(--fs-sm);
+}
+
+.git-diff-hunk-hdr {
+  flex: none;
+  min-inline-size: 100%;
+  inline-size: max-content;
+  padding: 4px 10px;
+  background: var(--bg-elevated);
+  border-block: 1px solid var(--border-subtle);
+  color: var(--sky);
+  font-size: var(--fs-2xs);
+}
+
+.git-diff-hunk-hdr:first-child {
+  border-block-start: 0;
+}
+
+.git-diff-row {
+  flex: none;
+  min-inline-size: 100%;
+  inline-size: max-content;
+  display: grid;
+  grid-template-columns: 3.2ch 3.2ch 1.6ch 1fr;
+  gap: 6px;
+  padding: 1px 10px;
+  white-space: pre;
+}
+
+.git-diff-row[data-kind="add"] {
+  background: color-mix(in oklab, var(--mint) 13%, transparent);
+}
+
+.git-diff-row[data-kind="del"] {
+  background: color-mix(in oklab, var(--danger) 13%, transparent);
+}
+
+.git-diff-ln {
+  text-align: right;
+  color: var(--text-muted);
+  user-select: none;
+  font-variant-numeric: tabular-nums;
+}
+
+.git-diff-sigil {
+  user-select: none;
+  font-weight: 700;
+}
+
+.git-diff-row[data-kind="add"] .git-diff-sigil {
+  color: var(--mint);
+}
+
+.git-diff-row[data-kind="del"] .git-diff-sigil {
+  color: var(--danger);
 }

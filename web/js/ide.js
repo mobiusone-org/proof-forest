@@ -7,6 +7,7 @@ import {
   defaultIdentStart,
   resolveLanguageProfile,
   shortIdentName,
+  matchesTheoremName,
   pathToModuleName,
   scanInertToken,
   scanDottedIdentChain,
@@ -16,7 +17,7 @@ import {
 const MAX_COMPLETION_ITEMS = 12;
 const MAX_OCCURRENCE_FILE_LENGTH = 150_000;
 const MAX_OCCURRENCE_RANGES = 200;
-const MAX_SYMBOL_CACHE_ENTRIES = 64;
+const MAX_SYMBOL_CACHE_ENTRIES = 256;
 
 const BRACKET_PAIRS = new Map([
   ['(', ')'],
@@ -366,31 +367,106 @@ export function extractFileSymbols(source, filePath = 'Main.lean', profile = nul
     ? activeProfile.vocabulary.anonDeclStarter
     : (activeProfile.id === 'rocq' ? 'Goal' : 'example');
 
-  // Track namespace / Module scope by 1-based line
+  // Track namespace / Module & open scopes by 1-based line, plus outline landmarks
   const nsStack = [];
+  const rootOpenSet = [];
   const nsByLine = new Array(rawLines.length + 1).fill('');
+  const openByLine = new Array(rawLines.length + 1);
+  openByLine[0] = [];
+  const scopeLandmarks = [];
+
+  const collectActiveOpens = () => {
+    const out = [...rootOpenSet];
+    for (const f of nsStack) {
+      if (f.opens?.length) out.push(...f.opens);
+    }
+    return out;
+  };
+
   for (let idx = 0; idx < cleanLines.length; idx++) {
-    nsByLine[idx + 1] = nsStack
+    const line1 = idx + 1;
+    const curNsPrefix = nsStack
       .filter((f) => f.kind === 'ns' && f.name)
       .map((f) => f.name)
       .join('.');
+    nsByLine[line1] = curNsPrefix;
+    openByLine[line1] = collectActiveOpens();
+
     const trimmed = cleanLines[idx].trim();
     if (!trimmed) continue;
     const fields = trimmed.split(/\s+/);
     const head = fields[0];
     if ((head === 'namespace' || head === 'Module') && fields[1]) {
-      for (const seg of fields[1].replace(/\.$/, '').split('.')) {
-        if (seg) nsStack.push({ kind: 'ns', name: seg });
+      const cleanArg = fields[1].replace(/\.$/, '');
+      const segs = cleanArg.split('.').filter(Boolean);
+      const qualNs = curNsPrefix ? `${curNsPrefix}.${segs.join('.')}` : segs.join('.');
+      const landmark = segs.length > 0
+        ? {
+            declKind: head,
+            category: 'ns',
+            shortName: segs.join('.'),
+            qualifiedName: qualNs,
+            startLine: line1,
+            endLine: rawLines.length,
+          }
+        : null;
+      if (landmark) scopeLandmarks.push(landmark);
+      for (let sIdx = 0; sIdx < segs.length; sIdx++) {
+        nsStack.push({
+          kind: 'ns',
+          name: segs[sIdx],
+          opens: [],
+          landmark: sIdx === 0 ? landmark : null,
+        });
       }
     } else if (head === 'section' || head === 'Section') {
-      nsStack.push({ kind: 'sec', name: fields[1] || '' });
+      const secName = (fields[1] || '').replace(/\.$/, '');
+      const landmark = secName
+        ? {
+            declKind: head,
+            category: 'sec',
+            shortName: secName,
+            qualifiedName: curNsPrefix ? `${curNsPrefix}.${secName}` : secName,
+            startLine: line1,
+            endLine: rawLines.length,
+          }
+        : null;
+      if (landmark) scopeLandmarks.push(landmark);
+      nsStack.push({ kind: 'sec', name: secName, opens: [], landmark });
+    } else if (head === 'open' || head === 'Open') {
+      // Lean `open Foo Bar` / `open Foo (a b)` / `open scoped Foo`
+      const openTargetList = nsStack.length > 0 ? nsStack[nsStack.length - 1].opens : rootOpenSet;
+      for (let fi = 1; fi < fields.length; fi++) {
+        const tok = fields[fi];
+        if (tok === 'scoped' || tok === 'in') {
+          if (tok === 'in') break;
+          continue;
+        }
+        if (tok.startsWith('(') || tok.startsWith('[')) {
+          while (fi < fields.length && !fields[fi].endsWith(')') && !fields[fi].endsWith(']')) {
+            fi++;
+          }
+          continue;
+        }
+        const cleanOpen = tok.replace(/\.$/, '');
+        if (cleanOpen && /^[A-Za-z_α-ωΑ-Ω]/.test(cleanOpen) && !openTargetList.includes(cleanOpen)) {
+          openTargetList.push(cleanOpen);
+        }
+      }
+      openByLine[line1] = collectActiveOpens();
     } else if (head === 'end' || head === 'End') {
+      const popFrame = () => {
+        const popped = nsStack.pop();
+        if (popped?.landmark) {
+          popped.landmark.endLine = line1;
+        }
+      };
       if (!fields[1]) {
-        if (nsStack.length > 0) nsStack.pop();
+        if (nsStack.length > 0) popFrame();
       } else {
         const segs = fields[1].replace(/\.$/, '').split('.').filter(Boolean);
         for (let k = 0; k < segs.length && nsStack.length > 0; k++) {
-          nsStack.pop();
+          popFrame();
         }
       }
     }
@@ -624,6 +700,8 @@ export function extractFileSymbols(source, filePath = 'Main.lean', profile = nul
     identTokens,
     tokensByLine,
     nsByLine,
+    openByLine,
+    scopeLandmarks,
     declarations,
   };
 }
@@ -1284,6 +1362,74 @@ export function computeCompletions({
     return null;
   }
 
+  // 1b. Qualified dot-completion (`Namespace.` or `InductiveType.ctor`) across current & imported workspace files
+  if (prefixStart > lineStart && text[prefixStart - 1] === '.') {
+    let qEnd = prefixStart - 1;
+    let qStart = qEnd;
+    while (
+      qStart > lineStart &&
+      (isIdentPart(text[qStart - 1]) || text[qStart - 1] === '.')
+    ) {
+      qStart--;
+    }
+    const rawQual = text.slice(qStart, qEnd).replace(/^\.+|\.+$/g, '');
+    if (rawQual && isIdentStart(rawQual[0])) {
+      const importedAnalyses = symbolIndex.getImportedAnalyses(filePath, text, workspaceFiles, activeProfile);
+      const dotItems = new Map();
+      const addDotItem = (item) => {
+        const prev = dotItems.get(item.insertText);
+        if (!prev || item.score > prev.score) dotItems.set(item.insertText, item);
+      };
+      for (const srcA of [analysis, ...importedAnalyses]) {
+        const isSelf = srcA.filePath === filePath;
+        for (const d of srcA.declarations) {
+          if ((!isSelf && d.isPrivate) || !d.shortName) continue;
+          if (!isQualifierCompatibleWithDecl(rawQual, d)) continue;
+          const mScore = prefix ? scoreCandidateMatch(d.shortName, prefix) : 60;
+          if (prefix && mScore <= 0) continue;
+          addDotItem({
+            label: d.shortName,
+            insertText: d.shortName,
+            kind: d.category || 'def',
+            detail: d.statement || d.declKind,
+            recommended: false,
+            score: mScore + (isSelf ? 260 : 240),
+          });
+        }
+        // Also suggest nested child namespace segments (e.g. `Foo.` -> `Bar` when `Foo.Bar` exists)
+        for (const lm of srcA.scopeLandmarks || []) {
+          if (lm.category !== 'ns' || !lm.qualifiedName) continue;
+          const prefixDot = `${rawQual}.`;
+          if (!lm.qualifiedName.startsWith(prefixDot)) continue;
+          const nextSeg = lm.qualifiedName.slice(prefixDot.length).split('.')[0];
+          if (!nextSeg) continue;
+          const mScore = prefix ? scoreCandidateMatch(nextSeg, prefix) : 50;
+          if (prefix && mScore <= 0) continue;
+          addDotItem({
+            label: nextSeg,
+            insertText: nextSeg,
+            kind: 'mod',
+            detail: `namespace ${rawQual}.${nextSeg}`,
+            recommended: false,
+            score: mScore + 210,
+          });
+        }
+      }
+      const sortedDot = [...dotItems.values()].sort(
+        (a, b) => (b.score - a.score) || a.label.localeCompare(b.label),
+      );
+      if (sortedDot.length > 0) {
+        return {
+          replaceStart: prefixStart,
+          replaceEnd: caret,
+          prefix,
+          contextKind: 'dot',
+          items: sortedDot.slice(0, MAX_COMPLETION_ITEMS),
+        };
+      }
+    }
+  }
+
   // Detect proof tactic argument context before `prefixStart`
   const beforePrefixOnLine = text.slice(lineStart, prefixStart);
   const tacticArgMatch = TACTIC_ARG_CONTEXT_RE.exec(beforePrefixOnLine);
@@ -1640,10 +1786,34 @@ function findIdentTokenAtCaret(analysis, caretOffset) {
 
 function isQualifierCompatibleWithDecl(qualifierPrefix, declSym) {
   if (!qualifierPrefix) return true;
-  const qParts = qualifierPrefix.split('.').filter(Boolean);
+  const cleanQual = String(qualifierPrefix).replace(/^\.+|\.+$/g, '');
+  if (!cleanQual) return true;
+  const qParts = cleanQual.split('.').filter(Boolean);
   if (!qParts.length) return true;
-  const tailQual = qParts[qParts.length - 1];
 
+  // Multi-segment qualifier (e.g. `Foo.Bar` for `Foo.Bar.baz` or `Module.Type` for `ctor`):
+  // require contiguous suffix match against the declaration's namespace / module / parentType prefix.
+  const declPrefixes = [];
+  if (declSym.qualifiedName && declSym.qualifiedName.includes('.')) {
+    declPrefixes.push(declSym.qualifiedName.slice(0, declSym.qualifiedName.lastIndexOf('.')));
+  }
+  if (declSym.parentType) {
+    declPrefixes.push(declSym.parentType);
+    if (declSym.moduleName) declPrefixes.push(`${declSym.moduleName}.${declSym.parentType}`);
+  }
+  if (declSym.moduleName) {
+    declPrefixes.push(declSym.moduleName);
+  }
+  for (const dp of declPrefixes) {
+    if (dp === cleanQual || dp.endsWith(`.${cleanQual}`)) {
+      return true;
+    }
+  }
+  if (qParts.length > 1) {
+    return false;
+  }
+
+  const tailQual = qParts[0];
   const allowedChain = [];
   if (declSym.moduleName) allowedChain.push(...declSym.moduleName.split('.'));
   if (declSym.qualifiedName && declSym.qualifiedName.includes('.')) {
@@ -1651,14 +1821,42 @@ function isQualifierCompatibleWithDecl(qualifierPrefix, declSym) {
     allowedChain.push(...q.slice(0, -1));
   }
   if (declSym.parentType) allowedChain.push(declSym.parentType);
-  const allowedSet = new Set(allowedChain.filter(Boolean));
-  return allowedSet.has(tailQual);
+  return allowedChain.includes(tailQual);
+}
+
+function scoreDeclVisibilityAtLine(fileAnalysis, line1, d) {
+  const curNs = fileAnalysis.nsByLine?.[line1] || '';
+  const activeOpens = fileAnalysis.openByLine?.[line1] || [];
+  const qn = d.qualifiedName || d.shortName;
+  if (curNs && qn === `${curNs}.${d.shortName}`) return 100;
+  if (curNs && curNs.includes('.')) {
+    const parts = curNs.split('.');
+    for (let len = parts.length - 1; len >= 1; len--) {
+      if (qn === `${parts.slice(0, len).join('.')}.${d.shortName}`) return 90;
+    }
+  }
+  for (const opNs of activeOpens) {
+    if (qn === `${opNs}.${d.shortName}` || qn.endsWith(`.${opNs}.${d.shortName}`)) {
+      return 85;
+    }
+  }
+  if (qn === d.shortName) return 70;
+  return 10;
 }
 
 function collectDeclReferencesInFile(fileAnalysis, declSym, knownCtorOrDeclNames) {
   const ranges = [];
   const targetShort = declSym.shortName;
   if (!targetShort) return ranges;
+
+  const isSameDecl = (d) =>
+    d.filePath === declSym.filePath &&
+    d.startLine === declSym.startLine &&
+    (d.qualifiedName || d.shortName) === (declSym.qualifiedName || declSym.shortName);
+
+  const competingSameFileDecls = fileAnalysis.declarations.filter(
+    (d) => d.shortName === targetShort && !isSameDecl(d),
+  );
 
   // Precompute local shadowing ranges per declaration in `fileAnalysis`
   const shadowIntervals = [];
@@ -1680,6 +1878,10 @@ function collectDeclReferencesInFile(fileAnalysis, declSym, knownCtorOrDeclNames
   const isInsideImportHeader = (offset) =>
     importHeaderSpans.some((imp) => offset >= imp.startOffset && offset <= imp.endOffset);
 
+  const declHasNamespace =
+    declSym.category !== 'ctor' &&
+    Boolean(declSym.qualifiedName && declSym.qualifiedName !== declSym.shortName);
+
   for (const tok of fileAnalysis.identTokens) {
     if (tok.text !== targetShort) continue;
     if (isInsideImportHeader(tok.start)) continue;
@@ -1695,6 +1897,15 @@ function collectDeclReferencesInFile(fileAnalysis, declSym, knownCtorOrDeclNames
       continue;
     }
 
+    // Never match the defining header token of a different declaration with the same `shortName`
+    if (
+      competingSameFileDecls.some(
+        (od) => od.nameToken && tok.start === od.nameToken.start && tok.end === od.nameToken.end,
+      )
+    ) {
+      continue;
+    }
+
     if (tok.prevRawChar === '.') {
       if (!tok.isChainTail) continue;
       if (!isQualifierCompatibleWithDecl(tok.qualifierPrefix, declSym)) continue;
@@ -1703,6 +1914,19 @@ function collectDeclReferencesInFile(fileAnalysis, declSym, knownCtorOrDeclNames
     }
 
     if (isShadowed(tok.start)) continue;
+
+    const targetVis = scoreDeclVisibilityAtLine(fileAnalysis, tok.line, declSym);
+    if (declHasNamespace && targetVis < 70) {
+      // `declSym` is inside a namespace that is neither enclosing nor `open`ed on `tok.line`
+      continue;
+    }
+    if (
+      competingSameFileDecls.some(
+        (od) => scoreDeclVisibilityAtLine(fileAnalysis, tok.line, od) > targetVis,
+      )
+    ) {
+      continue;
+    }
     ranges.push({ start: tok.start, end: tok.end, line: tok.line, isDefinition: false });
   }
 
@@ -1743,23 +1967,72 @@ function resolveScopedSymbolAtToken(analysis, tok, importedAnalyses, knownCtorOr
     }
   }
 
+  const curNs = analysis.nsByLine?.[tok.line] || '';
+  const activeOpens = analysis.openByLine?.[tok.line] || [];
+
+  const pickBestDecl = (declList, qualifier = '') => {
+    let best = null;
+    let bestRank = -1;
+    for (const d of declList) {
+      if (d.shortName !== tok.text) continue;
+      if (qualifier && !isQualifierCompatibleWithDecl(qualifier, d)) continue;
+      let rank = 10;
+      const qn = d.qualifiedName || d.shortName;
+      if (qualifier) {
+        const cleanQ = qualifier.replace(/^\.+|\.+$/g, '');
+        if (qn === `${cleanQ}.${d.shortName}`) rank = 100;
+        else if (curNs && qn === `${curNs}.${cleanQ}.${d.shortName}`) rank = 95;
+        else if (qn.endsWith(`.${cleanQ}.${d.shortName}`)) rank = 85;
+        else if (d.parentType === cleanQ) rank = 80;
+        else rank = 50;
+      } else {
+        if (curNs && qn === `${curNs}.${d.shortName}`) {
+          rank = 100;
+        } else if (curNs && curNs.includes('.')) {
+          // Check parent namespace prefixes of `curNs` (e.g. `A.B` can see `A.foo`)
+          const parts = curNs.split('.');
+          for (let len = parts.length - 1; len >= 1; len--) {
+            if (qn === `${parts.slice(0, len).join('.')}.${d.shortName}`) {
+              rank = Math.max(rank, 90);
+              break;
+            }
+          }
+        }
+        if (rank < 85 && activeOpens.length > 0) {
+          for (const opNs of activeOpens) {
+            if (qn === `${opNs}.${d.shortName}` || qn.endsWith(`.${opNs}.${d.shortName}`)) {
+              rank = 85;
+              break;
+            }
+          }
+        }
+        if (rank < 70 && qn === d.shortName) {
+          rank = 70;
+        }
+      }
+      if (rank > bestRank) {
+        bestRank = rank;
+        best = d;
+      }
+    }
+    return best;
+  };
+
   let targetDecl = null;
   if (tok.prevRawChar === '.') {
     targetDecl =
-      analysis.declarations.find(
-        (d) => d.shortName === tok.text && isQualifierCompatibleWithDecl(tok.qualifierPrefix, d),
-      ) ||
-      importedAnalyses
-        .flatMap((a) => a.declarations.filter((d) => !d.isPrivate))
-        .find((d) => d.shortName === tok.text && isQualifierCompatibleWithDecl(tok.qualifierPrefix, d)) ||
-      null;
+      pickBestDecl(analysis.declarations, tok.qualifierPrefix) ||
+      pickBestDecl(
+        importedAnalyses.flatMap((a) => a.declarations.filter((d) => !d.isPrivate)),
+        tok.qualifierPrefix,
+      );
   } else {
     targetDecl =
-      analysis.declarations.find((d) => d.shortName === tok.text) ||
-      importedAnalyses
-        .flatMap((a) => a.declarations.filter((d) => !d.isPrivate))
-        .find((d) => d.shortName === tok.text) ||
-      null;
+      pickBestDecl(analysis.declarations, '') ||
+      pickBestDecl(
+        importedAnalyses.flatMap((a) => a.declarations.filter((d) => !d.isPrivate)),
+        '',
+      );
   }
 
   if (targetDecl) {
@@ -2345,5 +2618,1109 @@ export function computeSmartEnterEdit(source, selStart, selEnd, profile) {
     };
   }
 
+  return null;
+}
+
+// ============================================================================
+// Multi-File Navigation, Search, References, Problems, Hover & Import Rename
+// ============================================================================
+
+const REVERSE_BRACKET_PAIRS = new Map([
+  [')', '('],
+  ['}', '{'],
+  [']', '['],
+  ['⟩', '⟨'],
+]);
+
+function findIdentTokenStrictlyContaining(analysis, offset) {
+  if (offset < 0 || isOffsetInsideInertSpan(analysis.inertSpans, offset)) return null;
+  const toks = analysis.identTokens;
+  let lo = 0;
+  let hi = toks.length - 1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    const t = toks[mid];
+    if (offset < t.start) {
+      hi = mid - 1;
+    } else if (offset >= t.end) {
+      lo = mid + 1;
+    } else {
+      return t;
+    }
+  }
+  return null;
+}
+
+/**
+ * Finds the matching bracket pair `{ openOffset, closeOffset }` when `caretOffset` sits
+ * adjacent to `(`, `)`, `{`, `}`, `[`, `]`, `⟨`, or `⟩` outside comments and string literals.
+ */
+export function findMatchingBracketOffsets(source, caretOffset, inertSpans = []) {
+  const text = String(source || '');
+  if (!text.length) return null;
+  const caret = Math.max(0, Math.min(text.length, caretOffset ?? 0));
+
+  let anchor = -1;
+  if (
+    caret < text.length &&
+    (BRACKET_PAIRS.has(text[caret]) || REVERSE_BRACKET_PAIRS.has(text[caret])) &&
+    !isOffsetInsideInertSpan(inertSpans, caret)
+  ) {
+    anchor = caret;
+  } else if (
+    caret > 0 &&
+    (BRACKET_PAIRS.has(text[caret - 1]) || REVERSE_BRACKET_PAIRS.has(text[caret - 1])) &&
+    !isOffsetInsideInertSpan(inertSpans, caret - 1)
+  ) {
+    anchor = caret - 1;
+  }
+  if (anchor < 0) return null;
+
+  const ch = text[anchor];
+  const MAX_SCAN_DISTANCE = 12_000;
+
+  if (BRACKET_PAIRS.has(ch)) {
+    const wantClose = BRACKET_PAIRS.get(ch);
+    const limit = Math.min(text.length, anchor + MAX_SCAN_DISTANCE);
+    let depth = 1;
+    for (let i = anchor + 1; i < limit; i++) {
+      const c = text[i];
+      if (c !== ch && c !== wantClose) continue;
+      if (isOffsetInsideInertSpan(inertSpans, i)) continue;
+      if (c === ch) depth++;
+      else {
+        depth--;
+        if (depth === 0) return { openOffset: anchor, closeOffset: i };
+      }
+    }
+    return null;
+  }
+
+  const wantOpen = REVERSE_BRACKET_PAIRS.get(ch);
+  const minPos = Math.max(0, anchor - MAX_SCAN_DISTANCE);
+  let depth = 1;
+  for (let i = anchor - 1; i >= minPos; i--) {
+    const c = text[i];
+    if (c !== ch && c !== wantOpen) continue;
+    if (isOffsetInsideInertSpan(inertSpans, i)) continue;
+    if (c === ch) depth++;
+    else {
+      depth--;
+      if (depth === 0) return { openOffset: i, closeOffset: anchor };
+    }
+  }
+  return null;
+}
+
+/**
+ * Namespace-, `open`-, and local-scope-aware Go-to-Definition resolver across the active file
+ * and imported workspace modules.
+ */
+export function resolveWorkspaceDefinition({
+  source,
+  offset,
+  filePath = 'Main.lean',
+  profile = null,
+  forest = null,
+  spans = [],
+  externalTheorems = [],
+  workspaceFiles = null,
+  symbolIndex = new WorkspaceSymbolIndex(),
+}) {
+  const text = String(source || '');
+  if (!text.length) return null;
+  const activeProfile = profile || resolveLanguageProfile({ filename: filePath });
+  const analysis = symbolIndex.getFileAnalysis(filePath, text, activeProfile);
+
+  // 1. Check direct `import ModuleName` header jump
+  const pathSet = workspaceFiles ? new Set(workspaceFiles.keys()) : null;
+  const imports = activeProfile.parseImports(text, pathSet);
+  for (const imp of imports) {
+    if (imp.resolvedPath && offset >= imp.startOffset && offset <= imp.endOffset) {
+      return {
+        kind: 'import',
+        name: imp.moduleName,
+        filePath: imp.resolvedPath,
+        treeId: '',
+        startLine: 1,
+        column: 1,
+      };
+    }
+  }
+
+  const tok = findIdentTokenAtCaret(analysis, offset);
+  if (!tok) return null;
+
+  const importedAnalyses = symbolIndex.getImportedAnalyses(filePath, text, workspaceFiles, activeProfile);
+  const knownCtorOrDeclNames = buildKnownDeclNameSet(analysis, importedAnalyses, forest);
+  const resolved = resolveScopedSymbolAtToken(analysis, tok, importedAnalyses, knownCtorOrDeclNames);
+
+  // 2. Scoped local binding (`have h`, `intro h`, header binder, case arm variable)
+  if (resolved.kind === 'local' && resolved.bestLocal?.defToken) {
+    const defTok = resolved.bestLocal.defToken;
+    // If already standing on the binder's own defining token, don't self-jump silently
+    if (offset >= defTok.start && offset <= defTok.end) {
+      return null;
+    }
+    const defLine = defTok.line || offsetToLine(analysis.lineStarts, defTok.start);
+    const defCol = defTok.start - analysis.lineStarts[Math.max(0, defLine - 1)] + 1;
+    return {
+      kind: 'local',
+      name: resolved.bestLocal.name,
+      filePath: '',
+      treeId: '',
+      startLine: defLine,
+      column: Math.max(1, defCol),
+    };
+  }
+
+  // 3. Workspace declaration / theorem / inductive / constructor (same-file or imported)
+  if (resolved.kind === 'decl' && resolved.targetDecl) {
+    const d = resolved.targetDecl;
+    const isSameFile = d.filePath === filePath;
+    let treeId = '';
+    if (isSameFile) {
+      const matchingSpan = spans.find(
+        (sp) =>
+          sp.startLine === d.startLine ||
+          sp.name === d.qualifiedName ||
+          matchesTheoremName(sp.name, d.shortName),
+      );
+      if (matchingSpan) treeId = matchingSpan.id;
+    }
+    const defTok = d.nameToken;
+    const targetAnalysis = isSameFile
+      ? analysis
+      : importedAnalyses.find((a) => a.filePath === d.filePath);
+    const startLine = d.declKeywordLine || d.startLine || 1;
+    const col = defTok && targetAnalysis
+      ? Math.max(1, defTok.start - (targetAnalysis.lineStarts[Math.max(0, (defTok.line || startLine) - 1)] || 0) + 1)
+      : 1;
+    return {
+      kind: 'decl',
+      name: d.qualifiedName || d.shortName,
+      filePath: isSameFile ? '' : d.filePath,
+      treeId,
+      startLine,
+      column: col,
+    };
+  }
+
+  // 4. Fallback to kernel-provided `externalTheorems` / `spans` when `workspaceFiles` map is partial
+  const rawChain = tok.fullChain || tok.text;
+  for (const ext of externalTheorems || []) {
+    if (
+      ext.name === rawChain ||
+      matchesTheoremName(ext.name, rawChain) ||
+      (ext.shortName && ext.shortName === tok.text && tok.prevRawChar !== '.')
+    ) {
+      return {
+        kind: 'decl',
+        name: ext.name,
+        filePath: ext.filePath,
+        treeId: '',
+        startLine: ext.startLine || 1,
+        column: 1,
+      };
+    }
+  }
+  for (const sp of spans || []) {
+    if (sp.name === rawChain || matchesTheoremName(sp.name, rawChain)) {
+      return {
+        kind: 'decl',
+        name: sp.name,
+        filePath: '',
+        treeId: sp.id,
+        startLine: sp.startLine || 1,
+        column: 1,
+      };
+    }
+  }
+
+  return null;
+}
+
+/**
+ * Collects all scoped references to the symbol under `caretOffset` (either local within the
+ * enclosing proof block or declaration-wide across the defining file and importing files).
+ */
+export function collectSymbolReferences({
+  source,
+  caretOffset,
+  filePath = 'Main.lean',
+  profile = null,
+  forest = null,
+  workspaceFiles = null,
+  symbolIndex = new WorkspaceSymbolIndex(),
+}) {
+  const text = String(source || '');
+  const activeProfile = profile || resolveLanguageProfile({ filename: filePath });
+  const analysis = symbolIndex.getFileAnalysis(filePath, text, activeProfile);
+  const tok = findIdentTokenAtCaret(analysis, caretOffset);
+  if (!tok) return { found: false, items: [] };
+
+  const importedAnalyses = symbolIndex.getImportedAnalyses(filePath, text, workspaceFiles, activeProfile);
+  const knownCtorOrDeclNames = buildKnownDeclNameSet(analysis, importedAnalyses, forest);
+  const resolved = resolveScopedSymbolAtToken(analysis, tok, importedAnalyses, knownCtorOrDeclNames);
+
+  const buildItem = (fileA, rng, isDef = false) => {
+    const line1 = rng.line || offsetToLine(fileA.lineStarts, rng.start);
+    const lineStart = fileA.lineStarts[Math.max(0, line1 - 1)] || 0;
+    const rawLine = fileA.rawLines[Math.max(0, line1 - 1)] || '';
+    return {
+      filePath: fileA.filePath,
+      line: line1,
+      column: Math.max(1, rng.start - lineStart + 1),
+      startOffset: rng.start,
+      endOffset: rng.end,
+      lineText: rawLine.trim(),
+      isDefinition: Boolean(isDef || rng.isDefinition),
+    };
+  };
+
+  if (resolved.kind === 'local') {
+    const defStart = resolved.bestLocal.defToken?.start ?? -1;
+    const items = resolved.localRanges.map((r) =>
+      buildItem(analysis, r, r.start === defStart),
+    );
+    return {
+      found: true,
+      scopeKind: 'local',
+      badge: 'LOCAL',
+      symbolName: resolved.bestLocal.name,
+      qualifiedName: resolved.bestLocal.name,
+      definingFilePath: filePath,
+      items,
+    };
+  }
+
+  if (resolved.kind === 'decl') {
+    const { targetDecl } = resolved;
+    const getSrc = (p) => {
+      if (p === filePath) return text;
+      const rec = workspaceFiles?.get(p);
+      return typeof rec === 'string' ? rec : (rec?.source ?? '');
+    };
+    const defAnalysis = targetDecl.filePath === filePath
+      ? analysis
+      : symbolIndex.getFileAnalysis(targetDecl.filePath, getSrc(targetDecl.filePath));
+    const importingAnalyses = !targetDecl.isPrivate
+      ? symbolIndex.getImportingAnalyses(targetDecl.filePath, filePath, text, workspaceFiles)
+      : [];
+
+    const items = [];
+    for (const r of collectDeclReferencesInFile(defAnalysis, targetDecl, knownCtorOrDeclNames)) {
+      items.push(buildItem(defAnalysis, r, r.isDefinition));
+    }
+    for (const impA of importingAnalyses) {
+      for (const r of collectDeclReferencesInFile(impA, targetDecl, knownCtorOrDeclNames)) {
+        items.push(buildItem(impA, r, false));
+      }
+    }
+    const badgeMap = { thm: 'THEOREM', def: 'DEF', ind: 'TYPE', ctor: 'CTOR', axm: 'AXIOM' };
+    return {
+      found: true,
+      scopeKind: 'decl',
+      badge: badgeMap[targetDecl.category] || 'DECL',
+      symbolName: targetDecl.shortName,
+      qualifiedName: targetDecl.qualifiedName || targetDecl.shortName,
+      definingFilePath: targetDecl.filePath,
+      items,
+    };
+  }
+
+  return { found: false, items: [] };
+}
+
+/**
+ * Merges kernel-elaborated proof `spans` with lexical `extractFileSymbols` declarations
+ * (`def`, `inductive`, `structure`, `axiom`, `namespace`, `section`) for the file outline popover,
+ * optionally filtered by `query`.
+ */
+export function collectOutlineItems({
+  source,
+  filePath = 'Main.lean',
+  profile = null,
+  spans = [],
+  symbolIndex = new WorkspaceSymbolIndex(),
+  query = '',
+}) {
+  const text = String(source || '');
+  const activeProfile = profile || resolveLanguageProfile({ filename: filePath });
+  const analysis = symbolIndex.getFileAnalysis(filePath, text, activeProfile);
+
+  const spanByStartLine = new Map();
+  const spanByShortName = new Map();
+  for (const sp of spans || []) {
+    spanByStartLine.set(sp.startLine, sp);
+    if (sp.name) spanByShortName.set(shortIdentName(sp.name), sp);
+  }
+
+  const items = [];
+  const claimedSpanIds = new Set();
+
+  for (const lm of analysis.scopeLandmarks || []) {
+    items.push({
+      id: '',
+      treeId: '',
+      kind: lm.category, // 'ns' | 'sec'
+      declKind: lm.declKind,
+      name: lm.shortName,
+      qualifiedName: lm.qualifiedName || lm.shortName,
+      statement: '',
+      tone: 'scope',
+      startLine: lm.startLine,
+      endLine: lm.endLine,
+    });
+  }
+
+  for (const d of analysis.declarations) {
+    if (d.category === 'ctor') continue;
+    const matchedSpan =
+      spanByStartLine.get(d.startLine) ||
+      spanByStartLine.get(d.declKeywordLine) ||
+      (d.shortName ? spanByShortName.get(d.shortName) : null) ||
+      null;
+    if (matchedSpan) claimedSpanIds.add(matchedSpan.id);
+
+    const displayName = d.qualifiedName || d.shortName || matchedSpan?.name || d.declKind;
+    items.push({
+      id: matchedSpan ? matchedSpan.id : '',
+      treeId: matchedSpan ? matchedSpan.id : '',
+      kind: d.category || 'def',
+      declKind: d.declKind,
+      name: displayName,
+      qualifiedName: displayName,
+      statement: matchedSpan?.statement || d.statement || '',
+      tone: matchedSpan ? matchedSpan.tone : 'decl',
+      startLine: matchedSpan ? matchedSpan.startLine : d.startLine,
+      endLine: matchedSpan ? matchedSpan.endLine : d.endLine,
+    });
+  }
+
+  // Include any kernel spans not matched above (e.g. anonymous `example` blocks)
+  for (const sp of spans || []) {
+    if (claimedSpanIds.has(sp.id)) continue;
+    items.push({
+      id: sp.id,
+      treeId: sp.id,
+      kind: 'thm',
+      declKind: sp.declKind || 'theorem',
+      name: sp.name,
+      qualifiedName: sp.name,
+      statement: sp.statement || '',
+      tone: sp.tone || 'idle',
+      startLine: sp.startLine,
+      endLine: sp.endLine,
+    });
+  }
+
+  items.sort((a, b) => (a.startLine - b.startLine) || ((a.kind === 'ns' ? -1 : 0) - (b.kind === 'ns' ? -1 : 0)));
+
+  const q = String(query || '').trim().toLowerCase();
+  if (!q) return items;
+  return items.filter(
+    (it) =>
+      it.name.toLowerCase().includes(q) ||
+      it.declKind.toLowerCase().includes(q) ||
+      (it.statement && it.statement.toLowerCase().includes(q)),
+  );
+}
+
+/**
+ * Fast in-file substring / whole-word search returning 1-based `{ start, end, line, column }` matches.
+ */
+export function findInText(
+  source,
+  query,
+  { caseSensitive = false, wholeWord = false, maxMatches = 2_000, profile = null } = {},
+) {
+  const text = String(source || '');
+  const needleRaw = String(query || '');
+  if (!text.length || !needleRaw.length) return [];
+
+  const haystack = caseSensitive ? text : text.toLowerCase();
+  const needle = caseSensitive ? needleRaw : needleRaw.toLowerCase();
+  const lineStarts = buildLineStartOffsets(text);
+  const isWordChar = profile?.isIdentPart || ((ch) => /[A-Za-z0-9_'?!₀-₉ₐ-ₜ⁰-⁹α-ωΑ-Ω]/.test(ch));
+
+  const matches = [];
+  let pos = 0;
+  while (pos <= haystack.length - needle.length && matches.length < maxMatches) {
+    const idx = haystack.indexOf(needle, pos);
+    if (idx < 0) break;
+    const end = idx + needle.length;
+    let ok = true;
+    if (wholeWord) {
+      if (idx > 0 && isWordChar(text[idx - 1])) ok = false;
+      if (end < text.length && isWordChar(text[end])) ok = false;
+    }
+    if (ok) {
+      const line = offsetToLine(lineStarts, idx);
+      const col = idx - lineStarts[Math.max(0, line - 1)] + 1;
+      matches.push({ start: idx, end, line, column: col });
+      pos = Math.max(idx + 1, end);
+    } else {
+      pos = idx + 1;
+    }
+  }
+  return matches;
+}
+
+/**
+ * Searches across all workspace files in memory (`filesMap`), placing `activePath` first.
+ */
+export function searchWorkspaceText({
+  filesMap,
+  activePath = '',
+  activeSource = null,
+  query = '',
+  caseSensitive = false,
+  wholeWord = false,
+  maxResults = 250,
+}) {
+  const needle = String(query || '');
+  if (!filesMap || !needle.length) {
+    return { totalMatches: 0, truncated: false, items: [] };
+  }
+
+  const paths = [...filesMap.keys()].sort((a, b) => {
+    if (a === activePath) return -1;
+    if (b === activePath) return 1;
+    return a.localeCompare(b);
+  });
+
+  const items = [];
+  let totalMatches = 0;
+  let truncated = false;
+
+  for (const filePath of paths) {
+    const rec = filesMap.get(filePath);
+    const src = filePath === activePath && typeof activeSource === 'string'
+      ? activeSource
+      : (typeof rec === 'string' ? rec : (rec?.source ?? ''));
+    if (!src) continue;
+    const prof = resolveLanguageProfile({ filename: filePath });
+    const fileMatches = findInText(src, needle, {
+      caseSensitive,
+      wholeWord,
+      maxMatches: maxResults + 50,
+      profile: prof,
+    });
+    if (!fileMatches.length) continue;
+
+    const rawLines = src.split('\n');
+    for (const m of fileMatches) {
+      totalMatches++;
+      if (items.length >= maxResults) {
+        truncated = true;
+        continue;
+      }
+      const rawLine = rawLines[m.line - 1] || '';
+      const leadTrim = rawLine.length - rawLine.trimStart().length;
+      const trimmedLine = rawLine.trim();
+      const relStart = Math.max(0, m.column - 1 - leadTrim);
+      // Clip very long preview lines cleanly around the match
+      const clipStart = relStart > 48 ? relStart - 24 : 0;
+      const previewPrefix = clipStart > 0 ? '…' : '';
+      const previewText = previewPrefix + trimmedLine.slice(clipStart, clipStart + 120);
+      const previewMatchStart = previewPrefix.length + (relStart - clipStart);
+      const previewMatchEnd = Math.min(previewText.length, previewMatchStart + (m.end - m.start));
+
+      items.push({
+        filePath,
+        line: m.line,
+        column: m.column,
+        startOffset: m.start,
+        endOffset: m.end,
+        previewText,
+        previewMatchStart,
+        previewMatchEnd,
+      });
+    }
+  }
+
+  return { totalMatches, truncated, items };
+}
+
+/**
+ * Lists and fuzzy/substring-filters declarations across all workspace files in memory.
+ */
+export function collectWorkspaceSymbols({
+  filesMap,
+  activePath = '',
+  activeSource = null,
+  activeForest = null,
+  query = '',
+  symbolIndex = new WorkspaceSymbolIndex(),
+  maxResults = 250,
+}) {
+  if (!filesMap || filesMap.size === 0) return [];
+  const q = String(query || '').trim();
+  const qLower = q.toLowerCase();
+
+  const paths = [...filesMap.keys()].sort((a, b) => {
+    if (a === activePath) return -1;
+    if (b === activePath) return 1;
+    return a.localeCompare(b);
+  });
+
+  const candidates = [];
+  for (const filePath of paths) {
+    const rec = filesMap.get(filePath);
+    const src = filePath === activePath && typeof activeSource === 'string'
+      ? activeSource
+      : (typeof rec === 'string' ? rec : (rec?.source ?? ''));
+    const forest = filePath === activePath && activeForest
+      ? activeForest
+      : (typeof rec === 'object' && rec?.elaboratedSource === src ? rec.forest : null);
+
+    const verdictByShort = new Map();
+    for (const tr of forest?.trees || []) {
+      if (tr.name) verdictByShort.set(shortIdentName(tr.name), tr.verdict || '');
+    }
+
+    const analysis = symbolIndex.getFileAnalysis(filePath, src);
+    for (const d of analysis.declarations) {
+      const dispName = d.qualifiedName || d.shortName || d.declKind;
+      let score = filePath === activePath ? 20 : 0;
+      if (q) {
+        const sShort = scoreCandidateMatch(d.shortName || dispName, q);
+        const sQual = d.qualifiedName ? scoreCandidateMatch(d.qualifiedName, q) : 0;
+        const bestSym = Math.max(sShort, sQual);
+        if (bestSym > 0) {
+          score += bestSym + 100;
+        } else if (d.statement && d.statement.toLowerCase().includes(qLower)) {
+          score += 35;
+        } else {
+          continue;
+        }
+      }
+      candidates.push({
+        filePath,
+        declKind: d.declKind,
+        category: d.category || 'def',
+        shortName: d.shortName || dispName,
+        qualifiedName: dispName,
+        statement: d.statement || '',
+        verdict: verdictByShort.get(d.shortName) || '',
+        startLine: d.declKeywordLine || d.startLine || 1,
+        score,
+      });
+    }
+  }
+
+  if (q) {
+    candidates.sort(
+      (a, b) =>
+        (b.score - a.score) ||
+        a.filePath.localeCompare(b.filePath) ||
+        (a.startLine - b.startLine),
+    );
+  }
+  return candidates.slice(0, maxResults);
+}
+
+const IMPORTED_DIAG_RE = /^In imported ([^\s:]+):(\d+):\s*([\s\S]*)$/;
+
+/**
+ * Parses `In imported <filePath>:<line>: <message>` diagnostics emitted by the Lean extractor
+ * so clicking them navigates directly to `<filePath>` at `<line>`.
+ */
+export function parseImportedDiagnosticTarget(message, workspacePathSet = null) {
+  const m = IMPORTED_DIAG_RE.exec(String(message || '').trim());
+  if (!m) return null;
+  const rawPath = m[1];
+  const line = Math.max(1, Number.parseInt(m[2], 10) || 1);
+  const innerMessage = m[3] || '';
+  if (workspacePathSet && workspacePathSet.size > 0 && !workspacePathSet.has(rawPath)) {
+    return null;
+  }
+  return { filePath: rawPath, line, innerMessage };
+}
+
+const holeScanCache = new Map();
+const MAX_HOLE_CACHE_ENTRIES = 256;
+
+function getCachedLexicalHoles(filePath, source, profile) {
+  const cached = holeScanCache.get(filePath);
+  if (cached && cached.source === source && cached.profileId === profile.id) {
+    return cached.holes;
+  }
+  const lineStarts = buildLineStartOffsets(source);
+  const tokens = profile.tokenize(source);
+  const holes = [];
+  for (const tok of tokens) {
+    if (tok.kind !== 'hole') continue;
+    const line = offsetToLine(lineStarts, tok.start);
+    const column = tok.start - lineStarts[Math.max(0, line - 1)] + 1;
+    holes.push({
+      line,
+      column,
+      token: source.slice(tok.start, tok.end),
+    });
+  }
+  if (!holeScanCache.has(filePath) && holeScanCache.size >= MAX_HOLE_CACHE_ENTRIES) {
+    const firstKey = holeScanCache.keys().next().value;
+    if (firstKey !== undefined) holeScanCache.delete(firstKey);
+  }
+  holeScanCache.set(filePath, { source, profileId: profile.id, holes });
+  return holes;
+}
+
+/**
+ * Aggregates known kernel diagnostics (including cross-file `In imported X:line:` attributions)
+ * and comment-safe open proof holes (`sorry` / `admit`) across all workspace files without
+ * triggering background prover jobs.
+ */
+export function collectWorkspaceProblems({
+  filesMap,
+  activePath = '',
+  activeSource = null,
+  activeForest = null,
+}) {
+  const byFile = new Map();
+  const items = [];
+  if (!filesMap || filesMap.size === 0) {
+    return { items, byFile, totalErrors: 0, totalWarnings: 0, totalHoles: 0 };
+  }
+
+  const pathSet = new Set(filesMap.keys());
+  const ensureSummary = (p) => {
+    let s = byFile.get(p);
+    if (!s) {
+      s = { errorCount: 0, warningCount: 0, holeCount: 0, elaborated: false };
+      byFile.set(p, s);
+    }
+    return s;
+  };
+
+  const seenDiagKeys = new Set();
+  const pushProblem = (item) => {
+    const dedupKey = `${item.filePath}:${item.kind}:${item.line}:${item.column}:${item.message}`;
+    if (seenDiagKeys.has(dedupKey)) return;
+    seenDiagKeys.add(dedupKey);
+    items.push(item);
+    const summary = ensureSummary(item.filePath);
+    if (item.kind === 'error') summary.errorCount++;
+    else if (item.kind === 'warning') summary.warningCount++;
+    else if (item.kind === 'hole') summary.holeCount++;
+  };
+
+  const paths = [...filesMap.keys()].sort((a, b) => {
+    if (a === activePath) return -1;
+    if (b === activePath) return 1;
+    return a.localeCompare(b);
+  });
+
+  // Pass 1: Direct kernel diagnostics on elaborated files + cross-file `In imported` attributions
+  for (const p of paths) {
+    const rec = filesMap.get(p);
+    const src = p === activePath && typeof activeSource === 'string'
+      ? activeSource
+      : (typeof rec === 'string' ? rec : (rec?.source ?? ''));
+    const forest = p === activePath && activeForest
+      ? activeForest
+      : (typeof rec === 'object' && rec?.elaboratedSource === src ? rec.forest : null);
+
+    const summary = ensureSummary(p);
+    if (forest) {
+      summary.elaborated = true;
+      for (const d of forest.diagnostics || []) {
+        const sev = d.severity === 'error' ? 'error' : (d.severity === 'warning' ? 'warning' : 'info');
+        if (sev === 'info') continue;
+        const impTarget = parseImportedDiagnosticTarget(d.message, pathSet);
+        if (impTarget) {
+          pushProblem({
+            filePath: impTarget.filePath,
+            kind: sev,
+            line: impTarget.line,
+            column: 1,
+            message: impTarget.innerMessage || d.message,
+            viaImporter: p,
+          });
+        } else {
+          pushProblem({
+            filePath: p,
+            kind: sev,
+            line: Math.max(1, d.line || 1),
+            column: Math.max(1, d.column || 1),
+            message: d.message || '',
+          });
+        }
+      }
+    }
+  }
+
+  // Pass 2: Fast comment/string-safe lexical open goals (`sorry` / `admit`) across all files
+  for (const p of paths) {
+    const rec = filesMap.get(p);
+    const src = p === activePath && typeof activeSource === 'string'
+      ? activeSource
+      : (typeof rec === 'string' ? rec : (rec?.source ?? ''));
+    const prof = resolveLanguageProfile({ filename: p });
+    const holes = getCachedLexicalHoles(p, src, prof);
+    for (const h of holes) {
+      pushProblem({
+        filePath: p,
+        kind: 'hole',
+        line: h.line,
+        column: h.column,
+        message: `Open proof goal (${h.token})`,
+      });
+    }
+  }
+
+  // Sort errors first, then warnings, then open holes, keeping active file first within ties
+  const kindOrder = { error: 0, warning: 1, hole: 2 };
+  items.sort((a, b) => {
+    const ka = kindOrder[a.kind] ?? 3;
+    const kb = kindOrder[b.kind] ?? 3;
+    if (ka !== kb) return ka - kb;
+    if (a.filePath !== b.filePath) {
+      if (a.filePath === activePath) return -1;
+      if (b.filePath === activePath) return 1;
+      return a.filePath.localeCompare(b.filePath);
+    }
+    return (a.line - b.line) || (a.column - b.column);
+  });
+
+  let totalErrors = 0;
+  let totalWarnings = 0;
+  let totalHoles = 0;
+  for (const s of byFile.values()) {
+    totalErrors += s.errorCount;
+    totalWarnings += s.warningCount;
+    totalHoles += s.holeCount;
+  }
+
+  return { items, byFile, totalErrors, totalWarnings, totalHoles };
+}
+
+/**
+ * Plans import-header updates across sibling workspace files when `oldPath` is renamed to `newPath`
+ * (supporting both single-file renames and directory prefix renames across Lean 4, Rocq, and Isabelle).
+ */
+export function planFileRenameImportUpdates({
+  oldPath,
+  newPath,
+  filesMap,
+  activePath = '',
+  activeSource = null,
+}) {
+  if (!oldPath || !newPath || oldPath === newPath || !filesMap || filesMap.size === 0) {
+    return [];
+  }
+
+  // Build mapping of renamed source paths `prevRelPath -> nextRelPath` (handles both file & folder renames)
+  const renamedPairs = [];
+  const oldPrefix = `${oldPath.replace(/\/+$/, '')}/`;
+  const newPrefix = `${newPath.replace(/\/+$/, '')}/`;
+
+  if (filesMap.has(newPath) && !filesMap.has(oldPath)) {
+    // Post-rename `filesMap` snapshot (where `oldPath` was already moved to `newPath`)
+    renamedPairs.push({ prevPath: oldPath, nextPath: newPath });
+  } else if (filesMap.has(oldPath)) {
+    renamedPairs.push({ prevPath: oldPath, nextPath: newPath });
+  } else {
+    // Directory rename: match any entries currently under `newPrefix` (post-rename) or `oldPrefix` (pre-rename)
+    for (const p of filesMap.keys()) {
+      if (p.startsWith(newPrefix)) {
+        const tail = p.slice(newPrefix.length);
+        renamedPairs.push({ prevPath: `${oldPrefix}${tail}`, nextPath: p });
+      } else if (p.startsWith(oldPrefix)) {
+        const tail = p.slice(oldPrefix.length);
+        renamedPairs.push({ prevPath: p, nextPath: `${newPrefix}${tail}` });
+      }
+    }
+  }
+  if (!renamedPairs.length) return [];
+
+  // Virtual path set containing the `prevPath` entries so `parseImports` resolves them deterministically
+  const virtualPrevPaths = new Set(filesMap.keys());
+  for (const pair of renamedPairs) {
+    virtualPrevPaths.add(pair.prevPath);
+  }
+  const renameMapByPrevPath = new Map(renamedPairs.map((pair) => [pair.prevPath, pair.nextPath]));
+  const renamedDestSet = new Set(renamedPairs.map((pair) => pair.nextPath));
+
+  const updates = [];
+  for (const [filePath, rec] of filesMap.entries()) {
+    const src = filePath === activePath && typeof activeSource === 'string'
+      ? activeSource
+      : (typeof rec === 'string' ? rec : (rec?.source ?? ''));
+    if (!src) continue;
+    const prof = resolveLanguageProfile({ filename: filePath });
+    const imports = prof.parseImports(src, virtualPrevPaths);
+    if (!imports.length) continue;
+
+    const replacements = [];
+    for (const imp of imports) {
+      const matchedPrev =
+        (imp.resolvedPath && renameMapByPrevPath.has(imp.resolvedPath) ? imp.resolvedPath : null) ||
+        (imp.candidatePath && renameMapByPrevPath.has(imp.candidatePath) ? imp.candidatePath : null);
+      if (!matchedPrev) continue;
+
+      const destPath = renameMapByPrevPath.get(matchedPrev);
+      if (!destPath || destPath === filePath) continue;
+      const destProf = resolveLanguageProfile({ filename: destPath });
+      if (destProf.id !== prof.id) continue;
+
+      const rawTok = src.slice(imp.startOffset, imp.endOffset);
+      const nextMod = prof.pathToModuleName(destPath);
+      if (!nextMod) continue;
+
+      let replacement = nextMod;
+      if (prof.id === 'isabelle') {
+        const wasQuoted = rawTok.startsWith('"') && rawTok.endsWith('"');
+        const thyStem = destPath.replace(/\.thy$/i, '');
+        const needsQuotes = wasQuoted || thyStem.includes('/');
+        replacement = needsQuotes ? `"${thyStem}"` : thyStem;
+      } else if (prof.id === 'rocq' && rawTok !== imp.moduleName) {
+        // `From Dir Require Import Short.` where `rawTok` is `Short`
+        const prevDir = matchedPrev.includes('/') ? matchedPrev.slice(0, matchedPrev.lastIndexOf('/')) : '';
+        const nextDir = destPath.includes('/') ? destPath.slice(0, destPath.lastIndexOf('/')) : '';
+        if (prevDir !== nextDir) continue;
+        replacement = shortIdentName(nextMod);
+      }
+
+      if (replacement && replacement !== rawTok) {
+        replacements.push({
+          start: imp.startOffset,
+          end: imp.endOffset,
+          replacement,
+        });
+      }
+    }
+
+    if (!replacements.length) continue;
+    replacements.sort((a, b) => b.start - a.start);
+    let nextSource = src;
+    for (const rep of replacements) {
+      nextSource = nextSource.slice(0, rep.start) + rep.replacement + nextSource.slice(rep.end);
+    }
+    if (nextSource !== src) {
+      // If `filesMap` was pre-rename and `filePath` itself was also renamed, emit under its post-rename path
+      const emitPath = renameMapByPrevPath.has(filePath) && !renamedDestSet.has(filePath)
+        ? renameMapByPrevPath.get(filePath)
+        : filePath;
+      updates.push({
+        path: emitPath,
+        prevSource: src,
+        source: nextSource,
+      });
+    }
+  }
+
+  return updates;
+}
+
+/**
+ * Resolves zero-server hover metadata at `offset` (strictly inside token/diagnostic bounds):
+ * 1. Kernel diagnostics (`error` | `warning` | `info`) covering `offset`
+ * 2. In-scope local hypothesis / binder / type parameter (`node.hypotheses`, `node.typeParams`, or lexical binder)
+ * 3. Same-file or imported workspace declaration (`theorem`, `lemma`, `def`, `inductive`, constructor, `axiom`)
+ */
+export function resolveHoverAtOffset({
+  source,
+  offset,
+  filePath = 'Main.lean',
+  profile = null,
+  forest = null,
+  spans = [],
+  externalTheorems = [],
+  diagnostics = [],
+  workspaceFiles = null,
+  symbolIndex = new WorkspaceSymbolIndex(),
+}) {
+  const text = String(source || '');
+  if (!text.length || offset < 0 || offset >= text.length) return null;
+
+  const activeProfile = profile || resolveLanguageProfile({ filename: filePath });
+  const analysis = symbolIndex.getFileAnalysis(filePath, text, activeProfile);
+  const line = offsetToLine(analysis.lineStarts, offset);
+  const lineStart = analysis.lineStarts[Math.max(0, line - 1)] || 0;
+  const lineEnd = line < analysis.lineStarts.length ? analysis.lineStarts[line] - 1 : text.length;
+  const col = offset - lineStart + 1;
+
+  // 1. Diagnostics covering `offset`
+  const matchedDiags = [];
+  let diagAnchorRange = null;
+  for (const d of diagnostics || forest?.diagnostics || []) {
+    const dLine = Math.max(1, d.line || 1);
+    const dCol = Math.max(1, d.column || 1);
+    const dStart = Math.min(lineEnd, (analysis.lineStarts[Math.max(0, dLine - 1)] || 0) + dCol - 1);
+    let dEnd = 0;
+    if (d.endLine > 0 && d.endColumn > 0) {
+      const eLineStart = analysis.lineStarts[Math.min(analysis.lineStarts.length - 1, d.endLine - 1)] || 0;
+      dEnd = eLineStart + d.endColumn - 1;
+    }
+    if (dEnd <= dStart) {
+      if (dLine !== line) continue;
+      const rawLine = analysis.rawLines[dLine - 1] || '';
+      const firstNonWs = rawLine.search(/\S/);
+      const effStart = dCol - 1 >= rawLine.length && firstNonWs >= 0
+        ? (analysis.lineStarts[dLine - 1] || 0) + firstNonWs
+        : dStart;
+      let p = effStart;
+      const dLineEnd = (analysis.lineStarts[dLine - 1] || 0) + rawLine.length;
+      while (p < dLineEnd && !/\s/.test(text[p])) p++;
+      dEnd = p > effStart ? p : dLineEnd;
+      if (offset >= effStart && offset < dEnd) {
+        matchedDiags.push({ severity: d.severity || 'error', message: d.message || '', line: dLine, column: dCol });
+        if (!diagAnchorRange) diagAnchorRange = { start: effStart, end: dEnd };
+      }
+    } else if (offset >= dStart && offset < dEnd) {
+      matchedDiags.push({ severity: d.severity || 'error', message: d.message || '', line: dLine, column: dCol });
+      if (!diagAnchorRange) diagAnchorRange = { start: dStart, end: dEnd };
+    }
+  }
+
+  // 2. Check import module hover
+  const pathSet = workspaceFiles ? new Set(workspaceFiles.keys()) : null;
+  for (const imp of activeProfile.parseImports(text, pathSet)) {
+    if (offset >= imp.startOffset && offset < imp.endOffset && imp.resolvedPath) {
+      return {
+        range: { start: imp.startOffset, end: imp.endOffset },
+        diagnostics: matchedDiags,
+        symbol: {
+          badge: 'MODULE',
+          name: imp.moduleName,
+          signature: imp.resolvedPath,
+          verdict: '',
+          usedAxioms: [],
+          originFile: imp.resolvedPath,
+          defLine: 1,
+        },
+      };
+    }
+  }
+
+  const tok = findIdentTokenStrictlyContaining(analysis, offset);
+  if (!tok) {
+    if (matchedDiags.length > 0) {
+      return {
+        range: diagAnchorRange || { start: offset, end: Math.min(lineEnd, offset + 1) },
+        diagnostics: matchedDiags,
+        symbol: null,
+      };
+    }
+    return null;
+  }
+
+  const importedAnalyses = symbolIndex.getImportedAnalyses(filePath, text, workspaceFiles, activeProfile);
+  const knownCtorOrDeclNames = buildKnownDeclNameSet(analysis, importedAnalyses, forest);
+  const resolved = resolveScopedSymbolAtToken(analysis, tok, importedAnalyses, knownCtorOrDeclNames);
+  const enclosingDecl = resolved.enclosingDecl || findEnclosingDeclaration(analysis, line);
+  const elabNode = enclosingDecl ? findBestElaboratedNodeForLine(forest, enclosingDecl, line) : null;
+
+  // 3. Local hypothesis / type parameter / lexical binder
+  if (resolved.kind === 'local' || (elabNode && tok.prevRawChar !== '.')) {
+    const hypFromNode =
+      elabNode?.hypotheses?.find((h) => h.name === tok.text) ||
+      elabNode?.typeParams?.find((h) => h.name === tok.text) ||
+      null;
+    if (resolved.kind === 'local' || hypFromNode) {
+      const name = hypFromNode?.name || resolved.bestLocal?.name || tok.text;
+      const typeStr = hypFromNode?.type || resolved.bestLocal?.type || '';
+      const valStr = hypFromNode?.value ? ` := ${hypFromNode.value}` : '';
+      return {
+        range: { start: tok.start, end: tok.end },
+        diagnostics: matchedDiags,
+        symbol: {
+          badge: 'HYP',
+          name,
+          signature: typeStr ? `${name} : ${typeStr}${valStr}` : `${name} (local binding)`,
+          goal: elabNode?.goal || '',
+          verdict: '',
+          usedAxioms: [],
+          originFile: '',
+          defLine: resolved.bestLocal?.defToken?.line || 0,
+        },
+      };
+    }
+  }
+
+  // 4. Workspace declaration / theorem / inductive / constructor
+  if (resolved.kind === 'decl' && resolved.targetDecl) {
+    const d = resolved.targetDecl;
+    const isSameFile = d.filePath === filePath;
+    let treeMeta = null;
+    if (isSameFile && forest?.trees) {
+      treeMeta =
+        forest.trees.find(
+          (t) =>
+            t.startLine === d.startLine ||
+            t.qualifiedName === d.qualifiedName ||
+            shortIdentName(t.name) === d.shortName,
+        ) || null;
+    } else if (!isSameFile && forest?.importedTheorems) {
+      treeMeta =
+        forest.importedTheorems.find(
+          (t) =>
+            (t.originFile === d.filePath && shortIdentName(t.name) === d.shortName) ||
+            t.qualifiedName === d.qualifiedName,
+        ) || null;
+    }
+    const extMeta = !isSameFile
+      ? (externalTheorems || forest?.externalTheorems || []).find(
+          (e) => e.filePath === d.filePath && (e.shortName === d.shortName || shortIdentName(e.name) === d.shortName),
+        )
+      : null;
+
+    const stmt = treeMeta?.statement || extMeta?.statement || d.statement || '';
+    const dispName = treeMeta?.qualifiedName || d.qualifiedName || d.shortName;
+    const binderPrefix = !treeMeta && d.binders?.length
+      ? `${d.binders.map((b) => (b.type ? `(${b.name} : ${b.type})` : b.name)).join(' ')} `
+      : '';
+    const sig = stmt
+      ? `${d.declKind} ${dispName} ${binderPrefix}: ${stmt}`.replace(/\s+/g, ' ').trim()
+      : `${d.declKind} ${dispName}`;
+    const badgeMap = { thm: 'THEOREM', def: 'DEF', ind: 'TYPE', ctor: 'CTOR', axm: 'AXIOM' };
+
+    return {
+      range: { start: tok.start, end: tok.end },
+      diagnostics: matchedDiags,
+      symbol: {
+        badge: badgeMap[d.category] || d.declKind.toUpperCase(),
+        name: dispName,
+        signature: sig,
+        verdict: treeMeta?.verdict || '',
+        usedAxioms: Array.isArray(treeMeta?.usedAxioms) ? treeMeta.usedAxioms : [],
+        originFile: isSameFile ? '' : d.filePath,
+        defLine: d.declKeywordLine || d.startLine || 1,
+      },
+    };
+  }
+
+  // 5. Fallback to `forest.importedTheorems` / `externalTheorems` / `spans`
+  const rawChain = tok.fullChain || tok.text;
+  for (const impTr of forest?.importedTheorems || []) {
+    if (matchesTheoremName(impTr.name, rawChain)) {
+      return {
+        range: { start: tok.start, end: tok.end },
+        diagnostics: matchedDiags,
+        symbol: {
+          badge: (impTr.declKind || 'theorem').toUpperCase(),
+          name: impTr.qualifiedName || impTr.name,
+          signature: impTr.statement
+            ? `${impTr.declKind || 'theorem'} ${impTr.name} : ${impTr.statement}`
+            : `${impTr.declKind || 'theorem'} ${impTr.name}`,
+          verdict: impTr.verdict || '',
+          usedAxioms: Array.isArray(impTr.usedAxioms) ? impTr.usedAxioms : [],
+          originFile: impTr.originFile || '',
+          defLine: impTr.startLine || 1,
+        },
+      };
+    }
+  }
+
+  if (matchedDiags.length > 0) {
+    return {
+      range: { start: tok.start, end: tok.end },
+      diagnostics: matchedDiags,
+      symbol: null,
+    };
+  }
   return null;
 }

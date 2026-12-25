@@ -62,6 +62,7 @@ import {
 import { WorkspaceController, buildFolderTree } from './workspace.js';
 import { WorkspaceDashboardController } from './dashboard.js';
 import { GitController } from './git.js';
+import { CodeNavController } from './code-nav.js';
 import { TutorialController, TUTORIAL_STORAGE_KEY } from './tutorial.js';
 import {
   SourceStudio,
@@ -77,7 +78,13 @@ import {
   positionDropdownPopoverFallback,
   showAnchoredPopoverAtPoint,
 } from './editor.js';
-import { findBestElaboratedNodeForLine, offsetToLine } from './ide.js';
+import {
+  collectSymbolReferences,
+  collectWorkspaceProblems,
+  findBestElaboratedNodeForLine,
+  offsetToLine,
+  parseImportedDiagnosticTarget,
+} from './ide.js';
 import {
   resolveLanguageProfile,
   matchesTheoremName,
@@ -484,6 +491,8 @@ function selectNodeForSourceLine(line, { announceKind = '' } = {}) {
 
 let savedBoardCamera = null;
 let gitCtl = null;
+let codeNav = null;
+let wsDiagDebounceTimer = 0;
 let dashboardCtl = null;
 let tutorialCtl = null;
 let extensionHost = null;
@@ -718,6 +727,7 @@ const ws = new WorkspaceController({
       applyUnverifiedSource(rec.path, rec.source, elaborationSkipped);
     }
     syncCloudTopbarUI();
+    codeNav?.onFileActivated(rec.path);
     notifyExtensionWorkspaceChanged();
   },
 
@@ -782,6 +792,7 @@ const ws = new WorkspaceController({
     }
     inFlightRestoreSnap = null;
     savedBoardCamera = null;
+    codeNav?.resetForWorkspaceClear();
     history.loadStacks([], []);
     syncHistoryButtons();
     state.layout = createEmptyLayout('gentzen');
@@ -949,6 +960,15 @@ const sourceStudio = new SourceStudio({
   onSourceEdited(nextSource) {
     ws.markEditorEdited(nextSource, state.layout);
     syncBoardStaleState();
+    codeNav?.onSourceEdited();
+    if (wsDiagDebounceTimer) clearTimeout(wsDiagDebounceTimer);
+    wsDiagDebounceTimer = window.setTimeout(() => {
+      wsDiagDebounceTimer = 0;
+      if (state.ui.diagScope === 'workspace') {
+        renderDiagnostics(state.forest?.diagnostics || []);
+      }
+      renderFileExplorerTree();
+    }, 200);
   },
 
   onCursorNavigate({ line, treeId, treeChanged = false, reason = 'input', panCanvas = false }) {
@@ -1143,9 +1163,38 @@ async function init() {
     askConfirmation,
     hideWorkspacePopover: () => hidePopoverSafe(workspacePopover),
     onFileBadgesChanged: () => renderFileExplorerTree(),
-    onGitStatusChanged: (st) => extensionHost?.emitState('git:changed', buildGitSnapshot(st)),
+    onGitStatusChanged: (st) => {
+      extensionHost?.emitState('git:changed', buildGitSnapshot(st));
+      codeNav?.onGitStatusUpdated(st);
+    },
+    onViewFileDiff: (targetPath) => {
+      codeNav?.openGitDiffDialog(targetPath);
+    },
     onBeforeNavigate: prepareForSignInNav,
   });
+
+  codeNav = new CodeNavController({
+    ws,
+    api,
+    sourceStudio,
+    getGitController: () => gitCtl,
+    getForest: () => state.forest,
+    ensureSourceVisible: () => {
+      if (state.ui.layoutMode !== 'code' && workspaceLayout?.classList.contains('drawer-collapsed')) {
+        setPaneVisibility({ inspectorOpen: true });
+      }
+    },
+    navigateToFileLine: async (targetPath, line = 1, col = 1) => {
+      if (targetPath && targetPath !== ws.current.activePath && ws.current.files.has(targetPath)) {
+        await ws.switchFile(targetPath);
+      }
+      state.ui.activeSourceLine = line;
+      sourceStudio.focusLineColumn(line, col, { scroll: true, focusTextarea: true });
+      selectNodeForSourceLine(line);
+    },
+    announceStatus,
+  });
+  sourceStudio.onBeforeNavigateJump = () => codeNav?.recordJumpOrigin();
 
   dashboardCtl = new WorkspaceDashboardController({
     ws,
@@ -3917,6 +3966,12 @@ function renderWorkspacePopoverLists() {
 function renderFileExplorerTree() {
   if (!fileTreeNav) return;
   const root = buildFolderTree(ws.fileList);
+  const wsProblems = collectWorkspaceProblems({
+    filesMap: ws.current.files,
+    activePath: ws.current.activePath,
+    activeSource: leanEditor?.value,
+    activeForest: state.forest,
+  });
 
   const renderNode = (folderNode) => {
     let html = '';
@@ -3943,6 +3998,13 @@ function renderFileExplorerTree() {
         const isCurrent = rec.path === ws.current.activePath;
         const modName = pathToModuleName(rec.path);
         const dirtyDot = rec.dirty ? `<span class="file-dirty-dot" aria-label="Unsaved changes"></span>` : '';
+        const pSummary = wsProblems.byFile.get(rec.path);
+        let problemPill = '';
+        if (pSummary?.errorCount > 0) {
+          problemPill = `<span class="file-problem-pill" data-tone="error" title="${pSummary.errorCount} verification ${pSummary.errorCount === 1 ? 'error' : 'errors'}">!${pSummary.errorCount}</span>`;
+        } else if (pSummary?.holeCount > 0) {
+          problemPill = `<span class="file-problem-pill" data-tone="open" title="${pSummary.holeCount} open proof ${pSummary.holeCount === 1 ? 'goal' : 'goals'}">◦${pSummary.holeCount}</span>`;
+        }
         const gitBadge = gitCtl?.getFileBadge(rec.path);
         const gitPill = gitBadge
           ? `<span class="git-status-pill" data-tone="${escapeHTML(gitBadge.tone)}" title="Git: ${escapeHTML(gitBadge.label)}">${escapeHTML(gitBadge.code)}</span>`
@@ -3968,6 +4030,7 @@ function renderFileExplorerTree() {
             >
               <svg class="ui-icon" width="15" height="15" aria-hidden="true"><use href="#ico-file"></use></svg>
               <span class="file-tree-name">${escapeHTML(baseName)}</span>
+              ${problemPill}
               ${gitPill}
               ${dirtyDot}
             </button>
@@ -4365,7 +4428,12 @@ function wireFileExplorerAndCloudMenu() {
       } else if (explorerFormMode.op === 'rename-file') {
         const renamed = await ws.renameEntry(explorerFormMode.oldPath, rawVal);
         closeExplorerInlineForm();
-        announceStatus(`Renamed to ${renamed}`);
+        const impCount = ws.lastRenameImportUpdateCount || 0;
+        announceStatus(
+          impCount > 0
+            ? `Renamed to ${renamed} (updated imports in ${impCount} ${impCount === 1 ? 'file' : 'files'})`
+            : `Renamed to ${renamed}`,
+        );
       }
     } catch (err) {
       renderActionableErrorBanner(explorerInlineError, err, { onBeforeNavigate: prepareForSignInNav });
@@ -4418,6 +4486,9 @@ function wireFileExplorerAndCloudMenu() {
     const fileBtn = e.target.closest('[data-file-path]');
     if (fileBtn) {
       const targetPath = fileBtn.dataset.filePath;
+      if (targetPath && targetPath !== ws.current.activePath) {
+        codeNav?.recordJumpOrigin();
+      }
       await ws.switchFile(targetPath).catch((err) => announceStatus(err.message));
     }
   });
@@ -5003,6 +5074,7 @@ function applyForest(forest, fitAfter = false, preferredNodeId = null) {
   syncDocumentTitle(forest);
   sourceStudio.setForest(forest, { filename: ws.activeFile?.path || forest.filename || '' });
   renderDiagnostics(forest.diagnostics || []);
+  renderFileExplorerTree();
 
   const previewLeanLabel = document.getElementById('preview-lean-label');
   if (previewLeanLabel) {
@@ -8114,6 +8186,15 @@ function syncPlatformShortcutLabels() {
   if (btnUndo) btnUndo.title = `Undo (${SHORTCUTS.mod}Z)`;
   if (btnRedo) btnRedo.title = `Redo (${SHORTCUTS.modShift}Z)`;
   if (btnSourceNextIssue) btnSourceNextIssue.title = `Jump to next open goal or diagnostic (${SHORTCUTS.altKey}+Down)`;
+  if (btnSourceOutline) btnSourceOutline.title = `Jump to declaration in current file (${SHORTCUTS.modShift}O)`;
+  const btnNavBack = document.getElementById('btn-source-nav-back');
+  const btnNavFwd = document.getElementById('btn-source-nav-forward');
+  const btnFind = document.getElementById('btn-source-find');
+  const btnPalette = document.getElementById('btn-code-palette');
+  if (btnNavBack) btnNavBack.title = SHORTCUTS.isApple ? 'Navigate back (Ctrl + -)' : 'Navigate back (Ctrl+Alt+-)';
+  if (btnNavFwd) btnNavFwd.title = SHORTCUTS.isApple ? 'Navigate forward (Ctrl + Shift + -)' : 'Navigate forward (Ctrl+Alt+Shift+-)';
+  if (btnFind) btnFind.title = `Find & Replace in file (${SHORTCUTS.mod}F)`;
+  if (btnPalette) btnPalette.title = `Quick Open, Symbols & Workspace Search (${SHORTCUTS.mod}P)`;
 
   document.querySelectorAll('[data-mod-kbd]').forEach((kbd) => {
     switch (kbd.dataset.modKbd) {
@@ -8131,6 +8212,15 @@ function syncPlatformShortcutLabels() {
         break;
       case 'shift-n':
         kbd.textContent = `${SHORTCUTS.shiftPrefix}N`;
+        break;
+      case 'shift-p':
+        kbd.textContent = `${SHORTCUTS.shiftPrefix}P`;
+        break;
+      case 'shift-f':
+        kbd.textContent = `${SHORTCUTS.shiftPrefix}F`;
+        break;
+      case 'shift-f12':
+        kbd.textContent = `${SHORTCUTS.shiftPrefix}F12`;
         break;
       case 'shift-tab':
         kbd.textContent = `${SHORTCUTS.shiftPrefix}Tab`;
@@ -8392,6 +8482,84 @@ function wireToolbarAndShortcuts() {
           return;
         }
       }
+      if (!isAnyDialogOpen()) {
+        const isPrimaryMod = SHORTCUTS.isApple
+          ? (e.metaKey && !e.ctrlKey)
+          : (e.ctrlKey && !e.metaKey);
+        const primaryLetter = isPrimaryMod && !e.altKey ? resolveModLetterKey(e) : '';
+
+        if (primaryLetter === 'p') {
+          e.preventDefault();
+          codeNav?.openPalette(e.shiftKey ? 'symbols' : 'files');
+          return;
+        }
+        if (primaryLetter === 'f' && e.shiftKey) {
+          e.preventDefault();
+          codeNav?.openPalette('text');
+          return;
+        }
+        if (primaryLetter === 'o' && e.shiftKey) {
+          e.preventDefault();
+          if (!sourceStudio?.openOutlinePopover()) {
+            codeNav?.openPalette('symbols');
+          }
+          return;
+        }
+        if (
+          primaryLetter === 'f' &&
+          !e.shiftKey &&
+          (state.ui.layoutMode === 'code' || e.target?.closest?.('#source-pane'))
+        ) {
+          e.preventDefault();
+          codeNav?.openFindBar({ showReplace: false });
+          return;
+        }
+        if (
+          isPrimaryMod &&
+          e.altKey &&
+          !e.shiftKey &&
+          resolveModLetterKey(e) === 'f' &&
+          (state.ui.layoutMode === 'code' || e.target?.closest?.('#source-pane'))
+        ) {
+          e.preventDefault();
+          codeNav?.openFindBar({ showReplace: true });
+          return;
+        }
+        if (
+          !SHORTCUTS.isApple &&
+          primaryLetter === 'h' &&
+          !e.shiftKey &&
+          (state.ui.layoutMode === 'code' || e.target?.closest?.('#source-pane'))
+        ) {
+          e.preventDefault();
+          codeNav?.openFindBar({ showReplace: true });
+          return;
+        }
+        if (resolveModLetterKey(e) === 'g' && e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey) {
+          e.preventDefault();
+          codeNav?.openPalette('files', { initialQuery: ':' });
+          return;
+        }
+        // Navigate Back/Forward: `Ctrl + -` on macOS (avoids `Option + Left/Right` word jump and `Cmd + -` zoom);
+        // `Ctrl + Alt + -` on Windows/Linux (avoids `Ctrl + -` browser zoom and `Alt + Left` browser page back).
+        const isNavMinusShortcut = SHORTCUTS.isApple
+          ? (e.ctrlKey && !e.metaKey && !e.altKey && (e.key === '-' || e.key === '_' || e.code === 'Minus'))
+          : (e.ctrlKey && e.altKey && !e.metaKey && (e.key === '-' || e.key === '_' || e.code === 'Minus'));
+        if (isNavMinusShortcut) {
+          e.preventDefault();
+          if (e.shiftKey) codeNav?.navigateForward();
+          else codeNav?.navigateBack();
+          return;
+        }
+      }
+    }
+
+    if (!isAnyDialogOpen() && e.key === 'F12' && e.shiftKey && !e.metaKey && !e.ctrlKey && !e.altKey) {
+      if (e.target === leanEditor || state.ui.layoutMode === 'code') {
+        e.preventDefault();
+        codeNav?.openReferencesAtCaret();
+        return;
+      }
     }
 
     if (isEditingText(e.target) || isAnyDialogOpen() || isContextMenuOpen()) return;
@@ -8529,8 +8697,9 @@ function openHelpDialog() {
   helpDialog.showModal();
 }
 
-async function jumpToTheoremDefinition({ name = '', filePath = '', treeId = '', startLine = 1 } = {}) {
+async function jumpToTheoremDefinition({ name = '', filePath = '', treeId = '', startLine = 1, column = 1 } = {}) {
   try {
+    const focusWasInEditor = document.activeElement === leanEditor || state.ui.layoutMode === 'code';
     const curPath = ws.activeFile?.path || '';
     if (filePath && filePath !== curPath) {
       await ws.switchFile(filePath);
@@ -8542,19 +8711,25 @@ async function jumpToTheoremDefinition({ name = '', filePath = '', treeId = '', 
     if (treeId && !filePath) {
       targetTree = trees.find((t) => t.id === treeId) || null;
     }
-    if (!targetTree && name) {
-      targetTree = trees.find((t) => matchesTheoremName(t.name, name)) || null;
-    }
     if (!targetTree && startLine > 0) {
-      targetTree = trees.find((t) => startLine >= t.startLine && startLine <= t.endLine) || null;
+      targetTree = trees.find((t) => t.startLine === startLine) || null;
+    }
+    if (!targetTree && name) {
+      targetTree =
+        trees.find((t) => t.qualifiedName === name || t.name === name) ||
+        trees.find((t) => matchesTheoremName(t.name, name)) ||
+        null;
     }
 
-    const line = targetTree?.startLine || startLine || 1;
+    const line = startLine > 0 ? startLine : (targetTree?.startLine || 1);
+    const col = Math.max(1, column || 1);
     if (targetTree?.rootId && state.scene?.nodesById.has(targetTree.rootId)) {
       selectNode(targetTree.rootId, false, false);
       focusTheoremTreeOnBoard(targetTree.id);
+    } else {
+      selectNodeForSourceLine(line);
     }
-    sourceStudio.focusLineColumn(line, 1, { scroll: true, focusTextarea: false });
+    sourceStudio.focusLineColumn(line, col, { scroll: true, focusTextarea: focusWasInEditor });
     announceStatus(
       filePath
         ? `Opened ${name || 'definition'} in ${filePath} (L${line})`
@@ -8636,11 +8811,27 @@ function wireEditorAndExport() {
     }
   });
 
-  diagDrawer.addEventListener('click', (e) => {
+  diagDrawer.addEventListener('click', async (e) => {
+    const scopeBtn = e.target.closest('[data-diag-scope]');
+    if (scopeBtn) {
+      state.ui.diagScope = scopeBtn.dataset.diagScope === 'workspace' ? 'workspace' : 'file';
+      renderDiagnostics(state.forest?.diagnostics || []);
+      return;
+    }
     const item = e.target.closest('[data-diag-line]');
     if (!item) return;
+    const targetFile = item.dataset.diagFile || '';
     const line = Number(item.dataset.diagLine) || 1;
     const col = Number(item.dataset.diagCol) || 1;
+    codeNav?.recordJumpOrigin();
+    if (targetFile && targetFile !== ws.current.activePath && ws.current.files.has(targetFile)) {
+      try {
+        await ws.switchFile(targetFile);
+      } catch (err) {
+        announceStatus(err.message);
+        return;
+      }
+    }
     state.ui.activeSourceLine = line;
     sourceStudio.focusLineColumn(line, col, { scroll: true, focusTextarea: true });
     selectNodeForSourceLine(line);
@@ -8774,21 +8965,69 @@ function triggerWorkspaceZipDownload(mode = 'sidecar') {
 }
 
 function renderDiagnostics(diags) {
-  if (!diags || diags.length === 0) {
+  const fileDiags = Array.isArray(diags) ? diags : [];
+  const multiFile = ws.current.files.size > 1;
+  const wsProblems = multiFile
+    ? collectWorkspaceProblems({
+        filesMap: ws.current.files,
+        activePath: ws.current.activePath,
+        activeSource: leanEditor?.value,
+        activeForest: state.forest,
+      })
+    : null;
+  const wsCount = wsProblems ? wsProblems.items.length : 0;
+  const scope = multiFile && state.ui.diagScope === 'workspace' ? 'workspace' : 'file';
+
+  if (scope === 'file' && fileDiags.length === 0) {
     diagDrawer.hidden = true;
     diagDrawer.innerHTML = '';
     return;
   }
 
+  const pathSet = new Set(ws.current.files.keys());
+  let rowsHtml = '';
+  if (scope === 'workspace' && wsProblems) {
+    if (wsProblems.items.length === 0) {
+      rowsHtml = `<p class="outline-empty-hint">No errors or open proof goals across ${ws.current.files.size} workspace files.</p>`;
+    } else {
+      rowsHtml = wsProblems.items.slice(0, 120).map((it) => {
+        const sev = it.kind === 'error' ? 'error' : (it.kind === 'warning' ? 'warning' : 'info');
+        const label = it.kind === 'hole' ? 'open' : sev;
+        const col = Math.max(1, it.column || 1);
+        return `<button type="button" class="diag-item" data-diag-file="${escapeHTML(it.filePath)}" data-diag-line="${it.line}" data-diag-col="${col}" title="${escapeHTML(`${it.filePath}:${it.line} — ${it.message}`)}">
+          <span class="diag-badge sev-${sev}">${escapeHTML(label)} L${it.line}:${col}</span>
+          <span class="diag-file-tag">${escapeHTML(it.filePath)}</span>
+          <span class="diag-msg">${escapeHTML(it.message)}</span>
+        </button>`;
+      }).join('');
+    }
+  } else {
+    rowsHtml = fileDiags.map((d) => {
+      const sev = d.severity === 'error' ? 'error' : d.severity === 'warning' ? 'warning' : 'info';
+      const impTarget = parseImportedDiagnosticTarget(d.message, pathSet);
+      const targetFile = impTarget ? impTarget.filePath : '';
+      const targetLine = impTarget ? impTarget.line : d.line;
+      const col = impTarget ? 1 : Math.max(1, d.column || 1);
+      const fileTag = impTarget ? `<span class="diag-file-tag">${escapeHTML(impTarget.filePath)}:L${impTarget.line} ↗</span>` : '';
+      return `<button type="button" class="diag-item" data-diag-file="${escapeHTML(targetFile)}" data-diag-line="${targetLine}" data-diag-col="${col}" title="${escapeHTML(d.message)}">
+        <span class="diag-badge sev-${sev}">${escapeHTML(sev)} L${d.line}:${Math.max(1, d.column || 1)}</span>
+        ${fileTag}
+        <span class="diag-msg">${escapeHTML(d.message)}</span>
+      </button>`;
+    }).join('');
+  }
+
+  const headHtml = multiFile
+    ? `<div class="diag-drawer-head">
+        <div class="diag-scope-tabs" role="group" aria-label="Diagnostics scope">
+          <button type="button" class="diag-scope-btn" data-diag-scope="file" aria-pressed="${scope === 'file'}">Current File (${fileDiags.length})</button>
+          <button type="button" class="diag-scope-btn" data-diag-scope="workspace" aria-pressed="${scope === 'workspace'}">Workspace (${wsCount})</button>
+        </div>
+      </div>`
+    : '';
+
   diagDrawer.hidden = false;
-  diagDrawer.innerHTML = diags.map((d) => {
-    const sev = d.severity === 'error' ? 'error' : d.severity === 'warning' ? 'warning' : 'info';
-    const col = Math.max(1, d.column || 1);
-    return `<button type="button" class="diag-item" data-diag-line="${d.line}" data-diag-col="${col}" title="${escapeHTML(d.message)}">
-      <span class="diag-badge sev-${sev}">${escapeHTML(sev)} L${d.line}:${col}</span>
-      <span class="diag-msg">${escapeHTML(d.message)}</span>
-    </button>`;
-  }).join('');
+  diagDrawer.innerHTML = `${headHtml}<div class="diag-drawer-list">${rowsHtml}</div>`;
 }
 
 let elabReqSeq = 0;
@@ -9978,6 +10217,7 @@ function wireTheoremModalAndContextMenu() {
     };
 
     if (op === 'goto-def') {
+      codeNav?.recordJumpOrigin();
       if (ctx.defTarget?.kind === 'import' && ctx.defTarget.path) {
         try {
           await ws.switchFile(ctx.defTarget.path);
@@ -9988,6 +10228,16 @@ function wireTheoremModalAndContextMenu() {
       } else if (ctx.defTarget?.kind === 'symbol' && ctx.defTarget.ref) {
         await jumpToTheoremDefinition(ctx.defTarget.ref);
       }
+      return;
+    }
+
+    if (op === 'find-refs') {
+      codeNav?.openReferencesAtCaret(ctx.caretOffset);
+      return;
+    }
+
+    if (op === 'view-git-diff') {
+      await codeNav?.openGitDiffDialog(ws.current.activePath);
       return;
     }
 
@@ -11108,6 +11358,28 @@ function openCodeContextMenu({
       `;
     }
   }
+  if (!hasSelection) {
+    const refsAtCursor = collectSymbolReferences({
+      source: src,
+      caretOffset,
+      filePath: ws.current.activePath || sourceStudio.filename || 'Main.lean',
+      profile: sourceStudio.profile,
+      forest: state.forest,
+      workspaceFiles: ws.current.files,
+      symbolIndex: sourceStudio.symbolIndex,
+    });
+    if (refsAtCursor.found && refsAtCursor.items.length > 0) {
+      navSection += `
+        <button type="button" class="popover-item" data-code-ctx-op="find-refs">
+          <span class="popover-item-main">
+            <svg class="ui-icon popover-item-icon" width="13" height="13" aria-hidden="true"><use href="#ico-search"></use></svg>
+            <span class="popover-item-label">Find References (${refsAtCursor.items.length})</span>
+          </span>
+          <span class="popover-item-code" aria-hidden="true">${escapeHTML(SHORTCUTS.shiftPrefix)}F12</span>
+        </button>
+      `;
+    }
+  }
   if (!isReadOnly && !hasSelection) {
     const renameLabel = canRenameNow && renamePlan.oldName
       ? `Rename ${escapeHTML(renamePlan.oldName)}…`
@@ -11119,6 +11391,17 @@ function openCodeContextMenu({
           <span class="popover-item-label">${renameLabel}</span>
         </span>
         <span class="popover-item-code" aria-hidden="true">F2</span>
+      </button>
+    `;
+  }
+  const activeGitBadge = ws.current.activePath ? gitCtl?.getFileBadge(ws.current.activePath) : null;
+  if (ws.canWriteCurrent && gitCtl?.status?.initialized && (activeGitBadge || ws.activeFile?.dirty)) {
+    navSection += `
+      <button type="button" class="popover-item" data-code-ctx-op="view-git-diff">
+        <span class="popover-item-main">
+          <svg class="ui-icon popover-item-icon" width="13" height="13" aria-hidden="true"><use href="#ico-git-branch"></use></svg>
+          <span class="popover-item-label">View Git Diff…</span>
+        </span>
       </button>
     `;
   }

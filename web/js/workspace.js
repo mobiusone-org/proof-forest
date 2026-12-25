@@ -3,6 +3,7 @@
 
 import { api, isAbortError, validateSameOriginRelativePath } from './api.js';
 import { normalizeLayout, normalizeNoteColor } from './history.js';
+import { planFileRenameImportUpdates } from './ide.js';
 import {
   resolveLanguageProfile,
   getRegisteredProfiles,
@@ -2019,6 +2020,7 @@ export class WorkspaceController {
   }
 
   async renameEntry(oldPath, rawNewPath) {
+    this.lastRenameImportUpdateCount = 0;
     const oldProf = resolveLanguageProfile({ filename: oldPath });
     const defaultExt = oldProf.extensions?.[0] || '.lean';
     const normNew = normalizeClientSourcePath(rawNewPath, defaultExt);
@@ -2049,12 +2051,62 @@ export class WorkspaceController {
       migrated.pendingLayoutMigrations = oldRec.pendingLayoutMigrations || [];
     }
 
+    // Automatically update importing sibling files so intra-workspace `import` lines never break on rename
+    const importUpdates = planFileRenameImportUpdates({
+      oldPath,
+      newPath,
+      filesMap: this.current.files,
+    });
+    if (importUpdates.length > 0 && targetWsId) {
+      for (const upd of importUpdates) {
+        const sib = this.current.files.get(upd.path);
+        if (sib) {
+          sib.source = upd.source;
+          sib.dirty = sib.source !== sib.savedSource;
+          sib.forest = null;
+          sib.elaboratedSource = null;
+        }
+      }
+      try {
+        await api.saveWorkspaceFiles(
+          targetWsId,
+          {
+            files: importUpdates.map((upd) => ({ path: upd.path, source: upd.source })),
+            activeFile: this.current.activePath || undefined,
+            elaborate: false,
+            setActive: false,
+          },
+          { silent: true },
+        );
+        for (const upd of importUpdates) {
+          const sib = this.current.files.get(upd.path);
+          if (sib && sib.source === upd.source) {
+            sib.savedSource = upd.source;
+            sib.dirty = false;
+          }
+        }
+        this.lastRenameImportUpdateCount = importUpdates.length;
+        // Invalidate pre-rename snapshot forest whenever sibling imports changed (direct or transitive)
+        const activeAfter = this.activeFile;
+        if (activeAfter) {
+          activeAfter.forest = null;
+          activeAfter.elaboratedSource = null;
+        }
+      } catch {
+        // Keep renamed entry intact; leave updated sibling buffers marked dirty & backed up locally
+        this.scheduleBrowserDraftBackup?.();
+      }
+    }
+
     const active = this.activeFile;
     if (active?.forest) {
       this.cb.onActivateFile(active, { fitAfter: false });
     } else if (active && snap.elaborationSkipped) {
       this.cb.onActivateFile(active, { fitAfter: false, elaborationSkipped: snap.elaborationSkipped });
     } else if (active) {
+      if (importUpdates.length > 0) {
+        this.cb.onActivateFile(active, { fitAfter: false, verifying: true });
+      }
       await this._elaborateAndActivate(active, { fitAfter: false });
     }
     this.cb.onTreeChanged?.();

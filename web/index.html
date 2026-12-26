@@ -280,6 +280,40 @@
           <p id="prover-pop-note" class="settings-pop-note prover-restriction-note" hidden></p>
           <div data-ext-slot="prover:footer" class="ext-slot ext-slot-prover-footer" hidden></div>
         </div>
+        <div
+          id="env-switch-popover"
+          popover="manual"
+          class="env-callout-popover"
+          role="dialog"
+          aria-labelledby="env-callout-title"
+          aria-describedby="env-callout-desc"
+          data-tone="mint"
+        >
+          <div class="env-callout-head">
+            <div class="tutorial-kicker-group">
+              <span id="env-callout-pill" class="tutorial-pill env-callout-pill">AUTO-SELECTED</span>
+              <span id="env-callout-kicker" class="tutorial-kicker">PROVER</span>
+            </div>
+            <button
+              type="button"
+              id="btn-env-callout-close"
+              class="flat-btn icon-btn compact env-callout-close-btn"
+              popovertarget="env-switch-popover"
+              popovertargetaction="hide"
+              aria-label="Dismiss environment notice"
+              title="Dismiss (Esc)"
+            >
+              <svg class="ui-icon" width="12" height="12" aria-hidden="true"><use href="#ico-close"></use></svg>
+            </button>
+          </div>
+          <div class="env-callout-body">
+            <div class="env-callout-title-row">
+              <span id="env-callout-dot" class="status-dot" aria-hidden="true"></span>
+              <h2 id="env-callout-title" class="env-callout-title">Lean 4</h2>
+            </div>
+            <p id="env-callout-desc" class="env-callout-desc"></p>
+          </div>
+        </div>
       </div>
 
       <div class="module-group">

@@ -1009,3 +1009,186 @@ theorem probe_read_ok : True := by
 		}
 	}
 }
+
+func TestInMemoryImportClearsLocalDeclRangesAcrossModules(t *testing.T) {
+	st := DetectLocalLeanToolchain()
+	if !st.LeanDetected || st.LeanPath == "" {
+		t.Skip("local Lean 4 toolchain not available")
+	}
+
+	prevMode := GetLeanMode()
+	prevProcs := GetWorkerProcs()
+	t.Cleanup(func() {
+		_ = SetLeanMode(prevMode)
+		SetWorkerProcs(prevProcs)
+		ShutdownWorkerPool()
+	})
+	ShutdownWorkerPool()
+	SetWorkerProcs(1)
+	if err := SetLeanMode(LeanModeFull); err != nil {
+		t.Fatal(err)
+	}
+
+	adapter := NewDaemonAdapter()
+	depSrc := "namespace MyNat\ndef MyNat.add (a b : Nat) : Nat := a + b\nend MyNat\n"
+	mainSrc := strings.Join([]string{
+		"import Lean",
+		"import MyNat.Definition",
+		"def localHelper : Nat := MyNat.MyNat.add 1 2",
+		"#eval show Lean.Elab.Command.CommandElabM Unit from do",
+		"  let drs := Lean.declRangeExt.getState (← Lean.getEnv) .local",
+		"  IO.println s!\"hasImported={drs.contains `MyNat.MyNat.add},hasLocal={drs.contains `localHelper}\"",
+		"",
+	}, "\n")
+
+	forest, err := adapter.Elaborate(
+		context.Background(),
+		prover.DispatchContext{ActorKey: "user:alice", WorkspaceID: "ws-declrange"},
+		prover.ElaborateInput{
+			Filename: "AdditionWorld.lean",
+			Source:   mainSrc,
+			Files: map[string]string{
+				"MyNat/Definition.lean": depSrc,
+			},
+		},
+	)
+	if err != nil {
+		t.Fatalf("Elaborate failed: %v", err)
+	}
+
+	foundProbe := false
+	for _, d := range forest.Diagnostics {
+		if d.Severity == "error" {
+			t.Fatalf("unexpected error diagnostic: %+v", d)
+		}
+		if strings.Contains(d.Message, "hasImported=false,hasLocal=true") {
+			foundProbe = true
+		}
+	}
+	if !foundProbe {
+		t.Fatalf("expected file-local declRangeExt to exclude imported declarations and retain local declarations, got diagnostics=%+v", forest.Diagnostics)
+	}
+}
+
+func TestMultiBranchLargeHeaderDAGIsolationDoesNotEOF(t *testing.T) {
+	st := DetectLocalLeanToolchain()
+	if !st.LeanDetected || st.LeanPath == "" {
+		t.Skip("local Lean 4 toolchain not available")
+	}
+
+	prevMode := GetLeanMode()
+	prevProcs := GetWorkerProcs()
+	t.Cleanup(func() {
+		_ = SetLeanMode(prevMode)
+		SetWorkerProcs(prevProcs)
+		ShutdownWorkerPool()
+	})
+	ShutdownWorkerPool()
+	SetWorkerProcs(1)
+	if err := SetLeanMode(LeanModeFull); err != nil {
+		t.Fatal(err)
+	}
+
+	adapter := NewDaemonAdapter()
+
+	// `BranchHeavy` imports `Lean` (>= 800 transitive `.olean` modules), while `BranchLight`
+	// sits after `BranchHeavy` in topological order (`hasUnimportedSibling == true`) with a
+	// distinct narrower external import set (`import Std`). Previously Step 2a triggered a
+	// mid-request `IO.Process.exit 0` (`prover worker unavailable: EOF`).
+	files := map[string]string{
+		"BranchHeavy.lean": "import Lean\ndef heavyVal : Nat := 42\n",
+		"BranchLight.lean": "import Std\ndef lightVal : Nat := 7\n",
+	}
+	mainSrc := "import BranchHeavy\nimport BranchLight\ntheorem combined_ok : heavyVal + lightVal = 49 := by\n  rfl\n"
+
+	forest, err := adapter.Elaborate(
+		context.Background(),
+		prover.DispatchContext{ActorKey: "user:alice", WorkspaceID: "ws-multibranch"},
+		prover.ElaborateInput{
+			Filename: "Main.lean",
+			Source:   mainSrc,
+			Files:    files,
+		},
+	)
+	if err != nil {
+		t.Fatalf("expected multi-branch >=800-module elaboration to succeed without EOF, got error: %v", err)
+	}
+	if len(forest.Trees) != 1 || forest.Trees[0].Verdict != "verified" {
+		t.Fatalf("expected verified tree 'combined_ok', got trees=%+v diags=%+v", forest.Trees, forest.Diagnostics)
+	}
+
+	// Verify intra-workspace sibling isolation is still strictly enforced when `BranchLight`
+	// attempts to reference `heavyVal` from unimported sibling `BranchHeavy`.
+	badFiles := map[string]string{
+		"BranchHeavy.lean": "import Lean\ndef heavyVal : Nat := 42\n",
+		"BranchLight.lean": "import Std\ndef leakedVal : Nat := heavyVal\n",
+	}
+	leakForest, err := adapter.Elaborate(
+		context.Background(),
+		prover.DispatchContext{ActorKey: "user:alice", WorkspaceID: "ws-multibranch"},
+		prover.ElaborateInput{
+			Filename: "Main.lean",
+			Source:   "import BranchHeavy\nimport BranchLight\ntheorem check_leak : True := trivial\n",
+			Files:    badFiles,
+		},
+	)
+	if err != nil {
+		t.Fatalf("expected sibling leak check to return diagnostic forest without worker crash, got error: %v", err)
+	}
+	sawLeakErr := false
+	for _, d := range leakForest.Diagnostics {
+		if d.Severity == "error" && strings.Contains(d.Message, "BranchLight.lean") {
+			sawLeakErr = true
+		}
+	}
+	if !sawLeakErr {
+		t.Fatalf("expected unimported sibling reference in BranchLight.lean to be rejected, got diags=%+v", leakForest.Diagnostics)
+	}
+
+	// Verify transitive missing external `.olean` imports attribute the exact originating
+	// dependency file & line (`In imported Dep/Level2.lean:3: ...`) and map to the active
+	// file's corresponding `import` line (`L2`) instead of collapsing to `L1`.
+	missingForest, err := adapter.Elaborate(
+		context.Background(),
+		prover.DispatchContext{ActorKey: "user:alice", WorkspaceID: "ws-multibranch"},
+		prover.ElaborateInput{
+			Filename: "Main.lean",
+			Source:   "import Dep.Level1\nimport Dep.Level2\ntheorem t : True := trivial\n",
+			Files: map[string]string{
+				"Dep/Level1.lean": "import Std\ndef base : Nat := 1\n",
+				"Dep/Level2.lean": "import Dep.Level1\n-- legacy tactic import\nimport NonExistentLegacyLib.Tactic.LeftRight\ndef lvl2 : Nat := base\n",
+			},
+		},
+	)
+	if err != nil {
+		t.Fatalf("expected missing transitive external import to return diagnostic forest, got error: %v", err)
+	}
+	if len(missingForest.Diagnostics) == 0 ||
+		missingForest.Diagnostics[0].Line != 2 ||
+		!strings.HasPrefix(missingForest.Diagnostics[0].Message, "In imported Dep/Level2.lean:3: ") {
+		t.Fatalf("expected L2 diagnostic prefixed with 'In imported Dep/Level2.lean:3: ', got %+v", missingForest.Diagnostics)
+	}
+
+	missingSubForest, err := adapter.Elaborate(
+		context.Background(),
+		prover.DispatchContext{ActorKey: "user:alice", WorkspaceID: "ws-multibranch"},
+		prover.ElaborateInput{
+			Filename: "Main.lean",
+			Source:   "import Dep.Level1\nimport Dep.Level2\ntheorem t : True := trivial\n",
+			Files: map[string]string{
+				"Dep/Level1.lean": "import Std\ndef base : Nat := 1\n",
+				"Dep/Level2.lean": "import Dep.Level1\n\n\nimport Std.Tactic.NonExistentLegacyLeftRight\ndef lvl2 : Nat := base\n",
+			},
+		},
+	)
+	if err != nil {
+		t.Fatalf("expected missing submodule .olean import to return diagnostic forest, got error: %v", err)
+	}
+	if len(missingSubForest.Diagnostics) == 0 ||
+		missingSubForest.Diagnostics[0].Line != 2 ||
+		!strings.HasPrefix(missingSubForest.Diagnostics[0].Message, "In imported Dep/Level2.lean:4: ") {
+		t.Fatalf("expected L2 diagnostic prefixed with 'In imported Dep/Level2.lean:4: ', got %+v", missingSubForest.Diagnostics)
+	}
+}
+
+

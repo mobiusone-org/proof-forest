@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 	"net/url"
+	"os"
 	"path/filepath"
 	"strings"
 
@@ -236,6 +237,14 @@ func (s *Server) handleCloneWorkspace(w http.ResponseWriter, r *http.Request) {
 		writeVCSError(w, err)
 		return
 	}
+	var clonedToolchain string
+	_, _ = gs.InspectWorkspaceGit(r.Context(), snap.ID, func(wsDir string, _ WorkspaceMeta) (*vcs.WorktreeStatus, error) {
+		if raw, rErr := os.ReadFile(filepath.Join(wsDir, "lean-toolchain")); rErr == nil {
+			clonedToolchain = strings.TrimSpace(string(raw))
+		}
+		return nil, nil
+	})
+	snap = s.applyInitialWorkspaceDefaults(r.Context(), p, snap, "", nil, clonedToolchain, true)
 	s.annotateWriteSnapshot(r.Context(), snap, p)
 	s.touchUserRecentWorkspace(r.Context(), p, snap.ID)
 	s.elaborateActiveSnapshot(r, snap)

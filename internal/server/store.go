@@ -96,6 +96,7 @@ type WorkspaceSnapshot struct {
 	WorkspaceMeta
 	Files              []WorkspaceFileEntry `json:"files"`
 	Forest             *prover.ProofForest  `json:"forest,omitempty"`
+	GitHub             *GitHubSnapshotMeta  `json:"github,omitempty"`
 	ElaborationSkipped string               `json:"elaborationSkipped,omitempty"`
 }
 
@@ -112,7 +113,9 @@ type BatchFileUpdate struct {
 	UpdateLayout bool                  `json:"updateLayout,omitempty"`
 }
 
-// StoreConfig configures multi-user isolation, virtual system samples, and per-user limits on `WorkspaceStore`.
+// StoreConfig configures multi-user isolation, virtual system samples, and per-user/per-workspace limits on `WorkspaceStore`.
+// For `MaxFilesPerWorkspace` and `MaxWorkspaceBytes`, `0` selects the default cap (`250` files / `32 MiB`),
+// a positive value sets an explicit cap, and a negative value (`< 0`) disables the cap (unlimited).
 type StoreConfig struct {
 	SharedMode            bool
 	ReadOnlyDisk          bool
@@ -120,6 +123,8 @@ type StoreConfig struct {
 	MaxWorkspacesPerOwner int
 	MaxPublicListed       int
 	AllowPublicListing    *bool
+	MaxFilesPerWorkspace  int
+	MaxWorkspaceBytes     int64
 }
 
 // DefaultStoreConfig builds the baseline `StoreConfig` for a given `AUTH_MODE`.
@@ -185,6 +190,8 @@ type WorkspaceStore struct {
 	maxWorkspacesPerOwner int
 	maxPublicListed       int
 	allowPublicListing    bool
+	maxFilesPerWorkspace  int
+	maxWorkspaceBytes     int64
 	systemOrder           []string
 	systemSnaps           map[string]WorkspaceSnapshot
 
@@ -272,6 +279,14 @@ func NewWorkspaceStore(examplesFS fs.FS, rootDir string, cfg StoreConfig) (*Work
 	if cfg.AllowPublicListing != nil {
 		allowPublicListing = *cfg.AllowPublicListing
 	}
+	maxFilesPerWS := cfg.MaxFilesPerWorkspace
+	if maxFilesPerWS == 0 {
+		maxFilesPerWS = maxZipEntries
+	}
+	maxWSBytes := cfg.MaxWorkspaceBytes
+	if maxWSBytes == 0 {
+		maxWSBytes = maxZipTotalBytes
+	}
 
 	legacyOwner := strings.TrimSpace(cfg.LegacyOwner)
 	if legacyOwner != "" {
@@ -323,6 +338,8 @@ func NewWorkspaceStore(examplesFS fs.FS, rootDir string, cfg StoreConfig) (*Work
 		maxWorkspacesPerOwner: maxPerOwner,
 		maxPublicListed:       maxPublic,
 		allowPublicListing:    allowPublicListing,
+		maxFilesPerWorkspace:  maxFilesPerWS,
+		maxWorkspaceBytes:     maxWSBytes,
 		metaIndex:             make(map[string]WorkspaceMeta),
 		wsLocks:               make(map[string]*sync.RWMutex),
 		reservedOwners:        make(map[string]string),
@@ -344,6 +361,22 @@ func (s *WorkspaceStore) RootDir() string {
 		return ""
 	}
 	return s.rootDir
+}
+
+// WorkspaceLimits returns the configured per-workspace proof file count and total byte limits (`< 0` means unlimited).
+func (s *WorkspaceStore) WorkspaceLimits() (maxFiles int, maxBytes int64) {
+	if s == nil {
+		return maxZipEntries, maxZipTotalBytes
+	}
+	mf := s.maxFilesPerWorkspace
+	if mf == 0 {
+		mf = maxZipEntries
+	}
+	mb := s.maxWorkspaceBytes
+	if mb == 0 {
+		mb = maxZipTotalBytes
+	}
+	return mf, mb
 }
 
 // Close removes any auto-allocated temporary root directory when `NewWorkspaceStore` was initialized with `rootDir == ""`.
@@ -1466,8 +1499,8 @@ func (s *WorkspaceStore) ForkWorkspace(ctx context.Context, sourceWsID, newOwner
 	if !s.sharedMode && newOwnerID == "" {
 		newOwnerID = OwnerLocal
 	}
-	if len(overrides) > maxZipEntries {
-		return nil, fmt.Errorf("too many override files in fork payload (max %d)", maxZipEntries)
+	if s.maxFilesPerWorkspace > 0 && len(overrides) > s.maxFilesPerWorkspace {
+		return nil, fmt.Errorf("too many override files in fork payload (max %d)", s.maxFilesPerWorkspace)
 	}
 
 	srcSnap, err := s.LoadWorkspace(ctx, sourceWsID)
@@ -2323,13 +2356,20 @@ func (s *WorkspaceStore) checkProjectedWorkspaceLimits(wsDir string, incoming ma
 		}
 	}
 
-	if fileCount > maxZipEntries {
-		return fmt.Errorf("%w: workspace exceeds maximum of %d files", ErrWorkspaceSizeLimit, maxZipEntries)
+	if s.maxFilesPerWorkspace > 0 && fileCount > s.maxFilesPerWorkspace {
+		return fmt.Errorf("%w: workspace exceeds maximum of %d files", ErrWorkspaceSizeLimit, s.maxFilesPerWorkspace)
 	}
-	if totalBytes > maxZipTotalBytes {
-		return fmt.Errorf("%w: workspace exceeds 32 MiB limit", ErrWorkspaceSizeLimit)
+	if s.maxWorkspaceBytes > 0 && totalBytes > s.maxWorkspaceBytes {
+		return fmt.Errorf("%w: workspace exceeds %s limit", ErrWorkspaceSizeLimit, formatByteLimitLabel(s.maxWorkspaceBytes))
 	}
 	return nil
+}
+
+func formatByteLimitLabel(limitBytes int64) string {
+	if limitBytes%(1<<20) == 0 && limitBytes >= (1<<20) {
+		return fmt.Sprintf("%d MiB", limitBytes>>20)
+	}
+	return fmt.Sprintf("%d bytes", limitBytes)
 }
 
 func (s *WorkspaceStore) writeProjectedEntriesToDir(wsDir string, order []string, projected map[string]projectedFileWrite, incomingPaths map[string]bool) (string, error) {
@@ -2534,21 +2574,39 @@ func BuildZipArchive(files []WorkspaceFileEntry, rootFolder, mode string) ([]byt
 }
 
 // ParseZipArchive safely extracts supported proof source files and `.proof-forest.json` sidecars from a `.zip` archive,
-// enforcing entry limits, uncompressed size limits, and strict Zip-Slip traversal checks.
+// enforcing default entry limits (`250`), uncompressed size limits (`32 MiB`), and strict Zip-Slip traversal checks.
 func ParseZipArchive(zipBytes []byte) (string, []WorkspaceFileEntry, error) {
+	return ParseZipArchiveWithLimits(zipBytes, maxZipEntries, maxZipTotalBytes)
+}
+
+// ParseZipArchiveWithLimits safely extracts supported proof source files and `.proof-forest.json` sidecars
+// from a `.zip` archive using custom file-count and byte caps (`0` = default, `< 0` = unlimited).
+func ParseZipArchiveWithLimits(zipBytes []byte, maxFiles int, maxBytes int64) (string, []WorkspaceFileEntry, error) {
+	if maxFiles == 0 {
+		maxFiles = maxZipEntries
+	}
+	if maxBytes == 0 {
+		maxBytes = maxZipTotalBytes
+	}
 	if len(zipBytes) == 0 {
 		return "", nil, errors.New("empty zip archive")
 	}
-	if len(zipBytes) > maxZipTotalBytes {
-		return "", nil, fmt.Errorf("%w: zip archive exceeds 32 MiB limit", ErrWorkspaceSizeLimit)
+	if maxBytes > 0 && int64(len(zipBytes)) > maxBytes {
+		return "", nil, fmt.Errorf("%w: zip archive exceeds %s limit", ErrWorkspaceSizeLimit, formatByteLimitLabel(maxBytes))
 	}
 
 	zr, err := zip.NewReader(bytes.NewReader(zipBytes), int64(len(zipBytes)))
 	if err != nil {
 		return "", nil, fmt.Errorf("invalid zip archive: %w", err)
 	}
-	if len(zr.File) > maxRawZipCentralDirEntries {
-		return "", nil, fmt.Errorf("%w: zip archive contains too many raw entries (max %d)", ErrWorkspaceSizeLimit, maxRawZipCentralDirEntries)
+	maxCentralDir := maxRawZipCentralDirEntries
+	if maxFiles < 0 {
+		maxCentralDir = -1
+	} else if scaled := maxFiles * 16; scaled > maxCentralDir {
+		maxCentralDir = scaled
+	}
+	if maxCentralDir > 0 && len(zr.File) > maxCentralDir {
+		return "", nil, fmt.Errorf("%w: zip archive contains too many raw entries (max %d)", ErrWorkspaceSizeLimit, maxCentralDir)
 	}
 
 	var totalRead int64
@@ -2570,8 +2628,8 @@ func ParseZipArchive(zipBytes []byte) (string, []WorkspaceFileEntry, error) {
 		}
 		if isProof {
 			proofFileCount++
-			if proofFileCount > maxZipEntries {
-				return "", nil, fmt.Errorf("%w: zip archive contains too many proof files (max %d)", ErrWorkspaceSizeLimit, maxZipEntries)
+			if maxFiles > 0 && proofFileCount > maxFiles {
+				return "", nil, fmt.Errorf("%w: zip archive contains too many proof files (max %d)", ErrWorkspaceSizeLimit, maxFiles)
 			}
 		}
 
@@ -2579,15 +2637,21 @@ func ParseZipArchive(zipBytes []byte) (string, []WorkspaceFileEntry, error) {
 		if openErr != nil {
 			return "", nil, openErr
 		}
-		remain := maxZipTotalBytes - totalRead + 1
-		data, readErr := io.ReadAll(io.LimitReader(rc, remain))
+		var data []byte
+		var readErr error
+		if maxBytes > 0 {
+			remain := maxBytes - totalRead + 1
+			data, readErr = io.ReadAll(io.LimitReader(rc, remain))
+		} else {
+			data, readErr = io.ReadAll(rc)
+		}
 		_ = rc.Close()
 		if readErr != nil {
 			return "", nil, readErr
 		}
 		totalRead += int64(len(data))
-		if totalRead > maxZipTotalBytes {
-			return "", nil, fmt.Errorf("%w: uncompressed zip contents exceed 32 MiB limit", ErrWorkspaceSizeLimit)
+		if maxBytes > 0 && totalRead > maxBytes {
+			return "", nil, fmt.Errorf("%w: uncompressed zip contents exceed %s limit", ErrWorkspaceSizeLimit, formatByteLimitLabel(maxBytes))
 		}
 
 		rawFiles = append(rawFiles, RawUploadFile{

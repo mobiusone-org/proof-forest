@@ -59,7 +59,7 @@ import {
   clamp,
   createSvgSpriteIcon,
 } from './math.js';
-import { WorkspaceController, buildFolderTree } from './workspace.js';
+import { WorkspaceController, buildFolderTree, parseUrlGitHubParams } from './workspace.js';
 import { WorkspaceDashboardController } from './dashboard.js';
 import { GitController } from './git.js';
 import { CodeNavController } from './code-nav.js';
@@ -113,6 +113,7 @@ const STORAGE_KEYS = {
   fontScale: 'proof-forest.fontScale.v3',
   theme: 'proof-forest.theme',
   lastWorkspaceId: 'proof-forest.lastWorkspaceId',
+  pendingGitHubNav: 'proof-forest.pendingGitHubNav.v1',
   tutorialSeen: TUTORIAL_STORAGE_KEY,
 };
 
@@ -393,6 +394,14 @@ const confirmDialogNote = document.getElementById('confirm-dialog-note');
 const btnConfirmAccept = document.getElementById('btn-confirm-accept');
 
 const helpDialog = document.getElementById('help-dialog');
+const githubOpenDialog = document.getElementById('github-open-dialog');
+const githubOpenForm = document.getElementById('github-open-form');
+const githubOpenRepoInput = document.getElementById('github-open-repo');
+const githubOpenRefInput = document.getElementById('github-open-ref');
+const githubOpenDirInput = document.getElementById('github-open-dir');
+const githubOpenError = document.getElementById('github-open-error');
+const btnGithubOpenSubmit = document.getElementById('btn-github-open-submit');
+const btnWsOpenGithub = document.getElementById('btn-ws-open-github');
 const gitCloneDialog = document.getElementById('git-clone-dialog');
 const gitSettingsDialog = document.getElementById('git-settings-dialog');
 const btnTheme = document.getElementById('btn-theme');
@@ -496,8 +505,24 @@ let wsDiagDebounceTimer = 0;
 let dashboardCtl = null;
 let tutorialCtl = null;
 let extensionHost = null;
+let pendingAuthRejectedGitHub = null;
 
 function saveLastWorkspaceForNav() {
+  const urlGh = parseUrlGitHubParams(window.location.search);
+  const activeGh = !ws.current.id && ws.current.github
+    ? {
+        repo: ws.current.github.canonicalSpec,
+        ref: '',
+        dir: ws.current.github.subdir || '',
+        file: ws.current.activePath || '',
+      }
+    : null;
+  const ghToSave = urlGh || activeGh || pendingAuthRejectedGitHub;
+  if (ghToSave?.repo) {
+    try {
+      sessionStorage.setItem(STORAGE_KEYS.pendingGitHubNav, JSON.stringify(ghToSave));
+    } catch {}
+  }
   const pendingWs = new URLSearchParams(window.location.search).get('ws') || ws.current.id || '';
   if (pendingWs) {
     try {
@@ -512,6 +537,7 @@ function prepareForSignInNav() {
 }
 
 function dismissGlobalErrorBanner() {
+  pendingAuthRejectedGitHub = null;
   if (globalErrorBanner && !globalErrorBanner.hidden) {
     globalErrorBanner.hidden = true;
     globalErrorBanner.classList.remove('is-success', 'has-action');
@@ -614,6 +640,48 @@ async function openWorkspaceWithDraftGuard(id) {
   await ws.openWorkspace(cleanId);
   syncBrowserWorkspaceQueryParam();
   return true;
+}
+
+async function openGitHubRepoWithDraftGuard({ repo, ref = '', dir = '', file = '' } = {}) {
+  const cleanRepo = String(repo || '').trim();
+  if (!cleanRepo) return null;
+  const hasPlaygroundDraft = !ws.canWriteCurrent && ws.hasUnsavedPlaygroundEdits();
+  if (hasPlaygroundDraft) {
+    const ok = await askConfirmation({
+      title: 'Discard Unsaved Playground Draft?',
+      desc: `Opening "${cleanRepo}" will discard your unsaved browser edits in "${ws.current.title}".`,
+      note: ws.session.canPersist
+        ? 'Use Fork / Save Copy first if you want to keep your edits on the server.'
+        : 'Use Export (.zip / .lean) first if you want to keep a copy.',
+      confirmLabel: 'Discard & Open',
+    });
+    if (!ok) return null;
+  }
+  const snap = await ws.openGitHubRepository({ repo: cleanRepo, ref, dir, file });
+  syncBrowserWorkspaceQueryParam();
+  return snap;
+}
+
+function openGitHubDialog(prefill = {}) {
+  if (!githubOpenDialog || !ws.canOpenGitHub) return;
+  hidePopoverSafe(workspacePopover);
+  renderActionableErrorBanner(githubOpenError, '');
+  if (githubOpenRepoInput) {
+    githubOpenRepoInput.value = prefill.repo ?? (ws.current.github?.canonicalSpec || '');
+  }
+  if (githubOpenRefInput) {
+    githubOpenRefInput.value = prefill.ref ?? '';
+  }
+  if (githubOpenDirInput) {
+    githubOpenDirInput.value = prefill.dir ?? (ws.current.github?.subdir || '');
+  }
+  if (!githubOpenDialog.open) {
+    githubOpenDialog.showModal();
+  }
+  queueMicrotask(() => {
+    githubOpenRepoInput?.focus();
+    githubOpenRepoInput?.select();
+  });
 }
 
 async function forkWorkspaceWithDraftGuard(id) {
@@ -727,12 +795,23 @@ const ws = new WorkspaceController({
       applyUnverifiedSource(rec.path, rec.source, elaborationSkipped);
     }
     syncCloudTopbarUI();
+    if (!ws.current.id && ws.current.github) {
+      syncBrowserWorkspaceQueryParam();
+    }
     codeNav?.onFileActivated(rec.path);
     notifyExtensionWorkspaceChanged();
   },
 
   onUrlWorkspaceRejected(rejectedId, err) {
     reportClientError(err, `Shared workspace "${rejectedId}" could not be opened`);
+  },
+
+  onUrlGitHubRejected(ghParams, err) {
+    if (err?.status === 401 && ghParams?.repo) {
+      pendingAuthRejectedGitHub = { ...ghParams };
+    }
+    const label = ghParams?.repo || 'GitHub repository';
+    reportClientError(err, `Public GitHub repository "${label}" could not be opened`);
   },
 
   readLiveEditorAndBoardState() {
@@ -1225,6 +1304,9 @@ async function init() {
     onCloneGit: () => {
       gitCtl?.openCloneDialog();
     },
+    onOpenGitHub: () => {
+      openGitHubDialog();
+    },
   });
 
   extensionHost = new ExtensionHost({
@@ -1351,11 +1433,37 @@ async function init() {
   try {
     let savedWsId = '';
     try { savedWsId = localStorage.getItem(STORAGE_KEYS.lastWorkspaceId) || ''; } catch {}
-    const urlWsId = new URLSearchParams(window.location.search).get('ws') || '';
+    const urlParams = new URLSearchParams(window.location.search);
+    const urlWsId = urlParams.get('ws') || '';
+    let urlGithub = parseUrlGitHubParams(window.location.search);
 
     const statusRes = await api.fetchStatus();
     applySessionStatus(statusRes, { syncTopbar: false });
-    await ws.bootstrap(savedWsId, { urlWsId });
+    if (!urlGithub && !urlWsId && statusRes.authenticated) {
+      try {
+        const rawPendingGh = sessionStorage.getItem(STORAGE_KEYS.pendingGitHubNav);
+        if (rawPendingGh) {
+          sessionStorage.removeItem(STORAGE_KEYS.pendingGitHubNav);
+          const parsedGh = JSON.parse(rawPendingGh);
+          if (parsedGh && typeof parsedGh.repo === 'string' && parsedGh.repo.trim()) {
+            urlGithub = {
+              repo: parsedGh.repo.trim(),
+              ref: typeof parsedGh.ref === 'string' ? parsedGh.ref.trim() : '',
+              dir: typeof parsedGh.dir === 'string' ? parsedGh.dir.trim() : '',
+              file: typeof parsedGh.file === 'string' ? parsedGh.file.trim() : '',
+            };
+          }
+        }
+      } catch {}
+    }
+    const hadUrlGhOrWs = Boolean(urlGithub || urlWsId);
+    await ws.bootstrap(savedWsId, { urlWsId, urlGithub });
+    if (ws.current.github) {
+      pendingAuthRejectedGitHub = null;
+      syncBrowserWorkspaceQueryParam();
+    } else if (hadUrlGhOrWs) {
+      syncBrowserWorkspaceQueryParam();
+    }
     if (!statusRes.canExecute) {
       if (ws.current.id) {
         if (leanEditor) leanEditor.readOnly = true;
@@ -3252,7 +3360,59 @@ function buildWorkspaceShareURL(wsId = ws.current.id) {
 function syncBrowserWorkspaceQueryParam() {
   try {
     const u = new URL(window.location.href);
-    const curParam = u.searchParams.get('ws') || '';
+    let mutated = false;
+    const curWsParam = u.searchParams.get('ws') || '';
+    const curGhParam = u.searchParams.get('gh') || '';
+    const activeGh = !ws.current.id ? ws.current.github : null;
+
+    if (activeGh?.canonicalSpec) {
+      if (curWsParam) {
+        u.searchParams.delete('ws');
+        mutated = true;
+      }
+      if (curGhParam !== activeGh.canonicalSpec) {
+        u.searchParams.set('gh', activeGh.canonicalSpec);
+        mutated = true;
+      }
+      if (u.searchParams.has('ref')) {
+        u.searchParams.delete('ref');
+        mutated = true;
+      }
+      const curDir = u.searchParams.get('dir') || '';
+      const wantDir = activeGh.subdir || '';
+      if (wantDir) {
+        if (curDir !== wantDir) {
+          u.searchParams.set('dir', wantDir);
+          mutated = true;
+        }
+      } else if (u.searchParams.has('dir')) {
+        u.searchParams.delete('dir');
+        mutated = true;
+      }
+      const curFile = u.searchParams.get('file') || '';
+      const wantFile = ws.current.files.size > 1 ? (ws.current.activePath || '') : '';
+      if (wantFile) {
+        if (curFile !== wantFile) {
+          u.searchParams.set('file', wantFile);
+          mutated = true;
+        }
+      } else if (u.searchParams.has('file')) {
+        u.searchParams.delete('file');
+        mutated = true;
+      }
+      if (mutated) {
+        window.history.replaceState(null, '', u.toString());
+      }
+      return;
+    }
+
+    for (const ghKey of ['gh', 'ref', 'dir', 'file']) {
+      if (u.searchParams.has(ghKey)) {
+        u.searchParams.delete(ghKey);
+        mutated = true;
+      }
+    }
+
     const isShareableNonSystem =
       ws.isSharedAuthMode &&
       Boolean(ws.current.id) &&
@@ -3260,12 +3420,16 @@ function syncBrowserWorkspaceQueryParam() {
       (ws.current.visibility === 'members' || ws.current.visibility === 'public');
 
     if (isShareableNonSystem) {
-      if (curParam !== ws.current.id) {
+      if (curWsParam !== ws.current.id) {
         u.searchParams.set('ws', ws.current.id);
-        window.history.replaceState(null, '', u.toString());
+        mutated = true;
       }
-    } else if (curParam && curParam !== ws.current.id) {
+    } else if (curWsParam && curWsParam !== ws.current.id) {
       u.searchParams.delete('ws');
+      mutated = true;
+    }
+
+    if (mutated) {
       window.history.replaceState(null, '', u.toString());
     }
   } catch {}
@@ -3472,6 +3636,9 @@ function syncCloudTopbarUI() {
   if (wsImportSection) {
     wsImportSection.hidden = !(canPersist || canExecute);
   }
+  if (btnWsOpenGithub) {
+    btnWsOpenGithub.hidden = !ws.canOpenGitHub;
+  }
 
   syncPaneLayoutControls();
 
@@ -3479,9 +3646,12 @@ function syncCloudTopbarUI() {
     explorerFileCount.textContent = String(count);
   }
 
+  const ghMeta = !ws.current.id ? ws.current.github : null;
   const isGuestPlayground = Boolean(canExecute && !canPersist);
-  const canSaveScratch = Boolean(canPersist && !canWrite && !ws.current.id && count > 0);
-  const canForkCurrent = Boolean((canPersist && !canWrite && ws.current.id) || canSaveScratch);
+  const canSaveScratch = Boolean(canPersist && !canWrite && !ws.current.id && !ghMeta && count > 0);
+  const canForkCurrent = Boolean(
+    (canPersist && !canWrite && (ws.current.id || (ghMeta && count > 0))) || canSaveScratch,
+  );
   const hasReadonlyContext = !canWrite && Boolean(ws.current.id || count > 0);
   const hasDraftEdits = hasReadonlyContext && ws.hasUnsavedPlaygroundEdits();
   const showStageBanner = isAuthLocked || hasReadonlyContext;
@@ -3517,6 +3687,11 @@ function syncCloudTopbarUI() {
           wsStageDetail.textContent = ws.session.authLoginUrl
             ? 'Public link · sign in to edit & run prover'
             : 'Public read-only workspace';
+        } else if (ghMeta) {
+          const refLabel = ghMeta.ref || (ghMeta.commit ? ghMeta.commit.slice(0, 7) : '');
+          wsStageDetail.textContent = refLabel
+            ? `GitHub · ${ghMeta.owner}/${ghMeta.repo}@${refLabel}`
+            : `GitHub · ${ghMeta.owner}/${ghMeta.repo}`;
         } else if (!ws.current.id) {
           wsStageDetail.textContent = ws.current.unsavedLocalBuffer ? 'Local buffer' : 'Scratch buffer';
         } else if (ws.current.ownerId === 'system') {
@@ -3616,6 +3791,16 @@ function syncCloudTopbarUI() {
           wsReadonlyText.textContent = ws.session.authLoginUrl
             ? 'Public read-only link · sign in to edit & run prover'
             : 'Public read-only workspace (static view)';
+        } else if (ghMeta) {
+          if (hasDraftEdits) {
+            wsReadonlyText.textContent = canPersist
+              ? 'Unsaved draft on GitHub repo · fork to save'
+              : 'Unsaved GitHub draft · stored in browser';
+          } else {
+            wsReadonlyText.textContent = canPersist
+              ? 'Public GitHub repo (read-only) · fork to save'
+              : 'Public GitHub repo · draft auto-saved in browser';
+          }
         } else if (!ws.current.id) {
           wsReadonlyText.textContent = canPersist
             ? 'Local draft buffer · save to My Workspaces'
@@ -4287,7 +4472,7 @@ function wireFileExplorerAndCloudMenu() {
 
   const handleForkCurrent = async () => {
     hidePopoverSafe(workspacePopover);
-    const wasLocalScratch = !ws.current.id;
+    const wasLocalScratch = !ws.current.id && !ws.current.github;
     try {
       const forked = await ws.forkCurrentWorkspace();
       syncBrowserWorkspaceQueryParam();
@@ -4303,6 +4488,36 @@ function wireFileExplorerAndCloudMenu() {
   btnStageFork?.addEventListener('click', handleForkCurrent);
   btnWsPopFork?.addEventListener('click', handleForkCurrent);
 
+  btnWsOpenGithub?.addEventListener('click', () => {
+    openGitHubDialog();
+  });
+  document.getElementById('btn-github-open-cancel')?.addEventListener('click', () => {
+    githubOpenDialog?.close();
+  });
+  githubOpenForm?.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const repo = githubOpenRepoInput?.value.trim() || '';
+    const ref = githubOpenRefInput?.value.trim() || '';
+    const dir = githubOpenDirInput?.value.trim() || '';
+    if (!repo) {
+      githubOpenRepoInput?.focus();
+      return;
+    }
+    renderActionableErrorBanner(githubOpenError, '');
+    if (btnGithubOpenSubmit) btnGithubOpenSubmit.disabled = true;
+    try {
+      const snap = await openGitHubRepoWithDraftGuard({ repo, ref, dir });
+      if (snap) {
+        githubOpenDialog?.close();
+        announceStatus(`Opened public GitHub repository ${snap.title}`);
+      }
+    } catch (err) {
+      renderActionableErrorBanner(githubOpenError, err, { onBeforeNavigate: prepareForSignInNav });
+    } finally {
+      if (btnGithubOpenSubmit) btnGithubOpenSubmit.disabled = false;
+    }
+  });
+
   btnSessionGitCreds?.addEventListener('click', () => {
     hidePopoverSafe(sessionPopover);
     gitCtl?.openSettingsDialog();
@@ -4314,6 +4529,7 @@ function wireFileExplorerAndCloudMenu() {
       ws.prepareForSignOut();
       try {
         localStorage.removeItem(STORAGE_KEYS.lastWorkspaceId);
+        sessionStorage.removeItem(STORAGE_KEYS.pendingGitHubNav);
       } catch {}
     } else {
       prepareForSignInNav();
@@ -9139,7 +9355,7 @@ function wireCopyLinkCommands() {
 async function saveAndElaborateCloud() {
   if (!ws.canWriteCurrent) {
     if (ws.session.canPersist && (ws.current.id || ws.current.files.size > 0)) {
-      const wasScratch = !ws.current.id;
+      const wasScratch = !ws.current.id && !ws.current.github;
       try {
         const forked = await ws.forkCurrentWorkspace();
         syncBrowserWorkspaceQueryParam();

@@ -19,7 +19,7 @@ An interactive proof environment for **Lean 4** that visualizes and builds forma
   - Includes syntax highlighting, inline kernel diagnostics, sequent-aware completion, backslash math input (`\to` → `→`), scoped and cross-file symbol rename, theorem outline navigation, go-to-definition, and a 1-click code minimap with theorem status and diagnostic/occurrence markers.
 - **Multi-File Workspaces, Git & Sharing**
   - Resolves intra-workspace `import` dependencies across multi-file Lean 4 projects while keeping `.lean` files pure by storing whiteboard positions and notes in `.proof-forest.json` sidecars (or optionally embedded as a `/-! @proof-forest -/` comment on single-file export).
-  - Import or export `.lean` files, folders, and `.zip` archives; initialize or clone **Git** repositories (branches, commits, pull/push/sync, SSH deploy keys, and tokens) from the `Files` pane; and share read-only links or fork workspaces in shared deployments.
+  - Import or export `.lean` files, folders, and `.zip` archives; initialize or clone **Git** repositories (branches, commits, pull/push/sync, SSH deploy keys, and tokens) from the `Files` pane; open any **public GitHub repository** directly in read-only mode (`?gh=owner/repo[@ref]` with optional `&dir=...` scope, live derivation trials, and 1-click Fork); and share read-only links or fork workspaces in shared deployments.
 - **Themes, Text Scaling & Example Suites**
   - Switch instantly between **Dark Graphite** and **Paper Light** themes, and scale UI panels, editor text, and derivation typography together (`80%`–`150%`).
   - Ships with 5 built-in Lean 4 workspaces: Intuitionistic Logic (`IntuitionisticLogic.lean`), Hoare Logic (`HoareLogic.lean`), a verified stack compiler (`StackCompiler.lean`), multi-file CBV type safety (`TypeSafety/`), and a 1,650+ node scale benchmark (`ScaleVerification.lean`).
@@ -108,10 +108,12 @@ docker compose -f deploy/proxy-auth/compose.yaml up -d --build
 | `PROOF_FOREST_PROXY_DISPLAY_HEADER` | *(empty)* | Optional header carrying a human-readable display handle (`ownerLabel`) in `proxy` mode (e.g., `X-Forwarded-Preferred-Username`) |
 | `PROOF_FOREST_AUTH_LOGIN_URL` / `PROOF_FOREST_AUTH_LOGOUT_URL` | *(empty)* | Optional sign-in / sign-out navigation URLs in `proxy` mode (`/path` or `https://...`, e.g., `/oauth2/sign_in`) |
 | `PROOF_FOREST_UI_EXTENSION_URL` | *(empty)* | Optional same-origin UI extension ES module path exposed in `/api/status` (e.g., `/ext/integration.js`, preserving `script-src 'self'`) |
-| `PROOF_FOREST_ALLOW_PUBLIC_PLAYGROUND` | `false` | Allow unauthenticated visitors in `proxy` mode to run the stateless playground on built-in samples and `public` links (`false` still permits zero-compute static viewing of `public` links) |
+| `PROOF_FOREST_ALLOW_PUBLIC_PLAYGROUND` | `false` | Allow unauthenticated visitors in `proxy` mode to run trial derivations on built-in samples and internal users' `public` links (`false` still permits zero-compute static viewing of `public` links; does not enable external GitHub fetching) |
+| `PROOF_FOREST_ALLOW_PUBLIC_GITHUB` | `false` (`proxy`) / `true` (`public`) | Allow unauthenticated visitors to open arbitrary public GitHub repositories (`?gh=owner/repo`). Orthogonal to `PROOF_FOREST_ALLOW_PUBLIC_PLAYGROUND`: disabled by default in `proxy` mode (restricted to signed-in internal users) |
 | `PROOF_FOREST_ALLOW_PUBLIC_LISTING` / `PROOF_FOREST_MAX_PUBLIC_LISTED` | `true` / `100` | Allow Server Portal sharing (`members` and `public` visibility) in shared modes (`false` restricts to `private` for courses/exams) and cap listed portal workspaces |
 | `PROOF_FOREST_ALLOW_INSECURE_NONE` / `PROOF_FOREST_ALLOW_INSECURE_HTTP` | `false` | Explicit opt-ins for `AUTH_MODE=none` on non-loopback bindings or plain HTTP on non-loopback `proxy` requests |
-| `PROOF_FOREST_WORKSPACES_DIR` | `./workspaces` | Persistent workspace directory (`250` files / `32 MiB` max per standard workspace) |
+| `PROOF_FOREST_WORKSPACES_DIR` | `./workspaces` | Persistent workspace directory (defaults to `250` files / `32 MiB` max per standard workspace) |
+| `PROOF_FOREST_MAX_WORKSPACE_FILES` / `PROOF_FOREST_MAX_WORKSPACE_MB` | `250` / `32` | Per-workspace proof file count and byte cap (MiB); set `0` or `unlimited` on self-hosted servers to lift limits |
 | `PROOF_FOREST_CACHE_FLUSH_INTERVAL` | `15s` | Periodic write-behind `.forest-cache` flush interval across persisted workspaces (`0s` flushes synchronously; remaining entries flush on `SIGINT` / `SIGTERM` shutdown) |
 | `PROOF_FOREST_MAX_WORKSPACES_PER_USER` / `PROOF_FOREST_LEGACY_OWNER` | `64` / *(empty)* | Per-user workspace cap in shared modes / User ID to claim pre-existing unowned workspaces on startup |
 | `PROOF_FOREST_LEAN_MODE` | `proof-only` | `proof-only` (disables `#eval`/IO/metaprogramming) or `full` (local single-user loopback only) |
@@ -127,6 +129,7 @@ docker compose -f deploy/proxy-auth/compose.yaml up -d --build
 | `PROOF_FOREST_SECRETS_DIR` / `PROOF_FOREST_SECRET_KEY` | `<workspaces>/.vcs-vault` / *(auto)* | Encrypted Git credentials & deploy-key vault directory and master key (`AES-256-GCM`) |
 | `PROOF_FOREST_GIT_RESTRICT_HOSTS` | *(unrestricted)* | Optional comma-separated allowlist of permitted outbound Git hosts or `.domain` suffixes (e.g., `github.com,gitlab.example.edu`) |
 | `PROOF_FOREST_GIT_ALLOWED_HOSTS` / `PROOF_FOREST_GIT_SHARED_CONFIG` | *(public hosts)* / *(empty)* | Allowed private/on-prem Git hosts through SSRF guard / Path to server-shared Git credentials JSON |
-| `PROOF_FOREST_GIT_AMBIENT` / `PROOF_FOREST_MAX_GIT_WORKSPACE_MB` | `true` (host `none`; `false` in `compose`) / `128` | Host OS Git credential passthrough (`AUTH_MODE=none` only) / Max Git-backed workspace size in MiB |
+| `PROOF_FOREST_GIT_AMBIENT` / `PROOF_FOREST_MAX_GIT_WORKSPACE_MB` | `true` (host `none`; `false` in `compose`) / `128` | Host OS Git credential passthrough (`AUTH_MODE=none` only) / Max Git-backed workspace size in MiB (`0` or `unlimited` lifts cap) |
+| `PROOF_FOREST_GITHUB_TOKEN` | *(empty)* | Optional GitHub token to raise upstream archive download rate limits for the read-only `?gh=owner/repo` viewer |
 
 </details>

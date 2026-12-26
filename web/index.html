@@ -411,6 +411,10 @@
                 <svg class="ui-icon" width="12" height="12" aria-hidden="true"><use href="#ico-import"></use></svg>
                 <span>Import Folder…</span>
               </button>
+              <button type="button" id="btn-ws-open-github" class="flat-btn compact" title="Visualize any public GitHub repository in read-only mode">
+                <svg class="ui-icon" width="12" height="12" aria-hidden="true"><use href="#ico-git-branch"></use></svg>
+                <span>Open GitHub Repo…</span>
+              </button>
               <button type="button" id="btn-ws-clone-git" class="flat-btn compact">
                 <svg class="ui-icon" width="12" height="12" aria-hidden="true"><use href="#ico-git-branch"></use></svg>
                 <span>Clone Git Repo…</span>
@@ -1408,6 +1412,82 @@
     </div>
   </div>
 
+  <!-- Native Modal Dialog: Open Public GitHub Repository (Read-Only Visualization & Trial) -->
+  <dialog id="github-open-dialog" class="dialog-compact" closedby="any" aria-labelledby="github-open-dialog-title">
+    <div class="dialog-inner">
+      <div class="dialog-header-block">
+        <div class="dialog-head">
+          <h1 id="github-open-dialog-title">Open Public GitHub Repository</h1>
+          <form method="dialog">
+            <button type="submit" value="close" class="flat-btn compact" aria-label="Close GitHub repository dialog">
+              <svg class="ui-icon" width="13" height="13" aria-hidden="true"><use href="#ico-close"></use></svg>
+              <span>Close</span>
+            </button>
+          </form>
+        </div>
+        <p class="dialog-desc">
+          Visualize proofs from any public GitHub repository in read-only mode, try derivation tactics live, and fork a copy whenever you want to save changes.
+        </p>
+      </div>
+
+      <form id="github-open-form" class="modal-form">
+        <div class="form-field">
+          <label for="github-open-repo" class="field-label">GitHub Repository or URL <span aria-hidden="true">*</span></label>
+          <span id="github-open-repo-hint" class="field-hint">Accepts <code>owner/repo</code>, <code>owner/repo@ref</code>, or a <code>https://github.com/…</code> repo / tree / file link.</span>
+          <input
+            type="text"
+            id="github-open-repo"
+            class="flat-input code-input"
+            required
+            placeholder="owner/repository or https://github.com/owner/repository"
+            autocorrect="off"
+            autocapitalize="none"
+            spellcheck="false"
+            aria-describedby="github-open-repo-hint"
+            autofocus
+          >
+        </div>
+
+        <div class="git-form-two-col">
+          <div class="form-field">
+            <label for="github-open-ref" class="field-label">Branch / Tag / Commit (optional)</label>
+            <input
+              type="text"
+              id="github-open-ref"
+              class="flat-input code-input"
+              placeholder="Default branch (HEAD)"
+              autocorrect="off"
+              autocapitalize="none"
+              spellcheck="false"
+            >
+          </div>
+          <div class="form-field">
+            <label for="github-open-dir" class="field-label">Subdirectory Scope (optional)</label>
+            <input
+              type="text"
+              id="github-open-dir"
+              class="flat-input code-input"
+              placeholder="e.g. examples or src/Logic"
+              autocorrect="off"
+              autocapitalize="none"
+              spellcheck="false"
+            >
+          </div>
+        </div>
+
+        <div id="github-open-error" class="server-error-banner" hidden></div>
+
+        <div class="dialog-actions">
+          <span class="dialog-note">Direct shareable URL: <code>?gh=owner/repo</code></span>
+          <div class="dialog-btn-row">
+            <button type="button" id="btn-github-open-cancel" class="flat-btn">Cancel</button>
+            <button type="submit" id="btn-github-open-submit" class="flat-btn primary">Open Read-Only</button>
+          </div>
+        </div>
+      </form>
+    </div>
+  </dialog>
+
   <!-- Native Modal Dialog: Clone Git Repository into New Workspace -->
   <dialog id="git-clone-dialog" class="dialog-compact" closedby="any" aria-labelledby="git-clone-dialog-title">
     <div class="dialog-inner">
@@ -1705,6 +1785,10 @@
           <button type="button" id="btn-dash-import" class="flat-btn compact">
             <svg class="ui-icon" width="11" height="11" aria-hidden="true"><use href="#ico-import"></use></svg>
             <span>Import…</span>
+          </button>
+          <button type="button" id="btn-dash-github" class="flat-btn compact">
+            <svg class="ui-icon" width="11" height="11" aria-hidden="true"><use href="#ico-git-branch"></use></svg>
+            <span>Open GitHub…</span>
           </button>
           <button type="button" id="btn-dash-clone" class="flat-btn compact">
             <svg class="ui-icon" width="11" height="11" aria-hidden="true"><use href="#ico-git-branch"></use></svg>

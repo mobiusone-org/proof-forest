@@ -47,6 +47,9 @@ func main() {
 		os.Exit(runHealthcheckProbe(*addr))
 	}
 
+	if err := prover.ConfigureWorkerRequestLimitFromEnv(); err != nil {
+		log.Fatalf("lean-worker invalid request limit: %v", err)
+	}
 	lean.ConfigureWorkerFromEnv(*extractorBin, *procsFlag)
 	if strings.TrimSpace(*envIDFlag) != "" || strings.TrimSpace(*envLabelFlag) != "" {
 		id := strings.TrimSpace(*envIDFlag)

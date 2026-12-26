@@ -84,6 +84,7 @@ var (
 	WithQueueConfig              = server.WithQueueConfig
 	WithVCSConfig                = server.WithVCSConfig
 	WithVCSVault                 = server.WithVCSVault
+	WithGitHubConfig             = server.WithGitHubConfig
 	WithUIExtensionURL           = server.WithUIExtensionURL
 	WithStatusDecorator          = server.WithStatusDecorator
 )
@@ -140,6 +141,9 @@ type (
 	WorkspaceMeta            = server.WorkspaceMeta
 	WorkspaceFileEntry       = server.WorkspaceFileEntry
 	WorkspaceSnapshot        = server.WorkspaceSnapshot
+	GitHubConfig             = server.GitHubConfig
+	GitHubSnapshotMeta       = server.GitHubSnapshotMeta
+	GitHubRepoRequest        = server.GitHubRepoRequest
 	BatchFileUpdate          = server.BatchFileUpdate
 	RawUploadFile            = server.RawUploadFile
 	RecentWorkspaceRef       = server.RecentWorkspaceRef
@@ -170,6 +174,9 @@ var (
 	PairRawUploadFilesWithOptions      = server.PairRawUploadFilesWithOptions
 	BuildZipArchive                    = server.BuildZipArchive
 	ParseZipArchive                    = server.ParseZipArchive
+	ParseZipArchiveWithLimits          = server.ParseZipArchiveWithLimits
+	ParseGitHubRepoRequest             = server.ParseGitHubRepoRequest
+	BuildCanonicalGitHubSpec           = server.BuildCanonicalGitHubSpec
 	SanitizeActionURL                  = server.SanitizeActionURL
 )
 

@@ -316,6 +316,45 @@ func (s *StubAdapter) Mutate(_ context.Context, _ DispatchContext, _ MutateInput
 // HeaderProofForestActor optionally propagates `DispatchContext.ActorKey` across internal Worker API v1 HTTP calls.
 const HeaderProofForestActor = "X-Proof-Forest-Actor"
 
+var configuredMaxWorkerReqBytes atomic.Int64
+
+// SetMaxWorkerRequestBytes configures the maximum JSON request body size accepted by Worker API v1
+// HTTP handlers (`0` restores the 40 MiB default; `< 0` disables the request byte cap).
+func SetMaxWorkerRequestBytes(n int64) {
+	configuredMaxWorkerReqBytes.Store(n)
+}
+
+// GetMaxWorkerRequestBytes returns the effective Worker API v1 JSON request cap (`< 0` means unlimited).
+func GetMaxWorkerRequestBytes() int64 {
+	v := configuredMaxWorkerReqBytes.Load()
+	if v == 0 {
+		return MaxWorkerRequestBytes
+	}
+	return v
+}
+
+// ConfigureWorkerRequestLimitFromEnv scales the Worker API v1 JSON request cap from
+// `PROOF_FOREST_MAX_WORKSPACE_MB` when set (`0` or `"unlimited"` disables the cap).
+func ConfigureWorkerRequestLimitFromEnv() error {
+	mb, unlimited, set, err := ParseOptionalLimitEnv("PROOF_FOREST_MAX_WORKSPACE_MB")
+	if err != nil {
+		return err
+	}
+	if !set {
+		return nil
+	}
+	if unlimited {
+		SetMaxWorkerRequestBytes(-1)
+		return nil
+	}
+	wireBytes := (int64(mb) << 20) + (8 << 20)
+	if wireBytes < MaxWorkerRequestBytes {
+		wireBytes = MaxWorkerRequestBytes
+	}
+	SetMaxWorkerRequestBytes(wireBytes)
+	return nil
+}
+
 func sanitizeDispatchHeaderToken(raw string) string {
 	s := strings.TrimSpace(raw)
 	if s == "" || !utf8.ValidString(s) {
@@ -338,7 +377,9 @@ func sanitizeDispatchHeaderToken(raw string) string {
 }
 
 func decodeWorkerJSONBody(w http.ResponseWriter, r *http.Request, dst any, maxBytesMsg, invalidMsg string) (errMsg, errCode string, status int) {
-	r.Body = http.MaxBytesReader(w, r.Body, MaxWorkerRequestBytes)
+	if limit := GetMaxWorkerRequestBytes(); limit > 0 {
+		r.Body = http.MaxBytesReader(w, r.Body, limit)
+	}
 	dec := json.NewDecoder(r.Body)
 	if err := dec.Decode(dst); err != nil {
 		var maxErr *http.MaxBytesError
@@ -385,7 +426,7 @@ func NewWorkerHTTPHandler(adapter Adapter) http.Handler {
 		var req ElaborateInput
 		if errMsg, errCode, status := decodeWorkerJSONBody(
 			w, r, &req,
-			"elaboration request exceeds 40 MiB limit",
+			"elaboration request exceeds worker size limit",
 			"invalid JSON request",
 		); status != 0 {
 			w.WriteHeader(status)
@@ -413,7 +454,7 @@ func NewWorkerHTTPHandler(adapter Adapter) http.Handler {
 		var req MutateInput
 		if errMsg, errCode, status := decodeWorkerJSONBody(
 			w, r, &req,
-			"mutation request exceeds 40 MiB limit",
+			"mutation request exceeds worker size limit",
 			"invalid JSON mutation request",
 		); status != 0 {
 			w.WriteHeader(status)
@@ -1190,6 +1231,17 @@ func (c *ForestCache) Put(key string, forest *ProofForest) {
 	if err != nil {
 		return
 	}
+	c.PutJSON(key, raw)
+}
+
+// PutJSON stores pre-marshaled ProofForest JSON bytes directly under `key` without re-serializing.
+func (c *ForestCache) PutJSON(key string, rawJSON []byte) {
+	if c == nil || len(rawJSON) == 0 || key == "" {
+		return
+	}
+	raw := make([]byte, len(rawJSON))
+	copy(raw, rawJSON)
+
 	c.mu.Lock()
 	defer c.mu.Unlock()
 

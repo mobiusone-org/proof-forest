@@ -1,0 +1,684 @@
+package server
+
+import (
+	"archive/zip"
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/mobiusone-org/proof-forest/internal/prover"
+	"github.com/mobiusone-org/proof-forest/internal/vcs"
+)
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (fn roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {
+	return fn(r)
+}
+
+func buildMockGitHubZip(t *testing.T, wrapper string, comment string, files map[string]string) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	zw := zip.NewWriter(&buf)
+	if comment != "" {
+		if err := zw.SetComment(comment); err != nil {
+			t.Fatalf("SetComment: %v", err)
+		}
+	}
+	prefix := ""
+	if strings.TrimSpace(wrapper) != "" {
+		prefix = strings.Trim(wrapper, "/") + "/"
+	}
+	for rel, content := range files {
+		w, err := zw.Create(prefix + rel)
+		if err != nil {
+			t.Fatalf("zip Create(%s): %v", rel, err)
+		}
+		if _, err := w.Write([]byte(content)); err != nil {
+			t.Fatalf("zip Write(%s): %v", rel, err)
+		}
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatalf("zip Close: %v", err)
+	}
+	return buf.Bytes()
+}
+
+func TestParseGitHubRepoRequest(t *testing.T) {
+	cases := []struct {
+		spec      string
+		ref       string
+		dir       string
+		file      string
+		wantOwner string
+		wantRepo  string
+		wantRef   string
+		wantDir   string
+		wantFile  string
+	}{
+		{
+			spec:      "mobiusone-org/proof-forest",
+			wantOwner: "mobiusone-org",
+			wantRepo:  "proof-forest",
+		},
+		{
+			spec:      "mobiusone-org/proof-forest@v1.2.0",
+			wantOwner: "mobiusone-org",
+			wantRepo:  "proof-forest",
+			wantRef:   "v1.2.0",
+		},
+		{
+			spec:      "https://github.com/leanprover/lean4-samples.git",
+			ref:       "main",
+			dir:       "src/Logic",
+			wantOwner: "leanprover",
+			wantRepo:  "lean4-samples",
+			wantRef:   "main",
+			wantDir:   "src/Logic",
+		},
+		{
+			spec:      "https://github.com/alice/my-proofs/tree/dev/Examples/TypeSafety",
+			wantOwner: "alice",
+			wantRepo:  "my-proofs",
+			wantRef:   "dev",
+			wantDir:   "Examples/TypeSafety",
+		},
+		{
+			spec:      "https://github.com/alice/my-proofs/blob/0123456789abcdef0123456789abcdef01234567/Core/Soundness.lean",
+			wantOwner: "alice",
+			wantRepo:  "my-proofs",
+			wantRef:   "0123456789abcdef0123456789abcdef01234567",
+			wantFile:  "Core/Soundness.lean",
+		},
+	}
+
+	for _, tc := range cases {
+		got, err := ParseGitHubRepoRequest(tc.spec, tc.ref, tc.dir, tc.file)
+		if err != nil {
+			t.Fatalf("ParseGitHubRepoRequest(%q, %q, %q, %q) unexpected error: %v", tc.spec, tc.ref, tc.dir, tc.file, err)
+		}
+		if got.Owner != tc.wantOwner || got.Repo != tc.wantRepo || got.Ref != tc.wantRef || got.Dir != tc.wantDir || got.File != tc.wantFile {
+			t.Fatalf("ParseGitHubRepoRequest(%q) = %+v, want owner=%q repo=%q ref=%q dir=%q file=%q",
+				tc.spec, got, tc.wantOwner, tc.wantRepo, tc.wantRef, tc.wantDir, tc.wantFile)
+		}
+	}
+
+	for _, bad := range [][4]string{
+		{"", "", "", ""},
+		{"only-one-segment", "", "", ""},
+		{"https://gitlab.com/alice/repo", "", "", ""},
+		{"../alice/repo", "", "", ""},
+		{"alice/repo", "-option-injection", "", ""},
+		{"alice/repo", "", "../escape", ""},
+		{"alice/repo", "", ".hidden", ""},
+		{"alice/repo with spaces", "", "", ""},
+	} {
+		if _, err := ParseGitHubRepoRequest(bad[0], bad[1], bad[2], bad[3]); err == nil {
+			t.Fatalf("expected error for invalid GitHub request %v, got nil", bad)
+		}
+	}
+}
+
+func TestGitHubSnapshotReadOnlyCrossUserCacheSingleflightAndFork(t *testing.T) {
+	const commitSHA = "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678"
+
+	archiveBytes := buildMockGitHubZip(t, "lean-logic-"+commitSHA, commitSHA, map[string]string{
+		"README.md":      "# Lean Logic Repo\n",
+		"lean-toolchain": "leanprover/lean4:v4.36.0\n",
+		"lakefile.toml":  "name = \"LeanLogic\"\nsrcDir = \"src\"\n",
+		"src/LeanLogic/Syntax.lean": "theorem syntax_ok : True := trivial\n",
+		"src/LeanLogic/Soundness.lean": "import LeanLogic.Syntax\n\ntheorem soundness_goal (P : Prop) (hp : P) : P := by\n  sorry\n",
+		"src/LeanLogic/Soundness.proof-forest.json": `{"version":1,"orientation":"topdown","notes":[{"id":"n1","body":"Author note","color":"mint","x":40,"y":60}]}`,
+	})
+
+	var archiveHits atomic.Int32
+	mockClient := &http.Client{
+		Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			archiveHits.Add(1)
+			time.Sleep(25 * time.Millisecond) // widen window to exercise concurrent singleflight coalescing
+			if req.URL.Host != "codeload.github.com" {
+				t.Errorf("unexpected outbound host %q", req.URL.Host)
+			}
+			if !strings.HasPrefix(req.URL.Path, "/alice/lean-logic/zip/") {
+				return &http.Response{
+					StatusCode: http.StatusNotFound,
+					Body:       io.NopCloser(strings.NewReader("not found")),
+					Header:     make(http.Header),
+				}, nil
+			}
+			hdr := make(http.Header)
+			hdr.Set("Content-Type", "application/zip")
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Body:       io.NopCloser(bytes.NewReader(archiveBytes)),
+				Header:     hdr,
+			}, nil
+		}),
+	}
+
+	var workerElabHits atomic.Int32
+	slowProofOnlyAdapter := funcAdapter(func(_ context.Context, _ prover.DispatchContext, in prover.ElaborateInput) (*prover.ProofForest, error) {
+		workerElabHits.Add(1)
+		time.Sleep(30 * time.Millisecond)
+		return syntheticForest(in.Filename, in.Source), nil
+	})
+
+	auth, err := NewAuthenticator(AuthConfig{
+		Mode:                  AuthModeProxy,
+		TrustedProxyCIDRs:     "127.0.0.1/32",
+		AllowPublicPlayground: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	srv, mux := newTestServer(
+		t,
+		t.TempDir(),
+		WithAuthenticator(auth),
+		WithStoreConfig(StoreConfig{SharedMode: true}),
+		WithProverAdapter(slowProofOnlyAdapter),
+		WithEnableForestCache(true),
+		WithGitHubConfig(GitHubConfig{
+			HTTPClient: mockClient,
+		}),
+	)
+	srv.AddAllowedHosts("127.0.0.1:8420,proof.example.edu")
+	// Shrink scratch `s.cache` to 4 entries so we can prove playground edit bursts never evict `s.immutableCache`.
+	srv.cache = prover.NewForestCache(4, 1<<20)
+
+	// 1. Concurrent burst across 8 distinct signed-in internal users coalesces both
+	//    the GitHub archive download AND the Lean kernel elaboration into 1 call each!
+	const callers = 8
+	var wg sync.WaitGroup
+	snaps := make([]WorkspaceSnapshot, callers)
+	errs := make([]error, callers)
+
+	for i := 0; i < callers; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			user := fmt.Sprintf("student%d@example.edu", idx+1)
+			rec := httptest.NewRecorder()
+			mux.ServeHTTP(rec, newProxyReq(t, http.MethodGet, "/api/github/snapshot?repo=alice/lean-logic&file=LeanLogic/Soundness.lean", user, nil))
+			if rec.Code != http.StatusOK {
+				errs[idx] = fmt.Errorf("caller %d status=%d body=%s", idx, rec.Code, rec.Body.String())
+				return
+			}
+			if uErr := json.Unmarshal(rec.Body.Bytes(), &snaps[idx]); uErr != nil {
+				errs[idx] = uErr
+			}
+		}(i)
+	}
+	wg.Wait()
+
+	for i, e := range errs {
+		if e != nil {
+			t.Fatalf("concurrent GitHub snapshot caller %d failed: %v", i, e)
+		}
+	}
+	if got := archiveHits.Load(); got != 1 {
+		t.Fatalf("expected concurrent GitHub archive downloads to coalesce into 1 upstream request, got %d", got)
+	}
+	if got := workerElabHits.Load(); got != 1 {
+		t.Fatalf("expected concurrent elaborations across 8 users to coalesce & share cache (1 worker hit), got %d", got)
+	}
+
+	snap0 := snaps[0]
+	if snap0.CanWrite || snap0.ID != "" {
+		t.Fatalf("expected read-only virtual GitHub snapshot (id='', canWrite=false), got id=%q canWrite=%v", snap0.ID, snap0.CanWrite)
+	}
+	if snap0.GitHub == nil || snap0.GitHub.Commit != commitSHA || snap0.GitHub.SrcDir != "src" || snap0.GitHub.CanonicalSpec != "alice/lean-logic" {
+		t.Fatalf("unexpected GitHub metadata: %+v", snap0.GitHub)
+	}
+	if len(snap0.Files) != 2 || snap0.Files[0].Path != "LeanLogic/Soundness.lean" || snap0.Files[1].Path != "LeanLogic/Syntax.lean" {
+		t.Fatalf("expected lakefile srcDir='src' stripped from module paths, got files=%+v", snap0.Files)
+	}
+	if snap0.Files[0].Layout == nil || snap0.Files[0].Layout.Orientation != "topdown" || len(snap0.Files[0].Layout.Notes) != 1 {
+		t.Fatalf("expected committed .proof-forest.json sidecar paired onto LeanLogic/Soundness.lean, got %+v", snap0.Files[0].Layout)
+	}
+	if snap0.Forest == nil || snap0.Forest.Filename != "LeanLogic/Soundness.lean" {
+		t.Fatalf("expected pre-elaborated ProofForest for active file, got %+v", snap0.Forest)
+	}
+
+	// 2. User A switches to sibling file `LeanLogic/Syntax.lean` via `/api/elaborate`;
+	//    then a noisy guest executes 16 distinct scratch playground edits (overflowing the 4-entry `s.cache`);
+	//    then User B switches to `LeanLogic/Syntax.lean` and opens the commit by explicit 40-hex SHA —
+	//    verify ZERO additional archive fetches and ZERO additional worker hits!
+	fileMap := SourceMapFromEntries(snap0.Files)
+	recSwitchA := httptest.NewRecorder()
+	mux.ServeHTTP(recSwitchA, newProxyReq(t, http.MethodPost, "/api/elaborate", "alice@example.edu", map[string]any{
+		"filename":       "LeanLogic/Syntax.lean",
+		"source":         fileMap["LeanLogic/Syntax.lean"],
+		"workspaceFiles": map[string]string{"LeanLogic/Soundness.lean": fileMap["LeanLogic/Soundness.lean"]},
+	}))
+	if recSwitchA.Code != http.StatusOK {
+		t.Fatalf("User A switch file elaborate failed: %d %s", recSwitchA.Code, recSwitchA.Body.String())
+	}
+	if got := workerElabHits.Load(); got != 2 {
+		t.Fatalf("expected 2nd worker hit on first visit to Syntax.lean, got %d", got)
+	}
+
+	for k := 0; k < 16; k++ {
+		recScratch := httptest.NewRecorder()
+		mux.ServeHTTP(recScratch, newProxyReq(t, http.MethodPost, "/api/elaborate", "", map[string]any{
+			"filename": "Scratch.lean",
+			"source":   fmt.Sprintf("theorem scratch_%d : True := trivial\n", k),
+		}))
+		if recScratch.Code != http.StatusOK {
+			t.Fatalf("scratch elaborate %d failed: %d", k, recScratch.Code)
+		}
+	}
+	hitsAfterScratch := workerElabHits.Load()
+
+	// User B opens `LeanLogic/Syntax.lean` via `/api/elaborate` AND via `?repo=alice/lean-logic@<commitSHA>`
+	recSwitchB := httptest.NewRecorder()
+	mux.ServeHTTP(recSwitchB, newProxyReq(t, http.MethodPost, "/api/elaborate", "bob@example.edu", map[string]any{
+		"filename":       "LeanLogic/Syntax.lean",
+		"source":         fileMap["LeanLogic/Syntax.lean"],
+		"workspaceFiles": map[string]string{"LeanLogic/Soundness.lean": fileMap["LeanLogic/Soundness.lean"]},
+	}))
+	if recSwitchB.Code != http.StatusOK {
+		t.Fatalf("User B switch file elaborate failed: %d %s", recSwitchB.Code, recSwitchB.Body.String())
+	}
+	recByCommit := httptest.NewRecorder()
+	mux.ServeHTTP(recByCommit, newProxyReq(t, http.MethodGet, "/api/github/snapshot?repo=alice/lean-logic@"+commitSHA+"&file=LeanLogic/Soundness.lean", "bob@example.edu", nil))
+	if recByCommit.Code != http.StatusOK {
+		t.Fatalf("open by resolved 40-hex commit failed: %d %s", recByCommit.Code, recByCommit.Body.String())
+	}
+
+	if got := archiveHits.Load(); got != 1 {
+		t.Fatalf("expected commit-indexed archive cache hit without extra GitHub download, got %d", got)
+	}
+	if got := workerElabHits.Load(); got != hitsAfterScratch {
+		t.Fatalf("expected immutableCache to survive scratch playground thrashing with 0 extra worker hits (before=%d after=%d)", hitsAfterScratch, got)
+	}
+
+	// 3. User B tries a derivation tactic in read-only mode (`/api/mutate` with `workspaceFiles`) and forks into `My Workspaces`.
+	recMut := httptest.NewRecorder()
+	mux.ServeHTTP(recMut, newProxyReq(t, http.MethodPost, "/api/mutate", "bob@example.edu", prover.MutateRequest{
+		Filename:       "LeanLogic/Soundness.lean",
+		Source:         fileMap["LeanLogic/Soundness.lean"],
+		WorkspaceFiles: map[string]string{"LeanLogic/Syntax.lean": fileMap["LeanLogic/Syntax.lean"]},
+		Operation:      "apply_tactic",
+		Tactic:         "exact hp",
+	}))
+	if recMut.Code != http.StatusOK {
+		t.Fatalf("read-only derivation trial mutate failed: %d %s", recMut.Code, recMut.Body.String())
+	}
+	var mutRes prover.MutateResponse
+	if err := json.Unmarshal(recMut.Body.Bytes(), &mutRes); err != nil {
+		t.Fatal(err)
+	}
+	if mutRes.Persisted || !strings.Contains(mutRes.Forest.Source, "exact hp") {
+		t.Fatalf("expected non-persisted trial mutation applying 'exact hp', got persisted=%v source=%q", mutRes.Persisted, mutRes.Forest.Source)
+	}
+
+	layoutBytes, _ := json.Marshal(snap0.Files[0].Layout)
+	recFork := httptest.NewRecorder()
+	mux.ServeHTTP(recFork, newProxyReq(t, http.MethodPost, "/api/workspaces/import", "bob@example.edu", map[string]any{
+		"title":         "alice/lean-logic (Fork)",
+		"activeFile":    "LeanLogic/Syntax.lean",
+		"preservePaths": true,
+		"files": []RawUploadFile{
+			{Path: "LeanLogic/Soundness.lean", Content: mutRes.Forest.Source},
+			{Path: "LeanLogic/Soundness.lean.proof-forest.json", Content: string(layoutBytes)},
+			{Path: "LeanLogic/Syntax.lean", Content: fileMap["LeanLogic/Syntax.lean"]},
+		},
+	}))
+	if recFork.Code != http.StatusCreated {
+		t.Fatalf("application-layer fork import failed: %d %s", recFork.Code, recFork.Body.String())
+	}
+	var forkedSnap WorkspaceSnapshot
+	if err := json.Unmarshal(recFork.Body.Bytes(), &forkedSnap); err != nil {
+		t.Fatal(err)
+	}
+	if !forkedSnap.CanWrite || !randomWsIDRe.MatchString(forkedSnap.ID) || forkedSnap.Title != "alice/lean-logic (Fork)" {
+		t.Fatalf("unexpected forked workspace snapshot: %+v", forkedSnap.WorkspaceMeta)
+	}
+}
+
+func TestGitHubSubdirScopeAndSelfHostedUnlimitedWorkspaceLimits(t *testing.T) {
+	files := make(map[string]string, 10)
+	for i := 0; i < 3; i++ {
+		files[fmt.Sprintf("Examples/SubA/Thm%d.lean", i)] = fmt.Sprintf("theorem sub_a_%d : True := trivial\n", i)
+	}
+	for i := 0; i < 5; i++ {
+		files[fmt.Sprintf("Examples/SubB/Thm%d.lean", i)] = fmt.Sprintf("theorem sub_b_%d : True := trivial\n", i)
+	}
+	zipBytes := buildMockGitHubZip(t, "big-repo-main", "", files)
+
+	mockClient := &http.Client{
+		Transport: roundTripFunc(func(_ *http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Body:       io.NopCloser(bytes.NewReader(zipBytes)),
+				Header:     make(http.Header),
+			}, nil
+		}),
+	}
+
+	// 1. Capped server (`MaxFilesPerWorkspace: 4`) rejects full 8-file repo with HTTP 413,
+	//    but succeeds when scoped via `&dir=Examples/SubA` (3 files).
+	_, cappedMux := newTestServer(
+		t,
+		t.TempDir(),
+		WithStoreConfig(StoreConfig{
+			MaxFilesPerWorkspace: 4,
+			MaxWorkspaceBytes:    1 << 20,
+		}),
+		WithGitHubConfig(GitHubConfig{HTTPClient: mockClient}),
+	)
+
+	recFull := httptest.NewRecorder()
+	cappedMux.ServeHTTP(recFull, newLoopbackReq(http.MethodGet, "/api/github/snapshot?repo=org/big-repo", nil, ""))
+	if recFull.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("expected HTTP 413 when full repo exceeds MaxFilesPerWorkspace=4, got %d (%s)", recFull.Code, recFull.Body.String())
+	}
+
+	recScoped := httptest.NewRecorder()
+	cappedMux.ServeHTTP(recScoped, newLoopbackReq(http.MethodGet, "/api/github/snapshot?repo=org/big-repo&dir=Examples/SubA", nil, ""))
+	if recScoped.Code != http.StatusOK {
+		t.Fatalf("expected scoped GitHub snapshot (?dir=Examples/SubA) to succeed, got %d (%s)", recScoped.Code, recScoped.Body.String())
+	}
+	var scopedSnap WorkspaceSnapshot
+	if err := json.Unmarshal(recScoped.Body.Bytes(), &scopedSnap); err != nil {
+		t.Fatal(err)
+	}
+	if len(scopedSnap.Files) != 3 || scopedSnap.Files[0].Path != "Thm0.lean" {
+		t.Fatalf("expected 3 scoped files with unreferenced subdir prefix stripped, got %+v", scopedSnap.Files)
+	}
+
+	// 2. Self-hosted unlimited server (`MaxFilesPerWorkspace: -1, MaxWorkspaceBytes: -1`) opens and imports the full repo without cap errors.
+	unlimSrv, unlimMux := newTestServer(
+		t,
+		t.TempDir(),
+		WithStoreConfig(StoreConfig{
+			MaxFilesPerWorkspace: -1,
+			MaxWorkspaceBytes:    -1,
+		}),
+		WithGitHubConfig(GitHubConfig{HTTPClient: mockClient}),
+	)
+
+	recUnlim := httptest.NewRecorder()
+	unlimMux.ServeHTTP(recUnlim, newLoopbackReq(http.MethodGet, "/api/github/snapshot?repo=org/big-repo", nil, ""))
+	if recUnlim.Code != http.StatusOK {
+		t.Fatalf("expected unlimited self-hosted server to open full repo, got %d (%s)", recUnlim.Code, recUnlim.Body.String())
+	}
+	var unlimSnap WorkspaceSnapshot
+	if err := json.Unmarshal(recUnlim.Body.Bytes(), &unlimSnap); err != nil {
+		t.Fatal(err)
+	}
+	if len(unlimSnap.Files) != 8 {
+		t.Fatalf("expected all 8 proof files in unlimited mode, got %d", len(unlimSnap.Files))
+	}
+
+	// Verify Git worktree safety check on unlimited server also disables file-count and proof-byte caps while still blocking symlinks.
+	workDir := t.TempDir()
+	for i := 0; i < 6; i++ {
+		if err := os.WriteFile(filepath.Join(workDir, fmt.Sprintf("F%d.lean", i)), []byte("theorem ok : True := trivial\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if unlimSrv.vcsEngine == nil {
+		t.Fatal("expected vcsEngine to be initialized")
+	}
+	if err := unlimSrv.vcsEngine.VerifyWorktreeSafety(workDir, 0, 0); err != nil {
+		t.Fatalf("expected unlimited vcsEngine.VerifyWorktreeSafety to succeed, got %v", err)
+	}
+
+	// Also verify `PROOF_FOREST_GIT_RESTRICT_HOSTS` blocks outbound GitHub snapshot fetches when github.com is not permitted.
+	restrictedGuard := vcs.DefaultNetGuard("")
+	if err := restrictedGuard.SetRestrictHostsCSV("gitlab.internal.edu"); err != nil {
+		t.Fatal(err)
+	}
+	gf := newGitHubFetcher(nil)
+	if _, _, err := gf.fetchArchiveBytes(context.Background(), restrictedGuard, "alice", "repo", "", 1<<20); err == nil {
+		t.Fatal("expected RestrictHosts policy excluding github.com to reject GitHub archive fetch")
+	}
+}
+
+func TestParseOptionalLimitEnv(t *testing.T) {
+	t.Setenv("PF_TEST_LIM", "0")
+	lim, unlim, set, err := prover.ParseOptionalLimitEnv("PF_TEST_LIM")
+	if err != nil || !set || !unlim || lim != -1 {
+		t.Fatalf("ParseOptionalLimitEnv('0') = (%d, %v, %v, %v), want (-1, true, true, nil)", lim, unlim, set, err)
+	}
+
+	t.Setenv("PF_TEST_LIM", "unlimited")
+	lim, unlim, set, err = prover.ParseOptionalLimitEnv("PF_TEST_LIM")
+	if err != nil || !set || !unlim || lim != -1 {
+		t.Fatalf("ParseOptionalLimitEnv('unlimited') = (%d, %v, %v, %v), want (-1, true, true, nil)", lim, unlim, set, err)
+	}
+
+	t.Setenv("PF_TEST_LIM", "500")
+	lim, unlim, set, err = prover.ParseOptionalLimitEnv("PF_TEST_LIM")
+	if err != nil || !set || unlim || lim != 500 {
+		t.Fatalf("ParseOptionalLimitEnv('500') = (%d, %v, %v, %v), want (500, false, true, nil)", lim, unlim, set, err)
+	}
+
+	t.Setenv("PF_TEST_LIM", "-5")
+	if _, _, _, err := prover.ParseOptionalLimitEnv("PF_TEST_LIM"); err == nil {
+		t.Fatal("expected negative limit value to return error")
+	}
+}
+
+func TestOrthogonalProxyPublicPlaygroundVsPublicGitHubPolicy(t *testing.T) {
+	zipBytes := buildMockGitHubZip(t, "demo-main", "", map[string]string{
+		"Main.lean": "theorem ok : True := trivial\n",
+	})
+	var archiveFetches atomic.Int32
+	mockClient := &http.Client{
+		Transport: roundTripFunc(func(_ *http.Request) (*http.Response, error) {
+			archiveFetches.Add(1)
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Body:       io.NopCloser(bytes.NewReader(zipBytes)),
+				Header:     make(http.Header),
+			}, nil
+		}),
+	}
+
+	// 1. Default `AUTH_MODE=proxy` with `AllowPublicPlayground: true` (`AllowUnauthenticated: nil`):
+	//    - Anonymous external visitors CAN run `/api/elaborate` (for built-in samples & internal users' `Public Link` workspaces),
+	//    - Anonymous `/api/status` advertises `policy.allowGitHubSnapshot == false`,
+	//    - Anonymous `GET /api/github/snapshot` is rejected with 401 + `Sign in` remediation without touching GitHub,
+	//    - Signed-in internal users (`alice@example.edu`) CAN open external GitHub snapshots normally.
+	proxyAuth, err := NewAuthenticator(AuthConfig{
+		Mode:                  AuthModeProxy,
+		TrustedProxyCIDRs:     "127.0.0.1/32",
+		AllowPublicPlayground: true,
+		LoginURL:              "/oauth2/sign_in",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	srvDefault, muxDefault := newTestServer(
+		t,
+		t.TempDir(),
+		WithAuthenticator(proxyAuth),
+		WithStoreConfig(StoreConfig{SharedMode: true}),
+		WithGitHubConfig(GitHubConfig{HTTPClient: mockClient}),
+	)
+	srvDefault.AddAllowedHosts("proof.example.edu")
+
+	recGuestStatus := httptest.NewRecorder()
+	muxDefault.ServeHTTP(recGuestStatus, newProxyReq(t, http.MethodGet, "/api/status", "", nil))
+	if recGuestStatus.Code != http.StatusOK {
+		t.Fatalf("guest /api/status failed: %d", recGuestStatus.Code)
+	}
+	var guestSt StatusResponse
+	if err := json.Unmarshal(recGuestStatus.Body.Bytes(), &guestSt); err != nil {
+		t.Fatal(err)
+	}
+	if !guestSt.CanExecute || guestSt.Policy == nil || guestSt.Policy.AllowGitHubSnapshot == nil || *guestSt.Policy.AllowGitHubSnapshot {
+		t.Fatalf("expected guest in proxy mode to have CanExecute=true and Policy.AllowGitHubSnapshot=false, got canExecute=%v policy=%+v", guestSt.CanExecute, guestSt.Policy)
+	}
+
+	recGuestElab := httptest.NewRecorder()
+	muxDefault.ServeHTTP(recGuestElab, newProxyReq(t, http.MethodPost, "/api/elaborate", "", map[string]string{
+		"filename": "Sample.lean",
+		"source":   "theorem guest_sample : True := trivial\n",
+	}))
+	if recGuestElab.Code != http.StatusOK {
+		t.Fatalf("expected guest playground elaboration on shared/sample content to remain allowed, got %d", recGuestElab.Code)
+	}
+
+	recGuestGH := httptest.NewRecorder()
+	muxDefault.ServeHTTP(recGuestGH, newProxyReq(t, http.MethodGet, "/api/github/snapshot?repo=alice/demo", "", nil))
+	if recGuestGH.Code != http.StatusUnauthorized {
+		t.Fatalf("expected guest GitHub snapshot in proxy mode to require sign-in (401), got %d (%s)", recGuestGH.Code, recGuestGH.Body.String())
+	}
+	var ghErr APIErrorResponse
+	if err := json.Unmarshal(recGuestGH.Body.Bytes(), &ghErr); err != nil {
+		t.Fatal(err)
+	}
+	if ghErr.Code != "github_auth_required" || ghErr.ActionLabel != "Sign in" || ghErr.ActionURL != "/oauth2/sign_in" {
+		t.Fatalf("unexpected guest 401 actionable error payload: %+v", ghErr)
+	}
+	if got := archiveFetches.Load(); got != 0 {
+		t.Fatalf("expected 0 outbound GitHub fetches for blocked unauthenticated guest, got %d", got)
+	}
+
+	recAliceStatus := httptest.NewRecorder()
+	muxDefault.ServeHTTP(recAliceStatus, newProxyReq(t, http.MethodGet, "/api/status", "alice@example.edu", nil))
+	var aliceSt StatusResponse
+	_ = json.Unmarshal(recAliceStatus.Body.Bytes(), &aliceSt)
+	if aliceSt.Policy != nil && aliceSt.Policy.AllowGitHubSnapshot != nil && !*aliceSt.Policy.AllowGitHubSnapshot {
+		t.Fatalf("expected signed-in user to have allowGitHubSnapshot enabled, got policy=%+v", aliceSt.Policy)
+	}
+
+	recAliceGH := httptest.NewRecorder()
+	muxDefault.ServeHTTP(recAliceGH, newProxyReq(t, http.MethodGet, "/api/github/snapshot?repo=alice/demo", "alice@example.edu", nil))
+	if recAliceGH.Code != http.StatusOK {
+		t.Fatalf("expected signed-in internal user to open GitHub snapshot, got %d (%s)", recAliceGH.Code, recAliceGH.Body.String())
+	}
+
+	// 2. Explicit opt-in (`AllowUnauthenticated: true` / `PROOF_FOREST_ALLOW_PUBLIC_GITHUB=true`) allows guest `?gh=` in proxy mode.
+	allowTrue := true
+	srvOptIn, muxOptIn := newTestServer(
+		t,
+		t.TempDir(),
+		WithAuthenticator(proxyAuth),
+		WithStoreConfig(StoreConfig{SharedMode: true}),
+		WithGitHubConfig(GitHubConfig{
+			HTTPClient:           mockClient,
+			AllowUnauthenticated: &allowTrue,
+		}),
+	)
+	srvOptIn.AddAllowedHosts("proof.example.edu")
+
+	recOptInGH := httptest.NewRecorder()
+	muxOptIn.ServeHTTP(recOptInGH, newProxyReq(t, http.MethodGet, "/api/github/snapshot?repo=alice/demo", "", nil))
+	if recOptInGH.Code != http.StatusOK {
+		t.Fatalf("expected explicit AllowUnauthenticated=true to permit guest GitHub snapshot, got %d (%s)", recOptInGH.Code, recOptInGH.Body.String())
+	}
+}
+
+func TestExtractScopedGitHubArchiveDeterministicPrefixAndElabFlightCancelIsolation(t *testing.T) {
+	// 1. A repository containing both top-level `Examples/` and `src/Examples/` with `srcDir = "src"`
+	//    must deterministically select `Examples/` (primary prefix) rather than merging both trees.
+	dualTreeZip := buildMockGitHubZip(t, "repo-main", "", map[string]string{
+		"lakefile.toml":          "name = \"Dual\"\nsrcDir = \"src\"\n",
+		"Examples/TopDemo.lean":  "theorem top_demo : True := trivial\n",
+		"src/Examples/Lib.lean":  "theorem lib_demo : True := trivial\n",
+		"src/Core/CoreMain.lean": "theorem core_main : True := trivial\n",
+	})
+	exPrimary, err := extractScopedGitHubArchive(dualTreeZip, "Examples", 64, 1<<20)
+	if err != nil {
+		t.Fatalf("extractScopedGitHubArchive(Examples): %v", err)
+	}
+	if len(exPrimary.Entries) != 1 || exPrimary.Entries[0].Path != "TopDemo.lean" || exPrimary.EffectiveDir != "Examples" {
+		t.Fatalf("expected deterministic selection of top-level Examples/ only, got dir=%q entries=%+v", exPrimary.EffectiveDir, exPrimary.Entries)
+	}
+
+	// When top-level `Core/` has no proof files, `dir=Core` falls back cleanly to `src/Core/`.
+	exAlt, err := extractScopedGitHubArchive(dualTreeZip, "Core", 64, 1<<20)
+	if err != nil {
+		t.Fatalf("extractScopedGitHubArchive(Core): %v", err)
+	}
+	if len(exAlt.Entries) != 1 || exAlt.Entries[0].Path != "CoreMain.lean" || exAlt.EffectiveDir != "src/Core" {
+		t.Fatalf("expected fallback to src/Core/ when top-level Core/ is absent, got dir=%q entries=%+v", exAlt.EffectiveDir, exAlt.Entries)
+	}
+
+	// 2. Canceling one caller in a coalesced cold-cache elaboration flight must NOT cancel remaining waiters,
+	//    and canceling ALL waiters must evict the canceled flight cleanly so a fresh caller succeeds.
+	started := make(chan struct{})
+	releaseElab := make(chan struct{})
+	var elabCalls atomic.Int32
+	gatedAdapter := funcAdapter(func(ctx context.Context, _ prover.DispatchContext, in prover.ElaborateInput) (*prover.ProofForest, error) {
+		n := elabCalls.Add(1)
+		if n == 1 {
+			close(started)
+			select {
+			case <-releaseElab:
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		}
+		return syntheticForest(in.Filename, in.Source), nil
+	})
+
+	srv, mux := newTestServer(
+		t,
+		t.TempDir(),
+		WithProverAdapter(gatedAdapter),
+		WithEnableForestCache(true),
+	)
+	_ = srv
+
+	ctxCancelEarly, cancelEarly := context.WithCancel(context.Background())
+	var wg sync.WaitGroup
+	wg.Add(2)
+
+	var recCanceled, recSurvivor *httptest.ResponseRecorder
+	go func() {
+		defer wg.Done()
+		body, _ := json.Marshal(map[string]string{
+			"filename": "Shared.lean",
+			"source":   "theorem shared_goal : True := trivial\n",
+		})
+		req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8420/api/elaborate", bytes.NewReader(body)).WithContext(ctxCancelEarly)
+		req.Header.Set("Content-Type", "application/json")
+		recCanceled = httptest.NewRecorder()
+		mux.ServeHTTP(recCanceled, req)
+	}()
+
+	<-started // Flight 1 is running inside the adapter
+
+	go func() {
+		defer wg.Done()
+		body, _ := json.Marshal(map[string]string{
+			"filename": "Shared.lean",
+			"source":   "theorem shared_goal : True := trivial\n",
+		})
+		req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8420/api/elaborate", bytes.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		recSurvivor = httptest.NewRecorder()
+		mux.ServeHTTP(recSurvivor, req)
+	}()
+
+	time.Sleep(15 * time.Millisecond) // Let caller 2 join the in-flight elaboration
+	cancelEarly()                     // Caller 1 disconnects early
+	time.Sleep(10 * time.Millisecond)
+	close(releaseElab) // Flight 1 completes for caller 2
+	wg.Wait()
+
+	if recSurvivor.Code != http.StatusOK {
+		t.Fatalf("expected surviving waiter to receive 200 OK after sibling canceled, got %d (%s)", recSurvivor.Code, recSurvivor.Body.String())
+	}
+	if got := elabCalls.Load(); got != 1 {
+		t.Fatalf("expected single coalesced adapter invocation for surviving waiter, got %d", got)
+	}
+}

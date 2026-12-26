@@ -76,8 +76,9 @@ func gitBinaryPath() string {
 type Engine struct {
 	Guard                *NetGuard
 	AllowAmbientAuth     bool
-	MaxWorkspaceBytes    int64
-	MaxProofFiles        int
+	MaxWorkspaceBytes    int64 // 0 = default (128 MiB), >0 = custom cap, <0 = unlimited
+	MaxProofSourceBytes  int64 // 0 = default (32 MiB), >0 = custom cap, <0 = unlimited
+	MaxProofFiles        int   // 0 = default (250), >0 = custom cap, <0 = unlimited
 	SupportedProofExts   []string
 	DefaultOperationTime time.Duration
 }
@@ -93,6 +94,7 @@ func NewEngine(guard *NetGuard, allowAmbient bool, supportedExts []string) *Engi
 		Guard:                guard,
 		AllowAmbientAuth:     allowAmbient,
 		MaxWorkspaceBytes:    DefaultMaxGitWorkspaceBytes,
+		MaxProofSourceBytes:  DefaultMaxGitProofSourceBytes,
 		MaxProofFiles:        DefaultMaxGitProofFiles,
 		SupportedProofExts:   supportedExts,
 		DefaultOperationTime: 45 * time.Second,
@@ -332,17 +334,17 @@ func classifyGitError(stderr, stdout string, fallback error) error {
 }
 
 // VerifyWorktreeSafety enforces that a cloned or updated Git worktree contains zero symlinks
-// outside `.git` and fits within workspace byte and proof-file limits.
+// outside `.git` and fits within workspace byte and proof-file limits (`< 0` disables a limit).
 func (e *Engine) VerifyWorktreeSafety(wsDir string, maxBytes int64, maxProofFiles int) error {
-	if maxBytes <= 0 {
-		if e != nil && e.MaxWorkspaceBytes > 0 {
+	if maxBytes == 0 {
+		if e != nil && e.MaxWorkspaceBytes != 0 {
 			maxBytes = e.MaxWorkspaceBytes
 		} else {
 			maxBytes = DefaultMaxGitWorkspaceBytes
 		}
 	}
-	if maxProofFiles <= 0 {
-		if e != nil && e.MaxProofFiles > 0 {
+	if maxProofFiles == 0 {
+		if e != nil && e.MaxProofFiles != 0 {
 			maxProofFiles = e.MaxProofFiles
 		} else {
 			maxProofFiles = DefaultMaxGitProofFiles
@@ -352,8 +354,19 @@ func (e *Engine) VerifyWorktreeSafety(wsDir string, maxBytes int64, maxProofFile
 	var totalBytes int64
 	var proofSourceBytes int64
 	maxProofBytes := DefaultMaxGitProofSourceBytes
-	if maxBytes > 0 && maxBytes < maxProofBytes {
+	if e != nil && e.MaxProofSourceBytes != 0 {
+		maxProofBytes = e.MaxProofSourceBytes
+	}
+	if maxBytes > 0 && maxProofBytes > 0 && maxBytes < maxProofBytes {
 		maxProofBytes = maxBytes
+	}
+	var perFileCap int64 = 4 << 20
+	if maxProofBytes < 0 {
+		perFileCap = -1
+	} else if maxProofBytes > DefaultMaxGitProofSourceBytes {
+		if scaled := maxProofBytes / 4; scaled > perFileCap {
+			perFileCap = scaled
+		}
 	}
 	proofCount := 0
 
@@ -390,24 +403,24 @@ func (e *Engine) VerifyWorktreeSafety(wsDir string, maxBytes int64, maxProofFile
 			return nil
 		}
 		totalBytes += info.Size()
-		if totalBytes > maxBytes {
+		if maxBytes > 0 && totalBytes > maxBytes {
 			return fmt.Errorf("%w: repository exceeds %d MiB limit", ErrUnsafeWorktree, maxBytes>>20)
 		}
 		if !inGitInternal && e.hasProofExt(d.Name()) {
-			if info.Size() > 4<<20 {
-				return fmt.Errorf("%w: proof file %q exceeds 4 MiB per-file limit", ErrUnsafeWorktree, filepath.ToSlash(rel))
+			if perFileCap > 0 && info.Size() > perFileCap {
+				return fmt.Errorf("%w: proof file %q exceeds %d MiB per-file limit", ErrUnsafeWorktree, filepath.ToSlash(rel), perFileCap>>20)
 			}
 			proofSourceBytes += info.Size()
-			if proofSourceBytes > maxProofBytes {
+			if maxProofBytes > 0 && proofSourceBytes > maxProofBytes {
 				return fmt.Errorf("%w: proof sources exceed %d MiB workspace limit", ErrUnsafeWorktree, maxProofBytes>>20)
 			}
 			proofCount++
-			if proofCount > maxProofFiles {
+			if maxProofFiles > 0 && proofCount > maxProofFiles {
 				return fmt.Errorf("%w: repository exceeds maximum of %d proof files", ErrUnsafeWorktree, maxProofFiles)
 			}
 		} else if !inGitInternal && strings.HasSuffix(strings.ToLower(d.Name()), ".proof-forest.json") {
 			proofSourceBytes += info.Size()
-			if proofSourceBytes > maxProofBytes {
+			if maxProofBytes > 0 && proofSourceBytes > maxProofBytes {
 				return fmt.Errorf("%w: proof sources exceed %d MiB workspace limit", ErrUnsafeWorktree, maxProofBytes>>20)
 			}
 		}

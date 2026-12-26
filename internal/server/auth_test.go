@@ -233,6 +233,7 @@ func TestExhaustiveAPIRouteAuthorizationMatrix(t *testing.T) {
 		"POST /api/elaborate":                      PolicyExecute,
 		"POST /api/mutate":                         PolicyExecute,
 		"POST /api/export":                         PolicyExecute,
+		"GET /api/github/snapshot":                 PolicyExecute,
 		"GET /api/workspaces":                      PolicyExecute,
 		"POST /api/workspaces":                     PolicyPersist,
 		"POST /api/workspaces/import":              PolicyPersist,

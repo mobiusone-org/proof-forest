@@ -539,6 +539,29 @@ export class GitController {
       this.uninitView.hidden = true;
       this.activeView.hidden = true;
 
+      const gh = !this.ws.current.id ? this.ws.current.github : null;
+      if (gh) {
+        const shortSha = gh.commit ? gh.commit.slice(0, 7) : '';
+        const badgeLabel = gh.ref || shortSha || 'GitHub';
+        this.summaryBadge.textContent = badgeLabel;
+        this.summaryBadge.dataset.tone = 'muted';
+        if (this.readonlyText) {
+          this.readonlyText.hidden = false;
+          const parts = [`GitHub · ${gh.owner}/${gh.repo}`];
+          if (gh.ref && shortSha && gh.ref !== gh.commit) {
+            parts.push(shortSha);
+          }
+          this.readonlyText.textContent = parts.join(' · ');
+        }
+        if (this.unavailableHint) {
+          this.unavailableHint.hidden = false;
+          this.unavailableHint.textContent = this.ws.session.canPersist
+            ? 'Read-only snapshot · fork to save changes.'
+            : 'Read-only GitHub snapshot in Playground.';
+        }
+        return;
+      }
+
       if (st?.initialized) {
         const br = st.branch || 'HEAD';
         this.summaryBadge.textContent = br;

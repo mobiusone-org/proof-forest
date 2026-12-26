@@ -34,6 +34,7 @@ export class WorkspaceDashboardController {
     onCreateBlank,
     onImportFiles,
     onCloneGit,
+    onOpenGitHub,
   }) {
     this.ws = ws;
     this.api = api;
@@ -45,6 +46,7 @@ export class WorkspaceDashboardController {
     this.onCreateBlank = onCreateBlank;
     this.onImportFiles = onImportFiles;
     this.onCloneGit = onCloneGit;
+    this.onOpenGitHub = onOpenGitHub;
 
     this.dialog = document.getElementById('ws-browser-dialog');
     this.dialogTitle = document.getElementById('ws-browser-dialog-title');
@@ -58,6 +60,7 @@ export class WorkspaceDashboardController {
     this.createBar = document.getElementById('ws-browser-create-bar');
     this.btnNewBlank = document.getElementById('btn-dash-new-blank');
     this.btnImport = document.getElementById('btn-dash-import');
+    this.btnGithub = document.getElementById('btn-dash-github');
     this.btnClone = document.getElementById('btn-dash-clone');
     this.searchInput = document.getElementById('ws-browser-search');
     this.envSelect = document.getElementById('ws-browser-env-filter');
@@ -145,11 +148,21 @@ export class WorkspaceDashboardController {
         : 'Search by title or description…';
     }
 
+    const canGitHub = Boolean(this.ws.canOpenGitHub);
     if (this.createBar) {
-      this.createBar.hidden = !canMine;
+      this.createBar.hidden = !(canMine || canGitHub);
+    }
+    if (this.btnNewBlank) {
+      this.btnNewBlank.hidden = !canMine;
+    }
+    if (this.btnImport) {
+      this.btnImport.hidden = !canMine;
+    }
+    if (this.btnGithub) {
+      this.btnGithub.hidden = !canGitHub;
     }
     if (this.btnClone) {
-      this.btnClone.hidden = !this.ws.session.gitDetected;
+      this.btnClone.hidden = !(canMine && this.ws.session.gitDetected);
     }
 
     this._syncSortOptions();
@@ -579,6 +592,11 @@ export class WorkspaceDashboardController {
     this.btnClone?.addEventListener('click', () => {
       this.close();
       this.onCloneGit?.();
+    });
+
+    this.btnGithub?.addEventListener('click', () => {
+      this.close();
+      this.onOpenGitHub?.();
     });
 
     this.listEl?.addEventListener('submit', async (e) => {

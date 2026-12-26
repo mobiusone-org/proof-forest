@@ -19,7 +19,7 @@
   - シンタックスハイライト、インライン診断、文脈連動のコード補完、`\to` → `→` などの数式記号入力、スコープ認識・ファイル横断のシンボルリネーム、定理アウトライン移動、定義ジャンプ、定理ステータス・診断／出現箇所レール付きの1クリック移動コードミニマップを備えています。
 - **マルチファイル管理・Git 連携・共有**
   - 複数ファイル構成のローカル `import` を自動解決しつつ、ホワイトボード上の座標やメモを `.proof-forest.json` サイドカーに分離保存することで `.lean` ファイルを純粋なまま保ちます（単一ファイル書き出し時は `/-! @proof-forest -/` コメント埋込も選択可能）。
-  - `.lean`・フォルダ・`.zip` の入出力、`Files` ペインからの **Git** 管理（初期化・クローン・ブランチ操作・コミット・Pull / Push / Sync・SSH Deploy Key／トークン設定）、共有環境での読み取り専用リンク公開や Fork に対応しています。
+  - `.lean`・フォルダ・`.zip` の入出力、`Files` ペインからの **Git** 管理（初期化・クローン・ブランチ操作・コミット・Pull / Push / Sync・SSH Deploy Key／トークン設定）、**公開 GitHub リポジトリの即時読み取り専用可視化**（`?gh=owner/repo[@ref]`・サブディレクトリ絞り込み `&dir=...`・導出の試行とワンクリック Fork）、共有環境での読み取り専用リンク公開や Fork に対応しています。
 - **テーマ・文字サイズ調整と同梱サンプル**
   - **Dark Graphite** と紙面風の **Paper Light** テーマを即座に切り替えられ、UI・エディタ・導出木の数式サイズを `80%`〜`150%` で一括調整できます。
   - 5 種類の Lean 4 サンプルプロジェクト（直観主義論理 `IntuitionisticLogic.lean`、Hoare 論理 `HoareLogic.lean`、スタックコンパイラ検証 `StackCompiler.lean`、3 ファイル構成の型安全性証明 `TypeSafety/`、1,650 ノード超の大規模ベンチマーク `ScaleVerification.lean`）を同梱しています。
@@ -108,10 +108,12 @@ docker compose -f deploy/proxy-auth/compose.yaml up -d --build
 | `PROOF_FOREST_PROXY_DISPLAY_HEADER` | *(空)* | `proxy` モードでポータル共有時の公開表示名（`ownerLabel`）を受け取る任意のヘッダ名（例：`X-Forwarded-Preferred-Username`） |
 | `PROOF_FOREST_AUTH_LOGIN_URL` / `PROOF_FOREST_AUTH_LOGOUT_URL` | *(空)* | `proxy` モードでのサインイン／サインアウト遷移先 URL（`/path` または `https://...`、例：`/oauth2/sign_in`） |
 | `PROOF_FOREST_UI_EXTENSION_URL` | *(空)* | `/api/status` で公開する任意の同一オリジン UI 拡張 ES モジュール相対パス（例：`/ext/integration.js`、`script-src 'self'` を維持） |
-| `PROOF_FOREST_ALLOW_PUBLIC_PLAYGROUND` | `false` | `proxy` モードで未ログイン訪問者にも組み込みサンプルのプレイグラウンド試用と `public` リンク上での一時検証を許可（`false` でも `public` リンクのワーカー起動ゼロ静的閲覧は可能） |
+| `PROOF_FOREST_ALLOW_PUBLIC_PLAYGROUND` | `false` | `proxy` モードで未ログイン訪問者にも組み込みサンプルと内部ユーザの `public` リンク上での一時検証（導出試行）を許可（`false` でも `public` リンクのワーカー起動ゼロ静的閲覧は可能。外部 GitHub 取得は含まない） |
+| `PROOF_FOREST_ALLOW_PUBLIC_GITHUB` | `false`（`proxy` 時） / `true`（`public` 時） | 未ログイン訪問者による任意の公開 GitHub リポジトリ読み取り専用閲覧（`?gh=owner/repo`）の許可。`proxy` モードでは `PROOF_FOREST_ALLOW_PUBLIC_PLAYGROUND=true` とは独立に既定で無効（ログイン済みの内部ユーザのみ利用可） |
 | `PROOF_FOREST_ALLOW_PUBLIC_LISTING` / `PROOF_FOREST_MAX_PUBLIC_LISTED` | `true` / `100` | 共有モードでのサーバ内ポータル共有（`members` / `public`）の許可（講義・試験等で `false` にすると `private` のみに制限）とポータル掲載上限 |
 | `PROOF_FOREST_ALLOW_INSECURE_NONE` / `PROOF_FOREST_ALLOW_INSECURE_HTTP` | `false` | 非ループバックでの `AUTH_MODE=none` 許可 ／ 非ループバック `proxy` での平文 HTTP 許可 |
-| `PROOF_FOREST_WORKSPACES_DIR` | `./workspaces` | ワークスペース永続化ディレクトリ（通常ワークスペースあたり最大 `250` ファイル／`32 MiB`） |
+| `PROOF_FOREST_WORKSPACES_DIR` | `./workspaces` | ワークスペース永続化ディレクトリ（既定では通常ワークスペースあたり最大 `250` ファイル／`32 MiB`） |
+| `PROOF_FOREST_MAX_WORKSPACE_FILES` / `PROOF_FOREST_MAX_WORKSPACE_MB` | `250` / `32` | ワークスペースあたりの最大証明ファイル数・最大サイズ（MiB）。セルフホスト環境では `0` または `unlimited` で上限撤廃可 |
 | `PROOF_FOREST_CACHE_FLUSH_INTERVAL` | `15s` | 全永続ワークスペース対象の遅延書き出し `.forest-cache` 定期フラッシュ間隔（`0s` で即時同期書き出し。`SIGINT` / `SIGTERM` 終了時にも未書き出し分をフラッシュ） |
 | `PROOF_FOREST_MAX_WORKSPACES_PER_USER` / `PROOF_FOREST_LEGACY_OWNER` | `64` / *(空)* | 共有モードでのユーザ別最大ワークスペース数 ／ 既存の所有者未設定ワークスペースを引き継ぐユーザ ID |
 | `PROOF_FOREST_LEAN_MODE` | `proof-only` | `proof-only`（`#eval`・IO・メタ拡張遮断）または `full`（ローカル単一ユーザ専用） |
@@ -127,6 +129,7 @@ docker compose -f deploy/proxy-auth/compose.yaml up -d --build
 | `PROOF_FOREST_SECRETS_DIR` / `PROOF_FOREST_SECRET_KEY` | `<workspaces>/.vcs-vault` / *(自動生成)* | Git 認証情報・Deploy Key の暗号化保管ディレクトリとマスター鍵（`AES-256-GCM`） |
 | `PROOF_FOREST_GIT_RESTRICT_HOSTS` | *(制限なし)* | サーバからの外向き Git 接続を許可するホストまたは `.domain` サフィックスのホワイトリスト（例：`github.com,gitlab.example.edu`） |
 | `PROOF_FOREST_GIT_ALLOWED_HOSTS` / `PROOF_FOREST_GIT_SHARED_CONFIG` | *(公開ホスト)* / *(空)* | SSRF ガードで例外許可するプライベート／オンプレミス Git ホスト ／ サーバ共有 Git 認証情報 JSON パス |
-| `PROOF_FOREST_GIT_AMBIENT` / `PROOF_FOREST_MAX_GIT_WORKSPACE_MB` | `true`（ホスト `none` 時、`compose` は `false`） / `128` | ホスト OS 側 Git 認証情報の利用許可（`AUTH_MODE=none` 専用） ／ Git ワークスペース最大サイズ（MiB） |
+| `PROOF_FOREST_GIT_AMBIENT` / `PROOF_FOREST_MAX_GIT_WORKSPACE_MB` | `true`（ホスト `none` 時、`compose` は `false`） / `128` | ホスト OS 側 Git 認証情報の利用許可（`AUTH_MODE=none` 専用） ／ Git ワークスペース最大サイズ（MiB、`0` または `unlimited` で上限撤廃可） |
+| `PROOF_FOREST_GITHUB_TOKEN` | *(空)* | 公開 GitHub リポジトリ読み取り専用ビューア（`?gh=owner/repo`）のアーカイブ取得レート制限緩和用の任意トークン |
 
 </details>

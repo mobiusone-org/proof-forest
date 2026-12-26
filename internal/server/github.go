@@ -14,6 +14,7 @@ import (
 	"path"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -41,6 +42,7 @@ var (
 	ghFullHexCommitRe = regexp.MustCompile(`^[0-9a-fA-F]{40}$`)
 	lakeTomlSrcDirRe  = regexp.MustCompile(`(?m)^\s*srcDir\s*=\s*"([^"\r\n]+)"`)
 	lakeLeanSrcDirRe  = regexp.MustCompile(`(?m)\bsrcDir\s*:=\s*(?:⟨\s*)?"([^"\r\n]+)"`)
+	leanSemverRe      = regexp.MustCompile(`(?:^|[^0-9.])v?(\d+)\.(\d+)\.(\d+)(?:-rc(\d+))?(?:$|[^0-9.])`)
 )
 
 // GitHubConfig customizes outbound public GitHub repository archive fetching, unauthenticated access policy, and caching on `Server`.
@@ -753,7 +755,7 @@ func extractScopedGitHubArchive(zipBytes []byte, subdir string, maxFiles int, ma
 		return strings.TrimSpace(string(b))
 	}
 
-	var lakeToml, lakeLean, leanToolchain string
+	var rootLakeToml, rootLakeLean, rootLeanToolchain string
 	for _, zf := range zr.File {
 		if zf.FileInfo().IsDir() {
 			continue
@@ -761,14 +763,16 @@ func extractScopedGitHubArchive(zipBytes []byte, subdir string, maxFiles int, ma
 		rel := strings.TrimPrefix(strings.TrimLeft(strings.ReplaceAll(zf.Name, "\\", "/"), "/"), wrapperPrefix)
 		switch rel {
 		case "lakefile.toml":
-			lakeToml = readSmallMeta(zf, maxGitHubMetaFileBytes)
+			rootLakeToml = readSmallMeta(zf, maxGitHubMetaFileBytes)
 		case "lakefile.lean":
-			lakeLean = readSmallMeta(zf, maxGitHubMetaFileBytes)
+			rootLakeLean = readSmallMeta(zf, maxGitHubMetaFileBytes)
 		case "lean-toolchain":
-			leanToolchain = readSmallMeta(zf, 256)
+			rootLeanToolchain = readSmallMeta(zf, 256)
 		}
 	}
-	detectedSrc := detectLakeSrcDir(lakeToml, lakeLean)
+	rootDetectedSrc := detectLakeSrcDir(rootLakeToml, rootLakeLean)
+	detectedSrc := rootDetectedSrc
+	leanToolchain := rootLeanToolchain
 
 	cleanSubdir, dErr := cleanRelativeSubdir(subdir)
 	if dErr != nil {
@@ -781,8 +785,8 @@ func extractScopedGitHubArchive(zipBytes []byte, subdir string, maxFiles int, ma
 	if cleanSubdir != "" {
 		primaryPfx := cleanSubdir + "/"
 		altPfx := ""
-		if detectedSrc != "" && cleanSubdir != detectedSrc && !strings.HasPrefix(cleanSubdir, detectedSrc+"/") {
-			altPfx = detectedSrc + "/" + cleanSubdir + "/"
+		if rootDetectedSrc != "" && cleanSubdir != rootDetectedSrc && !strings.HasPrefix(cleanSubdir, rootDetectedSrc+"/") {
+			altPfx = rootDetectedSrc + "/" + cleanSubdir + "/"
 		}
 		selectedPrefix = primaryPfx
 		if altPfx != "" {
@@ -808,6 +812,35 @@ func extractScopedGitHubArchive(zipBytes []byte, subdir string, maxFiles int, ma
 				selectedPrefix = altPfx
 			}
 		}
+	}
+
+	// In multi-project monorepos (e.g. `lean4-samples` with `?dir=NaturalNumbers`), inspect
+	// `<selectedPrefix>lean-toolchain` and `<selectedPrefix>lakefile.{toml,lean}` as overrides.
+	var subDetectedSrc string
+	hasSubProjectMeta := false
+	if selectedPrefix != "" {
+		var subLakeToml, subLakeLean, subToolchain string
+		for _, zf := range zr.File {
+			if zf.FileInfo().IsDir() {
+				continue
+			}
+			rel := strings.TrimPrefix(strings.TrimLeft(strings.ReplaceAll(zf.Name, "\\", "/"), "/"), wrapperPrefix)
+			switch rel {
+			case selectedPrefix + "lakefile.toml":
+				subLakeToml = readSmallMeta(zf, maxGitHubMetaFileBytes)
+				hasSubProjectMeta = true
+			case selectedPrefix + "lakefile.lean":
+				subLakeLean = readSmallMeta(zf, maxGitHubMetaFileBytes)
+				hasSubProjectMeta = true
+			case selectedPrefix + "lean-toolchain":
+				subToolchain = readSmallMeta(zf, 256)
+				hasSubProjectMeta = true
+			}
+		}
+		if subToolchain != "" {
+			leanToolchain = subToolchain
+		}
+		subDetectedSrc = detectLakeSrcDir(subLakeToml, subLakeLean)
 	}
 
 	var totalRead int64
@@ -900,66 +933,63 @@ func extractScopedGitHubArchive(zipBytes []byte, subdir string, maxFiles int, ma
 		}
 	}
 
-	// 1. Strip Lake `srcDir` prefix (e.g. `src/`) so workspace-relative paths align with Lean module imports.
-	if detectedSrc != "" {
-		srcPfx := detectedSrc + "/"
-		allUnderSrc := true
-		refsSrcAsMod := false
-		topSrcSeg := strings.SplitN(detectedSrc, "/", 2)[0]
-		for _, rf := range rawFiles {
-			if !strings.HasPrefix(rf.Path, srcPfx) {
-				allUnderSrc = false
-				break
-			}
-			if prover.SourceReferencesRootModule(rf.Path, rf.Content, topSrcSeg) {
-				refsSrcAsMod = true
-			}
+	if hasSubProjectMeta && selectedPrefix != "" {
+		// Scoped subdirectory is an independent Lake subproject root (e.g. `NaturalNumbers/` or `SubSrcProject/`),
+		// so strip the subproject directory prefix directly before applying its own `srcDir` (if any).
+		detectedSrc = subDetectedSrc
+		for i := range rawFiles {
+			rawFiles[i].Path = strings.TrimPrefix(rawFiles[i].Path, selectedPrefix)
 		}
-		if allUnderSrc && !refsSrcAsMod {
-			for i := range rawFiles {
-				rawFiles[i].Path = strings.TrimPrefix(rawFiles[i].Path, srcPfx)
+	} else {
+		// 1. Strip Lake `srcDir` prefix (e.g. `src/`) so workspace-relative paths align with Lean module imports.
+		rawFiles = stripUnreferencedSrcDirPrefix(rawFiles, detectedSrc)
+
+		// 2. When `cleanSubdir` was requested, strip any remaining leading subdir segments that are NOT used
+		// as module import prefixes (e.g. `dir=examples` where `examples/TypeSafety/Preservation.lean` imports `TypeSafety.Syntax`),
+		// while keeping segments that ARE imported (e.g. `dir=MyLib/Core` where files `import MyLib.Core.Basic`).
+		if cleanSubdir != "" {
+			remSubdir := cleanSubdir
+			if detectedSrc != "" && strings.HasPrefix(remSubdir, detectedSrc+"/") {
+				remSubdir = strings.TrimPrefix(remSubdir, detectedSrc+"/")
+			} else if remSubdir == detectedSrc {
+				remSubdir = ""
+			}
+			for remSubdir != "" {
+				segs := strings.SplitN(remSubdir, "/", 2)
+				head := segs[0]
+				headPfx := head + "/"
+				allHaveHead := true
+				refsHead := false
+				for _, rf := range rawFiles {
+					if !strings.HasPrefix(rf.Path, headPfx) {
+						allHaveHead = false
+						break
+					}
+					if prover.SourceReferencesRootModule(rf.Path, rf.Content, head) {
+						refsHead = true
+						break
+					}
+				}
+				if !allHaveHead || refsHead {
+					break
+				}
+				for i := range rawFiles {
+					rawFiles[i].Path = strings.TrimPrefix(rawFiles[i].Path, headPfx)
+				}
+				if len(segs) == 2 {
+					remSubdir = segs[1]
+				} else {
+					remSubdir = ""
+				}
 			}
 		}
 	}
 
-	// 2. When `cleanSubdir` was requested, strip any remaining leading subdir segments that are NOT used
-	// as module import prefixes (e.g. `dir=examples` where `examples/TypeSafety/Preservation.lean` imports `TypeSafety.Syntax`),
-	// while keeping segments that ARE imported (e.g. `dir=MyLib/Core` where files `import MyLib.Core.Basic`).
-	if cleanSubdir != "" {
-		remSubdir := cleanSubdir
-		if detectedSrc != "" && strings.HasPrefix(remSubdir, detectedSrc+"/") {
-			remSubdir = strings.TrimPrefix(remSubdir, detectedSrc+"/")
-		} else if remSubdir == detectedSrc {
-			remSubdir = ""
-		}
-		for remSubdir != "" {
-			segs := strings.SplitN(remSubdir, "/", 2)
-			head := segs[0]
-			headPfx := head + "/"
-			allHaveHead := true
-			refsHead := false
-			for _, rf := range rawFiles {
-				if !strings.HasPrefix(rf.Path, headPfx) {
-					allHaveHead = false
-					break
-				}
-				if prover.SourceReferencesRootModule(rf.Path, rf.Content, head) {
-					refsHead = true
-					break
-				}
-			}
-			if !allHaveHead || refsHead {
-				break
-			}
-			for i := range rawFiles {
-				rawFiles[i].Path = strings.TrimPrefix(rawFiles[i].Path, headPfx)
-			}
-			if len(segs) == 2 {
-				remSubdir = segs[1]
-			} else {
-				remSubdir = ""
-			}
-		}
+	// 3. When a scoped subdirectory defines its own `lakefile` `srcDir` (e.g. `Subproj/lakefile.toml`
+	// with `srcDir = "src"`), strip that nested `srcDir` prefix after removing `selectedPrefix`.
+	if subDetectedSrc != "" {
+		detectedSrc = subDetectedSrc
+		rawFiles = stripUnreferencedSrcDirPrefix(rawFiles, subDetectedSrc)
 	}
 
 	_, entries, pErr := PairRawUploadFilesWithOptions(rawFiles, false)
@@ -979,6 +1009,35 @@ func extractScopedGitHubArchive(zipBytes []byte, subdir string, maxFiles int, ma
 	}, nil
 }
 
+var (
+	leanMathlibEcosystemRoots = map[string]bool{
+		"Mathlib":          true,
+		"Batteries":        true,
+		"Aesop":            true,
+		"Qq":               true,
+		"ProofWidgets":     true,
+		"Plausible":        true,
+		"ImportGraph":      true,
+		"LeanSearchClient": true,
+	}
+	leanFullModeRoots = map[string]bool{
+		"Lean": true,
+		"Lake": true,
+	}
+	leanHeaderStopTokens = map[string]bool{
+		"theorem": true, "lemma": true, "def": true, "abbrev": true, "example": true,
+		"structure": true, "inductive": true, "class": true, "instance": true,
+		"axiom": true, "opaque": true, "namespace": true, "section": true, "end": true,
+		"open": true, "variable": true, "variables": true, "universe": true, "universes": true,
+		"mutual": true, "private": true, "protected": true, "noncomputable": true,
+		"partial": true, "unsafe": true, "scoped": true, "local": true,
+		"set_option": true, "attribute": true, "export": true, "deriving": true,
+		"notation": true, "infix": true, "infixl": true, "infixr": true, "prefix": true, "postfix": true,
+		"macro": true, "macro_rules": true, "syntax": true, "elab": true, "elab_rules": true,
+		"run_cmd": true, "run_elab": true, "initialize": true, "builtin_initialize": true,
+	}
+)
+
 func extractLeanToolchainVersionTag(raw string) string {
 	s := strings.TrimSpace(raw)
 	if s == "" {
@@ -991,52 +1050,412 @@ func extractLeanToolchainVersionTag(raw string) string {
 	return s
 }
 
-func (s *Server) matchEnvironmentForToolchain(ctx context.Context, p Principal, leanToolchain string) string {
-	ver := extractLeanToolchainVersionTag(leanToolchain)
-	if ver == "" || s == nil || s.registry == nil {
-		return ""
+func scanLeanImportHeaderRoots(source string) []string {
+	stripped := prover.StripCommentsForScan("Scratchpad.lean", source)
+	fields := strings.Fields(stripped)
+	var roots []string
+	seen := map[string]bool{}
+	pos := 0
+	for pos < len(fields) {
+		for pos < len(fields) {
+			tok := fields[pos]
+			if tok == "module" || tok == "prelude" || tok == "public" || tok == "meta" {
+				pos++
+				continue
+			}
+			break
+		}
+		if pos >= len(fields) || fields[pos] != "import" {
+			break
+		}
+		pos++ // consume "import"
+		if pos < len(fields) && fields[pos] == "all" {
+			pos++
+		}
+		reachedBody := false
+		for pos < len(fields) {
+			tok := fields[pos]
+			if tok == "import" || tok == "public" || tok == "meta" || tok == "prelude" || tok == "module" {
+				break
+			}
+			if leanHeaderStopTokens[tok] || strings.HasPrefix(tok, "\"") || strings.ContainsAny(tok, "#@:()[]{}=;") {
+				reachedBody = true
+				break
+			}
+			root := tok
+			if dot := strings.IndexByte(tok, '.'); dot >= 0 {
+				root = tok[:dot]
+			}
+			if root != "" && !seen[root] {
+				seen[root] = true
+				roots = append(roots, root)
+			}
+			pos++
+		}
+		if reachedBody {
+			break
+		}
 	}
+	return roots
+}
+
+func sourceHasProofDeclaration(filename, source string) bool {
+	if strings.TrimSpace(source) == "" {
+		return false
+	}
+	spec := prover.LanguageForFilename(filename)
+	stripped := prover.StripCommentsForScan(filename, source)
+	fields := strings.Fields(stripped)
+	switch spec.ID {
+	case "lean4":
+		for _, tok := range fields {
+			switch tok {
+			case "theorem", "lemma", "example":
+				return true
+			}
+		}
+	case "rocq":
+		for _, tok := range fields {
+			switch tok {
+			case "Theorem", "Lemma", "Proposition", "Corollary", "Fact", "Remark", "Example", "Goal":
+				return true
+			}
+		}
+	case "isabelle":
+		for _, tok := range fields {
+			switch tok {
+			case "theorem", "lemma", "corollary", "proposition", "schematic_goal":
+				return true
+			}
+		}
+	}
+	return false
+}
+
+type parsedLeanSemver struct {
+	tag   string
+	coord int64
+}
+
+func parseLeanSemver(raw string) (parsedLeanSemver, bool) {
+	m := leanSemverRe.FindStringSubmatch(raw)
+	if len(m) < 4 {
+		return parsedLeanSemver{}, false
+	}
+	maj, err1 := strconv.Atoi(m[1])
+	min, err2 := strconv.Atoi(m[2])
+	pat, err3 := strconv.Atoi(m[3])
+	if err1 != nil || err2 != nil || err3 != nil {
+		return parsedLeanSemver{}, false
+	}
+	rc := 0
+	tag := fmt.Sprintf("%d.%d.%d", maj, min, pat)
+	if len(m) >= 5 && m[4] != "" {
+		if n, err := strconv.Atoi(m[4]); err == nil && n > 0 {
+			rc = n
+			tag = fmt.Sprintf("%s-rc%d", tag, rc)
+		}
+	}
+	rcOff := int64(100)
+	if rc > 0 {
+		if rc > 99 {
+			rcOff = 99
+		} else {
+			rcOff = int64(rc)
+		}
+	}
+	coord := ((int64(maj)*1000+int64(min))*1000+int64(pat))*100 + rcOff
+	return parsedLeanSemver{tag: tag, coord: coord}, true
+}
+
+func extractEnvLeanSemver(env prover.EnvironmentInfo) (parsedLeanSemver, bool) {
+	for _, field := range []string{env.EngineVersion, env.DisplayName, env.ID} {
+		if sv, ok := parseLeanSemver(field); ok {
+			return sv, true
+		}
+	}
+	return parsedLeanSemver{}, false
+}
+
+func isMathlibEnvironmentInfo(env prover.EnvironmentInfo) bool {
+	return env.VariantLabel() == "Mathlib"
+}
+
+func envMatchesLeanVersion(env prover.EnvironmentInfo, ver string) bool {
+	if ver == "" {
+		return false
+	}
+	if wantSem, ok := parseLeanSemver(ver); ok {
+		if gotSem, gOk := extractEnvLeanSemver(env); gOk {
+			return gotSem.tag == wantSem.tag
+		}
+		return false
+	}
+	return strings.Contains(env.EngineVersion, ver) ||
+		strings.Contains(env.DisplayName, ver) ||
+		strings.Contains(env.ID, ver)
+}
+
+func pickClosestLeanEnv(
+	pool []prover.EnvironmentInfo,
+	ver string,
+	pred func(prover.EnvironmentInfo) bool,
+) (prover.EnvironmentInfo, bool, bool) {
+	var cands []prover.EnvironmentInfo
+	for _, env := range pool {
+		if pred(env) {
+			cands = append(cands, env)
+		}
+	}
+	if len(cands) == 0 {
+		return prover.EnvironmentInfo{}, false, false
+	}
+	if ver == "" {
+		return cands[0], false, true
+	}
+	for _, env := range cands {
+		if envMatchesLeanVersion(env, ver) {
+			return env, true, true
+		}
+	}
+	wantSem, ok := parseLeanSemver(ver)
+	if !ok {
+		return cands[0], false, true
+	}
+	var (
+		best      prover.EnvironmentInfo
+		bestFound bool
+		bestDist  int64
+		bestNewer bool
+	)
+	for _, env := range cands {
+		gotSem, gOk := extractEnvLeanSemver(env)
+		if !gOk {
+			continue
+		}
+		diff := gotSem.coord - wantSem.coord
+		newer := diff >= 0
+		if diff < 0 {
+			diff = -diff
+		}
+		if !bestFound || diff < bestDist || (diff == bestDist && newer && !bestNewer) {
+			best = env
+			bestFound = true
+			bestDist = diff
+			bestNewer = newer
+		}
+	}
+	if bestFound {
+		return best, false, true
+	}
+	return cands[0], false, true
+}
+
+// matchEnvironmentForWorkspace selects the most suitable available prover environment for an
+// imported, cloned, or GitHub-fetched workspace based on source language, external library imports
+// (e.g. `import Mathlib.*`, `import Lean.*`), and `lean-toolchain` version (falling back to the
+// SemVer-closest available prover when the exact toolchain is not provisioned), returning a concise
+// human-readable `autoReason` whenever the selection differs from the default or uses a fallback version.
+func (s *Server) matchEnvironmentForWorkspace(
+	ctx context.Context,
+	p Principal,
+	leanToolchain string,
+	activeFile string,
+	entries []WorkspaceFileEntry,
+) (string, string) {
+	if s == nil || s.registry == nil || len(entries) == 0 {
+		return "", ""
+	}
+	samplePath := activeFile
+	if strings.TrimSpace(samplePath) == "" {
+		samplePath = entries[0].Path
+	}
+	langSpec := prover.LanguageForFilename(samplePath)
 	regSnap := s.registry.Snapshot(ctx)
+	defaultEnvID := strings.TrimSpace(regSnap.DefaultEnvID)
+
+	var selectable []prover.EnvironmentInfo
 	for _, env := range regSnap.Environments {
-		if !env.Available || env.Restricted || !strings.EqualFold(env.Language, "lean4") {
+		if !env.Available || env.Restricted || !strings.EqualFold(env.Language, langSpec.ID) {
 			continue
 		}
 		if !p.Authenticated && env.ExecutionPolicy == prover.PolicyUnrestricted {
 			continue
 		}
-		if strings.Contains(env.EngineVersion, ver) || strings.Contains(env.DisplayName, ver) {
-			return env.ID
+		selectable = append(selectable, env)
+	}
+	if len(selectable) == 0 {
+		return "", ""
+	}
+
+	reasonIfSwitched := func(chosenID, reason string, isVersionFallback bool) (string, string) {
+		if chosenID == "" {
+			return "", ""
+		}
+		if !isVersionFallback {
+			if defaultEnvID != "" && chosenID == defaultEnvID {
+				return chosenID, ""
+			}
+			if defaultEnvID == "" && len(regSnap.Environments) <= 1 {
+				return chosenID, ""
+			}
+		}
+		return chosenID, reason
+	}
+
+	if langSpec.ID != "lean4" {
+		chosen := selectable[0]
+		return reasonIfSwitched(chosen.ID, langSpec.DisplayName+" source files", false)
+	}
+
+	var mathlibRoot, fullRoot string
+	for _, ent := range entries {
+		if prover.LanguageForFilename(ent.Path).ID != "lean4" {
+			continue
+		}
+		for _, root := range scanLeanImportHeaderRoots(ent.Source) {
+			if leanMathlibEcosystemRoots[root] {
+				if mathlibRoot == "" || root == "Mathlib" {
+					mathlibRoot = root
+				}
+			} else if leanFullModeRoots[root] && fullRoot == "" {
+				fullRoot = root
+			}
 		}
 	}
-	return ""
+
+	ver := extractLeanToolchainVersionTag(leanToolchain)
+	finishLeanChoice := func(chosen prover.EnvironmentInfo, importPrefix string, exactVer bool) (string, string) {
+		if ver == "" {
+			return reasonIfSwitched(chosen.ID, importPrefix, false)
+		}
+		if exactVer {
+			if importPrefix != "" {
+				return reasonIfSwitched(chosen.ID, fmt.Sprintf("%s · Lean %s", importPrefix, ver), false)
+			}
+			return reasonIfSwitched(chosen.ID, "lean-toolchain v"+ver, false)
+		}
+		fallbackDesc := "lean-toolchain v" + ver
+		if chosenSem, ok := extractEnvLeanSemver(chosen); ok && chosenSem.tag != "" && chosenSem.tag != ver {
+			fallbackDesc = fmt.Sprintf("lean-toolchain v%s → %s", ver, chosenSem.tag)
+		}
+		if importPrefix != "" {
+			return reasonIfSwitched(chosen.ID, importPrefix+" · "+fallbackDesc, true)
+		}
+		return reasonIfSwitched(chosen.ID, fallbackDesc, true)
+	}
+
+	pickTiered := func(preds ...func(prover.EnvironmentInfo) bool) (prover.EnvironmentInfo, bool, bool) {
+		if ver != "" {
+			for _, pred := range preds {
+				for _, env := range selectable {
+					if pred(env) && envMatchesLeanVersion(env, ver) {
+						return env, true, true
+					}
+				}
+			}
+		}
+		for _, pred := range preds {
+			if env, exact, ok := pickClosestLeanEnv(selectable, ver, pred); ok {
+				return env, exact, true
+			}
+		}
+		return prover.EnvironmentInfo{}, false, false
+	}
+
+	if mathlibRoot != "" {
+		if env, exact, ok := pickClosestLeanEnv(selectable, ver, isMathlibEnvironmentInfo); ok {
+			return finishLeanChoice(env, "import "+mathlibRoot, exact)
+		}
+	}
+
+	if fullRoot != "" {
+		isPureFull := func(e prover.EnvironmentInfo) bool {
+			return e.ExecutionPolicy == prover.PolicyUnrestricted && !isMathlibEnvironmentInfo(e)
+		}
+		isAnyUnrestricted := func(e prover.EnvironmentInfo) bool {
+			return e.ExecutionPolicy == prover.PolicyUnrestricted
+		}
+		if env, exact, ok := pickTiered(isPureFull, isAnyUnrestricted); ok {
+			return finishLeanChoice(env, "import "+fullRoot, exact)
+		}
+	}
+
+	if ver != "" {
+		isProofOnly := func(e prover.EnvironmentInfo) bool {
+			return e.ExecutionPolicy != prover.PolicyUnrestricted
+		}
+		isAny := func(prover.EnvironmentInfo) bool { return true }
+		if env, exact, ok := pickTiered(isProofOnly, isAny); ok {
+			return finishLeanChoice(env, "", exact)
+		}
+	}
+
+	return "", ""
 }
 
-func chooseGitHubInitialActiveFile(preferred string, entries []WorkspaceFileEntry) string {
+func pickInitialActiveEntryFromPool(pool []WorkspaceFileEntry) string {
+	for _, cand := range []string{"Main.lean", "Basic.lean", "Main.v", "Main.thy"} {
+		for _, ent := range pool {
+			if strings.EqualFold(ent.Path, cand) {
+				return ent.Path
+			}
+		}
+	}
+	// Prefer top-level root module `<Pkg>.lean` when it belongs to `pool`.
+	for _, ent := range pool {
+		if !strings.Contains(ent.Path, "/") {
+			return ent.Path
+		}
+	}
+	for _, ent := range pool {
+		base := path.Base(ent.Path)
+		if strings.EqualFold(base, "Basic.lean") || strings.EqualFold(base, "Main.lean") {
+			return ent.Path
+		}
+	}
+	return pool[0].Path
+}
+
+func stripUnreferencedSrcDirPrefix(rawFiles []RawUploadFile, srcDir string) []RawUploadFile {
+	if srcDir == "" || len(rawFiles) == 0 {
+		return rawFiles
+	}
+	srcPfx := srcDir + "/"
+	topSrcSeg := strings.SplitN(srcDir, "/", 2)[0]
+	for _, rf := range rawFiles {
+		if !strings.HasPrefix(rf.Path, srcPfx) {
+			return rawFiles
+		}
+		if prover.SourceReferencesRootModule(rf.Path, rf.Content, topSrcSeg) {
+			return rawFiles
+		}
+	}
+	for i := range rawFiles {
+		rawFiles[i].Path = strings.TrimPrefix(rawFiles[i].Path, srcPfx)
+	}
+	return rawFiles
+}
+
+func chooseInitialActiveFile(preferred string, entries []WorkspaceFileEntry) string {
 	if len(entries) == 0 {
 		return ""
 	}
 	if resolved := resolveImportedActivePath(preferred, entries); resolved != "" {
 		return resolved
 	}
-	for _, cand := range []string{"Main.lean", "Basic.lean"} {
-		for _, ent := range entries {
-			if strings.EqualFold(ent.Path, cand) {
-				return ent.Path
-			}
-		}
-	}
-	// Prefer top-level root module `<Pkg>.lean` over deeply nested files when present.
+	// Prefer files that actually declare at least one proof (`theorem`, `lemma`, `example`, etc.)
+	// over pure `import`-only umbrella/index files (such as `MyPkg.lean` or `AdditionWorld.lean`).
+	proofEntries := make([]WorkspaceFileEntry, 0, len(entries))
 	for _, ent := range entries {
-		if !strings.Contains(ent.Path, "/") {
-			return ent.Path
+		if sourceHasProofDeclaration(ent.Path, ent.Source) {
+			proofEntries = append(proofEntries, ent)
 		}
 	}
-	for _, ent := range entries {
-		if strings.EqualFold(path.Base(ent.Path), "Basic.lean") || strings.EqualFold(path.Base(ent.Path), "Main.lean") {
-			return ent.Path
-		}
+	if len(proofEntries) > 0 {
+		return pickInitialActiveEntryFromPool(proofEntries)
 	}
-	return entries[0].Path
+	return pickInitialActiveEntryFromPool(entries)
 }
 
 func (gf *githubFetcher) usesDefaultGitHubHost() bool {
@@ -1138,8 +1557,8 @@ func (s *Server) handleGitHubSnapshot(w http.ResponseWriter, r *http.Request) {
 	// file switches across users populate the shared `immutableCache` without allowing client spoofing.
 	s.github.recordImmutableDigest(computeSnapshotFilesDigest(extracted.Entries))
 
-	activeFile := chooseGitHubInitialActiveFile(ghReq.File, extracted.Entries)
-	matchedEnvID := s.matchEnvironmentForToolchain(r.Context(), p, extracted.LeanToolchain)
+	activeFile := chooseInitialActiveFile(ghReq.File, extracted.Entries)
+	matchedEnvID, autoEnvReason := s.matchEnvironmentForWorkspace(r.Context(), p, extracted.LeanToolchain, activeFile, extracted.Entries)
 
 	title := ghReq.Owner + "/" + ghReq.Repo
 	if ghReq.Dir != "" {
@@ -1168,7 +1587,8 @@ func (s *Server) handleGitHubSnapshot(w http.ResponseWriter, r *http.Request) {
 			UpdatedAt:     time.Now().UTC().Format(time.RFC3339),
 			GitBranch:     ghReq.Ref,
 		},
-		Files: extracted.Entries,
+		Files:                 extracted.Entries,
+		AutoEnvironmentReason: autoEnvReason,
 		GitHub: &GitHubSnapshotMeta{
 			Owner:         ghReq.Owner,
 			Repo:          ghReq.Repo,

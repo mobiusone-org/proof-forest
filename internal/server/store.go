@@ -94,10 +94,11 @@ type WorkspaceFileEntry struct {
 
 type WorkspaceSnapshot struct {
 	WorkspaceMeta
-	Files              []WorkspaceFileEntry `json:"files"`
-	Forest             *prover.ProofForest  `json:"forest,omitempty"`
-	GitHub             *GitHubSnapshotMeta  `json:"github,omitempty"`
-	ElaborationSkipped string               `json:"elaborationSkipped,omitempty"`
+	Files                 []WorkspaceFileEntry `json:"files"`
+	Forest                *prover.ProofForest  `json:"forest,omitempty"`
+	GitHub                *GitHubSnapshotMeta  `json:"github,omitempty"`
+	AutoEnvironmentReason string               `json:"autoEnvironmentReason,omitempty"`
+	ElaborationSkipped    string               `json:"elaborationSkipped,omitempty"`
 }
 
 type RawUploadFile struct {

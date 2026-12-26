@@ -461,6 +461,8 @@ export function verdictBadgeMeta(verdict) {
 }
 
 export function createSvgSpriteIcon(symbolHref, sizePx = 13) {
+  const rawHref = String(symbolHref || '').trim();
+  const normalizedHref = rawHref && !rawHref.startsWith('#') ? `#${rawHref}` : rawHref;
   const ns = 'http://www.w3.org/2000/svg';
   const svg = document.createElementNS(ns, 'svg');
   svg.setAttribute('class', 'ui-icon');
@@ -468,7 +470,7 @@ export function createSvgSpriteIcon(symbolHref, sizePx = 13) {
   svg.setAttribute('height', String(sizePx));
   svg.setAttribute('aria-hidden', 'true');
   const use = document.createElementNS(ns, 'use');
-  use.setAttribute('href', symbolHref);
+  use.setAttribute('href', normalizedHref);
   svg.appendChild(use);
   return svg;
 }

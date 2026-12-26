@@ -1,3 +1,5 @@
+import fs from 'node:fs';
+import path from 'node:path';
 import assert from 'node:assert/strict';
 import { afterEach, describe, it } from 'node:test';
 
@@ -10,12 +12,16 @@ import {
   uploadBinary,
   validateSameOriginRelativePath,
 } from '../js/api.js';
+import { createSvgSpriteIcon } from '../js/math.js';
 import { ExtensionHost } from '../js/extension.js';
 import {
   WorkspaceController,
+  chooseInitialWorkspaceFile,
   githubDraftMatchesUrl,
+  inferWorkspaceAutoEnvironment,
   normalizeGitHubSnapshotMeta,
   parseUrlGitHubParams,
+  sourceHasProofDeclaration,
 } from '../js/workspace.js';
 
 const originalFetch = globalThis.fetch;
@@ -748,6 +754,325 @@ describe('Public GitHub read-only snapshot viewer, browser draft recovery, and a
       'activate:Logic.lean',
       'rejected:alice/lean-logic:401:false',
     ]);
+  });
+
+  it('skips import-only index files for initial active file and notifies on environment auto-switch', async () => {
+    const entries = [
+      { path: 'AdditionWorld.lean', source: 'import AdditionWorld.Level1\n/-!\n# World\nMentioning lemma in doc.\n-/\n' },
+      { path: 'MyNat/Definition.lean', source: 'import Mathlib.Tactic.Basic\ninductive MyNat where | zero\n' },
+      { path: 'AdditionWorld/Level1.lean', source: 'import MyNat.Definition\nlemma zero_add : True := trivial\n' },
+    ];
+    assert.equal(sourceHasProofDeclaration(entries[0].path, entries[0].source), false);
+    assert.equal(sourceHasProofDeclaration(entries[2].path, entries[2].source), true);
+    assert.equal(chooseInitialWorkspaceFile(entries), 'AdditionWorld/Level1.lean');
+
+    const envs = [
+      { id: 'lean4-4.37.1-proof-only', language: 'lean4', displayName: 'Lean 4.37.1', executionPolicy: 'proof-only', extensions: ['.lean'], available: true },
+      { id: 'lean4-4.37.1-mathlib', language: 'lean4', displayName: 'Lean 4.37.1', executionPolicy: 'unrestricted', extensions: ['.lean'], available: true },
+    ];
+    const inferred = inferWorkspaceAutoEnvironment(entries, envs, 'lean4-4.37.1-proof-only');
+    assert.equal(inferred.environmentId, 'lean4-4.37.1-mathlib');
+    assert.equal(inferred.reason, 'import Mathlib');
+
+    globalThis.localStorage = createMemoryStorage();
+    const envSwitchNotices = [];
+    globalThis.fetch = async (url) => {
+      if (url.startsWith('/api/github/snapshot?')) {
+        return createFakeResponse({
+          jsonValue: {
+            id: '',
+            title: 'leanprover/lean4-samples · NaturalNumbers',
+            environmentId: 'lean4-4.37.1-mathlib',
+            autoEnvironmentReason: 'import Mathlib',
+            canWrite: false,
+            activeFile: 'AdditionWorld/Level1.lean',
+            files: entries,
+            github: {
+              owner: 'leanprover',
+              repo: 'lean4-samples',
+              subdir: 'NaturalNumbers',
+              canonicalSpec: 'leanprover/lean4-samples',
+              webUrl: 'https://github.com/leanprover/lean4-samples',
+              cloneUrl: 'https://github.com/leanprover/lean4-samples.git',
+            },
+            forest: {
+              environmentId: 'lean4-4.37.1-mathlib',
+              filename: 'AdditionWorld/Level1.lean',
+              source: entries[2].source,
+              trees: [],
+            },
+          },
+        });
+      }
+      if (url.startsWith('/api/workspaces/01-logic')) {
+        return createFakeResponse({
+          jsonValue: {
+            id: '01-logic',
+            title: '01 Logic',
+            environmentId: '',
+            canWrite: false,
+            activeFile: 'Logic.lean',
+            files: [{ path: 'Logic.lean', source: 'theorem t : True := trivial\n' }],
+            forest: { filename: 'Logic.lean', source: 'theorem t : True := trivial\n', trees: [] },
+          },
+        });
+      }
+      if (url.startsWith('/api/workspaces?')) {
+        return createFakeResponse({ jsonValue: { workspaces: [], samples: [] } });
+      }
+      throw new Error(`Unexpected fetch URL: ${url}`);
+    };
+
+    let clearedCount = 0;
+    const ws = new WorkspaceController({
+      onActivateFile() {},
+      onEnvironmentAutoSwitched(info) {
+        envSwitchNotices.push({
+          envId: info.env?.id,
+          prevId: info.prevEnv?.id || '',
+          reason: info.reason,
+          isAutoSelected: info.isAutoSelected,
+        });
+      },
+      onEnvironmentNoticeCleared() {
+        clearedCount += 1;
+      },
+    });
+    ws.setSessionStatus({
+      authMode: 'none',
+      authenticated: true,
+      canPersist: true,
+      canExecute: true,
+      defaultEnvironmentId: 'lean4-4.37.1-proof-only',
+      environments: envs,
+    });
+
+    await ws.bootstrap('', {
+      urlGithub: parseUrlGitHubParams('?gh=leanprover/lean4-samples&dir=NaturalNumbers'),
+    });
+    assert.equal(envSwitchNotices.length, 1);
+    assert.deepEqual(envSwitchNotices[0], {
+      envId: 'lean4-4.37.1-mathlib',
+      prevId: 'lean4-4.37.1-proof-only',
+      reason: 'import Mathlib',
+      isAutoSelected: true,
+    });
+
+    await ws.openWorkspace('01-logic');
+    assert.equal(envSwitchNotices.length, 2);
+    assert.deepEqual(envSwitchNotices[1], {
+      envId: 'lean4-4.37.1-proof-only',
+      prevId: 'lean4-4.37.1-mathlib',
+      reason: '',
+      isAutoSelected: false,
+    });
+
+    // Opening a repository whose nearest available environment happens to match the currently active
+    // default environment still surfaces the nearest-version fallback notice (`v4.1.0 → 4.37.1`).
+    globalThis.fetch = async (url) => {
+      if (url.startsWith('/api/github/snapshot?')) {
+        return createFakeResponse({
+          jsonValue: {
+            id: '',
+            title: 'alice/old-std',
+            environmentId: 'lean4-4.37.1-proof-only',
+            autoEnvironmentReason: 'lean-toolchain v4.1.0 → 4.37.1',
+            canWrite: false,
+            activeFile: 'Main.lean',
+            files: [{ path: 'Main.lean', source: 'theorem t : True := trivial\n' }],
+            github: {
+              owner: 'alice',
+              repo: 'old-std',
+              canonicalSpec: 'alice/old-std',
+              webUrl: 'https://github.com/alice/old-std',
+              cloneUrl: 'https://github.com/alice/old-std.git',
+            },
+            forest: {
+              environmentId: 'lean4-4.37.1-proof-only',
+              filename: 'Main.lean',
+              source: 'theorem t : True := trivial\n',
+              trees: [],
+            },
+          },
+        });
+      }
+      if (url.startsWith('/api/workspaces?')) {
+        return createFakeResponse({ jsonValue: { workspaces: [], samples: [] } });
+      }
+      throw new Error(`Unexpected fetch URL: ${url}`);
+    };
+    await ws.openGitHubRepository({ repo: 'alice/old-std' });
+    assert.equal(envSwitchNotices.length, 3);
+    assert.deepEqual(envSwitchNotices[2], {
+      envId: 'lean4-4.37.1-proof-only',
+      prevId: 'lean4-4.37.1-proof-only',
+      reason: 'lean-toolchain v4.1.0 → 4.37.1',
+      isAutoSelected: true,
+    });
+
+    // Navigating from `alice/old-std` (`4.37.1-proof-only`) to `01-logic` (`4.37.1-proof-only`, no fallback)
+    // clears any persistent environment notice from the previous workspace.
+    globalThis.fetch = async (url) => {
+      if (url.startsWith('/api/workspaces/01-logic')) {
+        return createFakeResponse({
+          jsonValue: {
+            id: '01-logic',
+            title: '01 Logic',
+            environmentId: '',
+            canWrite: false,
+            activeFile: 'Logic.lean',
+            files: [{ path: 'Logic.lean', source: 'theorem t : True := trivial\n' }],
+            forest: { filename: 'Logic.lean', source: 'theorem t : True := trivial\n', trees: [] },
+          },
+        });
+      }
+      if (url.startsWith('/api/workspaces?')) {
+        return createFakeResponse({ jsonValue: { workspaces: [], samples: [] } });
+      }
+      throw new Error(`Unexpected fetch URL: ${url}`);
+    };
+    await ws.openWorkspace('01-logic');
+    assert.equal(envSwitchNotices.length, 3);
+    assert.equal(clearedCount, 1);
+  });
+
+  it('normalizes sprite icon hrefs and fires auto-switch notice on GitHub draft hydration', async () => {
+    globalThis.document = {
+      createElementNS(_ns, tag) {
+        const attrs = new Map();
+        return {
+          tagName: tag,
+          children: [],
+          setAttribute(k, v) {
+            attrs.set(k, String(v));
+          },
+          getAttribute(k) {
+            return attrs.get(k) ?? null;
+          },
+          appendChild(ch) {
+            this.children.push(ch);
+            return ch;
+          },
+        };
+      },
+    };
+    const svgBare = createSvgSpriteIcon('ico-close', 12);
+    const svgHash = createSvgSpriteIcon('#ico-close', 12);
+    assert.equal(svgBare.children[0].getAttribute('href'), '#ico-close');
+    assert.equal(svgHash.children[0].getAttribute('href'), '#ico-close');
+
+    const storage = createMemoryStorage();
+    storage.setItem(
+      'proof-forest.unsaved-draft.v1',
+      JSON.stringify({
+        version: 1,
+        draftKind: 'readonly-copy',
+        baseWorkspaceId: '',
+        title: 'leanprover/lean4-samples · NaturalNumbers',
+        activePath: 'AdditionWorld/Level1.lean',
+        github: {
+          owner: 'leanprover',
+          repo: 'lean4-samples',
+          subdir: 'NaturalNumbers',
+          canonicalSpec: 'leanprover/lean4-samples',
+        },
+        files: [
+          {
+            path: 'AdditionWorld/Level1.lean',
+            source: 'import Mathlib.Tactic.Have\nlemma zero_add : True := trivial\n',
+            layout: null,
+          },
+        ],
+      }),
+    );
+    globalThis.localStorage = storage;
+
+    const envs = [
+      { id: 'lean4-4.37.1-proof-only', language: 'lean4', displayName: 'Lean 4.37.1', executionPolicy: 'proof-only', extensions: ['.lean'], available: true },
+      { id: 'lean4-4.37.1-mathlib', language: 'lean4', displayName: 'Lean 4.37.1', executionPolicy: 'unrestricted', extensions: ['.lean'], available: true },
+    ];
+    globalThis.fetch = async (url) => {
+      if (url.startsWith('/api/github/snapshot?')) {
+        return createFakeResponse({
+          jsonValue: {
+            id: '',
+            title: 'leanprover/lean4-samples · NaturalNumbers',
+            environmentId: 'lean4-4.37.1-mathlib',
+            autoEnvironmentReason: 'import Mathlib',
+            canWrite: false,
+            activeFile: 'AdditionWorld/Level1.lean',
+            files: [
+              {
+                path: 'AdditionWorld/Level1.lean',
+                source: 'import Mathlib.Tactic.Have\nlemma zero_add : True := sorry\n',
+              },
+            ],
+            github: {
+              owner: 'leanprover',
+              repo: 'lean4-samples',
+              subdir: 'NaturalNumbers',
+              canonicalSpec: 'leanprover/lean4-samples',
+            },
+          },
+        });
+      }
+      if (url === '/api/elaborate') {
+        return createFakeResponse({
+          jsonValue: {
+            environmentId: 'lean4-4.37.1-mathlib',
+            filename: 'AdditionWorld/Level1.lean',
+            trees: [],
+          },
+        });
+      }
+      if (url.startsWith('/api/workspaces?')) {
+        return createFakeResponse({ jsonValue: { workspaces: [], samples: [] } });
+      }
+      throw new Error(`Unexpected fetch URL: ${url}`);
+    };
+
+    const notices = [];
+    const ws = new WorkspaceController({
+      onActivateFile() {},
+      onEnvironmentAutoSwitched(info) {
+        notices.push({
+          envId: info.env?.id,
+          reason: info.reason,
+          isAutoSelected: info.isAutoSelected,
+        });
+      },
+    });
+    ws.setSessionStatus({
+      authMode: 'none',
+      authenticated: true,
+      canPersist: true,
+      canExecute: true,
+      defaultEnvironmentId: 'lean4-4.37.1-proof-only',
+      environments: envs,
+    });
+
+    await ws.bootstrap('', {
+      urlGithub: parseUrlGitHubParams('?gh=leanprover/lean4-samples&dir=NaturalNumbers'),
+    });
+    assert.equal(notices.length, 1);
+    assert.deepEqual(notices[0], {
+      envId: 'lean4-4.37.1-mathlib',
+      reason: 'import Mathlib',
+      isAutoSelected: true,
+    });
+
+    const indexHtml = fs.readFileSync(
+      path.resolve(import.meta.dirname, '..', 'index.html'),
+      'utf8',
+    );
+    const brandStart = indexHtml.indexOf('<div class="brand-group">');
+    const moduleStart = indexHtml.indexOf('<div class="module-group">');
+    assert.ok(brandStart >= 0 && moduleStart > brandStart);
+    const brandGroupHtml = indexHtml.slice(brandStart, moduleStart);
+    assert.match(brandGroupHtml, /id="env-switch-popover"[^>]*popover="manual"/);
+    assert.match(brandGroupHtml, /id="btn-env-callout-close"[\s\S]*?<use href="#ico-close"><\/use>/);
+    assert.doesNotMatch(brandGroupHtml, /id="btn-env-callout-change"/);
+    assert.doesNotMatch(indexHtml, /id="toast-region"/);
   });
 });
 

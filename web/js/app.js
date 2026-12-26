@@ -301,6 +301,13 @@ const proverPickerCaret = document.getElementById('prover-picker-caret');
 const proverPopover = document.getElementById('prover-popover');
 const proverEnvList = document.getElementById('prover-env-list');
 const proverPopNote = document.getElementById('prover-pop-note');
+const envSwitchPopover = document.getElementById('env-switch-popover');
+const envCalloutPill = document.getElementById('env-callout-pill');
+const envCalloutKicker = document.getElementById('env-callout-kicker');
+const envCalloutDot = document.getElementById('env-callout-dot');
+const envCalloutTitle = document.getElementById('env-callout-title');
+const envCalloutDesc = document.getElementById('env-callout-desc');
+const btnEnvCalloutClose = document.getElementById('btn-env-callout-close');
 const engineBadge = document.getElementById('engine-badge');
 const engineStatusDot = document.getElementById('engine-status-dot');
 const stageEmptyStatus = document.getElementById('stage-empty-status');
@@ -814,6 +821,14 @@ const ws = new WorkspaceController({
     reportClientError(err, `Public GitHub repository "${label}" could not be opened`);
   },
 
+  onEnvironmentAutoSwitched(info) {
+    notifyEnvironmentAutoSwitch(info);
+  },
+
+  onEnvironmentNoticeCleared() {
+    dismissEnvSwitchCallout({ restoreFocus: false });
+  },
+
   readLiveEditorAndBoardState() {
     flushActiveNoteEdit({ save: false });
     if (!state.forest && !ws.activeFile) return null;
@@ -1184,6 +1199,7 @@ async function init() {
     clampDrawerWidthToViewport();
     syncCanvasViewport();
     tutorialCtl?.notifyLayoutGeometryChanged();
+    refreshEnvCalloutPosition();
   });
   window.addEventListener('scroll', invalidateStageRectCache, { passive: true });
 
@@ -2864,9 +2880,233 @@ function hideAllContextMenus() {
 }
 
 function closeAllOpenPopovers() {
-  document.querySelectorAll('[popover]:not(#tutorial-popover)').forEach((pop) => {
+  document.querySelectorAll('[popover]:not(#tutorial-popover):not(#env-switch-popover)').forEach((pop) => {
     if (isPopoverElementOpen(pop)) hidePopoverSafe(pop);
   });
+}
+
+const ENV_CALLOUT_AUTO_DISMISS_MS = 6500;
+let envCalloutAutoTimer = 0;
+let envCalloutPointerInside = false;
+let envCalloutPersistent = false;
+let envCalloutWired = false;
+let cancelPendingEnvCalloutModalWait = null;
+
+function activeProverAnchorEl() {
+  return btnProverMenu && !btnProverMenu.hidden ? btnProverMenu : proverStatusStatic;
+}
+
+function isEnvSwitchCalloutOpen() {
+  return Boolean(envSwitchPopover && isPopoverElementOpen(envSwitchPopover));
+}
+
+function clearEnvCalloutAutoTimer() {
+  if (envCalloutAutoTimer) {
+    clearTimeout(envCalloutAutoTimer);
+    envCalloutAutoTimer = 0;
+  }
+}
+
+function setProverIndicatorHighlight(tone = 'mint') {
+  const cleanTone = tone || 'mint';
+  for (const el of [btnProverMenu, proverStatusStatic]) {
+    if (!el) continue;
+    el.setAttribute('data-env-switched', cleanTone);
+  }
+}
+
+function clearProverIndicatorHighlight() {
+  for (const el of [btnProverMenu, proverStatusStatic]) {
+    el?.removeAttribute('data-env-switched');
+  }
+}
+
+function refreshEnvCalloutPosition() {
+  if (!isEnvSwitchCalloutOpen()) return;
+  const anchorEl = activeProverAnchorEl();
+  if (anchorEl) {
+    positionDropdownPopoverFallback(anchorEl, envSwitchPopover, {
+      align: 'start',
+      placement: 'below',
+      gap: 8,
+      fallbackWidth: 340,
+    });
+  }
+}
+
+function dismissEnvSwitchCallout({ restoreFocus = false } = {}) {
+  if (cancelPendingEnvCalloutModalWait) {
+    cancelPendingEnvCalloutModalWait();
+    cancelPendingEnvCalloutModalWait = null;
+  }
+  clearEnvCalloutAutoTimer();
+  envCalloutPointerInside = false;
+  envCalloutPersistent = false;
+  clearProverIndicatorHighlight();
+  if (!envSwitchPopover) return;
+  const hadFocus =
+    restoreFocus ||
+    (typeof document !== 'undefined' && envSwitchPopover.contains(document.activeElement));
+  hidePopoverElement(envSwitchPopover);
+  if (hadFocus && btnProverMenu && !btnProverMenu.hidden) {
+    btnProverMenu.focus({ preventScroll: true });
+  }
+}
+
+function scheduleEnvCalloutAutoDismiss(durationMs = ENV_CALLOUT_AUTO_DISMISS_MS) {
+  clearEnvCalloutAutoTimer();
+  if (!envSwitchPopover || envCalloutPersistent || durationMs <= 0) return;
+  envCalloutAutoTimer = window.setTimeout(() => {
+    envCalloutAutoTimer = 0;
+    if (!isEnvSwitchCalloutOpen() || envCalloutPersistent) return;
+    if (envCalloutPointerInside || envSwitchPopover.contains(document.activeElement)) {
+      scheduleEnvCalloutAutoDismiss(durationMs);
+      return;
+    }
+    dismissEnvSwitchCallout({ restoreFocus: false });
+  }, durationMs);
+}
+
+function ensureEnvSwitchCalloutWired() {
+  if (envCalloutWired || !envSwitchPopover) return;
+  envCalloutWired = true;
+
+  envSwitchPopover.addEventListener('toggle', (e) => {
+    if (e.newState === 'closed') {
+      clearEnvCalloutAutoTimer();
+      envCalloutPointerInside = false;
+      envCalloutPersistent = false;
+      clearProverIndicatorHighlight();
+    }
+  });
+  envSwitchPopover.addEventListener('pointerenter', () => {
+    envCalloutPointerInside = true;
+  });
+  envSwitchPopover.addEventListener('pointerleave', () => {
+    envCalloutPointerInside = false;
+  });
+  envSwitchPopover.addEventListener('focusout', () => {
+    if (
+      !envCalloutPersistent &&
+      isEnvSwitchCalloutOpen() &&
+      !envSwitchPopover.contains(document.activeElement)
+    ) {
+      scheduleEnvCalloutAutoDismiss();
+    }
+  });
+  envSwitchPopover.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      e.stopPropagation();
+      dismissEnvSwitchCallout({ restoreFocus: true });
+    }
+  });
+  btnEnvCalloutClose?.addEventListener('click', (e) => {
+    e.preventDefault();
+    dismissEnvSwitchCallout({ restoreFocus: true });
+  });
+  proverStatusStatic?.addEventListener('click', () => {
+    if (isEnvSwitchCalloutOpen()) {
+      dismissEnvSwitchCallout({ restoreFocus: false });
+    }
+  });
+}
+
+function notifyEnvironmentAutoSwitch({ env, prevEnv = null, reason = '', isAutoSelected = false } = {}) {
+  if (!env) return;
+  ensureEnvSwitchCalloutWired();
+  const disp = describeProverEnvironmentDisplay(env, { includeProofOnlySuffix: true });
+  const pol = describeEnvironmentPolicyBadge(env, { canExecute: ws.session.canExecute !== false });
+  const tone = pol.tone && pol.tone !== 'neutral' ? pol.tone : 'mint';
+  const dotTone =
+    pol.dotTone || (tone === 'violet' ? 'violet' : tone === 'amber' ? 'warn' : '');
+
+  const cleanReason = String(reason || '').trim();
+  const isNearestFallback = cleanReason.includes('→');
+  const pillLabel = isNearestFallback
+    ? 'NEAREST MATCH'
+    : (isAutoSelected ? 'AUTO-SELECTED' : 'ENVIRONMENT');
+  const kickerLabel = pol.label || 'PROVER';
+  let descText = '';
+  if (isNearestFallback) {
+    descText = `Nearest available prover selected (${cleanReason}; exact toolchain is not provisioned).`;
+  } else if (isAutoSelected && cleanReason) {
+    descText = `Selected automatically for this workspace (${cleanReason}).`;
+  } else if (prevEnv) {
+    const prevDisp = describeProverEnvironmentDisplay(prevEnv, { includeProofOnlySuffix: true });
+    descText = `Switched from ${prevDisp.label} for this workspace.`;
+  } else {
+    descText = 'Selected automatically for this workspace.';
+  }
+
+  const announcePrefix = isNearestFallback
+    ? 'Nearest available prover environment selected'
+    : (isAutoSelected ? 'Environment auto-selected' : 'Environment switched');
+  const announceText = `${announcePrefix}: ${disp.label}. ${descText}`;
+  if (!envSwitchPopover) {
+    announceStatus(announceText);
+    return;
+  }
+
+  const presentCallout = () => {
+    cancelPendingEnvCalloutModalWait = null;
+    envCalloutPersistent = isNearestFallback;
+    clearEnvCalloutAutoTimer();
+    setProverIndicatorHighlight(tone);
+    envSwitchPopover.dataset.tone = tone;
+    if (envCalloutPill) envCalloutPill.textContent = pillLabel;
+    if (envCalloutKicker) envCalloutKicker.textContent = kickerLabel;
+    if (envCalloutDot) {
+      if (dotTone) envCalloutDot.dataset.tone = dotTone;
+      else delete envCalloutDot.dataset.tone;
+    }
+    if (envCalloutTitle) envCalloutTitle.textContent = disp.label;
+    if (envCalloutDesc) envCalloutDesc.textContent = descText;
+
+    if (!isEnvSwitchCalloutOpen()) {
+      if (typeof envSwitchPopover.showPopover === 'function') {
+        try {
+          envSwitchPopover.showPopover();
+        } catch {
+          envSwitchPopover.classList.add('is-manual-open');
+        }
+      } else {
+        envSwitchPopover.classList.add('is-manual-open');
+      }
+    }
+    refreshEnvCalloutPosition();
+    if (!envCalloutPersistent) {
+      scheduleEnvCalloutAutoDismiss();
+    }
+
+    if (typeof document.ariaNotify === 'function') {
+      try {
+        document.ariaNotify(announceText);
+      } catch {
+        announceStatus(announceText);
+      }
+    } else {
+      announceStatus(announceText);
+    }
+  };
+
+  if (cancelPendingEnvCalloutModalWait) {
+    cancelPendingEnvCalloutModalWait();
+    cancelPendingEnvCalloutModalWait = null;
+  }
+  const openModal = document.querySelector('dialog[open]');
+  if (openModal) {
+    const onModalClosed = () => {
+      cancelPendingEnvCalloutModalWait = null;
+      presentCallout();
+    };
+    openModal.addEventListener('close', onModalClosed, { once: true });
+    cancelPendingEnvCalloutModalWait = () => {
+      openModal.removeEventListener('close', onModalClosed);
+    };
+  } else {
+    presentCallout();
+  }
 }
 
 function activeWorkspaceProfile() {
@@ -4419,8 +4659,16 @@ function wireFileExplorerAndCloudMenu() {
   });
 
   proverPopover?.addEventListener('toggle', (e) => {
-    if (e.newState === 'closed') {
+    if (e.newState === 'open') {
+      dismissEnvSwitchCallout({ restoreFocus: false });
+    } else if (e.newState === 'closed') {
       renderActionableErrorBanner(proverPopNote, '');
+    }
+  });
+
+  workspacePopover?.addEventListener('toggle', (e) => {
+    if (e.newState === 'open') {
+      dismissEnvSwitchCallout({ restoreFocus: false });
     }
   });
 
@@ -5036,6 +5284,7 @@ function syncProverPopoverUI(forestLike = null) {
   if (btnProverMenu) {
     btnProverMenu.hidden = !showEnvPicker;
   }
+  refreshEnvCalloutPosition();
 
   const activeFilename = forestLike?.filename || state.forest?.filename || ws.current.activePath || '';
 
@@ -5101,11 +5350,13 @@ function syncEngineBadge({
     }
   };
   const setStatusLabels = (text, tip) => {
+    const autoReason = String(ws.current.autoEnvironmentReason || '').trim();
+    const fullTip = autoReason ? `${tip} · ${autoReason}` : tip;
     engineBadge.textContent = text;
-    engineBadge.title = tip;
-    if (proverStatusStatic) proverStatusStatic.title = tip;
+    engineBadge.title = fullTip;
+    if (proverStatusStatic) proverStatusStatic.title = fullTip;
     if (proverBtnLabel) proverBtnLabel.textContent = text;
-    if (btnProverMenu) btnProverMenu.title = `${tip} · Click to switch environment`;
+    if (btnProverMenu) btnProverMenu.title = `${fullTip} · Click to switch environment`;
   };
   if (canExecute === false) {
     setStatusLabels('Auth Required', 'Sign in through the authentication proxy to run the prover kernel');
@@ -7672,6 +7923,15 @@ function wireInspectorActions() {
       return;
     }
 
+    const errPreClick = e.target.closest('#insp-kernel-error');
+    if (errPreClick && !window.getSelection?.()?.toString()) {
+      const copyBtn = errPreClick.closest('.insp-error-box')?.querySelector('button[command="--copy-text"]');
+      if (copyBtn) {
+        await copyFromTargetElement(copyBtn, errPreClick);
+      }
+      return;
+    }
+
     const btn = e.target.closest('[data-insp-action]');
     if (!btn) return;
     const act = btn.dataset.inspAction;
@@ -8223,6 +8483,22 @@ function renderInspector(node) {
   let errorBoxHtml = '';
   if (hasErr) {
     const combinedMsg = node.errors.map((d) => `L${d.line}: ${d.message}`).join('\n\n');
+    const copyBtn = `
+      <span class="copy-link-wrap insp-error-copy-wrap">
+        <button
+          type="button"
+          class="flat-btn compact copy-link-btn insp-error-copy-btn"
+          command="--copy-text"
+          commandfor="insp-kernel-error"
+          aria-label="Copy kernel error message"
+          title="Copy error message"
+        >
+          <svg class="ui-icon copy-ico-default" width="12" height="12" aria-hidden="true"><use href="#ico-copy"></use></svg>
+          <svg class="ui-icon copy-ico-done" width="12" height="12" aria-hidden="true"><use href="#ico-check"></use></svg>
+          <span>Copy</span>
+        </button>
+        <span class="copy-tip" role="status"></span>
+      </span>`;
     const undoBtn = history.canUndo
       ? `<button type="button" class="flat-btn compact" data-insp-action="undo" data-node-id="${escapeHTML(node.id)}">
            <svg class="ui-icon" width="12" height="12" aria-hidden="true"><use href="#ico-undo"></use></svg>
@@ -8233,9 +8509,9 @@ function renderInspector(node) {
       <div class="insp-error-box">
         <div class="insp-error-head">
           <span><span role="img" aria-label="Error">!</span> Kernel Error · L${node.errors[0].line}</span>
-          ${undoBtn}
+          <div class="insp-error-actions">${copyBtn}${undoBtn}</div>
         </div>
-        <pre id="insp-kernel-error" class="insp-error-pre">${escapeHTML(combinedMsg)}</pre>
+        <pre id="insp-kernel-error" class="insp-error-pre" title="Click to copy error message">${escapeHTML(combinedMsg)}</pre>
       </div>
     `;
   }
@@ -8797,6 +9073,11 @@ function wireToolbarAndShortcuts() {
         clearBoardSelection({ silent: false });
         return;
       }
+      if (isEnvSwitchCalloutOpen()) {
+        e.preventDefault();
+        dismissEnvSwitchCallout({ restoreFocus: false });
+        return;
+      }
       if (tutorialCtl?.isOpen) {
         e.preventDefault();
         tutorialCtl.dismiss({ reason: 'dismissed', restoreFocus: false });
@@ -9034,6 +9315,18 @@ function wireEditorAndExport() {
       renderDiagnostics(state.forest?.diagnostics || []);
       return;
     }
+    if (e.target.closest('button[command^="--copy"]')) {
+      return;
+    }
+    const msgEl = e.target.closest('.diag-msg');
+    if (msgEl) {
+      if (window.getSelection?.()?.toString()) return;
+      const copyBtn = msgEl.closest('.diag-row')?.querySelector('.diag-copy-btn');
+      if (copyBtn) {
+        await copyFromTargetElement(copyBtn, msgEl);
+      }
+      return;
+    }
     const item = e.target.closest('[data-diag-line]');
     if (!item) return;
     const targetFile = item.dataset.diagFile || '';
@@ -9202,48 +9495,97 @@ function renderDiagnostics(diags) {
 
   const pathSet = new Set(ws.current.files.keys());
   let rowsHtml = '';
+  let visibleCount = 0;
+
+  const renderDiagCopyWrap = (msgId, ariaLabel) =>
+    `<span class="copy-link-wrap diag-copy-wrap">` +
+      `<button type="button" class="flat-btn compact copy-link-btn diag-copy-btn" command="--copy-text" commandfor="${msgId}" aria-label="${escapeHTML(ariaLabel)}" title="Copy message">` +
+        `<svg class="ui-icon copy-ico-default" width="12" height="12" aria-hidden="true"><use href="#ico-copy"></use></svg>` +
+        `<svg class="ui-icon copy-ico-done" width="12" height="12" aria-hidden="true"><use href="#ico-check"></use></svg>` +
+      `</button>` +
+      `<span class="copy-tip" role="status"></span>` +
+    `</span>`;
+
   if (scope === 'workspace' && wsProblems) {
     if (wsProblems.items.length === 0) {
       rowsHtml = `<p class="outline-empty-hint">No errors or open proof goals across ${ws.current.files.size} workspace files.</p>`;
     } else {
-      rowsHtml = wsProblems.items.slice(0, 120).map((it) => {
+      const sliced = wsProblems.items.slice(0, 120);
+      visibleCount = sliced.length;
+      rowsHtml = sliced.map((it, idx) => {
         const sev = it.kind === 'error' ? 'error' : (it.kind === 'warning' ? 'warning' : 'info');
         const label = it.kind === 'hole' ? 'open' : sev;
         const col = Math.max(1, it.column || 1);
-        return `<button type="button" class="diag-item" data-diag-file="${escapeHTML(it.filePath)}" data-diag-line="${it.line}" data-diag-col="${col}" title="${escapeHTML(`${it.filePath}:${it.line} — ${it.message}`)}">
-          <span class="diag-badge sev-${sev}">${escapeHTML(label)} L${it.line}:${col}</span>
-          <span class="diag-file-tag">${escapeHTML(it.filePath)}</span>
-          <span class="diag-msg">${escapeHTML(it.message)}</span>
-        </button>`;
+        const msgId = `diag-msg-ws-${idx}`;
+        const fullCopy = `[${it.filePath}:${it.line}:${col} ${label}] ${it.message}`;
+        return `<div class="diag-row" role="listitem" data-diag-copy-full="${escapeHTML(fullCopy)}">
+          <button type="button" class="diag-loc-btn" data-diag-file="${escapeHTML(it.filePath)}" data-diag-line="${it.line}" data-diag-col="${col}" title="${escapeHTML(`Jump to ${it.filePath}:${it.line}:${col}`)}">
+            <span class="diag-badge sev-${sev}">${escapeHTML(label)} L${it.line}:${col}</span>
+            <span class="diag-file-tag">${escapeHTML(it.filePath)}</span>
+          </button>
+          <span id="${msgId}" class="diag-msg" title="Click to copy message">${escapeHTML(it.message)}</span>
+          ${renderDiagCopyWrap(msgId, `Copy ${label} message in ${it.filePath} at line ${it.line}`)}
+        </div>`;
       }).join('');
     }
   } else {
-    rowsHtml = fileDiags.map((d) => {
+    visibleCount = fileDiags.length;
+    rowsHtml = fileDiags.map((d, idx) => {
       const sev = d.severity === 'error' ? 'error' : d.severity === 'warning' ? 'warning' : 'info';
       const impTarget = parseImportedDiagnosticTarget(d.message, pathSet);
       const targetFile = impTarget ? impTarget.filePath : '';
       const targetLine = impTarget ? impTarget.line : d.line;
-      const col = impTarget ? 1 : Math.max(1, d.column || 1);
+      const locCol = Math.max(1, d.column || 1);
+      const jumpCol = impTarget ? 1 : locCol;
       const fileTag = impTarget ? `<span class="diag-file-tag">${escapeHTML(impTarget.filePath)}:L${impTarget.line} ↗</span>` : '';
-      return `<button type="button" class="diag-item" data-diag-file="${escapeHTML(targetFile)}" data-diag-line="${targetLine}" data-diag-col="${col}" title="${escapeHTML(d.message)}">
-        <span class="diag-badge sev-${sev}">${escapeHTML(sev)} L${d.line}:${Math.max(1, d.column || 1)}</span>
-        ${fileTag}
-        <span class="diag-msg">${escapeHTML(d.message)}</span>
-      </button>`;
+      const jumpTitle = impTarget
+        ? `Jump to ${impTarget.filePath}:L${impTarget.line}`
+        : `Jump to L${d.line}:${locCol}`;
+      const msgId = `diag-msg-file-${idx}`;
+      const fullCopy = `[${sev} L${d.line}:${locCol}] ${d.message}`;
+      return `<div class="diag-row" role="listitem" data-diag-copy-full="${escapeHTML(fullCopy)}">
+        <button type="button" class="diag-loc-btn" data-diag-file="${escapeHTML(targetFile)}" data-diag-line="${targetLine}" data-diag-col="${jumpCol}" title="${escapeHTML(jumpTitle)}">
+          <span class="diag-badge sev-${sev}">${escapeHTML(sev)} L${d.line}:${locCol}</span>
+          ${fileTag}
+        </button>
+        <span id="${msgId}" class="diag-msg" title="Click to copy message">${escapeHTML(d.message)}</span>
+        ${renderDiagCopyWrap(msgId, `Copy ${sev} message at line ${d.line}`)}
+      </div>`;
     }).join('');
   }
 
-  const headHtml = multiFile
-    ? `<div class="diag-drawer-head">
-        <div class="diag-scope-tabs" role="group" aria-label="Diagnostics scope">
-          <button type="button" class="diag-scope-btn" data-diag-scope="file" aria-pressed="${scope === 'file'}">Current File (${fileDiags.length})</button>
-          <button type="button" class="diag-scope-btn" data-diag-scope="workspace" aria-pressed="${scope === 'workspace'}">Workspace (${wsCount})</button>
-        </div>
+  const headLeftHtml = multiFile
+    ? `<div class="diag-scope-tabs" role="group" aria-label="Diagnostics scope">
+        <button type="button" class="diag-scope-btn" data-diag-scope="file" aria-pressed="${scope === 'file'}">Current File (${fileDiags.length})</button>
+        <button type="button" class="diag-scope-btn" data-diag-scope="workspace" aria-pressed="${scope === 'workspace'}">Workspace (${wsCount})</button>
+      </div>`
+    : `<span class="diag-head-label">Diagnostics (${fileDiags.length})</span>`;
+
+  const copyAllHtml = visibleCount > 0
+    ? `<div class="diag-head-actions">
+        <span class="diag-head-hint">Click message to copy</span>
+        <span class="copy-link-wrap diag-copy-all-wrap">
+          <button
+            type="button"
+            class="flat-btn compact copy-link-btn diag-copy-all-btn"
+            command="--copy-all-diags"
+            commandfor="diag-drawer-list"
+            aria-label="Copy all visible diagnostics"
+            title="Copy all visible diagnostics"
+          >
+            <svg class="ui-icon copy-ico-default" width="11" height="11" aria-hidden="true"><use href="#ico-copy"></use></svg>
+            <svg class="ui-icon copy-ico-done" width="11" height="11" aria-hidden="true"><use href="#ico-check"></use></svg>
+            <span>Copy All</span>
+          </button>
+          <span class="copy-tip" role="status"></span>
+        </span>
       </div>`
     : '';
 
+  const headHtml = `<div class="diag-drawer-head">${headLeftHtml}${copyAllHtml}</div>`;
+
   diagDrawer.hidden = false;
-  diagDrawer.innerHTML = `${headHtml}<div class="diag-drawer-list">${rowsHtml}</div>`;
+  diagDrawer.innerHTML = `${headHtml}<div id="diag-drawer-list" class="diag-drawer-list" role="list">${rowsHtml}</div>`;
 }
 
 let elabReqSeq = 0;
@@ -9317,9 +9659,9 @@ function reportCopyButtonOutcome(button, ok) {
   );
 }
 
-async function copyFromTargetElement(button, target) {
-  if (!button || !target) return;
-  const text = target.matches('input, textarea') ? target.value : target.innerText.trim();
+async function copyTextWithButtonFeedback(button, rawText) {
+  if (!button) return;
+  const text = String(rawText || '').trim();
   if (!text) return;
   try {
     await navigator.clipboard.writeText(text);
@@ -9330,13 +9672,27 @@ async function copyFromTargetElement(button, target) {
   }
 }
 
+async function copyFromTargetElement(button, target, command = '--copy-text') {
+  if (!button || !target) return;
+  if (command === '--copy-all-diags') {
+    const rows = Array.from(target.querySelectorAll('[data-diag-copy-full]'));
+    const combined = rows.map((r) => r.dataset.diagCopyFull || '').filter(Boolean).join('\n\n');
+    await copyTextWithButtonFeedback(button, combined);
+    return;
+  }
+  const text = target.matches('input, textarea')
+    ? target.value
+    : (target.innerText || target.textContent || '').trim();
+  await copyTextWithButtonFeedback(button, text);
+}
+
 function wireCopyLinkCommands() {
   if ('CommandEvent' in window) {
     document.addEventListener(
       'command',
       (event) => {
-        if (event.command === '--copy-ws-link') {
-          copyFromTargetElement(event.source, event.target);
+        if (typeof event.command === 'string' && event.command.startsWith('--copy')) {
+          copyFromTargetElement(event.source, event.target, event.command);
         }
       },
       true,
@@ -9344,10 +9700,10 @@ function wireCopyLinkCommands() {
   } else {
     document.addEventListener('click', (event) => {
       if (event.defaultPrevented) return;
-      const button = event.target.closest('button[command="--copy-ws-link"]');
+      const button = event.target.closest('button[command^="--copy"]');
       if (!button) return;
       const target = document.getElementById(button.getAttribute('commandfor'));
-      if (target) copyFromTargetElement(button, target);
+      if (target) copyFromTargetElement(button, target, button.getAttribute('command'));
     });
   }
 }

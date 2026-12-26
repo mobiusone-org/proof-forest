@@ -290,9 +290,11 @@ func ResolveWorkspaceImports(filename, cleanSource string, workspaceFiles map[st
 				ownStd = append(ownStd, depClosureStd[imp.Module]...)
 			} else {
 				si := StdlibImport{
-					Module: imp.Module,
-					Line:   importLineInMain,
-					Public: imp.Public,
+					Module:   imp.Module,
+					Line:     importLineInMain,
+					Public:   imp.Public,
+					FromFile: entry.relPath,
+					FromLine: imp.Line,
 				}
 				ownStd = append(ownStd, si)
 				stdlibCollected = append(stdlibCollected, si)
@@ -356,6 +358,12 @@ func dedupStdlibImports(in []StdlibImport) []StdlibImport {
 		if prevIdx, exists := idxByMod[it.Module]; exists {
 			if it.Public {
 				out[prevIdx].Public = true
+			}
+			// Prefer direct import location in the active file over a transitive dependency attribution.
+			if out[prevIdx].FromFile != "" && it.FromFile == "" {
+				out[prevIdx].Line = it.Line
+				out[prevIdx].FromFile = ""
+				out[prevIdx].FromLine = 0
 			}
 			continue
 		}

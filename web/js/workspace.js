@@ -29,6 +29,105 @@ export function hasModuleImports(source, filename = '') {
   return profile.hasImports(source);
 }
 
+const LEAN_MATHLIB_IMPORT_ROOTS = new Set([
+  'Mathlib',
+  'Batteries',
+  'Aesop',
+  'Qq',
+  'ProofWidgets',
+  'Plausible',
+  'ImportGraph',
+  'LeanSearchClient',
+]);
+
+const LEAN_FULL_IMPORT_ROOTS = new Set(['Lean', 'Lake']);
+
+export function sourceHasProofDeclaration(path = '', source = '') {
+  const src = String(source || '');
+  if (!src.trim()) return false;
+  const profile = resolveLanguageProfile({ filename: path });
+  const starters = profile.vocabulary?.proofDeclStarters;
+  if (!starters || typeof profile.tokenize !== 'function') return false;
+  for (const tok of profile.tokenize(src)) {
+    if (tok.kind === 'keyword' && starters.has(src.slice(tok.start, tok.end))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function chooseInitialWorkspaceFile(entries = []) {
+  if (!Array.isArray(entries) || entries.length === 0) return '';
+  const pickFrom = (pool) => {
+    for (const cand of ['Main.lean', 'Basic.lean', 'Main.v', 'Main.thy']) {
+      const hit = pool.find((e) => e.path.toLowerCase() === cand.toLowerCase());
+      if (hit) return hit.path;
+    }
+    const topHit = pool.find((e) => !e.path.includes('/'));
+    if (topHit) return topHit.path;
+    const baseHit = pool.find((e) => {
+      const base = e.path.split('/').pop()?.toLowerCase() || '';
+      return base === 'basic.lean' || base === 'main.lean';
+    });
+    if (baseHit) return baseHit.path;
+    return pool[0].path;
+  };
+  const proofEntries = entries.filter((e) => sourceHasProofDeclaration(e.path, e.source));
+  return proofEntries.length > 0 ? pickFrom(proofEntries) : pickFrom(entries);
+}
+
+export function inferWorkspaceAutoEnvironment(entries = [], environments = [], defaultEnvironmentId = '') {
+  if (!Array.isArray(entries) || entries.length === 0 || !Array.isArray(environments) || environments.length === 0) {
+    return { environmentId: '', reason: '' };
+  }
+  const activeCand = chooseInitialWorkspaceFile(entries) || entries[0].path;
+  const profile = resolveLanguageProfile({ filename: activeCand });
+  const selectable = environments.filter(
+    (e) => e && e.available !== false && !e.restricted && String(e.language || '').toLowerCase() === profile.id,
+  );
+  if (selectable.length === 0) {
+    return { environmentId: '', reason: '' };
+  }
+  const defId = String(defaultEnvironmentId || '').trim();
+  const finish = (envId, reason) => {
+    if (!envId) return { environmentId: '', reason: '' };
+    if ((defId && envId === defId) || (!defId && environments.length <= 1)) {
+      return { environmentId: envId, reason: '' };
+    }
+    return { environmentId: envId, reason };
+  };
+  if (profile.id !== 'lean4') {
+    return finish(selectable[0].id, `${profile.displayName} source files`);
+  }
+
+  let mathlibRoot = '';
+  let fullRoot = '';
+  for (const ent of entries) {
+    const entProfile = resolveLanguageProfile({ filename: ent.path });
+    if (entProfile.id !== 'lean4' || typeof entProfile.parseImports !== 'function') continue;
+    for (const imp of entProfile.parseImports(ent.source || '', null)) {
+      const root = String(imp.moduleName || '').split('.')[0];
+      if (LEAN_MATHLIB_IMPORT_ROOTS.has(root)) {
+        if (!mathlibRoot || root === 'Mathlib') mathlibRoot = root;
+      } else if (LEAN_FULL_IMPORT_ROOTS.has(root) && !fullRoot) {
+        fullRoot = root;
+      }
+    }
+  }
+  const isMathlib = (e) => /(?:^|[^a-z0-9])mathlib(?:$|[^a-z0-9])/i.test(String(e.id || ''));
+  if (mathlibRoot) {
+    const hit = selectable.find(isMathlib);
+    if (hit) return finish(hit.id, `import ${mathlibRoot}`);
+  }
+  if (fullRoot) {
+    const hit =
+      selectable.find((e) => e.executionPolicy === 'unrestricted' && !isMathlib(e)) ||
+      selectable.find((e) => e.executionPolicy === 'unrestricted');
+    if (hit) return finish(hit.id, `import ${fullRoot}`);
+  }
+  return { environmentId: '', reason: '' };
+}
+
 export function canonicalLayoutSig(layout) {
   if (!layout) return '';
   const norm = {
@@ -752,12 +851,20 @@ export class WorkspaceController {
   async _hydrateLocalDraftAsScratch(draft) {
     const activeFile = draft.files.some((f) => f.path === draft.activePath)
       ? draft.activePath
-      : draft.files[0].path;
+      : (chooseInitialWorkspaceFile(draft.files) || draft.files[0].path);
+    const inferred = draft.environmentId
+      ? { environmentId: draft.environmentId, reason: '' }
+      : inferWorkspaceAutoEnvironment(
+          draft.files,
+          this.session.environments,
+          this.session.defaultEnvironmentId,
+        );
     return this._applySnapshot(
       {
         id: '',
         title: draft.title || 'Recovered Draft',
-        environmentId: draft.environmentId || '',
+        environmentId: inferred.environmentId || '',
+        autoEnvironmentReason: inferred.reason || undefined,
         fileCount: draft.files.length,
         canWrite: false,
         unsavedLocalBuffer: true,
@@ -789,11 +896,19 @@ export class WorkspaceController {
       return baseSnap;
     }
 
+    const prevCtx = this._captureEnvironmentSwitchContext();
     this.current.files.clear();
     this._hydrateSnapshot(baseSnap);
     if (draft.environmentId) {
       this.current.environmentId = draft.environmentId;
     }
+    const autoReason =
+      (!draft.environmentId || draft.environmentId === baseSnap.environmentId) &&
+      typeof baseSnap.autoEnvironmentReason === 'string'
+        ? baseSnap.autoEnvironmentReason.trim()
+        : '';
+    this.current.autoEnvironmentReason = autoReason;
+    this._maybeNotifyEnvironmentSwitch(prevCtx, autoReason);
     for (const df of draft.files) {
       const existing = this.current.files.get(df.path);
       const dfLayout = normalizeLayout(df.layout);
@@ -1199,6 +1314,7 @@ export class WorkspaceController {
       description: snap.description || '',
       templateId: snap.templateId || '',
       environmentId: snap.environmentId || '',
+      autoEnvironmentReason: typeof snap.autoEnvironmentReason === 'string' ? snap.autoEnvironmentReason.trim() : '',
       ownerId: snap.ownerId || '',
       ownerLabel: snap.ownerLabel || '',
       visibility: snap.visibility || 'private',
@@ -1224,13 +1340,54 @@ export class WorkspaceController {
     }
   }
 
+  _workspaceIdentityKey() {
+    return `${this.current.id || ''}::${this.current.github?.canonicalSpec || ''}::${this.current.github?.subdir || ''}`;
+  }
+
+  _captureEnvironmentSwitchContext() {
+    const wasBootstrapped = this._bootstrapped;
+    const prevWsKey = wasBootstrapped ? this._workspaceIdentityKey() : '';
+    const prevEnv = wasBootstrapped
+      ? this.resolveEffectiveEnvironment()
+      : (this.session.defaultEnvironmentId ? this.getEnvironmentById(this.session.defaultEnvironmentId) : null);
+    const prevEnvId = prevEnv?.id || this.session.defaultEnvironmentId || '';
+    return { wasBootstrapped, prevWsKey, prevEnv, prevEnvId };
+  }
+
+  _maybeNotifyEnvironmentSwitch({ wasBootstrapped, prevWsKey, prevEnv, prevEnvId }, autoReason = '') {
+    const nextEnv = this.resolveEffectiveEnvironment();
+    const nextEnvId = nextEnv?.id || '';
+    const nextWsKey = this._workspaceIdentityKey();
+    const cleanReason = String(autoReason || '').trim();
+    const switchedFromPrev = Boolean(prevEnvId && nextEnvId && nextEnvId !== prevEnvId);
+    const isDifferentWs = !wasBootstrapped || nextWsKey !== prevWsKey;
+    if (
+      nextEnv &&
+      ((cleanReason && (switchedFromPrev || isDifferentWs)) ||
+        (!cleanReason && wasBootstrapped && switchedFromPrev && nextWsKey !== prevWsKey))
+    ) {
+      this.cb.onEnvironmentAutoSwitched?.({
+        env: nextEnv,
+        prevEnv,
+        reason: cleanReason,
+        isAutoSelected: Boolean(cleanReason),
+      });
+    } else if (wasBootstrapped && nextWsKey !== prevWsKey) {
+      this.cb.onEnvironmentNoticeCleared?.();
+    }
+  }
+
   async _applySnapshot(snap, { fitAfter = true, clearFiles = false, refreshList = true, skipGitRefresh = false } = {}) {
     this._abortPendingElaboration();
+    const prevCtx = this._captureEnvironmentSwitchContext();
+
     if (clearFiles) {
       this.current.files.clear();
     }
     this._hydrateSnapshot(snap);
     this._bootstrapped = true;
+
+    this._maybeNotifyEnvironmentSwitch(prevCtx, snap?.autoEnvironmentReason);
 
     this.cb.onWorkspaceListChanged?.();
     this.cb.onTreeChanged?.();
@@ -1504,6 +1661,8 @@ export class WorkspaceController {
     } else {
       this.current.environmentId = cleanEnvId;
     }
+    this.current.autoEnvironmentReason = '';
+    this.cb.onEnvironmentNoticeCleared?.();
 
     this.current.sourceRev++;
     for (const rec of this.current.files.values()) {
@@ -2483,14 +2642,22 @@ export class WorkspaceController {
             null,
         }))
         .toSorted((a, b) => a.path.localeCompare(b.path));
+      const activeFile = chooseInitialWorkspaceFile(entries) || entries[0].path;
+      const inferredEnv = inferWorkspaceAutoEnvironment(
+        entries,
+        this.session.environments,
+        this.session.defaultEnvironmentId,
+      );
       const localSnap = {
         id: '',
-        title: customTitle || suggestedTitle || entries[0].path.replace(/\.[^./]+$/, ''),
+        title: customTitle || suggestedTitle || activeFile.replace(/\.[^./]+$/, ''),
+        environmentId: inferredEnv.environmentId,
+        autoEnvironmentReason: inferredEnv.reason || undefined,
         fileCount: entries.length,
         canWrite: false,
         unsavedLocalBuffer: true,
         visibility: 'private',
-        activeFile: entries[0].path,
+        activeFile,
         files: entries,
       };
       await this._applySnapshot(localSnap, { fitAfter: true, clearFiles: true, refreshList: false });

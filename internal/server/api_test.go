@@ -1,14 +1,17 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
 	"go/parser"
 	"go/token"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -18,6 +21,7 @@ import (
 	"time"
 
 	"github.com/mobiusone-org/proof-forest/internal/prover"
+	"github.com/mobiusone-org/proof-forest/internal/vcs"
 )
 
 func TestSecurityGuardStaticHeadersHostAllowlistAndWorkerIsolation(t *testing.T) {
@@ -1627,5 +1631,526 @@ func TestWriteBehindForestCacheCoalescingShutdownAndAttackSurface(t *testing.T) 
 	muxAuthReq.ServeHTTP(recUnauth, newProxyReq(t, http.MethodGet, "/api/workspaces", "", nil))
 	if recUnauth.Code != http.StatusUnauthorized {
 		t.Fatalf("expected ErrAuthRequired from Authenticator to return HTTP 401, got %d", recUnauth.Code)
+	}
+}
+
+func TestWithEnvironmentPolicyPerPrincipalAuthorizationAndFallbacks(t *testing.T) {
+	var (
+		mathlibHits atomic.Int32
+		proof37Hits atomic.Int32
+		proof36Hits atomic.Int32
+	)
+	reg := prover.NewRegistry()
+	reg.SetAllowUnrestricted(true)
+	// Configure an unrestricted environment as the global registry default so fallback paths are exercised.
+	reg.SetDefaultEnvironmentID("lean4-4.37.1-mathlib")
+	reg.RegisterLocalAdapter(&customMockWorkerAdapter{
+		hits: &mathlibHits,
+		env: prover.EnvironmentInfo{
+			ID:              "lean4-4.37.1-mathlib",
+			Language:        "lean4",
+			DisplayName:     "Lean 4.37.1",
+			EngineVersion:   "Lean (version 4.37.1)",
+			EngineMode:      "lean4-kernel",
+			Extensions:      []string{".lean"},
+			ExecutionPolicy: prover.PolicyUnrestricted,
+			Capabilities:    prover.Capabilities{Diagnostics: true, Forest: true, Mutate: true},
+		},
+	})
+	reg.RegisterLocalAdapter(&customMockWorkerAdapter{
+		hits: &proof37Hits,
+		env: prover.EnvironmentInfo{
+			ID:              "lean4-4.37.1-proof-only",
+			Language:        "lean4",
+			DisplayName:     "Lean 4.37.1",
+			EngineVersion:   "Lean (version 4.37.1)",
+			EngineMode:      "lean4-proof-only",
+			Extensions:      []string{".lean"},
+			ExecutionPolicy: prover.PolicyProofOnly,
+			Capabilities:    prover.Capabilities{Diagnostics: true, Forest: true, Mutate: true},
+		},
+	})
+	reg.RegisterLocalAdapter(&customMockWorkerAdapter{
+		hits: &proof36Hits,
+		env: prover.EnvironmentInfo{
+			ID:              "lean4-4.36.0-proof-only",
+			Language:        "lean4",
+			DisplayName:     "Lean 4.36.0",
+			EngineVersion:   "Lean (version 4.36.0)",
+			EngineMode:      "lean4-proof-only",
+			Extensions:      []string{".lean"},
+			ExecutionPolicy: prover.PolicyProofOnly,
+			Capabilities:    prover.Capabilities{Diagnostics: true, Forest: true, Mutate: true},
+		},
+	})
+
+	proxyAuth, err := NewAuthenticator(AuthConfig{
+		Mode:                     AuthModeProxy,
+		TrustedProxyCIDRs:        "127.0.0.0/8,::1/128",
+		ProxyUserHeader:          "X-Forwarded-User",
+		AllowPublicPlayground:    true,
+		AllowUnrestrictedWorkers: true,
+	})
+	if err != nil {
+		t.Fatalf("NewAuthenticator: %v", err)
+	}
+
+	ghZip := buildMockGitHubZip(t, "mathlib-demo-1234567890abcdef1234567890abcdef12345678", "", map[string]string{
+		"lean-toolchain": "leanprover/lean4:v4.36.0\n",
+		"Main.lean":      "import Mathlib\n\ntheorem gh_demo : True := trivial\n",
+	})
+	mockGHClient := &http.Client{
+		Transport: roundTripFunc(func(_ *http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Body:       io.NopCloser(bytes.NewReader(ghZip)),
+				Header:     make(http.Header),
+			}, nil
+		}),
+	}
+
+	policy := func(r *http.Request, p Principal, env prover.EnvironmentInfo) *EnvironmentRestriction {
+		// Return nil for `!p.Authenticated` on purpose to verify fail-closed anonymous protection.
+		if !p.Authenticated {
+			return nil
+		}
+		role := ""
+		if r != nil {
+			role = strings.TrimSpace(r.Header.Get("X-Lab-Role"))
+		}
+		if env.ExecutionPolicy == prover.PolicyUnrestricted && role != "faculty" {
+			return &EnvironmentRestriction{
+				Badge:   "FACULTY",
+				Message: "Mathlib verification requires faculty access.",
+				Err: &APIError{
+					Status:      http.StatusForbidden,
+					Code:        "faculty_role_required",
+					Message:     "Mathlib verification requires faculty access.",
+					ActionLabel: "Request Access",
+					ActionURL:   "/access/request",
+				},
+			}
+		}
+		return nil
+	}
+
+	rootFS, webSub := fixtureAssetsFS(t)
+	srv, err := NewWithWorkspaces(
+		rootFS,
+		t.TempDir(),
+		WithAuthenticator(proxyAuth),
+		WithStoreConfig(StoreConfig{SharedMode: true}),
+		WithProverRegistry(reg),
+		WithEnvironmentPolicy(policy),
+		WithGitHubConfig(GitHubConfig{HTTPClient: mockGHClient}),
+		WithVCSConfig(VCSConfig{
+			AllowFileProtocol: true,
+			MasterKeyRaw:      "env-policy-test-key",
+		}),
+	)
+	if err != nil {
+		t.Fatalf("NewWithWorkspaces: %v", err)
+	}
+	t.Cleanup(func() { _ = srv.Shutdown(context.Background()) })
+	srv.AddAllowedHosts("proof.example.edu")
+	mux := http.NewServeMux()
+	srv.RegisterRoutes(mux, webSub)
+
+	makeReq := func(method, path, user, role string, body any) *http.Request {
+		req := newProxyReq(t, method, path, user, body)
+		if role != "" {
+			req.Header.Set("X-Lab-Role", role)
+		}
+		return req
+	}
+
+	// 1. Anonymous visitor remains fail-closed (`SIGN IN` / 401) even when custom callback returned nil.
+	recAnonSt := httptest.NewRecorder()
+	mux.ServeHTTP(recAnonSt, makeReq(http.MethodGet, "/api/status", "", "", nil))
+	if recAnonSt.Code != http.StatusOK {
+		t.Fatalf("anonymous /api/status failed: %d", recAnonSt.Code)
+	}
+	var anonSt StatusResponse
+	_ = json.Unmarshal(recAnonSt.Body.Bytes(), &anonSt)
+	if anonSt.DefaultEnvironmentID != "lean4-4.37.1-proof-only" || anonSt.LeanMode != prover.PolicyProofOnly {
+		t.Fatalf("expected anonymous default fallback to lean4-4.37.1-proof-only, got %+v", anonSt)
+	}
+
+	// 2. Authenticated restricted principal (`bob` without `X-Lab-Role: faculty`):
+	//    `/api/status` marks `lean4-4.37.1-mathlib` restricted with custom badge/message and falls back to `proof-only`.
+	recBobSt := httptest.NewRecorder()
+	mux.ServeHTTP(recBobSt, makeReq(http.MethodGet, "/api/status", "bob", "student", nil))
+	if recBobSt.Code != http.StatusOK {
+		t.Fatalf("bob /api/status failed: %d %s", recBobSt.Code, recBobSt.Body.String())
+	}
+	var bobSt StatusResponse
+	if err := json.Unmarshal(recBobSt.Body.Bytes(), &bobSt); err != nil {
+		t.Fatal(err)
+	}
+	if !bobSt.Authenticated ||
+		bobSt.DefaultEnvironmentID != "lean4-4.37.1-proof-only" ||
+		bobSt.EngineMode != "lean4-proof-only" ||
+		bobSt.LeanMode != prover.PolicyProofOnly {
+		t.Fatalf("expected bob status to fall back to proof-only default, got %+v", bobSt)
+	}
+	foundMathlib := false
+	for _, env := range bobSt.Environments {
+		if env.ID == "lean4-4.37.1-mathlib" {
+			foundMathlib = true
+			if !env.Restricted || env.RestrictionBadge != "FACULTY" || env.RestrictionMessage != "Mathlib verification requires faculty access." {
+				t.Fatalf("expected custom restriction badge/message on mathlib env, got %+v", env)
+			}
+		} else if env.Restricted {
+			t.Fatalf("expected proof-only env %q to remain selectable for bob, got %+v", env.ID, env)
+		}
+	}
+	if !foundMathlib {
+		t.Fatalf("expected lean4-4.37.1-mathlib in catalog, got %+v", bobSt.Environments)
+	}
+
+	// Default `POST /api/elaborate` (empty `environmentId`) falls back to `lean4-4.37.1-proof-only`.
+	recBobDefaultElab := httptest.NewRecorder()
+	mux.ServeHTTP(recBobDefaultElab, makeReq(http.MethodPost, "/api/elaborate", "bob", "student", map[string]any{
+		"filename": "Main.lean",
+		"source":   "theorem ok : True := trivial\n",
+	}))
+	if recBobDefaultElab.Code != http.StatusOK {
+		t.Fatalf("expected default /api/elaborate fallback 200 OK for bob, got %d: %s", recBobDefaultElab.Code, recBobDefaultElab.Body.String())
+	}
+	var bobDefaultForest prover.ProofForest
+	_ = json.Unmarshal(recBobDefaultElab.Body.Bytes(), &bobDefaultForest)
+	if bobDefaultForest.EnvironmentID != "lean4-4.37.1-proof-only" || mathlibHits.Load() != 0 {
+		t.Fatalf("expected default elaborate on lean4-4.37.1-proof-only with 0 mathlib hits, got env=%q mathlibHits=%d",
+			bobDefaultForest.EnvironmentID, mathlibHits.Load())
+	}
+
+	// Explicit restricted `environmentId` is rejected with structured `403` `APIErrorResponse` across endpoints.
+	assertForbiddenPolicyErr := func(label string, rec *httptest.ResponseRecorder) {
+		t.Helper()
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("%s: expected 403 Forbidden, got %d: %s", label, rec.Code, rec.Body.String())
+		}
+		var errResp APIErrorResponse
+		if err := json.Unmarshal(rec.Body.Bytes(), &errResp); err != nil {
+			t.Fatalf("%s: decode APIErrorResponse: %v", label, err)
+		}
+		if errResp.Code != "faculty_role_required" ||
+			errResp.ActionLabel != "Request Access" ||
+			errResp.ActionURL != "/access/request" ||
+			errResp.Error != "Mathlib verification requires faculty access." {
+			t.Fatalf("%s: unexpected APIErrorResponse: %+v", label, errResp)
+		}
+	}
+
+	recBobElab := httptest.NewRecorder()
+	mux.ServeHTTP(recBobElab, makeReq(http.MethodPost, "/api/elaborate", "bob", "student", map[string]any{
+		"environmentId": "lean4-4.37.1-mathlib",
+		"filename":      "Main.lean",
+		"source":        "theorem blocked : True := trivial\n",
+	}))
+	assertForbiddenPolicyErr("POST /api/elaborate", recBobElab)
+
+	recBobMut := httptest.NewRecorder()
+	mux.ServeHTTP(recBobMut, makeReq(http.MethodPost, "/api/mutate", "bob", "student", prover.MutateRequest{
+		EnvironmentID: "lean4-4.37.1-mathlib",
+		Filename:      "Main.lean",
+		Source:        "theorem blocked : True := trivial\n",
+		Operation:     "add_theorem",
+		DeclName:      "t2",
+		Goal:          "True",
+	}))
+	assertForbiddenPolicyErr("POST /api/mutate", recBobMut)
+
+	recBobCreate := httptest.NewRecorder()
+	mux.ServeHTTP(recBobCreate, makeReq(http.MethodPost, "/api/workspaces", "bob", "student", map[string]any{
+		"title":         "Blocked Mathlib WS",
+		"environmentId": "lean4-4.37.1-mathlib",
+	}))
+	assertForbiddenPolicyErr("POST /api/workspaces", recBobCreate)
+
+	recBobImportJSON := httptest.NewRecorder()
+	mux.ServeHTTP(recBobImportJSON, makeReq(http.MethodPost, "/api/workspaces/import", "bob", "student", map[string]any{
+		"title":         "Blocked Import",
+		"environmentId": "lean4-4.37.1-mathlib",
+		"files": []map[string]string{{
+			"path":    "Main.lean",
+			"content": "theorem t : True := trivial\n",
+		}},
+	}))
+	assertForbiddenPolicyErr("POST /api/workspaces/import (JSON)", recBobImportJSON)
+
+	zipPayload, zErr := BuildZipArchive([]WorkspaceFileEntry{{Path: "Main.lean", Source: "theorem z : True := trivial\n"}}, "demo", "sidecar")
+	if zErr != nil {
+		t.Fatal(zErr)
+	}
+	zipReq := httptest.NewRequest(http.MethodPost, "/api/workspaces/import?environmentId=lean4-4.37.1-mathlib", bytes.NewReader(zipPayload))
+	zipReq.Host = "proof.example.edu"
+	zipReq.RemoteAddr = "127.0.0.1:4242"
+	zipReq.Header.Set("X-Forwarded-Proto", "https")
+	zipReq.Header.Set("X-Forwarded-User", "bob")
+	zipReq.Header.Set("X-Lab-Role", "student")
+	zipReq.Header.Set("Content-Type", "application/zip")
+	recBobImportZip := httptest.NewRecorder()
+	mux.ServeHTTP(recBobImportZip, zipReq)
+	assertForbiddenPolicyErr("POST /api/workspaces/import (ZIP)", recBobImportZip)
+
+	// Create an allowed workspace for Bob and verify PATCH to restricted `environmentId` is rejected.
+	recBobAllowedCreate := httptest.NewRecorder()
+	mux.ServeHTTP(recBobAllowedCreate, makeReq(http.MethodPost, "/api/workspaces", "bob", "student", map[string]any{
+		"title": "Bob Standard WS",
+	}))
+	if recBobAllowedCreate.Code != http.StatusCreated {
+		t.Fatalf("expected allowed create 201, got %d: %s", recBobAllowedCreate.Code, recBobAllowedCreate.Body.String())
+	}
+	var bobWs WorkspaceSnapshot
+	_ = json.Unmarshal(recBobAllowedCreate.Body.Bytes(), &bobWs)
+
+	recBobPatch := httptest.NewRecorder()
+	mux.ServeHTTP(recBobPatch, makeReq(http.MethodPatch, "/api/workspaces/"+bobWs.ID, "bob", "student", map[string]any{
+		"environmentId": "lean4-4.37.1-mathlib",
+	}))
+	assertForbiddenPolicyErr("PATCH /api/workspaces/{ws}", recBobPatch)
+
+	// 3. Auto-selection (`GET /api/github/snapshot`, `POST /api/workspaces/import`, `POST /api/workspaces/clone`)
+	//    on sources with `import Mathlib` never selects or invokes `lean4-4.37.1-mathlib` for Bob.
+	recBobGH := httptest.NewRecorder()
+	mux.ServeHTTP(recBobGH, makeReq(http.MethodGet, "/api/github/snapshot?gh=demo/mathlib-repo", "bob", "student", nil))
+	if recBobGH.Code != http.StatusOK {
+		t.Fatalf("bob /api/github/snapshot failed: %d: %s", recBobGH.Code, recBobGH.Body.String())
+	}
+	var bobGHSnap WorkspaceSnapshot
+	_ = json.Unmarshal(recBobGH.Body.Bytes(), &bobGHSnap)
+	if bobGHSnap.EnvironmentID != "lean4-4.36.0-proof-only" || bobGHSnap.AutoEnvironmentReason != "lean-toolchain v4.36.0" {
+		t.Fatalf("expected GitHub snapshot for restricted user to auto-select lean4-4.36.0-proof-only via toolchain without Mathlib, got env=%q reason=%q",
+			bobGHSnap.EnvironmentID, bobGHSnap.AutoEnvironmentReason)
+	}
+	if bobGHSnap.Forest == nil || bobGHSnap.Forest.EnvironmentID != "lean4-4.36.0-proof-only" {
+		t.Fatalf("expected GitHub snapshot elaborated on lean4-4.36.0-proof-only, got %+v", bobGHSnap.Forest)
+	}
+
+	recBobAutoImport := httptest.NewRecorder()
+	mux.ServeHTTP(recBobAutoImport, makeReq(http.MethodPost, "/api/workspaces/import", "bob", "student", map[string]any{
+		"title": "Mathlib Source Auto Import",
+		"files": []map[string]string{{
+			"path":    "Main.lean",
+			"content": "import Mathlib\n\ntheorem auto_imp : True := trivial\n",
+		}},
+	}))
+	if recBobAutoImport.Code != http.StatusCreated {
+		t.Fatalf("expected auto-import 201 Created for bob, got %d: %s", recBobAutoImport.Code, recBobAutoImport.Body.String())
+	}
+	var bobImpSnap WorkspaceSnapshot
+	_ = json.Unmarshal(recBobAutoImport.Body.Bytes(), &bobImpSnap)
+	if bobImpSnap.EnvironmentID == "lean4-4.37.1-mathlib" || bobImpSnap.Forest == nil || bobImpSnap.Forest.EnvironmentID != "lean4-4.37.1-proof-only" {
+		t.Fatalf("expected auto-import to avoid restricted Mathlib worker and verify on lean4-4.37.1-proof-only, got env=%q forest=%+v",
+			bobImpSnap.EnvironmentID, bobImpSnap.Forest)
+	}
+
+	if vcs.DetectGit() {
+		bareRepo := filepath.Join(t.TempDir(), "mathlib-upstream.git")
+		seedDir := filepath.Join(t.TempDir(), "seed")
+		if err := os.MkdirAll(seedDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if out, gErr := exec.Command("git", "init", "--bare", bareRepo).CombinedOutput(); gErr != nil {
+			t.Fatalf("git init --bare: %v (%s)", gErr, string(out))
+		}
+		if err := os.WriteFile(filepath.Join(seedDir, "lean-toolchain"), []byte("leanprover/lean4:v4.36.0\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(seedDir, "Main.lean"), []byte("import Mathlib\n\ntheorem cloned : True := trivial\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		for _, args := range [][]string{
+			{"init", "-b", "main"},
+			{"config", "user.name", "Test"},
+			{"config", "user.email", "test@example.edu"},
+			{"add", "lean-toolchain", "Main.lean"},
+			{"commit", "-m", "seed"},
+			{"remote", "add", "origin", "file://" + bareRepo},
+			{"push", "-u", "origin", "main"},
+		} {
+			cmd := exec.Command("git", args...)
+			cmd.Dir = seedDir
+			if out, gErr := cmd.CombinedOutput(); gErr != nil {
+				t.Fatalf("git %v: %v (%s)", args, gErr, string(out))
+			}
+		}
+
+		recBobClone := httptest.NewRecorder()
+		mux.ServeHTTP(recBobClone, makeReq(http.MethodPost, "/api/workspaces/clone", "bob", "student", map[string]any{
+			"remoteUrl": "file://" + bareRepo,
+		}))
+		if recBobClone.Code != http.StatusCreated {
+			t.Fatalf("bob clone failed: %d: %s", recBobClone.Code, recBobClone.Body.String())
+		}
+		var cloneRes struct {
+			Workspace WorkspaceSnapshot `json:"workspace"`
+		}
+		_ = json.Unmarshal(recBobClone.Body.Bytes(), &cloneRes)
+		if cloneRes.Workspace.EnvironmentID != "lean4-4.36.0-proof-only" ||
+			cloneRes.Workspace.Forest == nil ||
+			cloneRes.Workspace.Forest.EnvironmentID != "lean4-4.36.0-proof-only" {
+			t.Fatalf("expected clone for restricted user to auto-select lean4-4.36.0-proof-only, got env=%q forest=%+v",
+				cloneRes.Workspace.EnvironmentID, cloneRes.Workspace.Forest)
+		}
+	}
+
+	if mathlibHits.Load() != 0 {
+		t.Fatalf("expected 0 hits on unrestricted Mathlib worker across all restricted principal requests, got %d", mathlibHits.Load())
+	}
+
+	// 4. Unrestricted principal (`prof` with `X-Lab-Role: faculty`) creates & publishes a Mathlib workspace;
+	//    restricted principal (`bob`) can view it read-only (with `elaborationSkipped`) and fork it cleanly
+	//    (resetting `environmentId` to `""` when omitted, while rejecting explicit restricted `environmentId`).
+	recProfCreate := httptest.NewRecorder()
+	mux.ServeHTTP(recProfCreate, makeReq(http.MethodPost, "/api/workspaces", "prof", "faculty", map[string]any{
+		"title":         "Faculty Mathlib Proof",
+		"environmentId": "lean4-4.37.1-mathlib",
+	}))
+	if recProfCreate.Code != http.StatusCreated {
+		t.Fatalf("prof create failed: %d: %s", recProfCreate.Code, recProfCreate.Body.String())
+	}
+	var profWs WorkspaceSnapshot
+	_ = json.Unmarshal(recProfCreate.Body.Bytes(), &profWs)
+	if profWs.EnvironmentID != "lean4-4.37.1-mathlib" || mathlibHits.Load() != 1 {
+		t.Fatalf("expected prof workspace elaborated on mathlib (hits=1), got env=%q hits=%d", profWs.EnvironmentID, mathlibHits.Load())
+	}
+
+	recProfPub := httptest.NewRecorder()
+	mux.ServeHTTP(recProfPub, makeReq(http.MethodPatch, "/api/workspaces/"+profWs.ID, "prof", "faculty", map[string]any{
+		"visibility": VisibilityPublic,
+	}))
+	if recProfPub.Code != http.StatusOK {
+		t.Fatalf("prof publish failed: %d: %s", recProfPub.Code, recProfPub.Body.String())
+	}
+	hitsAfterProfPublish := mathlibHits.Load()
+
+	// Bob views Prof's public Mathlib workspace -> 200 OK with source files and `elaborationSkipped`.
+	recBobView := httptest.NewRecorder()
+	mux.ServeHTTP(recBobView, makeReq(http.MethodGet, "/api/workspaces/"+profWs.ID, "bob", "student", nil))
+	if recBobView.Code != http.StatusOK {
+		t.Fatalf("expected bob read-only view 200 OK, got %d: %s", recBobView.Code, recBobView.Body.String())
+	}
+	var bobViewSnap WorkspaceSnapshot
+	_ = json.Unmarshal(recBobView.Body.Bytes(), &bobViewSnap)
+	if bobViewSnap.Forest != nil || bobViewSnap.ElaborationSkipped != "Mathlib verification requires faculty access." {
+		t.Fatalf("expected read-only view to skip unrestricted elaboration with policy reason, got forest=%+v skipped=%q",
+			bobViewSnap.Forest, bobViewSnap.ElaborationSkipped)
+	}
+	if mathlibHits.Load() != hitsAfterProfPublish {
+		t.Fatalf("expected 0 mathlib worker hits when restricted user views shared workspace, got %d -> %d",
+			hitsAfterProfPublish, mathlibHits.Load())
+	}
+
+	// Bob explicitly passing restricted `environmentId` on fork is rejected (403).
+	recBobForkExplicit := httptest.NewRecorder()
+	mux.ServeHTTP(recBobForkExplicit, makeReq(http.MethodPost, "/api/workspaces/"+profWs.ID+"/fork", "bob", "student", map[string]any{
+		"environmentId": "lean4-4.37.1-mathlib",
+	}))
+	assertForbiddenPolicyErr("POST /api/workspaces/{ws}/fork (explicit restricted env)", recBobForkExplicit)
+
+	// Bob forking with omitted `environmentId` resets forked workspace's `environmentId` to `""` and verifies on `proof-only`.
+	recBobForkDefault := httptest.NewRecorder()
+	mux.ServeHTTP(recBobForkDefault, makeReq(http.MethodPost, "/api/workspaces/"+profWs.ID+"/fork", "bob", "student", map[string]any{}))
+	if recBobForkDefault.Code != http.StatusCreated {
+		t.Fatalf("expected bob fork 201 Created, got %d: %s", recBobForkDefault.Code, recBobForkDefault.Body.String())
+	}
+	var bobForkSnap WorkspaceSnapshot
+	_ = json.Unmarshal(recBobForkDefault.Body.Bytes(), &bobForkSnap)
+	if bobForkSnap.EnvironmentID != "" {
+		t.Fatalf("expected forked workspace environmentId reset to \"\", got %q", bobForkSnap.EnvironmentID)
+	}
+	if bobForkSnap.Forest == nil || bobForkSnap.Forest.EnvironmentID != "lean4-4.37.1-proof-only" {
+		t.Fatalf("expected forked workspace verified on lean4-4.37.1-proof-only, got %+v", bobForkSnap.Forest)
+	}
+	if mathlibHits.Load() != hitsAfterProfPublish {
+		t.Fatalf("expected 0 mathlib hits during restricted user fork, got %d -> %d",
+			hitsAfterProfPublish, mathlibHits.Load())
+	}
+
+	// 5. If the workspace owner (`prof`) loses access to the pinned environment, saving edits still succeeds
+	//    with `elaborationSkipped` (zero data loss, zero Mathlib hits), and resetting `environmentId: ""` via PATCH
+	//    restores verification on the selectable `proof-only` default.
+	recProfSaveDowngraded := httptest.NewRecorder()
+	mux.ServeHTTP(recProfSaveDowngraded, makeReq(http.MethodPut, "/api/workspaces/"+profWs.ID+"/files", "prof", "student", map[string]any{
+		"files": []map[string]any{{
+			"path":   "Main.lean",
+			"source": "theorem saved_while_restricted : True := trivial\n",
+		}},
+		"activeFile": "Main.lean",
+		"elaborate":  true,
+		"setActive":  true,
+	}))
+	if recProfSaveDowngraded.Code != http.StatusOK {
+		t.Fatalf("expected downgraded owner save 200 OK, got %d: %s", recProfSaveDowngraded.Code, recProfSaveDowngraded.Body.String())
+	}
+	var saveDowngradedRes struct {
+		ElaborationSkipped string             `json:"elaborationSkipped"`
+		Forest             *prover.ProofForest `json:"forest"`
+	}
+	_ = json.Unmarshal(recProfSaveDowngraded.Body.Bytes(), &saveDowngradedRes)
+	if saveDowngradedRes.Forest != nil || saveDowngradedRes.ElaborationSkipped != "Mathlib verification requires faculty access." {
+		t.Fatalf("expected save while restricted to skip Mathlib elaboration cleanly, got %+v", saveDowngradedRes)
+	}
+	if mathlibHits.Load() != hitsAfterProfPublish {
+		t.Fatalf("expected 0 mathlib hits on downgraded owner save, got %d -> %d", hitsAfterProfPublish, mathlibHits.Load())
+	}
+
+	recProfResetEnv := httptest.NewRecorder()
+	mux.ServeHTTP(recProfResetEnv, makeReq(http.MethodPatch, "/api/workspaces/"+profWs.ID, "prof", "student", map[string]any{
+		"environmentId": "",
+		"elaborate":     true,
+	}))
+	if recProfResetEnv.Code != http.StatusOK {
+		t.Fatalf("expected resetting environmentId to \"\" via PATCH to succeed, got %d: %s", recProfResetEnv.Code, recProfResetEnv.Body.String())
+	}
+	var resetSnap WorkspaceSnapshot
+	_ = json.Unmarshal(recProfResetEnv.Body.Bytes(), &resetSnap)
+	if resetSnap.EnvironmentID != "" || resetSnap.Forest == nil || resetSnap.Forest.EnvironmentID != "lean4-4.37.1-proof-only" {
+		t.Fatalf("expected reset workspace to verify on lean4-4.37.1-proof-only, got env=%q forest=%+v", resetSnap.EnvironmentID, resetSnap.Forest)
+	}
+
+	// 6. Zero-value `&EnvironmentRestriction{}` synthesizes default `RESTRICTED` badge, message, and 403 `environment_restricted`.
+	_, minMux := newTestServer(
+		t,
+		t.TempDir(),
+		WithAuthenticator(proxyAuth),
+		WithProverRegistry(reg),
+		WithEnvironmentPolicy(func(_ *http.Request, p Principal, env prover.EnvironmentInfo) *EnvironmentRestriction {
+			if p.Authenticated && env.ID == "lean4-4.36.0-proof-only" {
+				return &EnvironmentRestriction{}
+			}
+			return nil
+		}),
+	)
+	minStReq := newProxyReq(t, http.MethodGet, "/api/status", "alice", nil)
+	minStReq.Host = "127.0.0.1:8420"
+	recMinSt := httptest.NewRecorder()
+	minMux.ServeHTTP(recMinSt, minStReq)
+	var minSt StatusResponse
+	_ = json.Unmarshal(recMinSt.Body.Bytes(), &minSt)
+	for _, env := range minSt.Environments {
+		if env.ID == "lean4-4.36.0-proof-only" {
+			if !env.Restricted || env.RestrictionBadge != "RESTRICTED" || env.RestrictionMessage != "Lean 4.36.0 is restricted for this session." {
+				t.Fatalf("unexpected default EnvironmentRestriction synthesis: %+v", env)
+			}
+		}
+	}
+	minElabReq := newProxyReq(t, http.MethodPost, "/api/elaborate", "alice", map[string]any{
+		"environmentId": "lean4-4.36.0-proof-only",
+		"filename":      "Main.lean",
+		"source":        "theorem t : True := trivial\n",
+	})
+	minElabReq.Host = "127.0.0.1:8420"
+	recMinElab := httptest.NewRecorder()
+	minMux.ServeHTTP(recMinElab, minElabReq)
+	if recMinElab.Code != http.StatusForbidden {
+		t.Fatalf("expected default 403 on zero-value EnvironmentRestriction, got %d: %s", recMinElab.Code, recMinElab.Body.String())
+	}
+	var minErr APIErrorResponse
+	_ = json.Unmarshal(recMinElab.Body.Bytes(), &minErr)
+	if minErr.Code != "environment_restricted" {
+		t.Fatalf("expected default code environment_restricted, got %+v", minErr)
 	}
 }

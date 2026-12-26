@@ -28,14 +28,16 @@ func ExamplesFS() fs.FS {
 // ─── Server Construction & Options ───────────────────────────────────────────
 
 type (
-	Server              = server.Server
-	ServerOption        = server.ServerOption
-	RouteAuthPolicy     = server.RouteAuthPolicy
-	StatusResponse      = server.StatusResponse
-	UIPolicy            = server.UIPolicy
-	StatusDecoratorFunc = server.StatusDecoratorFunc
-	QueueConfig         = server.QueueConfig
-	CooldownError       = server.CooldownError
+	Server                 = server.Server
+	ServerOption           = server.ServerOption
+	RouteAuthPolicy        = server.RouteAuthPolicy
+	StatusResponse         = server.StatusResponse
+	UIPolicy               = server.UIPolicy
+	StatusDecoratorFunc    = server.StatusDecoratorFunc
+	EnvironmentRestriction = server.EnvironmentRestriction
+	EnvironmentPolicyFunc  = server.EnvironmentPolicyFunc
+	QueueConfig            = server.QueueConfig
+	CooldownError          = server.CooldownError
 )
 
 const (
@@ -50,8 +52,8 @@ const (
 
 // NewServer constructs a Proof Forest `Server` backed by the embedded built-in `ExamplesFS()`.
 // Custom `Store`, `ForestCacheStore`, `GitWorkspaceStore`, `Vault`, `Authenticator`, `Registry`,
-// and `StatusDecoratorFunc` implementations can be injected via `ServerOption`s; when `WithStore`
-// is omitted, pass `WithWorkspacesDir` to select the local filesystem persistence directory.
+// `EnvironmentPolicyFunc`, and `StatusDecoratorFunc` implementations can be injected via `ServerOption`s;
+// when `WithStore` is omitted, pass `WithWorkspacesDir` to select the local filesystem persistence directory.
 // Call `Server.Shutdown(ctx)` during process termination to flush coalesced write-behind
 // `.forest-cache` entries and release any server-owned temporary directories.
 func NewServer(opts ...ServerOption) (*Server, error) {
@@ -87,6 +89,7 @@ var (
 	WithGitHubConfig             = server.WithGitHubConfig
 	WithUIExtensionURL           = server.WithUIExtensionURL
 	WithStatusDecorator          = server.WithStatusDecorator
+	WithEnvironmentPolicy        = server.WithEnvironmentPolicy
 )
 
 // ─── Authentication & Authorization ──────────────────────────────────────────

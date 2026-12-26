@@ -682,3 +682,171 @@ func TestExtractScopedGitHubArchiveDeterministicPrefixAndElabFlightCancelIsolati
 		t.Fatalf("expected single coalesced adapter invocation for surviving waiter, got %d", got)
 	}
 }
+
+type staticEnvAdapter struct {
+	info prover.EnvironmentInfo
+}
+
+func (a staticEnvAdapter) Info(_ context.Context) prover.WorkerInfoResponse {
+	return prover.WorkerInfoResponse{
+		OK:              true,
+		ProtocolVersion: prover.ProtocolVersion,
+		Environment:     a.info,
+		WorkerActive:    true,
+		WorkerSlots:     1,
+	}
+}
+
+func (a staticEnvAdapter) Elaborate(_ context.Context, _ prover.DispatchContext, in prover.ElaborateInput) (*prover.ProofForest, error) {
+	f := syntheticForest(in.Filename, in.Source)
+	f.EnvironmentID = a.info.ID
+	return f, nil
+}
+
+func (a staticEnvAdapter) Mutate(_ context.Context, _ prover.DispatchContext, in prover.MutateInput) (*prover.MutateResponse, error) {
+	f := syntheticForest(in.Request.Filename, in.Request.Source)
+	f.EnvironmentID = a.info.ID
+	return &prover.MutateResponse{Forest: f}, nil
+}
+
+func TestGitHubSubdirConfigProofFileSelectionAndMathlibEnvironmentAutoSelect(t *testing.T) {
+	// Simulates a monorepo like `leanprover/lean4-samples` (`?dir=NaturalNumbers`) where:
+	//   - `NaturalNumbers/lean-toolchain` and `NaturalNumbers/lakefile.toml` live inside the subdirectory,
+	//   - Top-level `AdditionWorld.lean` / `MyNat.lean` are `import` + `/-! ... -/` umbrella files with 0 proofs,
+	//   - Leaf files import `Mathlib.Tactic.Basic` and declare `lemma` / `theorem` proofs.
+	monorepoZip := buildMockGitHubZip(t, "lean4-samples-main", "", map[string]string{
+		"NaturalNumbers/lean-toolchain":              "leanprover/lean4:v4.7.0\n",
+		"NaturalNumbers/lakefile.toml":               "name = \"NaturalNumbers\"\n",
+		"NaturalNumbers/AdditionWorld.lean":          "import AdditionWorld.Level1\n/-!\n# Addition World\nNotice the lemma keyword.\n-/\n",
+		"NaturalNumbers/MyNat.lean":                  "import MyNat.Definition\n",
+		"NaturalNumbers/MyNat/Definition.lean":       "import Mathlib.Tactic.Basic\nnamespace MyNat\ninductive MyNat where\n| zero : MyNat\n| succ : MyNat → MyNat\n",
+		"NaturalNumbers/AdditionWorld/Level1.lean":   "import MyNat.Definition\nlemma zero_add : True := by\n  trivial\n",
+		"SubSrcProject/lean-toolchain":               "leanprover/lean4:v4.36.0\n",
+		"SubSrcProject/lakefile.toml":                "name = \"SubSrcProject\"\nsrcDir = \"src\"\n",
+		"SubSrcProject/src/SubSrcProject.lean":       "import SubSrcProject.Basic\n",
+		"SubSrcProject/src/SubSrcProject/Basic.lean": "theorem sub_basic : True := trivial\n",
+		"OlderStdProject/lean-toolchain":             "leanprover/lean4:v4.20.0\n",
+		"OlderStdProject/Main.lean":                  "theorem old_std : True := trivial\n",
+	})
+
+	mockClient := &http.Client{
+		Transport: roundTripFunc(func(_ *http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Body:       io.NopCloser(bytes.NewReader(monorepoZip)),
+				Header:     make(http.Header),
+			}, nil
+		}),
+	}
+
+	reg := prover.NewRegistry()
+	reg.SetDefaultEnvironmentID("lean4-4.37.1-proof-only")
+	for _, env := range []prover.EnvironmentInfo{
+		{
+			ID:              "lean4-4.37.1-proof-only",
+			Language:        "lean4",
+			DisplayName:     "Lean 4.37.1",
+			EngineVersion:   "Lean (version 4.37.1)",
+			EngineMode:      "lean4-proof-only",
+			Extensions:      []string{".lean"},
+			ExecutionPolicy: prover.PolicyProofOnly,
+			Capabilities:    prover.Capabilities{Diagnostics: true, Forest: true, Mutate: true},
+			Available:       true,
+		},
+		{
+			ID:              "lean4-4.37.1-mathlib",
+			Language:        "lean4",
+			DisplayName:     "Lean 4.37.1",
+			EngineVersion:   "Lean (version 4.37.1)",
+			EngineMode:      "lean4-kernel",
+			Extensions:      []string{".lean"},
+			ExecutionPolicy: prover.PolicyUnrestricted,
+			Capabilities:    prover.Capabilities{Diagnostics: true, Forest: true, Mutate: true},
+			Available:       true,
+		},
+		{
+			ID:              "lean4-4.36.0-proof-only",
+			Language:        "lean4",
+			DisplayName:     "Lean 4.36.0",
+			EngineVersion:   "Lean (version 4.36.0)",
+			EngineMode:      "lean4-proof-only",
+			Extensions:      []string{".lean"},
+			ExecutionPolicy: prover.PolicyProofOnly,
+			Capabilities:    prover.Capabilities{Diagnostics: true, Forest: true, Mutate: true},
+			Available:       true,
+		},
+	} {
+		reg.RegisterLocalAdapter(staticEnvAdapter{info: env})
+	}
+
+	_, mux := newTestServer(
+		t,
+		t.TempDir(),
+		WithProverRegistry(reg),
+		WithGitHubConfig(GitHubConfig{HTTPClient: mockClient}),
+	)
+
+	// 1. `?dir=NaturalNumbers`: detects subdir `lean-toolchain`, skips 0-declaration `AdditionWorld.lean` / `MyNat.lean`,
+	//    opens `AdditionWorld/Level1.lean`, and auto-selects `lean4-4.37.1-mathlib` with `autoEnvironmentReason`.
+	recNN := httptest.NewRecorder()
+	mux.ServeHTTP(recNN, newLoopbackReq(http.MethodGet, "/api/github/snapshot?repo=leanprover/lean4-samples&dir=NaturalNumbers", nil, ""))
+	if recNN.Code != http.StatusOK {
+		t.Fatalf("expected 200 OK for NaturalNumbers snapshot, got %d (%s)", recNN.Code, recNN.Body.String())
+	}
+	var nnSnap WorkspaceSnapshot
+	if err := json.Unmarshal(recNN.Body.Bytes(), &nnSnap); err != nil {
+		t.Fatal(err)
+	}
+	if nnSnap.GitHub == nil || nnSnap.GitHub.LeanToolchain != "leanprover/lean4:v4.7.0" {
+		t.Fatalf("expected subdir lean-toolchain detected, got %+v", nnSnap.GitHub)
+	}
+	if nnSnap.ActiveFile != "AdditionWorld/Level1.lean" {
+		t.Fatalf("expected proof-bearing file AdditionWorld/Level1.lean chosen over import-only index files, got %q", nnSnap.ActiveFile)
+	}
+	if nnSnap.EnvironmentID != "lean4-4.37.1-mathlib" || nnSnap.AutoEnvironmentReason != "import Mathlib · lean-toolchain v4.7.0 → 4.37.1" {
+		t.Fatalf("expected Mathlib environment auto-selected with nearest-version fallback reason, got env=%q reason=%q",
+			nnSnap.EnvironmentID, nnSnap.AutoEnvironmentReason)
+	}
+	if nnSnap.Forest == nil || nnSnap.Forest.EnvironmentID != "lean4-4.37.1-mathlib" {
+		t.Fatalf("expected pre-elaborated forest to run on lean4-4.37.1-mathlib, got %+v", nnSnap.Forest)
+	}
+
+	// 2. `?dir=SubSrcProject`: strips subdir `lakefile.toml` `srcDir = "src"`, skips aggregator `SubSrcProject.lean`,
+	//    opens `SubSrcProject/Basic.lean`, and matches `lean4-4.36.0-proof-only` from subdir `lean-toolchain`.
+	recSub := httptest.NewRecorder()
+	mux.ServeHTTP(recSub, newLoopbackReq(http.MethodGet, "/api/github/snapshot?repo=leanprover/lean4-samples&dir=SubSrcProject", nil, ""))
+	if recSub.Code != http.StatusOK {
+		t.Fatalf("expected 200 OK for SubSrcProject snapshot, got %d (%s)", recSub.Code, recSub.Body.String())
+	}
+	var subSnap WorkspaceSnapshot
+	if err := json.Unmarshal(recSub.Body.Bytes(), &subSnap); err != nil {
+		t.Fatal(err)
+	}
+	if subSnap.GitHub == nil || subSnap.GitHub.SrcDir != "src" {
+		t.Fatalf("expected subdir lakefile srcDir='src' detected, got %+v", subSnap.GitHub)
+	}
+	if subSnap.ActiveFile != "SubSrcProject/Basic.lean" {
+		t.Fatalf("expected SubSrcProject/Basic.lean selected after stripping nested src/, got %q (files=%+v)", subSnap.ActiveFile, subSnap.Files)
+	}
+	if subSnap.EnvironmentID != "lean4-4.36.0-proof-only" || subSnap.AutoEnvironmentReason != "lean-toolchain v4.36.0" {
+		t.Fatalf("expected lean4-4.36.0-proof-only selected with reason 'lean-toolchain v4.36.0', got env=%q reason=%q",
+			subSnap.EnvironmentID, subSnap.AutoEnvironmentReason)
+	}
+
+	// 3. `?dir=OlderStdProject`: `lean-toolchain` targets `v4.20.0` (not provisioned); selects SemVer-closest
+	//    `lean4-4.36.0-proof-only` over default `4.37.1` and surfaces `"lean-toolchain v4.20.0 → 4.36.0"`.
+	recOld := httptest.NewRecorder()
+	mux.ServeHTTP(recOld, newLoopbackReq(http.MethodGet, "/api/github/snapshot?repo=leanprover/lean4-samples&dir=OlderStdProject", nil, ""))
+	if recOld.Code != http.StatusOK {
+		t.Fatalf("expected 200 OK for OlderStdProject snapshot, got %d (%s)", recOld.Code, recOld.Body.String())
+	}
+	var oldSnap WorkspaceSnapshot
+	if err := json.Unmarshal(recOld.Body.Bytes(), &oldSnap); err != nil {
+		t.Fatal(err)
+	}
+	if oldSnap.EnvironmentID != "lean4-4.36.0-proof-only" || oldSnap.AutoEnvironmentReason != "lean-toolchain v4.20.0 → 4.36.0" {
+		t.Fatalf("expected SemVer-closest lean4-4.36.0-proof-only with fallback reason, got env=%q reason=%q",
+			oldSnap.EnvironmentID, oldSnap.AutoEnvironmentReason)
+	}
+}
+

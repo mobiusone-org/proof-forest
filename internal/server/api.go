@@ -2571,6 +2571,47 @@ func resolveImportedActivePath(preferred string, entries []WorkspaceFileEntry) s
 	return ""
 }
 
+func (s *Server) applyInitialWorkspaceDefaults(
+	ctx context.Context,
+	p Principal,
+	snap *WorkspaceSnapshot,
+	preferredActive string,
+	explicitEnvID *string,
+	leanToolchain string,
+	autoSelect bool,
+) *WorkspaceSnapshot {
+	if snap == nil {
+		return nil
+	}
+	resolvedActive := resolveImportedActivePath(preferredActive, snap.Files)
+	envPtr := explicitEnvID
+	var autoEnvReason string
+	if autoSelect {
+		if resolvedActive == "" {
+			if bestActive := chooseInitialActiveFile("", snap.Files); bestActive != "" && bestActive != snap.ActiveFile {
+				resolvedActive = bestActive
+			}
+		}
+		if envPtr == nil && snap.EnvironmentID == "" {
+			effActive := resolvedActive
+			if effActive == "" {
+				effActive = snap.ActiveFile
+			}
+			if matchedID, reason := s.matchEnvironmentForWorkspace(ctx, p, leanToolchain, effActive, snap.Files); matchedID != "" {
+				envPtr = &matchedID
+				autoEnvReason = reason
+			}
+		}
+	}
+	if resolvedActive != "" || envPtr != nil {
+		if updated, uErr := s.store.UpdateWorkspaceMetaWithEnvironment(ctx, snap.ID, "", resolvedActive, "", envPtr); uErr == nil && updated != nil {
+			snap = updated
+		}
+	}
+	snap.AutoEnvironmentReason = autoEnvReason
+	return snap
+}
+
 func (s *Server) finalizeWorkspaceImport(w http.ResponseWriter, r *http.Request, p Principal, customTitle, cleanTarget, preferredActive string, envID *string, entries []WorkspaceFileEntry) {
 	snap, err := s.store.ImportEntries(r.Context(), p.UserID, customTitle, cleanTarget, entries)
 	if err != nil {
@@ -2578,12 +2619,7 @@ func (s *Server) finalizeWorkspaceImport(w http.ResponseWriter, r *http.Request,
 		return
 	}
 	s.forestWB.InvalidateWorkspace(snap.ID)
-	resolvedActive := resolveImportedActivePath(preferredActive, snap.Files)
-	if resolvedActive != "" || envID != nil {
-		if updated, uErr := s.store.UpdateWorkspaceMetaWithEnvironment(r.Context(), snap.ID, "", resolvedActive, "", envID); uErr == nil && updated != nil {
-			snap = updated
-		}
-	}
+	snap = s.applyInitialWorkspaceDefaults(r.Context(), p, snap, preferredActive, envID, "", cleanTarget == "")
 	s.annotateWriteSnapshot(r.Context(), snap, p)
 	if cleanTarget == "" {
 		s.touchUserRecentWorkspace(r.Context(), p, snap.ID)

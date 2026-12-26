@@ -132,12 +132,12 @@ function parseLean4Imports(source, workspacePathSet = null) {
       lineComment: '--',
     });
     const trimmed = code.trim();
-    if (!trimmed || trimmed === 'prelude') {
+    if (!trimmed || trimmed === 'prelude' || trimmed === 'module') {
       lineOffset += raw.length + 1;
       continue;
     }
 
-    const m = /^(\s*(?:prelude\s+)?(?:(?:public|meta)\s+)*import\s+)(.+)$/.exec(code);
+    const m = /^(\s*(?:(?:module|prelude)\s+)*(?:(?:public|meta)\s+)*import\s+(?:all\s+)?)(.+)$/.exec(code);
     if (!m) break;
 
     let searchFrom = m[1].length;

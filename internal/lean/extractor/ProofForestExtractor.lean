@@ -169,6 +169,8 @@ structure StdImport where
   module   : String := ""
   line     : Nat := 1
   isPublic : Option Bool := none
+  fromFile : Option String := none
+  fromLine : Option Nat := none
   deriving FromJson
 
 structure DepMod where
@@ -240,32 +242,49 @@ def syntaxRangeOf (fileMap : FileMap) (stx : Syntax) (canonicalOnly : Bool := tr
 --     (`hasSorry` or block-level `Tactic.unsolvedGoals`, excluding explicit `done` assertions).
 --   * Invalid Step (`error` / red): A written command, term, or tactic itself was rejected by the
 --     kernel/elaborator (syntax error, unknown identifier, type mismatch, failed tactic, `done` failure).
+def isCrossFileMessage (expectedFileName : String) (msg : Message) : Bool :=
+  !msg.fileName.isEmpty && !expectedFileName.isEmpty && msg.fileName != expectedFileName
+
 def isUnsolvedGoalsTag (msg : Message) : Bool :=
   msg.kind == `Tactic.unsolvedGoals || msg.data.hasTag (· == `Tactic.unsolvedGoals)
 
-def isExplicitDoneFailure (fileMap : FileMap) (msg : Message) : Bool :=
-  match msg.endPos with
-  | some ep =>
-    let sp := fileMap.ofPosition msg.pos
-    let epPos := fileMap.ofPosition ep
-    String.Pos.Raw.extract fileMap.source sp epPos == "done"
-  | none => false
+def isExplicitDoneFailure (fileMap : FileMap) (msg : Message) (expectedFileName : String := "") : Bool :=
+  if isCrossFileMessage expectedFileName msg then false
+  else match msg.endPos with
+    | some ep =>
+      let sp := fileMap.ofPosition msg.pos
+      let epPos := fileMap.ofPosition ep
+      String.Pos.Raw.extract fileMap.source sp epPos == "done"
+    | none => false
 
-def isOpenObligationMsg (fileMap : FileMap) (msg : Message) : Bool :=
-  msg.kind == `hasSorry ||
-  msg.data.hasTag (· == `hasSorry) ||
-  (isUnsolvedGoalsTag msg && !isExplicitDoneFailure fileMap msg)
+def isOpenObligationMsg (fileMap : FileMap) (msg : Message) (expectedFileName : String := "") : Bool :=
+  if isCrossFileMessage expectedFileName msg then false
+  else
+    msg.kind == `hasSorry ||
+    msg.data.hasTag (· == `hasSorry) ||
+    (isUnsolvedGoalsTag msg && !isExplicitDoneFailure fileMap msg expectedFileName)
 
-def messageToDiagnostic (fileMap : FileMap) (msg : Message) : IO DiagnosticOut := do
-  let isObligation := isOpenObligationMsg fileMap msg
-  let isUnsolvedBlock := isUnsolvedGoalsTag msg && !isExplicitDoneFailure fileMap msg
+def messageToDiagnostic (fileMap : FileMap) (msg : Message) (expectedFileName : String := "") : IO DiagnosticOut := do
+  let txt ← msg.data.toString
+  if isCrossFileMessage expectedFileName msg then
+    let sev := match msg.severity with
+      | .error => "error"
+      | .warning => "warning"
+      | .information => "info"
+    return {
+      line     := 1
+      column   := 1
+      severity := sev
+      message  := s!"In imported {msg.fileName}:{msg.pos.line}: {txt.trimAscii.toString}"
+    }
+  let isObligation := isOpenObligationMsg fileMap msg expectedFileName
+  let isUnsolvedBlock := isUnsolvedGoalsTag msg && !isExplicitDoneFailure fileMap msg expectedFileName
   let sev :=
     if isObligation then "warning"
     else match msg.severity with
       | .error => "error"
       | .warning => "warning"
       | .information => "info"
-  let txt ← msg.data.toString
   let sp := fileMap.ofPosition msg.pos
   let sByte := sp.byteIdx
   let sCol := utf16Col1At fileMap msg.pos.line sp
@@ -1092,17 +1111,28 @@ def lookupEnvCache (cacheRef : IO.Ref EnvCache) (key : String) : IO (Option (Env
         cacheRef.set { cur with entries := hit :: rest }
         return some (hit.env, hit.userNotKinds, hit.importedTheorems)
 
-def prepareForUncachedHeaderLoad (cacheRef : IO.Ref EnvCache) : IO Unit := do
+def prepareForUncachedHeaderLoad (cacheRef : IO.Ref EnvCache) (reqLoadsRef : IO.Ref Nat) : IO Unit := do
+  let loadsInReq ← reqLoadsRef.get
   let cur ← cacheRef.get
   -- `processHeader` permanently pins compacted `.olean` regions at fixed virtual addresses until OS
   -- process exit; loading another large import graph in the same process collides with those addresses
-  -- and relocates into anonymous heap. Exit cleanly on a cache miss once >= 800 modules are pinned so
-  -- `bridge.go` transparently respawns a fresh worker.
-  if cur.totalPinnedMods >= 800 then
+  -- and relocates into anonymous heap. Exit cleanly on the *first* cache miss of a new request once
+  -- >= 800 modules were pinned by prior requests so `bridge.go` transparently respawns a fresh worker,
+  -- while never exiting mid-request (`loadsInReq > 0`) after this request already loaded a header.
+  if loadsInReq == 0 && cur.totalPinnedMods >= 800 then
     IO.Process.exit 0
+  reqLoadsRef.set (loadsInReq + 1)
 
-def recordHeaderLoad (cacheRef : IO.Ref EnvCache) (env : Environment) : IO Unit := do
-  cacheRef.modify fun cur => { cur with totalPinnedMods := cur.totalPinnedMods + env.header.moduleNames.size }
+def recordHeaderLoad (cacheRef : IO.Ref EnvCache) (mode : WorkerMode) (env : Environment) (hadErr : Bool := false) : IO Unit := do
+  -- Even when `processHeader` fails on a trailing missing module and returns an empty `Environment`
+  -- (`moduleNames.size == 0`), C++ `importModules` has already mapped preceding `.olean` modules into
+  -- virtual memory; attribute >= 800 pinned modules in `full` mode so the next uncached header recycles
+  -- cleanly instead of relocating repeated Mathlib loads into anonymous heap.
+  let pinned :=
+    if env.header.moduleNames.size > 0 then env.header.moduleNames.size
+    else if hadErr && mode == .full then 800
+    else 0
+  cacheRef.modify fun cur => { cur with totalPinnedMods := cur.totalPinnedMods + pinned }
 
 def insertEnvCache
     (cacheRef : IO.Ref EnvCache)
@@ -2010,7 +2040,11 @@ def runModuleCommandsStepwise
   let baseOpts : Options := match mode with
     | .proofOnly => proofOnlyBaseOptions
     | .full      => fullModeBaseOptions
-  let initSt := Command.mkState baseEnv {} baseOpts
+  -- Clear file-local `declRangeExt` entries inherited from upstream in-memory workspace modules so
+  -- Lean / Mathlib linters (`dupNamespace`, `docPrime`, `declType`, etc.) never re-lint imported
+  -- declarations against the current file's `FileMap`.
+  let cleanBaseEnv := Lean.declRangeExt.modifyState baseEnv (fun _ => {}) (asyncMode := .local)
+  let initSt := Command.mkState cleanBaseEnv {} baseOpts
   let initScopes := if defaultPublicScope then initSt.scopes.map (fun sc => { sc with isPublic := true }) else initSt.scopes
   let mut cmdState : Command.State := {
     initSt with
@@ -2040,14 +2074,16 @@ def runModuleCommandsStepwise
     pstate := ps
     if Parser.isTerminalCommand cmd then
       for pm in parseMsgs.toList do
-        extraDiags := extraDiags ++ [← messageToDiagnostic inputCtx.fileMap pm]
+        if !isCrossFileMessage inputCtx.fileName pm || pm.severity == .error then
+          extraDiags := extraDiags ++ [← messageToDiagnostic inputCtx.fileMap pm inputCtx.fileName]
       break
 
     -- In `proof-only` mode, validate syntax BEFORE elaboration; on violation, skip only this command.
     if mode == .proofOnly then
       if let some (badStx, reason) := validateTopCommandProofOnly userNotKinds cmd then
         for pm in parseMsgs.toList do
-          extraDiags := extraDiags ++ [← messageToDiagnostic inputCtx.fileMap pm]
+          if !isCrossFileMessage inputCtx.fileName pm || pm.severity == .error then
+            extraDiags := extraDiags ++ [← messageToDiagnostic inputCtx.fileMap pm inputCtx.fileName]
         extraDiags := extraDiags ++ [mkDiagnosticAtSyntax inputCtx.fileMap badStx "error" reason]
         continue
 
@@ -2068,12 +2104,16 @@ def runModuleCommandsStepwise
       extraDiags := extraDiags ++ [mkDiagnosticAtSyntax inputCtx.fileMap cmd "error" txt.trimAscii.toString]
       cmdState := savedState
     | .ok (_, sNew) =>
-      let combinedMsgs := parseMsgs.toList ++ sNew.messages.toList
-      let notHasElabErr := isNotCmd && combinedMsgs.any (·.severity == .error)
+      let rawCombinedMsgs := parseMsgs.toList ++ sNew.messages.toList
+      let (combinedMsgs, crossMsgs) := rawCombinedMsgs.partition (fun m => !isCrossFileMessage inputCtx.fileName m)
+      for cm in crossMsgs do
+        if cm.severity == .error then
+          extraDiags := extraDiags ++ [← messageToDiagnostic inputCtx.fileMap cm inputCtx.fileName]
+      let notHasElabErr := isNotCmd && rawCombinedMsgs.any (·.severity == .error)
       if mode == .proofOnly && notHasElabErr then
         -- Roll back failed notation commands so half-registered parser entries cannot pollute subsequent commands
         for pm in combinedMsgs do
-          extraDiags := extraDiags ++ [← messageToDiagnostic inputCtx.fileMap pm]
+          extraDiags := extraDiags ++ [← messageToDiagnostic inputCtx.fileMap pm inputCtx.fileName]
         cmdState := savedState
       else
         let (addedConsts, badSyntaxConst?) := inspectNewConstants isNotCmd savedState.env sNew.env
@@ -2196,7 +2236,7 @@ unsafe def elaborateToJson
   if hdrParseMsgs.toList.any (·.severity == .error) then
     let mut hdrDiags : List DiagnosticOut := []
     for msg in hdrParseMsgs.toList do
-      hdrDiags := hdrDiags ++ [← messageToDiagnostic inputCtx.fileMap msg]
+      hdrDiags := hdrDiags ++ [← messageToDiagnostic inputCtx.fileMap msg inputCtx.fileName]
     return ← mkEarlyErrorResponse mode t0 req hdrDiags
 
   let wsDepNames : List Name := req.deps.map (fun d => strToLeanName d.module)
@@ -2217,6 +2257,7 @@ unsafe def elaborateToJson
 
   let modePfx := mode.modeStr
   let isFullModule := mode == .full && !header.raw[0].isNone
+  let reqLoadsRef ← IO.mkRef (0 : Nat)
 
   if req.deps.isEmpty then
     -- Single-file path: process the file's own header directly
@@ -2227,14 +2268,15 @@ unsafe def elaborateToJson
       curEnv := cachedEnv
       curUserNotKinds := cachedNotKinds
     | none =>
-      prepareForUncachedHeaderLoad cacheRef
+      prepareForUncachedHeaderLoad cacheRef reqLoadsRef
       enableInitializersExecution
       let (e, m) ← processHeader header {} hdrParseMsgs inputCtx
       curEnv := e
-      recordHeaderLoad cacheRef e
       for msg in m.toList do
-        preDiags := preDiags ++ [← messageToDiagnostic inputCtx.fileMap msg]
+        if !isCrossFileMessage inputCtx.fileName msg || msg.severity == .error then
+          preDiags := preDiags ++ [← messageToDiagnostic inputCtx.fileMap msg inputCtx.fileName]
       let hasHdrErr := m.toList.any (fun msg => msg.severity == .error)
+      recordHeaderLoad cacheRef mode e hasHdrErr
       if hasHdrErr then
         return ← mkEarlyErrorResponse mode t0 req preDiags
       else
@@ -2248,21 +2290,22 @@ unsafe def elaborateToJson
         let hasBadChar := cleanMod.isEmpty || cleanMod.toList.any (fun c => c.isWhitespace || c.val < 0x20)
         let siMod := strToLeanName cleanMod
         if hasBadChar || !isAllowedImportModule [] siMod then
+          let baseMsg := s!"proof-only mode: import '{si.module}' is not permitted (only intra-workspace modules, Init, and Std are allowed)"
+          let fullMsg := match si.fromFile with
+            | some ff => if ff.isEmpty || ff == req.filename then baseMsg else s!"In imported {ff}:{si.fromLine.getD 1}: {baseMsg}"
+            | none => baseMsg
           preDiags := preDiags ++ [{
-            line     := si.line
+            line     := if si.line >= 1 then si.line else 1
             column   := 1
             severity := "error"
-            message  := s!"proof-only mode: import '{si.module}' is not permitted (only intra-workspace modules, Init, and Std are allowed)"
+            message  := fullMsg
           }]
       if !preDiags.isEmpty then
         return ← mkEarlyErrorResponse mode t0 req preDiags
 
     let mut chainKey := if isFullModule then s!"{modePfx}:init:mod" else s!"{modePfx}:init"
     let baseInitEnv := curEnv
-    let loadStdEnvFor (useModHdr : Bool) (forcePublicAll : Bool) (imps : List StdImport) : IO (Environment × String × List DiagnosticOut) := do
-      if imps.isEmpty then
-        let k0 := if useModHdr then s!"{modePfx}:init:mod" else s!"{modePfx}:init"
-        return (baseInitEnv, k0, [])
+    let formatStdHeaderKey (useModHdr : Bool) (forcePublicAll : Bool) (imps : List StdImport) : (String × String) :=
       let stdHeaderSrc :=
         let body := imps.foldl (fun acc si =>
           let kw := if useModHdr && (forcePublicAll || si.isPublic.getD false) then "public import" else "import"
@@ -2270,14 +2313,19 @@ unsafe def elaborateToJson
           if acc.isEmpty then line else acc ++ "\n" ++ line
         ) ""
         if useModHdr then "module\n" ++ body else body
-      let stdCacheKey := s!"{modePfx}:std:{stdHeaderSrc}"
+      (stdHeaderSrc, s!"{modePfx}:std:{stdHeaderSrc}")
+    let loadStdEnvFor (ownerFilename : String) (useModHdr : Bool) (forcePublicAll : Bool) (imps : List StdImport) : IO (Environment × String × List DiagnosticOut) := do
+      if imps.isEmpty then
+        let k0 := if useModHdr then s!"{modePfx}:init:mod" else s!"{modePfx}:init"
+        return (baseInitEnv, k0, [])
+      let (stdHeaderSrc, stdCacheKey) := formatStdHeaderKey useModHdr forcePublicAll imps
       match (← lookupEnvCache cacheRef stdCacheKey) with
       | some (cachedStdEnv, _, _) =>
         return (cachedStdEnv, stdCacheKey, [])
       | none =>
-        prepareForUncachedHeaderLoad cacheRef
+        prepareForUncachedHeaderLoad cacheRef reqLoadsRef
         enableInitializersExecution
-        let stdCtx := Parser.mkInputContext (stdHeaderSrc ++ "\n") req.filename
+        let stdCtx := Parser.mkInputContext (stdHeaderSrc ++ "\n") ownerFilename
         let (stdHdr, stdAfterHdr, stdParseMsgs) ← Parser.parseHeader stdCtx
         if mode == .proofOnly then
           let stdPolicyErrs := validateHeaderProofOnly stdCtx.fileMap stdHdr []
@@ -2288,8 +2336,8 @@ unsafe def elaborateToJson
             }] else stdPolicyErrs
             return (baseInitEnv, stdCacheKey, errs)
         let (stdEnv, stdMsgs) ← processHeader stdHdr {} stdParseMsgs stdCtx
-        recordHeaderLoad cacheRef stdEnv
         let hasStdErr := stdMsgs.toList.any (fun msg => msg.severity == .error)
+        recordHeaderLoad cacheRef mode stdEnv hasStdErr
         if hasStdErr then
           let mut errs : List DiagnosticOut := []
           for msg in stdMsgs.toList do
@@ -2297,24 +2345,50 @@ unsafe def elaborateToJson
               | .error => "error"
               | .warning => "warning"
               | .information => "info"
-            let txt ← msg.data.toString
-            let mappedLine := match imps[msg.pos.line - 1]? with
-              | some si => si.line
-              | none => 1
+            let txt := (← msg.data.toString).trimAscii.toString
+            let siByExact := imps.find? fun si =>
+              let m := si.module.trimAscii.toString
+              !m.isEmpty &&
+                ((txt.splitOn s!"of module {m} ").length > 1 ||
+                 (txt.splitOn s!"of module {m}\n").length > 1 ||
+                 txt.endsWith s!"of module {m}" ||
+                 (txt.splitOn s!"module '{m}'").length > 1 ||
+                 (txt.splitOn s!"`{m}`").length > 1 ||
+                 (txt.splitOn s!"'{m}'").length > 1)
+            let siByPrefix := imps.find? fun si =>
+              let m := si.module.trimAscii.toString
+              let root := (m.splitOn ".").headD ""
+              !root.isEmpty && (txt.splitOn s!"module prefix '{root}'").length > 1
+            let siOpt := siByExact <|> siByPrefix <|>
+              (if msg.pos.line > 1 then imps[msg.pos.line - 1]?
+               else if imps.length == 1 then imps[0]?
+               else none)
+            let (mappedLine, fullMsg) := match siOpt with
+              | some si =>
+                let baseLn := if si.line >= 1 then si.line else 1
+                match si.fromFile with
+                | some ff =>
+                  if ff.isEmpty then (baseLn, txt)
+                  else if ff == ownerFilename then (si.fromLine.getD baseLn, txt)
+                  else (baseLn, s!"In imported {ff}:{si.fromLine.getD 1}: {txt}")
+                | none => (baseLn, txt)
+              | none => (1, txt)
             errs := errs ++ [{
               line     := mappedLine
               column   := 1
               severity := sev
-              message  := txt.trimAscii.toString
+              message  := fullMsg
             }]
           return (stdEnv, stdCacheKey, errs)
         insertEnvCache cacheRef stdCacheKey stdEnv {}
         return (stdEnv, stdCacheKey, [])
 
+    let mut reqStdEnv := baseInitEnv
     if !req.stdlibImports.isEmpty then
-      let (stdEnv, stdKey, stdErrs) ← loadStdEnvFor isFullModule false req.stdlibImports
+      let (stdEnv, stdKey, stdErrs) ← loadStdEnvFor req.filename isFullModule false req.stdlibImports
       if !stdErrs.isEmpty then
         return ← mkEarlyErrorResponse mode t0 req stdErrs
+      reqStdEnv := stdEnv
       curEnv := stdEnv
       chainKey := stdKey
 
@@ -2346,13 +2420,34 @@ unsafe def elaborateToJson
           let (depHdrIso, _, depHdrMsgsIso) ← Parser.parseHeader depCtxIso
           if !depHdrMsgsIso.toList.any (·.severity == .error) then
             let depIsoMod := mode == .full && !depHdrIso.raw[0].isNone
-            let (isoStdEnv, _, isoStdErrs) ← loadStdEnvFor depIsoMod false depStdImps
+            let (_, depStdKey) := formatStdHeaderKey depIsoMod false depStdImps
+            let canReuseReqStdEnv ← do
+              if depStdImps.isEmpty || (depIsoMod && !isFullModule) then
+                pure false
+              else if (← lookupEnvCache cacheRef depStdKey).isSome then
+                pure false
+              else
+                let pinnedNow := (← cacheRef.get).totalPinnedMods
+                let largeGraph := reqStdEnv.header.moduleNames.size >= 250 || pinnedNow >= 250
+                let coveredByReq := depStdImps.all fun si =>
+                  let m := si.module.trimAscii.toString
+                  let needPub := depIsoMod && (si.isPublic.getD false)
+                  req.stdlibImports.any fun rsi =>
+                    rsi.module.trimAscii.toString == m && (!needPub || (rsi.isPublic.getD false))
+                pure (largeGraph && coveredByReq)
+            let (isoStdEnv, _, isoStdErrs) ←
+              if canReuseReqStdEnv then
+                let reused := if isFullModule && !depIsoMod then reqStdEnv.setExporting false else reqStdEnv
+                pure (reused, "", [])
+              else
+                loadStdEnvFor dep.filename depIsoMod false depStdImps
             if !isoStdErrs.isEmpty then
               chainHasErr := true
               for sd in isoStdErrs do
+                let wrapped := if sd.message.startsWith "In imported " then sd.message else s!"In imported {dep.filename}:{sd.line}: {sd.message}"
                 preDiags := preDiags ++ [{
                   line := 1, column := 1, severity := "error",
-                  message := s!"In imported {dep.filename}:{sd.line}: {sd.message}"
+                  message := wrapped
                 }]
             else
               let mut isoEnv := isoStdEnv
@@ -2487,7 +2582,7 @@ unsafe def elaborateToJson
   let mut diags : List DiagnosticOut := preDiags ++ bodyExtraDiags
   for b in cmdBundles do
     for msg in b.messages do
-      diags := diags ++ [← messageToDiagnostic inputCtx.fileMap msg]
+      diags := diags ++ [← messageToDiagnostic inputCtx.fileMap msg inputCtx.fileName]
 
   let mut treesOut : List TreeOut := []
   let mut metaLinksOut : List MetaLinkOut := []

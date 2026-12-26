@@ -81,7 +81,9 @@ type WorkspaceDep struct {
 }
 
 type StdlibImport struct {
-	Module string `json:"module"`
-	Line   int    `json:"line"`
-	Public bool   `json:"isPublic,omitempty"`
+	Module   string `json:"module"`
+	Line     int    `json:"line"`
+	Public   bool   `json:"isPublic,omitempty"`
+	FromFile string `json:"fromFile,omitempty"`
+	FromLine int    `json:"fromLine,omitempty"`
 }

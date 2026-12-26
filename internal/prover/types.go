@@ -15,7 +15,7 @@ const (
 	DefaultLeanFilename   = "Scratchpad.lean"
 	PolicyProofOnly       = "proof-only"
 	PolicyUnrestricted    = "unrestricted"
-	MaxWorkerRequestBytes = 40 << 20 // 40 MiB JSON wire cap (covers 32 MiB workspace + JSON framing)
+	MaxWorkerRequestBytes = 40 << 20 // 40 MiB default JSON wire cap (covers 32 MiB workspace + JSON framing)
 )
 
 // ProofForest represents the kernel-verified derivation forest and diagnostics for a source file.
@@ -450,6 +450,37 @@ func EnvPositiveInt(name string) int {
 		}
 	}
 	return 0
+}
+
+// ParseOptionalLimitEnv parses an optional non-negative limit environment variable where `"0"` or
+// `"unlimited"` (case-insensitive) denotes an explicitly disabled limit (`unlimited == true`),
+// a positive integer `> 0` sets a custom cap, and an empty value leaves `set == false`.
+func ParseOptionalLimitEnv(name string) (limit int, unlimited bool, set bool, err error) {
+	raw := EnvString(name)
+	if raw == "" {
+		return 0, false, false, nil
+	}
+	if strings.EqualFold(raw, "unlimited") || strings.EqualFold(raw, "none") {
+		return -1, true, true, nil
+	}
+	v, convErr := strconv.Atoi(raw)
+	if convErr != nil || v < 0 {
+		return 0, false, true, & InvalidLimitEnvError{Name: name, Value: raw}
+	}
+	if v == 0 {
+		return -1, true, true, nil
+	}
+	return v, false, true, nil
+}
+
+// InvalidLimitEnvError reports an invalid negative or non-numeric limit environment variable value.
+type InvalidLimitEnvError struct {
+	Name  string
+	Value string
+}
+
+func (e *InvalidLimitEnvError) Error() string {
+	return "invalid " + e.Name + " value " + strconv.Quote(e.Value) + ": expected positive integer, 0, or \"unlimited\""
 }
 
 // EnvPositiveDuration parses a strictly positive time.Duration environment variable, returning 0 if unset or invalid.

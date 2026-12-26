@@ -24,12 +24,14 @@ import (
 )
 
 const (
-	maxJSONRequestBytes        = prover.MaxWorkerRequestBytes // 40 MiB (covers 32 MiB workspace + JSON framing)
-	maxImportRequestBytes      = prover.MaxWorkerRequestBytes // 40 MiB for JSON imports; raw ZIP streams enforce 32 MiB in readBoundedStream
-	maxUnauthStaticReadsGlobal = 16
-	maxUnauthStaticReadsPerIP  = 4
-	maxWarmPublicFiles         = 12
-	defaultWebCSP              = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'"
+	maxJSONRequestBytes            = prover.MaxWorkerRequestBytes // 40 MiB default (scales up with MaxWorkspaceBytes)
+	maxImportRequestBytes          = prover.MaxWorkerRequestBytes // 40 MiB default for JSON imports
+	defaultImmutableCacheEntries   = 512
+	defaultImmutableCacheMaxBytes  = 64 << 20 // 64 MiB shared cache for immutable commit / persisted / sample snapshots
+	maxUnauthStaticReadsGlobal     = 16
+	maxUnauthStaticReadsPerIP      = 4
+	maxWarmPublicFiles             = 12
+	defaultWebCSP                  = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'"
 )
 
 // StatusDecoratorFunc optionally decorates `/api/status` responses per request
@@ -51,6 +53,7 @@ type serverBuildOptions struct {
 	queueCfg             *QueueConfig
 	vcsCfg               *VCSConfig
 	vcsVault             vcs.Vault
+	githubCfg            *GitHubConfig
 	uiExtensionURL       string
 	statusDecorator      StatusDecoratorFunc
 }
@@ -139,16 +142,36 @@ type apiRouteSpec struct {
 	Policy  RouteAuthPolicy
 }
 
+type elabFlight struct {
+	done              chan struct{}
+	rawJSON           []byte
+	forest            *prover.ProofForest
+	env               prover.EnvironmentInfo
+	cacheable         bool
+	err               error
+	retryIndividually bool
+
+	// Guarded by `Server.elabFlightMu` so lookup, join, cancel-decrement, and map eviction are atomic.
+	waiters   int
+	immutable bool
+	canceled  bool
+	cancel    context.CancelFunc
+}
+
 type Server struct {
 	store            Store
 	auth             Authenticator
 	registry         *prover.Registry
 	queue            *FairQueueScheduler
 	cache            *prover.ForestCache
+	immutableCache   *prover.ForestCache
 	forestWB         *forestWriteBehind
 	useCache         bool
+	elabFlightMu     sync.Mutex
+	elabFlights      map[string]*elabFlight
 	vcsEngine        *vcs.Engine
 	vcsBroker        *vcs.CredentialBroker
+	github           *githubFetcher
 	uiExtensionURL   string
 	statusDecorator  StatusDecoratorFunc
 	allowedHostsMu   sync.RWMutex
@@ -219,7 +242,21 @@ func NewWithWorkspaces(examplesFS fs.FS, workspacesDir string, opts ...ServerOpt
 		useCache = *cfg.enableCache
 	}
 
-	vcsEngine, vcsBroker, vErr := initServerVCS(effectiveWsDir, auth.Mode(), sCfg.ReadOnlyDisk, cfg.vcsCfg, cfg.vcsVault, reg)
+	effectiveVCSCfg := cfg.vcsCfg
+	if sCfg.MaxWorkspaceBytes != 0 || sCfg.MaxFilesPerWorkspace != 0 {
+		var mergedVCS VCSConfig
+		if effectiveVCSCfg != nil {
+			mergedVCS = *effectiveVCSCfg
+		}
+		if mergedVCS.MaxGitProofSourceBytes == 0 && sCfg.MaxWorkspaceBytes != 0 {
+			mergedVCS.MaxGitProofSourceBytes = sCfg.MaxWorkspaceBytes
+		}
+		if mergedVCS.MaxGitProofFiles == 0 && sCfg.MaxFilesPerWorkspace != 0 {
+			mergedVCS.MaxGitProofFiles = sCfg.MaxFilesPerWorkspace
+		}
+		effectiveVCSCfg = &mergedVCS
+	}
+	vcsEngine, vcsBroker, vErr := initServerVCS(effectiveWsDir, auth.Mode(), sCfg.ReadOnlyDisk, effectiveVCSCfg, cfg.vcsVault, reg)
 	if vErr != nil {
 		if autoWsStore != nil {
 			_ = autoWsStore.Close()
@@ -245,8 +282,10 @@ func NewWithWorkspaces(examplesFS fs.FS, workspacesDir string, opts ...ServerOpt
 	queue := NewFairQueueScheduler(qCfg)
 
 	var cache *prover.ForestCache
+	var immutableCache *prover.ForestCache
 	if useCache {
 		cache = prover.NewForestCache(prover.DefaultForestCacheMaxEntries, prover.DefaultForestCacheMaxBytes)
+		immutableCache = prover.NewForestCache(defaultImmutableCacheEntries, defaultImmutableCacheMaxBytes)
 	}
 	flushInterval := cfg.cacheFlushInterval
 	if flushInterval <= 0 {
@@ -264,10 +303,13 @@ func NewWithWorkspaces(examplesFS fs.FS, workspacesDir string, opts ...ServerOpt
 		registry:        reg,
 		queue:           queue,
 		cache:           cache,
+		immutableCache:  immutableCache,
 		forestWB:        newForestWriteBehind(store, flushInterval),
 		useCache:        useCache,
+		elabFlights:     make(map[string]*elabFlight),
 		vcsEngine:       vcsEngine,
 		vcsBroker:       vcsBroker,
+		github:          newGitHubFetcher(cfg.githubCfg),
 		uiExtensionURL:  uiExtURL,
 		statusDecorator: cfg.statusDecorator,
 		warmCtx:         warmCtx,
@@ -447,6 +489,7 @@ func (s *Server) RegisterRoutes(mux *http.ServeMux, webFS fs.FS) {
 	api("POST /api/elaborate", PolicyExecute, s.handleElaborate)
 	api("POST /api/mutate", PolicyExecute, s.handleMutate)
 	api("POST /api/export", PolicyExecute, s.handleExport)
+	api("GET /api/github/snapshot", PolicyExecute, s.handleGitHubSnapshot)
 
 	api("GET /api/workspaces", PolicyExecute, s.handleListWorkspaces)
 	api("POST /api/workspaces", PolicyPersist, s.handleCreateWorkspace)
@@ -689,11 +732,8 @@ func (s *Server) guardAPI(policy RouteAuthPolicy, next http.HandlerFunc) http.Ha
 		}
 
 		isImport := r.URL.Path == "/api/workspaces/import"
-		maxBytes := int64(maxJSONRequestBytes)
-		if isImport {
-			maxBytes = int64(maxImportRequestBytes)
-		}
-		if r.Body != nil {
+		maxBytes := s.effectiveMaxRequestBytes(isImport)
+		if r.Body != nil && maxBytes > 0 {
 			r.Body = http.MaxBytesReader(w, r.Body, maxBytes)
 		}
 
@@ -863,6 +903,7 @@ type UIPolicy struct {
 	AllowMembersVisibility    *bool `json:"allowMembersVisibility,omitempty"`
 	AllowPublicVisibility     *bool `json:"allowPublicVisibility,omitempty"`
 	AllowManualGitCredentials *bool `json:"allowManualGitCredentials,omitempty"`
+	AllowGitHubSnapshot       *bool `json:"allowGitHubSnapshot,omitempty"`
 }
 
 // StatusResponse exposes only UI-visible engine, environment catalog, and session capabilities without
@@ -1018,6 +1059,10 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 	}
 	if p.CanPersist && s.vcsEngine != nil && s.vcsBroker != nil {
 		st.GitAmbientEnabled = s.vcsBroker.AllowAmbient()
+	}
+	if p.CanExecute && !s.canOpenGitHubSnapshot(p) {
+		f := false
+		st.Policy = &UIPolicy{AllowGitHubSnapshot: &f}
 	}
 	if s.statusDecorator != nil {
 		s.statusDecorator(r, p, &st)
@@ -1270,12 +1315,41 @@ func writeDispatchOrMutateError(w http.ResponseWriter, r *http.Request, err erro
 	writeError(w, http.StatusBadRequest, err.Error())
 }
 
-func mergePlaygroundOverlaySources(base, overlay map[string]string, allowOverlay bool) (map[string]string, error) {
+func (s *Server) effectiveWorkspaceLimits() (maxFiles int, maxBytes int64) {
+	if s != nil && s.store != nil {
+		if limiter, ok := s.store.(interface{ WorkspaceLimits() (int, int64) }); ok {
+			return limiter.WorkspaceLimits()
+		}
+	}
+	return maxZipEntries, maxZipTotalBytes
+}
+
+func (s *Server) effectiveMaxRequestBytes(isImport bool) int64 {
+	_, wsMaxBytes := s.effectiveWorkspaceLimits()
+	if wsMaxBytes < 0 {
+		return -1
+	}
+	base := int64(maxJSONRequestBytes)
+	if isImport {
+		base = int64(maxImportRequestBytes)
+	}
+	if wLim := prover.GetMaxWorkerRequestBytes(); wLim < 0 {
+		return -1
+	} else if wLim > base {
+		base = wLim
+	}
+	if scaled := wsMaxBytes + (8 << 20); scaled > base {
+		base = scaled
+	}
+	return base
+}
+
+func mergePlaygroundOverlaySources(base, overlay map[string]string, allowOverlay bool, maxFiles int, maxBytes int64) (map[string]string, error) {
 	if !allowOverlay || len(overlay) == 0 {
 		return base, nil
 	}
-	if len(overlay) > maxZipEntries {
-		return nil, fmt.Errorf("%w: too many workspaceFiles entries (max %d)", ErrWorkspaceSizeLimit, maxZipEntries)
+	if maxFiles > 0 && len(overlay) > maxFiles {
+		return nil, fmt.Errorf("%w: too many workspaceFiles entries (max %d)", ErrWorkspaceSizeLimit, maxFiles)
 	}
 	merged := make(map[string]string, len(base)+len(overlay))
 	for k, v := range base {
@@ -1289,8 +1363,8 @@ func mergePlaygroundOverlaySources(base, overlay map[string]string, allowOverlay
 		}
 		clean := prover.StripEmbeddedLayout(normPath, src)
 		overlayBytes += int64(len(clean))
-		if overlayBytes > maxZipTotalBytes {
-			return nil, fmt.Errorf("%w: workspaceFiles overlay exceeds 32 MiB limit", ErrWorkspaceSizeLimit)
+		if maxBytes > 0 && overlayBytes > maxBytes {
+			return nil, fmt.Errorf("%w: workspaceFiles overlay exceeds %s limit", ErrWorkspaceSizeLimit, formatByteLimitLabel(maxBytes))
 		}
 		merged[normPath] = clean
 	}
@@ -1410,7 +1484,64 @@ func (s *Server) tryReadLiveL2Forest(ctx context.Context, wsID, metaEnvID, normP
 	return &forest, true
 }
 
+func (s *Server) lookupMemoryForestCache(cacheKey string) *prover.ProofForest {
+	if s == nil || !s.useCache || cacheKey == "" {
+		return nil
+	}
+	if s.immutableCache != nil {
+		if cached := s.immutableCache.Get(cacheKey); cached != nil {
+			return cached
+		}
+	}
+	if s.cache != nil {
+		if cached := s.cache.Get(cacheKey); cached != nil {
+			return cached
+		}
+	}
+	return nil
+}
+
+func (s *Server) storeMemoryForestCache(cacheKey string, forest *prover.ProofForest, immutable bool) {
+	if s == nil || !s.useCache || cacheKey == "" || forest == nil {
+		return
+	}
+	if immutable && s.immutableCache != nil {
+		s.immutableCache.Put(cacheKey, forest)
+		return
+	}
+	if s.cache != nil {
+		s.cache.Put(cacheKey, forest)
+	}
+}
+
+func (s *Server) storeMemoryForestCacheJSON(cacheKey string, rawJSON []byte, immutable bool) {
+	if s == nil || !s.useCache || cacheKey == "" || len(rawJSON) == 0 {
+		return
+	}
+	if immutable && s.immutableCache != nil {
+		s.immutableCache.PutJSON(cacheKey, rawJSON)
+		return
+	}
+	if s.cache != nil {
+		s.cache.PutJSON(cacheKey, rawJSON)
+	}
+}
+
+func cloneForestPayload(rawJSON []byte, fallback *prover.ProofForest) *prover.ProofForest {
+	if len(rawJSON) > 0 {
+		var cp prover.ProofForest
+		if json.Unmarshal(rawJSON, &cp) == nil {
+			return &cp
+		}
+	}
+	return fallback
+}
+
 func (s *Server) elaborateSource(ctx context.Context, meta prover.DispatchContext, filename, source string, workspaceFiles map[string]string) (*prover.ProofForest, prover.EnvironmentInfo, bool, error) {
+	return s.elaborateSourceWithHint(ctx, meta, filename, source, workspaceFiles, false)
+}
+
+func (s *Server) elaborateSourceWithHint(ctx context.Context, meta prover.DispatchContext, filename, source string, workspaceFiles map[string]string, immutableHint bool) (*prover.ProofForest, prover.EnvironmentInfo, bool, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -1456,51 +1587,147 @@ func (s *Server) elaborateSource(ctx context.Context, meta prover.DispatchContex
 		return finalize(f, env), env, false, nil
 	}
 
+	runDirect := func(runCtx context.Context, storeInCache bool, immutable bool, cacheKey string) (*prover.ProofForest, prover.EnvironmentInfo, bool, error) {
+		release, qErr := s.queue.Acquire(runCtx, meta.ActorKey)
+		if qErr != nil {
+			return nil, env, false, qErr
+		}
+		forest, execErr := ad.Elaborate(runCtx, meta, prover.ElaborateInput{
+			AffinityKey: meta.WorkspaceID,
+			Filename:    filename,
+			Source:      clean,
+			Files:       workspaceFiles,
+		})
+		release(execErr)
+		if execErr != nil {
+			if errors.Is(execErr, context.Canceled) || errors.Is(execErr, context.DeadlineExceeded) || prover.IsDispatchRejection(execErr) {
+				return nil, env, false, execErr
+			}
+			engMode := env.EngineMode
+			if engMode == "" || errors.Is(execErr, prover.ErrToolchainNotFound) {
+				engMode = "no-kernel"
+			}
+			return finalize(&prover.ProofForest{
+				EngineMode: engMode,
+				Diagnostics: []prover.Diagnostic{{
+					Line:     1,
+					Column:   1,
+					Severity: "error",
+					Message:  execErr.Error(),
+				}},
+			}, env), env, false, nil
+		}
+		out := finalize(forest, env)
+		if storeInCache && cacheKey != "" {
+			s.storeMemoryForestCache(cacheKey, out, immutable)
+		}
+		return out, env, true, nil
+	}
+
 	cacheKey := ""
-	if s.useCache && s.cache != nil && env.Available && env.ExecutionPolicy != prover.PolicyUnrestricted {
+	if s.useCache && (s.cache != nil || s.immutableCache != nil) && env.Available && env.ExecutionPolicy != prover.PolicyUnrestricted {
 		cacheKey = prover.BuildWorkspaceForestCacheKey(env.ID+":"+env.EngineMode+":"+env.EngineVersion, filename, clean, workspaceFiles)
-		if cached := s.cache.Get(cacheKey); cached != nil {
+		if cached := s.lookupMemoryForestCache(cacheKey); cached != nil {
 			return cached, env, true, nil
 		}
 	}
 
-	release, qErr := s.queue.Acquire(ctx, meta.ActorKey)
-	if qErr != nil {
-		return nil, env, false, qErr
+	if cacheKey == "" || s.elabFlights == nil {
+		return runDirect(ctx, cacheKey != "", immutableHint, cacheKey)
 	}
 
-	forest, execErr := ad.Elaborate(ctx, meta, prover.ElaborateInput{
-		AffinityKey: meta.WorkspaceID,
-		Filename:    filename,
-		Source:      clean,
-		Files:       workspaceFiles,
-	})
-	release(execErr)
-
-	if execErr != nil {
-		if errors.Is(execErr, context.Canceled) || errors.Is(execErr, context.DeadlineExceeded) || prover.IsDispatchRejection(execErr) {
-			return nil, env, false, execErr
+	// Coalesce concurrent cold-cache elaborations for identical content-addressed `proof-only` keys across users.
+	s.elabFlightMu.Lock()
+	if cached := s.lookupMemoryForestCache(cacheKey); cached != nil {
+		s.elabFlightMu.Unlock()
+		return cached, env, true, nil
+	}
+	fl, joined := s.elabFlights[cacheKey]
+	if joined && fl.canceled {
+		delete(s.elabFlights, cacheKey)
+		joined = false
+	}
+	if joined {
+		fl.waiters++
+		if immutableHint {
+			fl.immutable = true
 		}
-		engMode := env.EngineMode
-		if engMode == "" || errors.Is(execErr, prover.ErrToolchainNotFound) {
-			engMode = "no-kernel"
+		s.elabFlightMu.Unlock()
+	} else {
+		flightCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
+		fl = &elabFlight{
+			done:      make(chan struct{}),
+			waiters:   1,
+			immutable: immutableHint,
+			cancel:    cancel,
 		}
-		return finalize(&prover.ProofForest{
-			EngineMode: engMode,
-			Diagnostics: []prover.Diagnostic{{
-				Line:     1,
-				Column:   1,
-				Severity: "error",
-				Message:  execErr.Error(),
-			}},
-		}, env), env, false, nil
+		s.elabFlights[cacheKey] = fl
+		s.elabFlightMu.Unlock()
+
+		go func() {
+			defer func() {
+				s.elabFlightMu.Lock()
+				if s.elabFlights[cacheKey] == fl {
+					delete(s.elabFlights, cacheKey)
+				}
+				s.elabFlightMu.Unlock()
+				cancel()
+				close(fl.done)
+			}()
+			forest, resEnv, cacheable, execErr := runDirect(flightCtx, false, false, cacheKey)
+			if execErr != nil {
+				fl.err = execErr
+				fl.env = resEnv
+				if errors.Is(execErr, ErrActorCooldown) || errors.Is(execErr, ErrActorQueueLimit) {
+					fl.retryIndividually = true
+				}
+				return
+			}
+			s.elabFlightMu.Lock()
+			useImmutable := fl.immutable
+			s.elabFlightMu.Unlock()
+			if forest != nil {
+				if raw, mErr := json.Marshal(forest); mErr == nil {
+					fl.rawJSON = raw
+					if cacheable {
+						s.storeMemoryForestCacheJSON(cacheKey, raw, useImmutable)
+					}
+				} else if cacheable {
+					s.storeMemoryForestCache(cacheKey, forest, useImmutable)
+				}
+			}
+			fl.forest = forest
+			fl.env = resEnv
+			fl.cacheable = cacheable
+		}()
 	}
 
-	out := finalize(forest, env)
-	if cacheKey != "" {
-		s.cache.Put(cacheKey, out)
+	select {
+	case <-fl.done:
+		if fl.err != nil {
+			if joined && (fl.retryIndividually || errors.Is(fl.err, context.Canceled)) && ctx.Err() == nil {
+				return runDirect(ctx, true, immutableHint, cacheKey)
+			}
+			return nil, fl.env, false, fl.err
+		}
+		return cloneForestPayload(fl.rawJSON, fl.forest), fl.env, fl.cacheable, nil
+	case <-ctx.Done():
+		var cancelFn context.CancelFunc
+		s.elabFlightMu.Lock()
+		fl.waiters--
+		if fl.waiters <= 0 && !fl.canceled {
+			fl.canceled = true
+			if s.elabFlights[cacheKey] == fl {
+				delete(s.elabFlights, cacheKey)
+			}
+			cancelFn = fl.cancel
+		}
+		s.elabFlightMu.Unlock()
+		if cancelFn != nil {
+			cancelFn()
+		}
+		return nil, env, false, ctx.Err()
 	}
-	return out, env, true, nil
 }
 
 func (s *Server) mutateSource(ctx context.Context, meta prover.DispatchContext, req prover.MutateRequest, workspaceFiles map[string]string) (*prover.MutateResponse, prover.EnvironmentInfo, error) {
@@ -1604,7 +1831,8 @@ func (s *Server) handleElaborate(w http.ResponseWriter, r *http.Request) {
 		wsFiles = s.readDiskSources(r.Context(), wsID)
 		isOwnerWritable = CanWriteWorkspace(meta, p)
 	}
-	mergedFiles, mErr := mergePlaygroundOverlaySources(wsFiles, req.WorkspaceFiles, !isOwnerWritable)
+	maxFiles, maxBytes := s.effectiveWorkspaceLimits()
+	mergedFiles, mErr := mergePlaygroundOverlaySources(wsFiles, req.WorkspaceFiles, !isOwnerWritable, maxFiles, maxBytes)
 	if mErr != nil {
 		writeStoreError(w, mErr)
 		return
@@ -1626,7 +1854,8 @@ func (s *Server) handleElaborate(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	forest, resolvedEnv, cacheable, err := s.elaborateSource(r.Context(), s.dispatchContext(r, wsID, envID), req.Filename, req.Source, mergedFiles)
+	isImmutableSnapshot := matchesPersistedDisk || s.isKnownImmutableSnapshotFiles(req.Filename, cleanReqSrc, mergedFiles)
+	forest, resolvedEnv, cacheable, err := s.elaborateSourceWithHint(r.Context(), s.dispatchContext(r, wsID, envID), req.Filename, req.Source, mergedFiles, isImmutableSnapshot)
 	if err != nil {
 		writeDispatchOrMutateError(w, r, err)
 		return
@@ -1672,7 +1901,8 @@ func (s *Server) handleMutate(w http.ResponseWriter, r *http.Request) {
 	} else if normPath, nErr := prover.NormalizeSourceWorkspacePath(req.Filename); nErr == nil {
 		req.Filename = normPath
 	}
-	mergedFiles, mErr := mergePlaygroundOverlaySources(wsFiles, req.WorkspaceFiles, !shouldPersist)
+	maxFiles, maxBytes := s.effectiveWorkspaceLimits()
+	mergedFiles, mErr := mergePlaygroundOverlaySources(wsFiles, req.WorkspaceFiles, !shouldPersist, maxFiles, maxBytes)
 	if mErr != nil {
 		writeStoreError(w, mErr)
 		return
@@ -1808,7 +2038,7 @@ func (s *Server) elaborateSnapshotFile(r *http.Request, snap *WorkspaceSnapshot,
 		}
 	}
 
-	forest, resolvedEnv, cacheable, err := s.elaborateSource(r.Context(), s.dispatchContext(r, snap.ID, snap.EnvironmentID), targetEntry.Path, targetEntry.Source, wsMap)
+	forest, resolvedEnv, cacheable, err := s.elaborateSourceWithHint(r.Context(), s.dispatchContext(r, snap.ID, snap.EnvironmentID), targetEntry.Path, targetEntry.Source, wsMap, true)
 	if err != nil {
 		if !errors.Is(err, context.Canceled) && recordSkipped {
 			snap.ElaborationSkipped = err.Error()
@@ -1852,7 +2082,7 @@ func (s *Server) warmPublicWorkspaceCacheSync(ctx context.Context, actorKey stri
 			WorkspaceID:   snap.ID,
 			EnvironmentID: snap.EnvironmentID,
 		}
-		forest, resolvedEnv, cacheable, err := s.elaborateSource(reqCtx, dMeta, f.Path, f.Source, wsMap)
+		forest, resolvedEnv, cacheable, err := s.elaborateSourceWithHint(reqCtx, dMeta, f.Path, f.Source, wsMap, true)
 		if err == nil && cacheable && forest != nil {
 			s.stageL2Forest(snap.ID, snap.EnvironmentID, f.Path, cleanSrc, wsMap, resolvedEnv, forest)
 		}
@@ -2291,19 +2521,32 @@ func (s *Server) handleDeleteWorkspaceEntry(w http.ResponseWriter, r *http.Reque
 	writeJSON(w, http.StatusOK, snap)
 }
 
-func readBoundedStream(w http.ResponseWriter, reader io.Reader, badMsg string) ([]byte, bool) {
-	data, err := io.ReadAll(io.LimitReader(reader, maxZipTotalBytes+1))
+func readBoundedStream(w http.ResponseWriter, reader io.Reader, maxBytes int64, badMsg string) ([]byte, bool) {
+	if maxBytes == 0 {
+		maxBytes = maxZipTotalBytes
+	}
+	var data []byte
+	var err error
+	if maxBytes > 0 {
+		data, err = io.ReadAll(io.LimitReader(reader, maxBytes+1))
+	} else {
+		data, err = io.ReadAll(reader)
+	}
 	if err != nil {
 		var maxErr *http.MaxBytesError
 		if errors.As(err, &maxErr) {
-			writeError(w, http.StatusRequestEntityTooLarge, "upload archive exceeds 32 MiB limit")
+			limLabel := "configured"
+			if maxBytes > 0 {
+				limLabel = formatByteLimitLabel(maxBytes)
+			}
+			writeError(w, http.StatusRequestEntityTooLarge, fmt.Sprintf("upload archive exceeds %s limit", limLabel))
 			return nil, false
 		}
 		writeError(w, http.StatusBadRequest, badMsg)
 		return nil, false
 	}
-	if len(data) > maxZipTotalBytes {
-		writeError(w, http.StatusRequestEntityTooLarge, "upload archive exceeds 32 MiB limit")
+	if maxBytes > 0 && int64(len(data)) > maxBytes {
+		writeError(w, http.StatusRequestEntityTooLarge, fmt.Sprintf("upload archive exceeds %s limit", formatByteLimitLabel(maxBytes)))
 		return nil, false
 	}
 	return data, true
@@ -2370,11 +2613,12 @@ func (s *Server) handleImportWorkspace(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if strings.HasPrefix(ct, "application/zip") || strings.HasPrefix(ct, "application/octet-stream") {
-		zipBytes, ok := readBoundedStream(w, r.Body, "failed to read zip stream")
+		maxFiles, maxBytes := s.effectiveWorkspaceLimits()
+		zipBytes, ok := readBoundedStream(w, r.Body, maxBytes, "failed to read zip stream")
 		if !ok {
 			return
 		}
-		suggestedTitle, entries, err := ParseZipArchive(zipBytes)
+		suggestedTitle, entries, err := ParseZipArchiveWithLimits(zipBytes, maxFiles, maxBytes)
 		if err != nil {
 			writeStoreError(w, err)
 			return

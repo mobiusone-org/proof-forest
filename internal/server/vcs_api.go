@@ -13,18 +13,22 @@ import (
 )
 
 // VCSConfig configures Git execution, SSRF protections, and the 4-tier credential vault on `Server`.
+// For `MaxGitWorkspaceBytes`, `MaxGitProofSourceBytes`, and `MaxGitProofFiles`, `0` selects defaults,
+// a positive value sets an explicit cap, and `< 0` disables the cap (unlimited).
 type VCSConfig struct {
-	Vault                vcs.Vault
-	SecretsDir           string
-	MasterKeyRaw         string
-	AllowedGitHostsCSV   string
-	RestrictGitHostsCSV  string
-	AllowPrivateNetworks bool
-	AllowInsecureHTTP    bool
-	AllowFileProtocol    bool // Strictly for isolated local bare-repo tests
-	AllowAmbient         *bool
-	MaxGitWorkspaceBytes int64
-	SharedRules          []vcs.SharedCredentialRule
+	Vault                  vcs.Vault
+	SecretsDir             string
+	MasterKeyRaw           string
+	AllowedGitHostsCSV     string
+	RestrictGitHostsCSV    string
+	AllowPrivateNetworks   bool
+	AllowInsecureHTTP      bool
+	AllowFileProtocol      bool // Strictly for isolated local bare-repo tests
+	AllowAmbient           *bool
+	MaxGitWorkspaceBytes   int64
+	MaxGitProofSourceBytes int64
+	MaxGitProofFiles       int
+	SharedRules            []vcs.SharedCredentialRule
 }
 
 // WithVCSConfig customizes the server's Git / VCS engine and credential broker.
@@ -74,8 +78,21 @@ func initServerVCS(workspacesDir string, authMode string, readOnlyDisk bool, opt
 	}
 
 	engine := vcs.NewEngine(guard, allowAmbient, prover.SupportedExtensions())
-	if cfg.MaxGitWorkspaceBytes > 0 {
+	if cfg.MaxGitWorkspaceBytes != 0 {
 		engine.MaxWorkspaceBytes = cfg.MaxGitWorkspaceBytes
+	}
+	if cfg.MaxGitProofSourceBytes != 0 {
+		engine.MaxProofSourceBytes = cfg.MaxGitProofSourceBytes
+		if cfg.MaxGitWorkspaceBytes == 0 {
+			if cfg.MaxGitProofSourceBytes < 0 {
+				engine.MaxWorkspaceBytes = -1
+			} else if cfg.MaxGitProofSourceBytes*2 > engine.MaxWorkspaceBytes {
+				engine.MaxWorkspaceBytes = cfg.MaxGitProofSourceBytes * 2
+			}
+		}
+	}
+	if cfg.MaxGitProofFiles != 0 {
+		engine.MaxProofFiles = cfg.MaxGitProofFiles
 	}
 
 	vaultDir := strings.TrimSpace(cfg.SecretsDir)

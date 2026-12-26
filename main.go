@@ -59,6 +59,20 @@ func checkRemovedEnvVars() error {
 	return nil
 }
 
+func mustParseOptionalLimitEnv(name string, scale int64) (int64, bool) {
+	val, unlim, set, err := prover.ParseOptionalLimitEnv(name)
+	if err != nil {
+		log.Fatalf("invalid %s configuration: %v", name, err)
+	}
+	if !set {
+		return 0, false
+	}
+	if unlim {
+		return -1, true
+	}
+	return int64(val) * scale, true
+}
+
 func resolveConfiguredWorkerURLs(workersCSV, legacyLeanWorkerCSV string) string {
 	if urls := prover.ParseWorkerURLList(workersCSV); len(urls) > 0 {
 		return strings.Join(urls, ",")
@@ -78,6 +92,7 @@ func main() {
 	authLogoutURLFlag := flag.String("auth-logout-url", "", "Optional sign-out navigation URL in proxy mode (e.g. /oauth2/sign_out, or set PROOF_FOREST_AUTH_LOGOUT_URL)")
 	uiExtensionURLFlag := flag.String("ui-extension-url", "", "Optional same-origin UI extension ES module path, e.g. /ext/integration.js (or set PROOF_FOREST_UI_EXTENSION_URL)")
 	allowPublicPlayground := flag.Bool("allow-public-playground", false, "Allow unauthenticated stateless playground access in proxy mode (or set PROOF_FOREST_ALLOW_PUBLIC_PLAYGROUND=1)")
+	allowPublicGitHubFlag := flag.String("allow-public-github", "", "Allow unauthenticated external GitHub repository snapshots (?gh=owner/repo): true|false (default false in proxy mode, true in public mode; or set PROOF_FOREST_ALLOW_PUBLIC_GITHUB)")
 	allowPublicListingFlag := flag.String("allow-public-listing", "", "Allow server-wide public workspace listing in shared auth modes (true|false, default true, or set PROOF_FOREST_ALLOW_PUBLIC_LISTING)")
 	allowUnrestrictedWorkers := flag.Bool("allow-unrestricted-workers", false, "Allow isolated unrestricted prover workers (e.g. Mathlib, Rocq) in self-hosted proxy or local mode (or set PROOF_FOREST_ALLOW_UNRESTRICTED_WORKERS=1)")
 	allowInsecureNone := flag.Bool("allow-insecure-none", false, "Explicitly permit AUTH_MODE=none on non-loopback hosts (or set PROOF_FOREST_ALLOW_INSECURE_NONE=1)")
@@ -103,6 +118,9 @@ func main() {
 		firstNonEmpty(*workersFlag, "PROOF_FOREST_WORKERS"),
 		firstNonEmpty(*workerURL, "LEAN_WORKER_URL"),
 	)
+	if err := prover.ConfigureWorkerRequestLimitFromEnv(); err != nil {
+		log.Fatalf("invalid worker request limit configuration: %v", err)
+	}
 	lean.ConfigureWorkerFromEnv(*extractorBin, 0)
 
 	rawMode := firstNonEmpty(*leanModeFlag, "PROOF_FOREST_LEAN_MODE")
@@ -177,6 +195,12 @@ func main() {
 	if maxPub := prover.EnvPositiveInt("PROOF_FOREST_MAX_PUBLIC_LISTED"); maxPub > 0 {
 		storeCfg.MaxPublicListed = maxPub
 	}
+	if maxFiles, ok := mustParseOptionalLimitEnv("PROOF_FOREST_MAX_WORKSPACE_FILES", 1); ok {
+		storeCfg.MaxFilesPerWorkspace = int(maxFiles)
+	}
+	if maxBytes, ok := mustParseOptionalLimitEnv("PROOF_FOREST_MAX_WORKSPACE_MB", 1<<20); ok {
+		storeCfg.MaxWorkspaceBytes = maxBytes
+	}
 	if allowPub, pubErr := parseOptionalBool(firstNonEmpty(*allowPublicListingFlag, "PROOF_FOREST_ALLOW_PUBLIC_LISTING")); pubErr != nil {
 		log.Fatalf("invalid PROOF_FOREST_ALLOW_PUBLIC_LISTING / -allow-public-listing: %v", pubErr)
 	} else {
@@ -204,12 +228,17 @@ func main() {
 		RestrictGitHostsCSV: firstNonEmpty(*gitRestrictHostsFlag, "PROOF_FOREST_GIT_RESTRICT_HOSTS"),
 		SharedRules:         sharedGitRules,
 	}
-	if maxGitMB := prover.EnvPositiveInt("PROOF_FOREST_MAX_GIT_WORKSPACE_MB"); maxGitMB > 0 {
-		vcsCfg.MaxGitWorkspaceBytes = int64(maxGitMB) << 20
+	if maxGitBytes, ok := mustParseOptionalLimitEnv("PROOF_FOREST_MAX_GIT_WORKSPACE_MB", 1<<20); ok {
+		vcsCfg.MaxGitWorkspaceBytes = maxGitBytes
 	}
 	if rawAmb := prover.EnvString("PROOF_FOREST_GIT_AMBIENT"); rawAmb != "" {
 		ambVal := prover.EnvBool("PROOF_FOREST_GIT_AMBIENT")
 		vcsCfg.AllowAmbient = &ambVal
+	}
+
+	allowPublicGitHub, ghPolErr := parseOptionalBool(firstNonEmpty(*allowPublicGitHubFlag, "PROOF_FOREST_ALLOW_PUBLIC_GITHUB"))
+	if ghPolErr != nil {
+		log.Fatalf("invalid PROOF_FOREST_ALLOW_PUBLIC_GITHUB / -allow-public-github: %v", ghPolErr)
 	}
 
 	serverOpts := []server.ServerOption{
@@ -218,6 +247,10 @@ func main() {
 		server.WithProverRegistry(reg),
 		server.WithQueueConfig(queueCfg),
 		server.WithVCSConfig(vcsCfg),
+		server.WithGitHubConfig(server.GitHubConfig{
+			Token:                prover.EnvString("PROOF_FOREST_GITHUB_TOKEN"),
+			AllowUnauthenticated: allowPublicGitHub,
+		}),
 		server.WithUIExtensionURL(uiExtensionURL),
 	}
 	if rawFlush := strings.TrimSpace(*cacheFlushFlag); rawFlush != "" {

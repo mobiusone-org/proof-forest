@@ -223,10 +223,10 @@ func (*gitlabForgeDriver) FetchUserIdentity(ctx context.Context, host, token str
 
 type genericForgeDriver struct{}
 
-func (*genericForgeDriver) ID() ForgeKind                                       { return ForgeGeneric }
-func (*genericForgeDriver) HTTPSGitUsername() string                            { return "oauth2" }
-func (*genericForgeDriver) ChangeRequestLabel() string                          { return "" }
-func (*genericForgeDriver) BuildChangeRequestURL(_, _, _ string) string         { return "" }
+func (*genericForgeDriver) ID() ForgeKind                               { return ForgeGeneric }
+func (*genericForgeDriver) HTTPSGitUsername() string                    { return "oauth2" }
+func (*genericForgeDriver) ChangeRequestLabel() string                  { return "" }
+func (*genericForgeDriver) BuildChangeRequestURL(_, _, _ string) string { return "" }
 func (*genericForgeDriver) FetchUserIdentity(_ context.Context, _, _ string, _ *NetGuard) (*GitIdentity, error) {
 	return nil, nil
 }

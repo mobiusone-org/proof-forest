@@ -24,15 +24,15 @@ import (
 )
 
 const (
-	defaultGitHubArchiveBaseURL   = "https://codeload.github.com"
-	defaultGitHubRefCacheTTL      = 2 * time.Minute
-	defaultGitHubCommitCacheTTL   = 30 * time.Minute
-	defaultGitHubArchiveMaxItems  = 32
-	defaultGitHubArchiveMaxBytes  = 64 << 20 // 64 MiB compressed archive cache budget
-	defaultGitHubDownloadMinCap   = 64 << 20 // Allow downloading >=64 MiB raw archive before subdir filtering
-	defaultGitHubKnownDigestsMax  = 1024
-	maxGitHubMetaFileBytes        = 64 << 10 // 64 KiB cap for lakefile.toml / lakefile.lean inspection
-	defaultGitHubFetchTimeout     = 30 * time.Second
+	defaultGitHubArchiveBaseURL  = "https://codeload.github.com"
+	defaultGitHubRefCacheTTL     = 2 * time.Minute
+	defaultGitHubCommitCacheTTL  = 30 * time.Minute
+	defaultGitHubArchiveMaxItems = 32
+	defaultGitHubArchiveMaxBytes = 64 << 20 // 64 MiB compressed archive cache budget
+	defaultGitHubDownloadMinCap  = 64 << 20 // Allow downloading >=64 MiB raw archive before subdir filtering
+	defaultGitHubKnownDigestsMax = 1024
+	maxGitHubMetaFileBytes       = 64 << 10 // 64 KiB cap for lakefile.toml / lakefile.lean inspection
+	defaultGitHubFetchTimeout    = 30 * time.Second
 )
 
 var (
@@ -139,6 +139,7 @@ func validateGitHubRef(raw string) (string, error) {
 //   - `https://github.com/owner/repo` (with or without `.git`)
 //   - `https://github.com/owner/repo/tree/<ref>/<optional-subdir>`
 //   - `https://github.com/owner/repo/blob/<ref>/<file-path>`
+//
 // Explicit `refOverride`, `dirOverride`, and `fileOverride` arguments take precedence when non-empty.
 func ParseGitHubRepoRequest(rawSpec, refOverride, dirOverride, fileOverride string) (GitHubRepoRequest, error) {
 	spec := strings.TrimSpace(rawSpec)
@@ -267,16 +268,16 @@ type archiveFetchFlight struct {
 type githubFetcher struct {
 	cfg GitHubConfig
 
-	mu             sync.Mutex
-	archiveLRU     *list.List
-	archiveByKey   map[string]*list.Element
-	curBytes       int64
-	flights        map[string]*archiveFetchFlight
+	mu           sync.Mutex
+	archiveLRU   *list.List
+	archiveByKey map[string]*list.Element
+	curBytes     int64
+	flights      map[string]*archiveFetchFlight
 
-	digestMu       sync.RWMutex
-	digestRing     [][32]byte
-	digestRingPos  int
-	knownDigests   map[[32]byte]int
+	digestMu      sync.RWMutex
+	digestRing    [][32]byte
+	digestRingPos int
+	knownDigests  map[[32]byte]int
 }
 
 func newGitHubFetcher(opt *GitHubConfig) *githubFetcher {

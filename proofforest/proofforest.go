@@ -323,16 +323,16 @@ var (
 	NewRemotePoolAdapter           = prover.NewRemotePoolAdapter
 	ValidateEnvironmentDisplayName = prover.ValidateEnvironmentDisplayName
 	RegisteredLanguages            = prover.RegisteredLanguages
-	LanguageByID                 = prover.LanguageByID
-	LanguageForFilename          = prover.LanguageForFilename
-	ComputeSourceHash            = prover.ComputeSourceHash
-	BuildWorkspaceForestCacheKey = prover.BuildWorkspaceForestCacheKey
-	StripCommentsForScan         = prover.StripCommentsForScan
-	NormalizeWorkspacePath       = prover.NormalizeWorkspacePath
-	NormalizeSourceWorkspacePath = prover.NormalizeSourceWorkspacePath
-	StripEmbeddedLayout          = prover.StripEmbeddedLayout
-	ExtractEmbeddedLayout        = prover.ExtractEmbeddedLayout
-	EmbedLayoutComment           = prover.EmbedLayoutComment
+	LanguageByID                   = prover.LanguageByID
+	LanguageForFilename            = prover.LanguageForFilename
+	ComputeSourceHash              = prover.ComputeSourceHash
+	BuildWorkspaceForestCacheKey   = prover.BuildWorkspaceForestCacheKey
+	StripCommentsForScan           = prover.StripCommentsForScan
+	NormalizeWorkspacePath         = prover.NormalizeWorkspacePath
+	NormalizeSourceWorkspacePath   = prover.NormalizeSourceWorkspacePath
+	StripEmbeddedLayout            = prover.StripEmbeddedLayout
+	ExtractEmbeddedLayout          = prover.ExtractEmbeddedLayout
+	EmbedLayoutComment             = prover.EmbedLayoutComment
 )
 
 var (

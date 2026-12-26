@@ -134,11 +134,11 @@ func TestGitHubSnapshotReadOnlyCrossUserCacheSingleflightAndFork(t *testing.T) {
 	const commitSHA = "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678"
 
 	archiveBytes := buildMockGitHubZip(t, "lean-logic-"+commitSHA, commitSHA, map[string]string{
-		"README.md":      "# Lean Logic Repo\n",
-		"lean-toolchain": "leanprover/lean4:v4.36.0\n",
-		"lakefile.toml":  "name = \"LeanLogic\"\nsrcDir = \"src\"\n",
-		"src/LeanLogic/Syntax.lean": "theorem syntax_ok : True := trivial\n",
-		"src/LeanLogic/Soundness.lean": "import LeanLogic.Syntax\n\ntheorem soundness_goal (P : Prop) (hp : P) : P := by\n  sorry\n",
+		"README.md":                                 "# Lean Logic Repo\n",
+		"lean-toolchain":                            "leanprover/lean4:v4.36.0\n",
+		"lakefile.toml":                             "name = \"LeanLogic\"\nsrcDir = \"src\"\n",
+		"src/LeanLogic/Syntax.lean":                 "theorem syntax_ok : True := trivial\n",
+		"src/LeanLogic/Soundness.lean":              "import LeanLogic.Syntax\n\ntheorem soundness_goal (P : Prop) (hp : P) : P := by\n  sorry\n",
 		"src/LeanLogic/Soundness.proof-forest.json": `{"version":1,"orientation":"topdown","notes":[{"id":"n1","body":"Author note","color":"mint","x":40,"y":60}]}`,
 	})
 
@@ -849,4 +849,3 @@ func TestGitHubSubdirConfigProofFileSelectionAndMathlibEnvironmentAutoSelect(t *
 			oldSnap.EnvironmentID, oldSnap.AutoEnvironmentReason)
 	}
 }
-

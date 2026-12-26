@@ -26,7 +26,7 @@ func TestGitWorkspaceAPISmokeAndAuthBoundary(t *testing.T) {
 	}
 
 	bareUpstream := filepath.Join(t.TempDir(), "smoke.git")
-	if out, gErr := exec.Command("git", "init", "--bare", bareUpstream).CombinedOutput(); gErr != nil {
+	if out, gErr := exec.Command("git", "init", "--bare", "--initial-branch=main", bareUpstream).CombinedOutput(); gErr != nil {
 		t.Fatalf("git init --bare: %v (%s)", gErr, string(out))
 	}
 	remoteURL := "file://" + bareUpstream

@@ -1952,7 +1952,7 @@ func TestWithEnvironmentPolicyPerPrincipalAuthorizationAndFallbacks(t *testing.T
 		if err := os.MkdirAll(seedDir, 0o755); err != nil {
 			t.Fatal(err)
 		}
-		if out, gErr := exec.Command("git", "init", "--bare", bareRepo).CombinedOutput(); gErr != nil {
+		if out, gErr := exec.Command("git", "init", "--bare", "--initial-branch=main", bareRepo).CombinedOutput(); gErr != nil {
 			t.Fatalf("git init --bare: %v (%s)", gErr, string(out))
 		}
 		if err := os.WriteFile(filepath.Join(seedDir, "lean-toolchain"), []byte("leanprover/lean4:v4.36.0\n"), 0o644); err != nil {
@@ -2086,7 +2086,7 @@ func TestWithEnvironmentPolicyPerPrincipalAuthorizationAndFallbacks(t *testing.T
 		t.Fatalf("expected downgraded owner save 200 OK, got %d: %s", recProfSaveDowngraded.Code, recProfSaveDowngraded.Body.String())
 	}
 	var saveDowngradedRes struct {
-		ElaborationSkipped string             `json:"elaborationSkipped"`
+		ElaborationSkipped string              `json:"elaborationSkipped"`
 		Forest             *prover.ProofForest `json:"forest"`
 	}
 	_ = json.Unmarshal(recProfSaveDowngraded.Body.Bytes(), &saveDowngradedRes)

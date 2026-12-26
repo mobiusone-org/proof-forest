@@ -115,7 +115,7 @@ func TestGitBasicCloneCommitAndSyncSmoke(t *testing.T) {
 	engine := NewEngine(&NetGuard{AllowFileProtocol: true}, false, []string{".lean"})
 
 	bareDir := filepath.Join(t.TempDir(), "upstream.git")
-	if out, err := exec.Command("git", "init", "--bare", bareDir).CombinedOutput(); err != nil {
+	if out, err := exec.Command("git", "init", "--bare", "--initial-branch=main", bareDir).CombinedOutput(); err != nil {
 		t.Fatalf("git init --bare: %v (%s)", err, string(out))
 	}
 	remoteURL := "file://" + bareDir
@@ -146,7 +146,7 @@ func TestGitBasicCloneCommitAndSyncSmoke(t *testing.T) {
 	// Verify Sync RemoteURL override updates existing origin and blocks cross-host credential mismatch,
 	// and Discard removes staged newly-added files cleanly.
 	bareDir2 := filepath.Join(t.TempDir(), "upstream2.git")
-	if out, err := exec.Command("git", "init", "--bare", bareDir2).CombinedOutput(); err != nil {
+	if out, err := exec.Command("git", "init", "--bare", "--initial-branch=main", bareDir2).CombinedOutput(); err != nil {
 		t.Fatalf("git init --bare 2: %v (%s)", err, string(out))
 	}
 	remoteURL2 := "file://" + bareDir2

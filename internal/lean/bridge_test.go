@@ -1191,4 +1191,39 @@ func TestMultiBranchLargeHeaderDAGIsolationDoesNotEOF(t *testing.T) {
 	}
 }
 
+func TestSubprocessLimitsDefaultByModeAndExtractorKind(t *testing.T) {
+	prevMode := GetLeanMode()
+	prevExt := getExtractorBinaryPath()
+	restoreLim := setSubprocessLimitsForTest(0, 0, 0, nil)
+	t.Cleanup(func() {
+		restoreLim()
+		SetExtractorBinaryPath(prevExt)
+		_ = SetLeanMode(prevMode)
+	})
 
+	SetExtractorBinaryPath("")
+	if err := SetLeanMode(LeanModeProofOnly); err != nil {
+		t.Fatal(err)
+	}
+	if lim := getSubprocessLimits(); lim.maxRSSBytes != defaultSubprocessMaxRSSBytes || lim.recycleRSSBytes != defaultSubprocessRecycleRSSByte {
+		t.Fatalf("expected proof-only defaults (%d / %d), got %+v", defaultSubprocessMaxRSSBytes, defaultSubprocessRecycleRSSByte, lim)
+	}
+
+	if err := SetLeanMode(LeanModeFull); err != nil {
+		t.Fatal(err)
+	}
+	if lim := getSubprocessLimits(); lim.maxRSSBytes != fullModeInterpretedSubprocessMaxRSS || lim.recycleRSSBytes != fullModeInterpretedSubprocessRecycle {
+		t.Fatalf("expected full interpreted `lean --run` defaults (%d / %d), got %+v", fullModeInterpretedSubprocessMaxRSS, fullModeInterpretedSubprocessRecycle, lim)
+	}
+
+	SetExtractorBinaryPath("/opt/lean/bin/proof-forest-extractor")
+	if lim := getSubprocessLimits(); lim.maxRSSBytes != defaultSubprocessMaxRSSBytes || lim.recycleRSSBytes != defaultSubprocessRecycleRSSByte {
+		t.Fatalf("expected precompiled full-mode extractor to retain %d / %d defaults, got %+v", defaultSubprocessMaxRSSBytes, defaultSubprocessRecycleRSSByte, lim)
+	}
+
+	SetSubprocessLimits(2048<<20, 1280<<20, 100)
+	SetExtractorBinaryPath("")
+	if lim := getSubprocessLimits(); lim.maxRSSBytes != 2048<<20 || lim.recycleRSSBytes != 1280<<20 || lim.maxRequests != 100 {
+		t.Fatalf("expected explicit SetSubprocessLimits override to take precedence, got %+v", lim)
+	}
+}

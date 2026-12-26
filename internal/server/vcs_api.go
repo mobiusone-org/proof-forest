@@ -515,7 +515,7 @@ func (s *Server) handleWorkspaceGitBranch(w http.ResponseWriter, r *http.Request
 	s.touchUserRecentWorkspace(r.Context(), p, snap.ID)
 	s.elaborateActiveSnapshot(r, snap)
 	if snap.Visibility == VisibilityPublic {
-		s.scheduleAsyncPublicWarmup(snap, p)
+		s.scheduleAsyncPublicWarmup(r, snap, p)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"workspace": snap,
@@ -664,7 +664,7 @@ func (s *Server) handleWorkspaceGitSync(w http.ResponseWriter, r *http.Request) 
 		s.forestWB.InvalidateWorkspace(wsID)
 		s.elaborateActiveSnapshot(r, snap)
 		if snap.Visibility == VisibilityPublic {
-			s.scheduleAsyncPublicWarmup(snap, p)
+			s.scheduleAsyncPublicWarmup(r, snap, p)
 		}
 	}
 	st = s.decorateGitStatusForPrincipal(r.Context(), wsID, p.UserID, true, st)
@@ -708,7 +708,7 @@ func (s *Server) handleWorkspaceGitDiscard(w http.ResponseWriter, r *http.Reques
 	s.touchUserRecentWorkspace(r.Context(), p, snap.ID)
 	s.elaborateActiveSnapshot(r, snap)
 	if snap.Visibility == VisibilityPublic {
-		s.scheduleAsyncPublicWarmup(snap, p)
+		s.scheduleAsyncPublicWarmup(r, snap, p)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"workspace": snap,

@@ -1272,14 +1272,12 @@ func (s *Server) matchEnvironmentForWorkspace(
 	}
 	langSpec := prover.LanguageForFilename(samplePath)
 	regSnap := s.registry.Snapshot(ctx)
-	defaultEnvID := strings.TrimSpace(regSnap.DefaultEnvID)
+	r := requestFromContext(ctx)
+	envs, defaultEnvID, _ := s.catalogForPrincipal(r, p, regSnap)
 
 	var selectable []prover.EnvironmentInfo
-	for _, env := range regSnap.Environments {
+	for _, env := range envs {
 		if !env.Available || env.Restricted || !strings.EqualFold(env.Language, langSpec.ID) {
-			continue
-		}
-		if !p.Authenticated && env.ExecutionPolicy == prover.PolicyUnrestricted {
 			continue
 		}
 		selectable = append(selectable, env)
@@ -1296,7 +1294,7 @@ func (s *Server) matchEnvironmentForWorkspace(
 			if defaultEnvID != "" && chosenID == defaultEnvID {
 				return chosenID, ""
 			}
-			if defaultEnvID == "" && len(regSnap.Environments) <= 1 {
+			if defaultEnvID == "" && len(selectable) <= 1 {
 				return chosenID, ""
 			}
 		}

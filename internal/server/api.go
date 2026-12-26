@@ -38,6 +38,21 @@ const (
 // (for example, attaching declarative `UIPolicy`, session badges, or environment restrictions).
 type StatusDecoratorFunc func(r *http.Request, p Principal, st *StatusResponse)
 
+// EnvironmentRestriction describes why a prover environment is not selectable or executable
+// for the current request principal. Returning nil from `EnvironmentPolicyFunc` permits the environment.
+type EnvironmentRestriction struct {
+	Badge   string // Optional UI badge (e.g. "SIGN IN", "RESTRICTED")
+	Message string // Human-readable reason shown in UI and skipped-elaboration notices
+	Err     error  // Optional error returned on explicit execution/selection (e.g. *APIError or ErrAuthRequired)
+}
+
+// EnvironmentPolicyFunc evaluates per-request prover environment access for `p` on `env`.
+// Returning nil permits `env`; returning a non-nil `*EnvironmentRestriction` marks `env` as
+// restricted in `/api/status`, excludes it from automatic environment selection, and rejects
+// explicit execution or workspace assignment with `Err` (defaulting to `ErrAuthRequired` when
+// `!p.Authenticated` or a `403` `*APIError`). `r` may be nil when evaluated outside an HTTP request.
+type EnvironmentPolicyFunc func(r *http.Request, p Principal, env prover.EnvironmentInfo) *EnvironmentRestriction
+
 // ServerOption customizes internal Server dependencies (`Store`, `StoreConfig`, `Authenticator`, `prover.Registry`, `vcs.Vault`, or `QueueConfig`).
 type ServerOption func(*serverBuildOptions)
 
@@ -56,6 +71,7 @@ type serverBuildOptions struct {
 	githubCfg            *GitHubConfig
 	uiExtensionURL       string
 	statusDecorator      StatusDecoratorFunc
+	environmentPolicy    EnvironmentPolicyFunc
 }
 
 // WithWorkspacesDir overrides the filesystem root directory used when constructing the default
@@ -124,6 +140,14 @@ func WithStatusDecorator(fn StatusDecoratorFunc) ServerOption {
 	return func(o *serverBuildOptions) { o.statusDecorator = fn }
 }
 
+// WithEnvironmentPolicy configures an optional per-request authorization policy for prover environments.
+// When unconfigured, `PolicyUnrestricted` environments require an authenticated principal (`!p.Authenticated`
+// -> `"SIGN IN"` / `ErrAuthRequired`); unauthenticated requests remain restricted from `PolicyUnrestricted`
+// environments even when a custom callback returns nil.
+func WithEnvironmentPolicy(fn EnvironmentPolicyFunc) ServerOption {
+	return func(o *serverBuildOptions) { o.environmentPolicy = fn }
+}
+
 // RouteAuthPolicy declares the coarse authorization class enforced on an `/api/*` route.
 type RouteAuthPolicy string
 
@@ -171,10 +195,11 @@ type Server struct {
 	elabFlights      map[string]*elabFlight
 	vcsEngine        *vcs.Engine
 	vcsBroker        *vcs.CredentialBroker
-	github           *githubFetcher
-	uiExtensionURL   string
-	statusDecorator  StatusDecoratorFunc
-	allowedHostsMu   sync.RWMutex
+	github            *githubFetcher
+	uiExtensionURL    string
+	statusDecorator   StatusDecoratorFunc
+	environmentPolicy EnvironmentPolicyFunc
+	allowedHostsMu    sync.RWMutex
 	allowedHosts     []string
 	registeredRoutes []apiRouteSpec
 	unauthReadMu     sync.Mutex
@@ -309,10 +334,11 @@ func NewWithWorkspaces(examplesFS fs.FS, workspacesDir string, opts ...ServerOpt
 		elabFlights:     make(map[string]*elabFlight),
 		vcsEngine:       vcsEngine,
 		vcsBroker:       vcsBroker,
-		github:          newGitHubFetcher(cfg.githubCfg),
-		uiExtensionURL:  uiExtURL,
-		statusDecorator: cfg.statusDecorator,
-		warmCtx:         warmCtx,
+		github:            newGitHubFetcher(cfg.githubCfg),
+		uiExtensionURL:    uiExtURL,
+		statusDecorator:   cfg.statusDecorator,
+		environmentPolicy: cfg.environmentPolicy,
+		warmCtx:           warmCtx,
 		warmCancel:      warmCancel,
 	}, nil
 }
@@ -561,13 +587,50 @@ func computeStaticAssetETags(webFS fs.FS) map[string]string {
 	return etags
 }
 
-type principalContextKey struct{}
+type (
+	principalContextKey struct{}
+	requestContextKey   struct{}
+)
 
 func principalFromContext(ctx context.Context) Principal {
-	if p, ok := ctx.Value(principalContextKey{}).(Principal); ok {
-		return p
+	if ctx != nil {
+		if p, ok := ctx.Value(principalContextKey{}).(Principal); ok {
+			return p
+		}
 	}
 	return localOwnerPrincipal()
+}
+
+func requestFromContext(ctx context.Context) *http.Request {
+	if ctx != nil {
+		if r, ok := ctx.Value(requestContextKey{}).(*http.Request); ok {
+			return r
+		}
+	}
+	return nil
+}
+
+func cloneRequestMetadata(r *http.Request) *http.Request {
+	if r == nil {
+		return nil
+	}
+	var uCopy *url.URL
+	if r.URL != nil {
+		cp := *r.URL
+		uCopy = &cp
+	}
+	return &http.Request{
+		Method:     r.Method,
+		URL:        uCopy,
+		Proto:      r.Proto,
+		ProtoMajor: r.ProtoMajor,
+		ProtoMinor: r.ProtoMinor,
+		Header:     r.Header.Clone(),
+		Host:       r.Host,
+		RemoteAddr: r.RemoteAddr,
+		RequestURI: r.RequestURI,
+		TLS:        r.TLS,
+	}
 }
 
 func (s *Server) writePersistenceDenied(w http.ResponseWriter, p Principal) {
@@ -755,7 +818,9 @@ func (s *Server) guardAPI(policy RouteAuthPolicy, next http.HandlerFunc) http.Ha
 			}
 		}
 
-		next(w, r.WithContext(context.WithValue(r.Context(), principalContextKey{}, p)))
+		reqWithCtx := r.WithContext(context.WithValue(r.Context(), principalContextKey{}, p))
+		reqWithCtx = reqWithCtx.WithContext(context.WithValue(reqWithCtx.Context(), requestContextKey{}, reqWithCtx))
+		next(w, reqWithCtx)
 	}
 }
 
@@ -963,59 +1028,7 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 	}
 	if p.CanExecute && s.registry != nil {
 		snap := s.registry.Snapshot(r.Context())
-		envs := snap.Environments
-		defaultEnvID := snap.DefaultEnvID
-		primaryMode := snap.PrimaryMode
-		isSelectableForPrincipal := func(env prover.EnvironmentInfo) bool {
-			return !env.Restricted && (p.Authenticated || env.ExecutionPolicy != prover.PolicyUnrestricted)
-		}
-		if !p.Authenticated {
-			decorated := make([]prover.EnvironmentInfo, 0, len(envs))
-			var defaultEnv *prover.EnvironmentInfo
-			for _, env := range envs {
-				cp := env
-				if cp.ExecutionPolicy == prover.PolicyUnrestricted {
-					cp.Restricted = true
-					if strings.TrimSpace(cp.RestrictionBadge) == "" {
-						cp.RestrictionBadge = "SIGN IN"
-					}
-					if strings.TrimSpace(cp.RestrictionMessage) == "" {
-						cp.RestrictionMessage = fmt.Sprintf("Sign in to use %s.", cp.QualifiedDisplayName())
-					}
-				}
-				decorated = append(decorated, cp)
-				if cp.ID == defaultEnvID && isSelectableForPrincipal(cp) {
-					matched := decorated[len(decorated)-1]
-					defaultEnv = &matched
-				}
-			}
-			envs = decorated
-			primaryMode = "no-kernel"
-			if defaultEnv != nil && defaultEnv.Available {
-				primaryMode = defaultEnv.EngineMode
-			} else {
-				if defaultEnv == nil {
-					defaultEnvID = ""
-				}
-				for _, env := range envs {
-					if env.Available && isSelectableForPrincipal(env) {
-						if defaultEnvID == "" {
-							defaultEnvID = env.ID
-						}
-						primaryMode = env.EngineMode
-						break
-					}
-				}
-				if defaultEnvID == "" {
-					for _, env := range envs {
-						if isSelectableForPrincipal(env) {
-							defaultEnvID = env.ID
-							break
-						}
-					}
-				}
-			}
-		}
+		envs, defaultEnvID, primaryMode := s.catalogForPrincipal(r, p, snap)
 		st.EngineMode = primaryMode
 		st.DefaultEnvironmentID = defaultEnvID
 		st.Environments = envs
@@ -1026,7 +1039,7 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 			return prover.PolicyProofOnly
 		}
 		for _, env := range envs {
-			if !isSelectableForPrincipal(env) {
+			if env.Restricted {
 				continue
 			}
 			if env.Language == "lean4" && env.Available {
@@ -1044,7 +1057,7 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		}
 		if st.LeanMode == "" && len(envs) > 0 {
 			for _, env := range envs {
-				if !isSelectableForPrincipal(env) {
+				if env.Restricted {
 					continue
 				}
 				if env.Language == "lean4" {
@@ -1371,32 +1384,197 @@ func mergePlaygroundOverlaySources(base, overlay map[string]string, allowOverlay
 	return merged, nil
 }
 
+type resolvedEnvironmentRestriction struct {
+	Badge           string
+	Message         string
+	Err             error
+	OverrideBadge   bool
+	OverrideMessage bool
+}
+
+func (s *Server) evaluateEnvironmentPolicy(r *http.Request, p Principal, env prover.EnvironmentInfo) *resolvedEnvironmentRestriction {
+	var raw *EnvironmentRestriction
+	fromCustom := false
+	if s != nil && s.environmentPolicy != nil {
+		raw = s.environmentPolicy(r, p, env)
+		fromCustom = raw != nil
+	}
+	if raw == nil && !p.Authenticated && env.ExecutionPolicy == prover.PolicyUnrestricted {
+		raw = &EnvironmentRestriction{
+			Badge:   "SIGN IN",
+			Message: fmt.Sprintf("Sign in to use %s.", env.QualifiedDisplayName()),
+			Err:     ErrAuthRequired,
+		}
+	}
+	if raw == nil && env.Restricted {
+		raw = &EnvironmentRestriction{
+			Badge:   env.RestrictionBadge,
+			Message: env.RestrictionMessage,
+		}
+	}
+	if raw == nil {
+		return nil
+	}
+
+	rawBadge := strings.TrimSpace(raw.Badge)
+	rawMsg := strings.TrimSpace(raw.Message)
+
+	msg := rawMsg
+	if msg == "" && raw.Err != nil && !errors.Is(raw.Err, ErrAuthRequired) {
+		msg = strings.TrimSpace(raw.Err.Error())
+	}
+	if msg == "" {
+		if !p.Authenticated {
+			msg = fmt.Sprintf("Sign in to use %s.", env.QualifiedDisplayName())
+		} else {
+			msg = fmt.Sprintf("%s is restricted for this session.", env.QualifiedDisplayName())
+		}
+	}
+
+	badge := rawBadge
+	if badge == "" {
+		if !p.Authenticated && (raw.Err == nil || errors.Is(raw.Err, ErrAuthRequired)) {
+			badge = "SIGN IN"
+		} else {
+			badge = "RESTRICTED"
+		}
+	}
+
+	err := raw.Err
+	if err == nil {
+		if !p.Authenticated {
+			err = ErrAuthRequired
+		} else {
+			err = &APIError{
+				Status:  http.StatusForbidden,
+				Code:    "environment_restricted",
+				Message: msg,
+			}
+		}
+	} else {
+		var apiErr *APIError
+		if errors.As(err, &apiErr) && apiErr != nil && strings.TrimSpace(apiErr.Message) == "" {
+			cpErr := *apiErr
+			cpErr.Message = msg
+			err = &cpErr
+		}
+	}
+
+	return &resolvedEnvironmentRestriction{
+		Badge:           badge,
+		Message:         msg,
+		Err:             err,
+		OverrideBadge:   fromCustom && rawBadge != "",
+		OverrideMessage: fromCustom && rawMsg != "",
+	}
+}
+
+// catalogForPrincipal evaluates per-principal environment restrictions at most once per environment
+// and computes the effective `defaultEnvID` and `primaryMode` among selectable environments.
+func (s *Server) catalogForPrincipal(r *http.Request, p Principal, snap prover.RegistrySnapshot) ([]prover.EnvironmentInfo, string, string) {
+	envs := snap.Environments
+	defaultEnvID := strings.TrimSpace(snap.DefaultEnvID)
+	primaryMode := snap.PrimaryMode
+
+	decorated := make([]prover.EnvironmentInfo, 0, len(envs))
+	anyRestricted := false
+	var defaultEnv *prover.EnvironmentInfo
+	for _, env := range envs {
+		cp := env
+		if res := s.evaluateEnvironmentPolicy(r, p, cp); res != nil {
+			cp.Restricted = true
+			if res.OverrideBadge || strings.TrimSpace(cp.RestrictionBadge) == "" {
+				cp.RestrictionBadge = res.Badge
+			}
+			if res.OverrideMessage || strings.TrimSpace(cp.RestrictionMessage) == "" {
+				cp.RestrictionMessage = res.Message
+			}
+		}
+		if cp.Restricted {
+			anyRestricted = true
+		}
+		decorated = append(decorated, cp)
+		if cp.ID == defaultEnvID && !cp.Restricted {
+			matched := decorated[len(decorated)-1]
+			defaultEnv = &matched
+		}
+	}
+	if !anyRestricted {
+		return envs, defaultEnvID, primaryMode
+	}
+
+	envs = decorated
+	primaryMode = "no-kernel"
+	if defaultEnv != nil && defaultEnv.Available {
+		primaryMode = defaultEnv.EngineMode
+		return envs, defaultEnvID, primaryMode
+	}
+	if defaultEnv == nil {
+		defaultEnvID = ""
+	}
+	for _, env := range envs {
+		if env.Available && !env.Restricted {
+			if defaultEnvID == "" {
+				defaultEnvID = env.ID
+			}
+			primaryMode = env.EngineMode
+			break
+		}
+	}
+	if defaultEnvID == "" {
+		for _, env := range envs {
+			if !env.Restricted {
+				defaultEnvID = env.ID
+				break
+			}
+		}
+	}
+	return envs, defaultEnvID, primaryMode
+}
+
+func (s *Server) checkExplicitEnvironmentID(ctx context.Context, r *http.Request, p Principal, envID string) *resolvedEnvironmentRestriction {
+	cleanID := strings.TrimSpace(envID)
+	if cleanID == "" || s == nil || s.registry == nil {
+		return nil
+	}
+	snap := s.registry.Snapshot(ctx)
+	for _, env := range snap.Environments {
+		if env.ID == cleanID {
+			return s.evaluateEnvironmentPolicy(r, p, env)
+		}
+	}
+	return nil
+}
+
 func (s *Server) resolveEnvironmentForPrincipal(ctx context.Context, requestedEnvID, filename string) (prover.Adapter, prover.EnvironmentInfo, error) {
 	p := principalFromContext(ctx)
+	r := requestFromContext(ctx)
 	cleanEnvID := strings.TrimSpace(requestedEnvID)
 	ad, env, err := s.registry.Resolve(ctx, cleanEnvID, filename)
 	if err != nil {
 		return nil, prover.EnvironmentInfo{}, err
 	}
-	if p.Authenticated || env.ExecutionPolicy != prover.PolicyUnrestricted {
+	res := s.evaluateEnvironmentPolicy(r, p, env)
+	if res == nil {
 		return ad, env, nil
 	}
-	if cleanEnvID != "" {
-		return nil, prover.EnvironmentInfo{}, ErrAuthRequired
+	if cleanEnvID != "" && env.ID == cleanEnvID {
+		return nil, prover.EnvironmentInfo{}, res.Err
 	}
-	// Anonymous public-playground fallback when the server's default environment is unrestricted:
-	// pick the first available proof-only environment supporting `filename`.
+	// Default-environment fallback when the server's global default environment (or extension match)
+	// is restricted for this principal: pick the first available selectable environment supporting `filename`.
 	spec := prover.LanguageForFilename(filename)
 	snap := s.registry.Snapshot(ctx)
 	for _, cand := range snap.Environments {
-		if !cand.Available || cand.ExecutionPolicy == prover.PolicyUnrestricted {
+		if !cand.Available || cand.Language != spec.ID {
 			continue
 		}
-		if cand.Language == spec.ID {
-			return s.registry.Resolve(ctx, cand.ID, filename)
+		if s.evaluateEnvironmentPolicy(r, p, cand) != nil {
+			continue
 		}
+		return s.registry.Resolve(ctx, cand.ID, filename)
 	}
-	return nil, prover.EnvironmentInfo{}, ErrAuthRequired
+	return nil, prover.EnvironmentInfo{}, res.Err
 }
 
 func finalizeElaboratedForest(filename, clean, sourceHash string, spec prover.LanguageSpec, env prover.EnvironmentInfo, forest *prover.ProofForest) *prover.ProofForest {
@@ -1559,7 +1737,7 @@ func (s *Server) elaborateSourceWithHint(ctx context.Context, meta prover.Dispat
 
 	ad, env, rErr := s.resolveEnvironmentForPrincipal(ctx, meta.EnvironmentID, filename)
 	if rErr != nil {
-		if errors.Is(rErr, ErrAuthRequired) {
+		if !errors.Is(rErr, prover.ErrEnvironmentNotFound) {
 			return nil, prover.EnvironmentInfo{}, false, rErr
 		}
 		return finalize(&prover.ProofForest{
@@ -1951,7 +2129,7 @@ func (s *Server) handleMutate(w http.ResponseWriter, r *http.Request) {
 				s.stageL2Forest(wsID, savedSnap.EnvironmentID, req.Filename, diskSrc, postFiles, resolvedEnv, res.Forest)
 			}
 			if normVis, vErr := NormalizeVisibility(savedSnap.Visibility); vErr == nil && normVis == VisibilityPublic {
-				s.scheduleAsyncPublicWarmup(savedSnap, p)
+				s.scheduleAsyncPublicWarmup(r, savedSnap, p)
 			}
 		}
 	}
@@ -2092,7 +2270,7 @@ func (s *Server) warmPublicWorkspaceCacheSync(ctx context.Context, actorKey stri
 	}
 }
 
-func (s *Server) scheduleAsyncPublicWarmup(snap *WorkspaceSnapshot, p Principal) {
+func (s *Server) scheduleAsyncPublicWarmup(r *http.Request, snap *WorkspaceSnapshot, p Principal) {
 	if s == nil || snap == nil || !snap.CanWrite || snap.Visibility != VisibilityPublic || s.forestWB == nil || snap.OwnerID == OwnerSystem || len(snap.Files) <= 1 {
 		return
 	}
@@ -2104,6 +2282,7 @@ func (s *Server) scheduleAsyncPublicWarmup(snap *WorkspaceSnapshot, p Principal)
 	}
 	cp := cloneWorkspaceSnapshot(*snap)
 	cp.CanWrite = true
+	warmReq := cloneRequestMetadata(r)
 	s.warmWg.Add(1)
 	s.warmMu.Unlock()
 
@@ -2115,6 +2294,11 @@ func (s *Server) scheduleAsyncPublicWarmup(snap *WorkspaceSnapshot, p Principal)
 		defer s.warmWg.Done()
 		warmCtx, cancel := context.WithTimeout(baseCtx, 45*time.Second)
 		defer cancel()
+		warmCtx = context.WithValue(warmCtx, principalContextKey{}, p)
+		if warmReq != nil {
+			wr := warmReq.WithContext(warmCtx)
+			warmCtx = context.WithValue(warmCtx, requestContextKey{}, wr)
+		}
 		s.warmPublicWorkspaceCacheSync(warmCtx, actorKey, p, cp, false)
 	}()
 }
@@ -2245,6 +2429,10 @@ func (s *Server) handleCreateWorkspace(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	envID := strings.TrimSpace(req.EnvironmentID)
+	if res := s.checkExplicitEnvironmentID(r.Context(), r, p, envID); res != nil {
+		writeStoreError(w, res.Err)
+		return
+	}
 	starterPath := "Main.lean"
 	starterSrc := defaultStarterLeanSource
 	if envID != "" && s.registry != nil {
@@ -2280,6 +2468,12 @@ func (s *Server) handleForkWorkspace(w http.ResponseWriter, r *http.Request) {
 	if !decodeOptionalJSONBody(w, r, &req, "invalid JSON fork payload") {
 		return
 	}
+	if req.EnvironmentID != nil {
+		if res := s.checkExplicitEnvironmentID(r.Context(), r, p, *req.EnvironmentID); res != nil {
+			writeStoreError(w, res.Err)
+			return
+		}
+	}
 	snap, err := s.store.ForkWorkspace(r.Context(), wsID, p.UserID, req.Title, req.ActiveFile, req.Files)
 	if err != nil {
 		writeStoreError(w, err)
@@ -2288,6 +2482,13 @@ func (s *Server) handleForkWorkspace(w http.ResponseWriter, r *http.Request) {
 	if req.EnvironmentID != nil {
 		if updated, uErr := s.store.UpdateWorkspaceMetaWithEnvironment(r.Context(), snap.ID, "", "", "", req.EnvironmentID); uErr == nil && updated != nil {
 			snap = updated
+		}
+	} else if strings.TrimSpace(snap.EnvironmentID) != "" && s.checkExplicitEnvironmentID(r.Context(), r, p, snap.EnvironmentID) != nil {
+		emptyEnv := ""
+		if updated, uErr := s.store.UpdateWorkspaceMetaWithEnvironment(r.Context(), snap.ID, "", "", "", &emptyEnv); uErr == nil && updated != nil {
+			snap = updated
+		} else {
+			snap.EnvironmentID = ""
 		}
 	}
 	s.annotateWriteSnapshot(r.Context(), snap, p)
@@ -2367,6 +2568,12 @@ func (s *Server) handleUpdateWorkspace(w http.ResponseWriter, r *http.Request) {
 	if !decodeJSONBody(w, r, &req, "invalid JSON payload") {
 		return
 	}
+	if req.EnvironmentID != nil {
+		if res := s.checkExplicitEnvironmentID(r.Context(), r, p, *req.EnvironmentID); res != nil {
+			writeStoreError(w, res.Err)
+			return
+		}
+	}
 	snap, err := s.store.UpdateWorkspaceMetaWithEnvironment(r.Context(), wsID, req.Title, req.ActiveFile, req.Visibility, req.EnvironmentID)
 	if err != nil {
 		writeStoreError(w, err)
@@ -2386,7 +2593,7 @@ func (s *Server) handleUpdateWorkspace(w http.ResponseWriter, r *http.Request) {
 			actorKey := s.dispatchContext(r, wsID, snap.EnvironmentID).ActorKey
 			s.warmPublicWorkspaceCacheSync(r.Context(), actorKey, p, snap, true)
 		} else {
-			s.scheduleAsyncPublicWarmup(snap, p)
+			s.scheduleAsyncPublicWarmup(r, snap, p)
 		}
 	}
 	writeJSON(w, http.StatusOK, snap)
@@ -2491,7 +2698,7 @@ func (s *Server) handleRenameWorkspaceEntry(w http.ResponseWriter, r *http.Reque
 	s.annotateWriteSnapshot(r.Context(), snap, p)
 	s.elaborateActiveSnapshot(r, snap)
 	if snap.Visibility == VisibilityPublic {
-		s.scheduleAsyncPublicWarmup(snap, p)
+		s.scheduleAsyncPublicWarmup(r, snap, p)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"newPath":   newPath,
@@ -2516,7 +2723,7 @@ func (s *Server) handleDeleteWorkspaceEntry(w http.ResponseWriter, r *http.Reque
 	s.annotateWriteSnapshot(r.Context(), snap, p)
 	s.elaborateActiveSnapshot(r, snap)
 	if snap.Visibility == VisibilityPublic {
-		s.scheduleAsyncPublicWarmup(snap, p)
+		s.scheduleAsyncPublicWarmup(r, snap, p)
 	}
 	writeJSON(w, http.StatusOK, snap)
 }
@@ -2626,7 +2833,7 @@ func (s *Server) finalizeWorkspaceImport(w http.ResponseWriter, r *http.Request,
 	}
 	s.elaborateActiveSnapshot(r, snap)
 	if snap.Visibility == VisibilityPublic {
-		s.scheduleAsyncPublicWarmup(snap, p)
+		s.scheduleAsyncPublicWarmup(r, snap, p)
 	}
 	writeJSON(w, http.StatusCreated, snap)
 }
@@ -2649,6 +2856,12 @@ func (s *Server) handleImportWorkspace(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if strings.HasPrefix(ct, "application/zip") || strings.HasPrefix(ct, "application/octet-stream") {
+		if envPtr != nil {
+			if res := s.checkExplicitEnvironmentID(r.Context(), r, p, *envPtr); res != nil {
+				writeStoreError(w, res.Err)
+				return
+			}
+		}
 		maxFiles, maxBytes := s.effectiveWorkspaceLimits()
 		zipBytes, ok := readBoundedStream(w, r.Body, maxBytes, "failed to read zip stream")
 		if !ok {
@@ -2687,6 +2900,12 @@ func (s *Server) handleImportWorkspace(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.EnvironmentID != nil {
 		envPtr = req.EnvironmentID
+	}
+	if envPtr != nil {
+		if res := s.checkExplicitEnvironmentID(r.Context(), r, p, *envPtr); res != nil {
+			writeStoreError(w, res.Err)
+			return
+		}
 	}
 	if req.Title != "" {
 		customTitle = req.Title

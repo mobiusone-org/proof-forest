@@ -301,6 +301,37 @@ func (externalAuth) ResolvePrincipal(_ *http.Request) (pf.Principal, error) {
 	return pf.Principal{UserID: "ext-alice", DisplayLabel: "alice", Authenticated: true, CanPersist: true, CanExecute: true}, nil
 }
 
+type externalProverAdapter struct {
+	info pf.EnvironmentInfo
+}
+
+func (a externalProverAdapter) Info(_ context.Context) pf.WorkerInfoResponse {
+	return pf.WorkerInfoResponse{
+		OK:              true,
+		ProtocolVersion: pf.ProtocolVersion,
+		WorkerActive:    true,
+		WorkerSlots:     1,
+		EngineMode:      a.info.EngineMode,
+		Environment:     a.info,
+	}
+}
+
+func (a externalProverAdapter) Elaborate(_ context.Context, _ pf.DispatchContext, in pf.ElaborateInput) (*pf.ProofForest, error) {
+	return &pf.ProofForest{
+		EnvironmentID: a.info.ID,
+		Language:      a.info.Language,
+		FileExt:       ".lean",
+		Filename:      in.Filename,
+		Source:        in.Source,
+		SourceHash:    pf.ComputeSourceHash(in.Source),
+		EngineMode:    a.info.EngineMode,
+	}, nil
+}
+
+func (externalProverAdapter) Mutate(_ context.Context, _ pf.DispatchContext, _ pf.MutateInput) (*pf.MutateResponse, error) {
+	return nil, pf.ErrMutateUnsupported
+}
+
 func TestDownstreamEmbedding(t *testing.T) {
 	order, snaps, err := pf.BuildSystemSampleSnapshots(pf.ExamplesFS())
 	if err != nil {
@@ -309,10 +340,55 @@ func TestDownstreamEmbedding(t *testing.T) {
 	st := &externalStore{samples: snaps, order: order}
 	vt := &externalVault{}
 
+	reg := pf.NewRegistry()
+	reg.SetAllowUnrestricted(true)
+	reg.SetDefaultEnvironmentID("lean4-mathlib")
+	reg.RegisterLocalAdapter(externalProverAdapter{
+		info: pf.EnvironmentInfo{
+			ID:              "lean4-mathlib",
+			Language:        "lean4",
+			DisplayName:     "Lean 4.37.1",
+			EngineMode:      "lean4-kernel",
+			Extensions:      []string{".lean"},
+			ExecutionPolicy: pf.PolicyUnrestricted,
+			Capabilities:    pf.Capabilities{Diagnostics: true, Forest: true},
+			Available:       true,
+		},
+	})
+	reg.RegisterLocalAdapter(externalProverAdapter{
+		info: pf.EnvironmentInfo{
+			ID:              "lean4-proof-only",
+			Language:        "lean4",
+			DisplayName:     "Lean 4.37.1",
+			EngineMode:      "lean4-proof-only",
+			Extensions:      []string{".lean"},
+			ExecutionPolicy: pf.PolicyProofOnly,
+			Capabilities:    pf.Capabilities{Diagnostics: true, Forest: true},
+			Available:       true,
+		},
+	})
+
 	srv, err := pf.NewServer(
 		pf.WithAuthenticator(externalAuth{}),
 		pf.WithStore(st),
 		pf.WithVCSVault(vt),
+		pf.WithProverRegistry(reg),
+		pf.WithEnvironmentPolicy(func(r *http.Request, p pf.Principal, env pf.EnvironmentInfo) *pf.EnvironmentRestriction {
+			if p.Authenticated && env.ExecutionPolicy == pf.PolicyUnrestricted && (r == nil || r.Header.Get("X-Tier") != "pro") {
+				return &pf.EnvironmentRestriction{
+					Badge:   "MATHLIB · PRO",
+					Message: "Mathlib requires Pro tier.",
+					Err: &pf.APIError{
+						Status:      http.StatusForbidden,
+						Code:        "pro_tier_required",
+						Message:     "Mathlib requires Pro tier.",
+						ActionLabel: "Upgrade",
+						ActionURL:   "/account/upgrade",
+					},
+				}
+			}
+			return nil
+		}),
 	)
 	if err != nil {
 		t.Fatal(err)
@@ -320,6 +396,35 @@ func TestDownstreamEmbedding(t *testing.T) {
 	defer func() { _ = srv.Shutdown(context.Background()) }()
 	mux := http.NewServeMux()
 	pf.RegisterDefaultRoutes(mux, srv)
+
+	// Verify WithEnvironmentPolicy status decoration + default environment fallback
+	recSt := httptest.NewRecorder()
+	reqSt := httptest.NewRequest(http.MethodGet, "/api/status", nil)
+	reqSt.Host = "127.0.0.1:8420"
+	mux.ServeHTTP(recSt, reqSt)
+	if recSt.Code != http.StatusOK {
+		t.Fatalf("GET /api/status failed: %d: %s", recSt.Code, recSt.Body.String())
+	}
+	var stRes pf.StatusResponse
+	_ = json.Unmarshal(recSt.Body.Bytes(), &stRes)
+	if stRes.DefaultEnvironmentID != "lean4-proof-only" || stRes.LeanMode != pf.PolicyProofOnly {
+		t.Fatalf("expected /api/status fallback to lean4-proof-only, got %+v", stRes)
+	}
+
+	// Verify WithEnvironmentPolicy execution rejection with structured APIError
+	recElabBlocked := httptest.NewRecorder()
+	reqElabBlocked := httptest.NewRequest(http.MethodPost, "/api/elaborate", bytes.NewBufferString("{\"environmentId\":\"lean4-mathlib\",\"filename\":\"Main.lean\",\"source\":\"theorem t : True := trivial\"}"))
+	reqElabBlocked.Host = "127.0.0.1:8420"
+	reqElabBlocked.Header.Set("Content-Type", "application/json")
+	mux.ServeHTTP(recElabBlocked, reqElabBlocked)
+	if recElabBlocked.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 pro_tier_required on restricted elaborate, got %d: %s", recElabBlocked.Code, recElabBlocked.Body.String())
+	}
+	var elabErr pf.APIErrorResponse
+	_ = json.Unmarshal(recElabBlocked.Body.Bytes(), &elabErr)
+	if elabErr.Code != "pro_tier_required" || elabErr.ActionURL != "/account/upgrade" {
+		t.Fatalf("unexpected restricted elaborate error payload: %+v", elabErr)
+	}
 
 	// Verify actionable error propagation from external Store
 	recCreate := httptest.NewRecorder()

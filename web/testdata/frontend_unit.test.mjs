@@ -11,7 +11,12 @@ import {
   validateSameOriginRelativePath,
 } from '../js/api.js';
 import { ExtensionHost } from '../js/extension.js';
-import { WorkspaceController } from '../js/workspace.js';
+import {
+  WorkspaceController,
+  githubDraftMatchesUrl,
+  normalizeGitHubSnapshotMeta,
+  parseUrlGitHubParams,
+} from '../js/workspace.js';
 
 const originalFetch = globalThis.fetch;
 const originalLocation = globalThis.location;
@@ -482,6 +487,267 @@ describe('ExtensionHost.actions.prepareForNavigation and beforeunload guard', ()
     assert.deepEqual(res, { savedOnServer: false, draftPersisted: false });
     // Because neither server save nor localStorage draft succeeded, beforeunload MUST still protect the user!
     assert.equal(ws.shouldPreventBeforeUnload(), true);
+  });
+});
+
+describe('Public GitHub read-only snapshot viewer, browser draft recovery, and app-layer fork', () => {
+  it('parses ?gh= query parameters and normalizes GitHub snapshot metadata', () => {
+    assert.equal(parseUrlGitHubParams('?ws=01-logic'), null);
+    assert.deepEqual(parseUrlGitHubParams('?gh=alice/proofs@main&dir=src/Core&file=Basic.lean'), {
+      repo: 'alice/proofs@main',
+      ref: '',
+      dir: 'src/Core',
+      file: 'Basic.lean',
+    });
+    const meta = normalizeGitHubSnapshotMeta({
+      owner: 'alice',
+      repo: 'proofs',
+      ref: 'main',
+      commit: '0123456789abcdef0123456789abcdef01234567',
+    });
+    assert.equal(meta.canonicalSpec, 'alice/proofs@main');
+    assert.equal(meta.webUrl, 'https://github.com/alice/proofs');
+
+    const guestWs = new WorkspaceController({});
+    guestWs.setSessionStatus({
+      authMode: 'proxy',
+      authenticated: false,
+      canPersist: false,
+      canExecute: true,
+      policy: { allowGitHubSnapshot: false },
+    });
+    assert.equal(guestWs.canOpenGitHub, false);
+
+    guestWs.setSessionStatus({
+      authMode: 'proxy',
+      authenticated: true,
+      userId: 'alice@example.edu',
+      canPersist: true,
+      canExecute: true,
+    });
+    assert.equal(guestWs.canOpenGitHub, true);
+  });
+
+  it('opens ?gh=owner/repo read-only, tracks trial edits in draft storage, and forks into a writable workspace', async () => {
+    globalThis.localStorage = createMemoryStorage();
+    let liveSource = '';
+    const calls = [];
+
+    const ghSnapshot = {
+      id: '',
+      title: 'alice/lean-logic',
+      canWrite: false,
+      visibility: 'public',
+      activeFile: 'Soundness.lean',
+      files: [
+        { path: 'Soundness.lean', source: 'import Syntax\ntheorem goal : True := by\n  sorry\n' },
+        { path: 'Syntax.lean', source: 'theorem helper : True := trivial\n' },
+      ],
+      forest: {
+        filename: 'Soundness.lean',
+        source: 'import Syntax\ntheorem goal : True := by\n  sorry\n',
+        trees: [],
+      },
+      github: {
+        owner: 'alice',
+        repo: 'lean-logic',
+        ref: 'main',
+        commit: 'a1b2c3d4e5f60718293a4b5c6d7e8f9012345678',
+        canonicalSpec: 'alice/lean-logic@main',
+      },
+    };
+
+    globalThis.fetch = async (url, init) => {
+      calls.push({ url, method: init?.method || 'GET', body: init?.body ? JSON.parse(init.body) : null });
+      if (url.startsWith('/api/workspaces?')) {
+        return createFakeResponse({ jsonValue: { workspaces: [], samples: [] } });
+      }
+      if (url.startsWith('/api/github/snapshot?')) {
+        return createFakeResponse({ jsonValue: ghSnapshot });
+      }
+      if (url === '/api/workspaces/import') {
+        const reqBody = JSON.parse(init.body);
+        return createFakeResponse({
+          status: 201,
+          jsonValue: {
+            id: 'ws_forked_gh_1',
+            title: reqBody.title,
+            canWrite: true,
+            visibility: 'private',
+            activeFile: reqBody.activeFile || 'Soundness.lean',
+            files: reqBody.files.map((f) => ({ path: f.path, source: f.content })),
+            forest: {
+              filename: 'Soundness.lean',
+              source: reqBody.files[0].content,
+              trees: [],
+            },
+          },
+        });
+      }
+      throw new Error(`Unexpected fetch URL: ${url}`);
+    };
+
+    const ws = new WorkspaceController({
+      onActivateFile(rec) {
+        liveSource = rec.source;
+      },
+      readLiveEditorAndBoardState() {
+        return {
+          source: liveSource,
+          layout: { version: 1, orientation: 'gentzen' },
+          camera: null,
+          selectedNodeId: null,
+          undoStack: [],
+          redoStack: [],
+        };
+      },
+    });
+    ws.setSessionStatus({
+      authMode: 'proxy',
+      authenticated: true,
+      userId: 'bob@example.edu',
+      canPersist: true,
+      canExecute: true,
+    });
+
+    await ws.bootstrap('', {
+      urlGithub: parseUrlGitHubParams('?gh=alice/lean-logic@main'),
+    });
+
+    assert.equal(ws.canWriteCurrent, false);
+    assert.equal(ws.current.id, '');
+    assert.equal(ws.current.github?.canonicalSpec, 'alice/lean-logic@main');
+    assert.equal(ws.hasUnsavedPlaygroundEdits(), false);
+
+    // User performs a trial derivation edit in read-only mode
+    liveSource = 'import Syntax\ntheorem goal : True := by\n  exact helper\n';
+    ws.markEditorEdited(liveSource, { version: 1, orientation: 'gentzen' });
+    assert.equal(ws.hasUnsavedPlaygroundEdits(), true);
+    assert.equal(ws.flushBrowserDraftSync(), true);
+
+    const savedDraft = JSON.parse(globalThis.localStorage.getItem('proof-forest.playgroundDraft.v1'));
+    assert.equal(savedDraft.github.canonicalSpec, 'alice/lean-logic@main');
+
+    // User forks into their own writable workspace; trial derivation edits carry over seamlessly
+    const forked = await ws.forkCurrentWorkspace();
+    assert.equal(forked.id, 'ws_forked_gh_1');
+    assert.equal(ws.current.id, 'ws_forked_gh_1');
+    assert.equal(ws.current.title, 'alice/lean-logic (Fork)');
+    assert.equal(ws.current.github, null);
+    assert.equal(ws.canWriteCurrent, true);
+    assert.equal(ws.activeFile.source, 'import Syntax\ntheorem goal : True := by\n  exact helper\n');
+    assert.equal(globalThis.localStorage.getItem('proof-forest.playgroundDraft.v1'), null);
+  });
+
+  it('matches GitHub drafts strictly and fires onUrlGitHubRejected after fallback sample activation', async () => {
+    const draftGh = {
+      owner: 'alice',
+      repo: 'proofs',
+      ref: 'main',
+      commit: '0123456789abcdef0123456789abcdef01234567',
+      subdir: 'Core',
+    };
+    assert.equal(
+      githubDraftMatchesUrl(draftGh, parseUrlGitHubParams('?gh=alice/proofs@main&dir=Core')),
+      true,
+    );
+    assert.equal(
+      githubDraftMatchesUrl(
+        draftGh,
+        parseUrlGitHubParams('?gh=https://github.com/Alice/Proofs/tree/0123456789abcdef0123456789abcdef01234567/Core'),
+      ),
+      true,
+    );
+    // Reject prefix-overlapping repo names, mismatched branches, and mismatched subdirs
+    assert.equal(
+      githubDraftMatchesUrl(draftGh, parseUrlGitHubParams('?gh=alice/proofs-v2@main&dir=Core')),
+      false,
+    );
+    assert.equal(
+      githubDraftMatchesUrl(
+        draftGh,
+        parseUrlGitHubParams('?gh=https://github.com/alice/proofs/tree/dev/Core'),
+      ),
+      false,
+    );
+    assert.equal(
+      githubDraftMatchesUrl(draftGh, parseUrlGitHubParams('?gh=alice/proofs@main&dir=Other')),
+      false,
+    );
+
+    // 401 ApiError with external HTTPS SSO login URL defaults actionExternal to false (in-tab SSO navigation)
+    const sso401 = new ApiError('Sign in required', 401, {
+      code: 'github_auth_required',
+      actionLabel: 'Sign in',
+      actionUrl: 'https://sso.example.edu/oauth2/sign_in',
+    });
+    assert.equal(sso401.actionExternal, false);
+
+    // Verify onUrlGitHubRejected fires AFTER fallback sample onActivateFile (so banner isn't wiped by sample activation)
+    globalThis.localStorage = createMemoryStorage();
+    const events = [];
+    globalThis.fetch = async (url) => {
+      if (url.startsWith('/api/workspaces?')) {
+        return createFakeResponse({
+          jsonValue: {
+            workspaces: [{ id: '01-logic', title: '01 Logic', ownerId: 'system', canWrite: false }],
+            samples: [{ id: '01-logic', title: '01 Logic', ownerId: 'system', canWrite: false }],
+          },
+        });
+      }
+      if (url.startsWith('/api/github/snapshot?')) {
+        return createFakeResponse({
+          status: 401,
+          ok: false,
+          jsonValue: {
+            error: 'Sign in is required to open external GitHub repositories on this server.',
+            code: 'github_auth_required',
+            actionLabel: 'Sign in',
+            actionUrl: 'https://sso.example.edu/oauth2/sign_in',
+          },
+        });
+      }
+      if (url.startsWith('/api/workspaces/01-logic')) {
+        return createFakeResponse({
+          jsonValue: {
+            id: '01-logic',
+            title: '01 Logic',
+            ownerId: 'system',
+            canWrite: false,
+            activeFile: 'Logic.lean',
+            files: [{ path: 'Logic.lean', source: 'theorem s : True := trivial\n' }],
+            forest: { filename: 'Logic.lean', source: 'theorem s : True := trivial\n', trees: [] },
+          },
+        });
+      }
+      throw new Error(`Unexpected fetch URL: ${url}`);
+    };
+
+    const ws = new WorkspaceController({
+      onActivateFile(rec) {
+        events.push(`activate:${rec.path}`);
+      },
+      onUrlGitHubRejected(ghParams, err) {
+        events.push(`rejected:${ghParams.repo}:${err.status}:${err.actionExternal}`);
+      },
+    });
+    ws.setSessionStatus({
+      authMode: 'proxy',
+      authenticated: false,
+      canPersist: false,
+      canExecute: true,
+      policy: { allowGitHubSnapshot: false },
+    });
+
+    await ws.bootstrap('', {
+      urlGithub: parseUrlGitHubParams('?gh=alice/lean-logic'),
+    });
+
+    assert.equal(ws.current.id, '01-logic');
+    assert.deepEqual(events, [
+      'activate:Logic.lean',
+      'rejected:alice/lean-logic:401:false',
+    ]);
   });
 });
 

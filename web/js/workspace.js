@@ -1,7 +1,7 @@
 // Proof Forest — Multi-File Workspace & File Tree Controller
 // Disk is the single source of truth for workspace files; layout lives strictly in SidecarLayout.
 
-import { api, isAbortError, validateSameOriginRelativePath } from './api.js';
+import { ApiError, api, isAbortError, validateSameOriginRelativePath } from './api.js';
 import { normalizeLayout, normalizeNoteColor } from './history.js';
 import { planFileRenameImportUpdates } from './ide.js';
 import {
@@ -121,6 +121,115 @@ export function buildFolderTree(fileRecords) {
   return root;
 }
 
+export function parseUrlGitHubParams(urlSearch = '') {
+  const params = new URLSearchParams(urlSearch || '');
+  const repo = String(params.get('gh') || '').trim();
+  if (!repo) return null;
+  return {
+    repo,
+    ref: String(params.get('ref') || '').trim(),
+    dir: String(params.get('dir') || '').trim(),
+    file: String(params.get('file') || '').trim(),
+  };
+}
+
+export function normalizeGitHubSnapshotMeta(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  const owner = typeof raw.owner === 'string' ? raw.owner.trim() : '';
+  const repo = typeof raw.repo === 'string' ? raw.repo.trim() : '';
+  if (!owner || !repo) return null;
+  const ref = typeof raw.ref === 'string' ? raw.ref.trim() : '';
+  const commit = typeof raw.commit === 'string' ? raw.commit.trim() : '';
+  const subdir = typeof raw.subdir === 'string' ? raw.subdir.trim() : '';
+  const srcDir = typeof raw.srcDir === 'string' ? raw.srcDir.trim() : '';
+  const leanToolchain = typeof raw.leanToolchain === 'string' ? raw.leanToolchain.trim() : '';
+  const webUrl = typeof raw.webUrl === 'string' ? raw.webUrl.trim() : `https://github.com/${owner}/${repo}`;
+  const cloneUrl = typeof raw.cloneUrl === 'string' ? raw.cloneUrl.trim() : `https://github.com/${owner}/${repo}.git`;
+  const canonicalSpec =
+    typeof raw.canonicalSpec === 'string' && raw.canonicalSpec.trim()
+      ? raw.canonicalSpec.trim()
+      : (ref && ref.toUpperCase() !== 'HEAD' ? `${owner}/${repo}@${ref}` : `${owner}/${repo}`);
+  return {
+    owner,
+    repo,
+    ref,
+    commit,
+    subdir,
+    srcDir,
+    leanToolchain,
+    webUrl,
+    cloneUrl,
+    canonicalSpec,
+  };
+}
+
+function parseClientGitHubSpec(rawSpec = '', refOverride = '', dirOverride = '') {
+  const spec = String(rawSpec || '').trim();
+  if (!spec) return null;
+  let owner = '';
+  let repo = '';
+  let parsedRef = '';
+  let parsedDir = '';
+
+  const lower = spec.toLowerCase();
+  if (lower.startsWith('https://') || lower.startsWith('http://') || lower.startsWith('github.com/')) {
+    try {
+      const u = new URL(lower.startsWith('github.com/') ? `https://${spec}` : spec);
+      const host = u.hostname.toLowerCase();
+      if (host !== 'github.com' && host !== 'www.github.com') return null;
+      const segs = u.pathname.split('/').filter(Boolean);
+      if (segs.length < 2) return null;
+      owner = segs[0];
+      repo = segs[1].replace(/\.git$/i, '');
+      if (segs.length >= 4 && (segs[2] === 'tree' || segs[2] === 'blob')) {
+        parsedRef = segs[3];
+        if (segs[2] === 'tree' && segs.length > 4) {
+          parsedDir = segs.slice(4).join('/');
+        }
+      }
+    } catch {
+      return null;
+    }
+  } else {
+    let base = spec;
+    const atIdx = spec.indexOf('@');
+    if (atIdx >= 0) {
+      base = spec.slice(0, atIdx);
+      parsedRef = spec.slice(atIdx + 1);
+    }
+    const segs = base.replace(/^\/+|\/+$/g, '').split('/');
+    if (segs.length !== 2) return null;
+    owner = segs[0];
+    repo = segs[1].replace(/\.git$/i, '');
+  }
+  if (!owner || !repo) return null;
+  const ref = String(refOverride || parsedRef || '').trim();
+  const dir = String(dirOverride || parsedDir || '').trim().replace(/^\/+|\/+$/g, '');
+  return {
+    owner: owner.toLowerCase(),
+    repo: repo.toLowerCase(),
+    ref: ref.toUpperCase() === 'HEAD' ? '' : ref,
+    dir,
+  };
+}
+
+export function githubDraftMatchesUrl(draftGh, urlGh) {
+  if (!draftGh || !urlGh?.repo) return false;
+  const parsed = parseClientGitHubSpec(urlGh.repo, urlGh.ref, urlGh.dir);
+  if (!parsed) return false;
+  if (parsed.owner !== String(draftGh.owner || '').toLowerCase()) return false;
+  if (parsed.repo !== String(draftGh.repo || '').toLowerCase()) return false;
+  if (parsed.ref) {
+    const draftRef = String(draftGh.ref || '').trim();
+    const draftCommit = String(draftGh.commit || '').trim();
+    if (parsed.ref !== draftRef && parsed.ref.toLowerCase() !== draftCommit.toLowerCase()) {
+      return false;
+    }
+  }
+  if (parsed.dir !== String(draftGh.subdir || '').trim()) return false;
+  return true;
+}
+
 export class WorkspaceController {
   constructor(callbacks) {
     this.cb = callbacks;
@@ -146,6 +255,7 @@ export class WorkspaceController {
         allowMembersVisibility: true,
         allowPublicVisibility: true,
         allowManualGitCredentials: true,
+        allowGitHubSnapshot: true,
       },
       canPersist: true,
       canExecute: true,
@@ -173,6 +283,7 @@ export class WorkspaceController {
       gitBranch: '',
       gitRemoteUrl: '',
       sidecarTracked: true,
+      github: null,
       sourceRev: 1,
       files: new Map(),
     };
@@ -214,6 +325,9 @@ export class WorkspaceController {
       ),
       allowManualGitCredentials: rawPolicy?.allowManualGitCredentials !== undefined
         ? Boolean(rawPolicy.allowManualGitCredentials)
+        : true,
+      allowGitHubSnapshot: rawPolicy?.allowGitHubSnapshot !== undefined
+        ? Boolean(rawPolicy.allowGitHubSnapshot)
         : true,
     };
     this.session = {
@@ -482,37 +596,53 @@ export class WorkspaceController {
       return false;
     }
 
-    const files = [];
-    for (const rec of this.current.files.values()) {
-      if (isOwnedDirtyMode && !rec.dirty) continue;
-      const normLayout = normalizeLayout(rec.layout);
-      const entry = {
-        path: rec.path,
-        source: rec.source,
-      };
-      if (isOwnedDirtyMode) {
-        entry.baseSavedSource = rec.savedSource;
+    const buildDraftFiles = (dirtyOnly) => {
+      const out = [];
+      for (const rec of this.current.files.values()) {
+        if (dirtyOnly && !rec.dirty) continue;
+        const normLayout = normalizeLayout(rec.layout);
+        const entry = {
+          path: rec.path,
+          source: rec.source,
+        };
+        if (isOwnedDirtyMode) {
+          entry.baseSavedSource = rec.savedSource;
+        }
+        if (hasNonDefaultLayout(normLayout)) {
+          entry.layout = normLayout;
+        }
+        out.push(entry);
       }
-      if (hasNonDefaultLayout(normLayout)) {
-        entry.layout = normLayout;
-      }
-      files.push(entry);
-    }
+      return out;
+    };
+
+    const githubMeta = !forceEmergency ? normalizeGitHubSnapshotMeta(this.current.github) : null;
+    const files = buildDraftFiles(isOwnedDirtyMode);
     if (files.length === 0) {
       return false;
     }
-    const payload = JSON.stringify({
-      version: 1,
-      draftKind: isOwnedDirtyMode ? 'owned-dirty' : 'playground',
-      authMode: this.session.authMode || 'none',
-      savedAt: Date.now(),
-      actorUserId: this.session.authenticated ? (this.session.userId || '') : '',
-      baseWorkspaceId: forceEmergency ? '' : (this.current.id || ''),
-      environmentId: this.current.environmentId || '',
-      title: this.current.title || 'Scratch Playground',
-      activePath: this.current.activePath || files[0]?.path || '',
-      files,
-    });
+    const serializeDraft = (fileList) =>
+      JSON.stringify({
+        version: 1,
+        draftKind: isOwnedDirtyMode ? 'owned-dirty' : 'playground',
+        authMode: this.session.authMode || 'none',
+        savedAt: Date.now(),
+        actorUserId: this.session.authenticated ? (this.session.userId || '') : '',
+        baseWorkspaceId: forceEmergency ? '' : (this.current.id || ''),
+        github: githubMeta || undefined,
+        environmentId: this.current.environmentId || '',
+        title: this.current.title || 'Scratch Playground',
+        activePath: this.current.activePath || fileList[0]?.path || '',
+        files: fileList,
+      });
+
+    let payload = serializeDraft(files);
+    if (payload.length > MAX_DRAFT_STORAGE_CHARS && githubMeta && !isOwnedDirtyMode) {
+      const dirtyFiles = buildDraftFiles(true);
+      if (dirtyFiles.length > 0) {
+        payload = serializeDraft(dirtyFiles);
+      }
+    }
     if (payload.length > MAX_DRAFT_STORAGE_CHARS) {
       this._draftPersistedOk = false;
       return false;
@@ -570,6 +700,7 @@ export class WorkspaceController {
         authMode: typeof parsed.authMode === 'string' ? parsed.authMode.trim() : '',
         actorUserId: typeof parsed.actorUserId === 'string' ? parsed.actorUserId.trim() : '',
         baseWorkspaceId: typeof parsed.baseWorkspaceId === 'string' ? parsed.baseWorkspaceId.trim() : '',
+        github: normalizeGitHubSnapshotMeta(parsed.github),
         environmentId: typeof parsed.environmentId === 'string' ? parsed.environmentId.trim() : '',
         title: typeof parsed.title === 'string' && parsed.title.trim() ? parsed.title.trim() : 'Recovered Draft',
         activePath: typeof parsed.activePath === 'string' ? parsed.activePath.trim() : cleanFiles[0].path,
@@ -626,15 +757,70 @@ export class WorkspaceController {
       {
         id: '',
         title: draft.title || 'Recovered Draft',
+        environmentId: draft.environmentId || '',
         fileCount: draft.files.length,
         canWrite: false,
         unsavedLocalBuffer: true,
         visibility: 'private',
         activeFile,
+        github: draft.github || undefined,
         files: draft.files,
       },
       { fitAfter: true, clearFiles: true, refreshList: false },
     );
+  }
+
+  async _hydrateGitHubDraft(draft, preferredFile = '') {
+    const gh = draft?.github;
+    if (!gh) {
+      return this._hydrateLocalDraftAsScratch(draft);
+    }
+    let baseSnap = null;
+    try {
+      baseSnap = await api.openGitHubSnapshot({
+        repo: gh.canonicalSpec || `${gh.owner}/${gh.repo}`,
+        ref: gh.commit || gh.ref || '',
+        dir: gh.subdir || '',
+        elaborate: false,
+      });
+    } catch {
+      await this._hydrateLocalDraftAsScratch(draft);
+      this.cb.onDraftRestored?.({ baseWorkspaceId: '', githubSpec: gh.canonicalSpec, canPersist: this.session.canPersist });
+      return baseSnap;
+    }
+
+    this.current.files.clear();
+    this._hydrateSnapshot(baseSnap);
+    if (draft.environmentId) {
+      this.current.environmentId = draft.environmentId;
+    }
+    for (const df of draft.files) {
+      const existing = this.current.files.get(df.path);
+      const dfLayout = normalizeLayout(df.layout);
+      if (existing) {
+        existing.source = df.source;
+        existing.layout = dfLayout;
+        existing.forest = null;
+        existing.elaboratedSource = null;
+        existing.elaboratedAtRev = 0;
+        this._recomputeDirty(existing);
+      } else {
+        this.current.files.set(df.path, this._createUnsavedDraftRecord(df.path, df.source, dfLayout));
+      }
+    }
+    this.current.sourceRev++;
+    const cleanPref = String(preferredFile || '').trim();
+    if (cleanPref && this.current.files.has(cleanPref)) {
+      this.current.activePath = cleanPref;
+    } else if (draft.activePath && this.current.files.has(draft.activePath)) {
+      this.current.activePath = draft.activePath;
+    }
+    await this._activateHydratedDraft({
+      baseWorkspaceId: '',
+      githubSpec: this.current.github?.canonicalSpec || gh.canonicalSpec,
+      canPersist: this.session.canPersist,
+    });
+    return baseSnap;
   }
 
   _notifyIfWorkspaceMissing(wsId, err) {
@@ -650,6 +836,10 @@ export class WorkspaceController {
 
   get canWriteCurrent() {
     return Boolean(this.session.canPersist && this.current.id && this.current.canWrite);
+  }
+
+  get canOpenGitHub() {
+    return Boolean(this.session.canExecute && this.session.policy?.allowGitHubSnapshot !== false);
   }
 
   /**
@@ -685,11 +875,25 @@ export class WorkspaceController {
     return false;
   }
 
-  async bootstrap(preferredWsId = '', { urlWsId = '' } = {}) {
+  async bootstrap(preferredWsId = '', { urlWsId = '', urlGithub = null } = {}) {
     const trimmedUrlWs = String(urlWsId || '').trim();
+    const hasUrlGh = Boolean(urlGithub && String(urlGithub.repo || '').trim());
     if (!this.session.canExecute) {
       this._applyListPayload({});
-      if (trimmedUrlWs) {
+      if (hasUrlGh) {
+        this.cb.onUrlGitHubRejected?.(
+          urlGithub,
+          new ApiError(
+            'Sign in is required to open external GitHub repositories on this server.',
+            401,
+            {
+              code: 'github_auth_required',
+              actionLabel: this.session.authLoginUrl ? 'Sign in' : '',
+              actionUrl: this.session.authLoginUrl || '',
+            },
+          ),
+        );
+      } else if (trimmedUrlWs) {
         try {
           await this.openWorkspace(trimmedUrlWs, '', { clearDraft: false, refreshList: false });
           return;
@@ -725,14 +929,31 @@ export class WorkspaceController {
     } else if (draft?.draftKind === 'owned-dirty' && !this.session.authenticated) {
       draft = null;
     }
-    if (trimmedUrlWs && (!draft || draft.baseWorkspaceId !== trimmedUrlWs)) {
+
+    let deferredUrlRejection = null;
+    if (hasUrlGh) {
+      if (draft && !draft.baseWorkspaceId && githubDraftMatchesUrl(draft.github, urlGithub)) {
+        await this._hydrateGitHubDraft(draft, urlGithub.file);
+        return;
+      }
+      try {
+        await this.openGitHubRepository(urlGithub, { clearDraft: false });
+        return;
+      } catch (err) {
+        deferredUrlRejection = () => this.cb.onUrlGitHubRejected?.(urlGithub, err);
+      }
+    }
+
+    if (!deferredUrlRejection && trimmedUrlWs && (!draft || draft.baseWorkspaceId !== trimmedUrlWs)) {
       try {
         await this.openWorkspace(trimmedUrlWs, '', { clearDraft: false, refreshList: true });
         return;
       } catch (err) {
-        this.cb.onUrlWorkspaceRejected?.(trimmedUrlWs, err);
+        deferredUrlRejection = () => this.cb.onUrlWorkspaceRejected?.(trimmedUrlWs, err);
       }
     }
+
+    try {
 
     let prefetchedBaseSnap = null;
     if (draft) {
@@ -746,6 +967,10 @@ export class WorkspaceController {
 
       if (shouldRestore) {
         if (!draft.baseWorkspaceId) {
+          if (draft.github) {
+            await this._hydrateGitHubDraft(draft);
+            return;
+          }
           await this._hydrateLocalDraftAsScratch(draft);
           this.cb.onDraftRestored?.({ baseWorkspaceId: '', canPersist: this.session.canPersist });
           return;
@@ -878,6 +1103,9 @@ export class WorkspaceController {
       this.cb.onWorkspaceCleared?.();
       this.cb.onWorkspaceListChanged?.();
     }
+    } finally {
+      deferredUrlRejection?.();
+    }
   }
 
   _applyListPayload(listData = {}) {
@@ -981,6 +1209,7 @@ export class WorkspaceController {
       gitBranch: snap.gitBranch || '',
       gitRemoteUrl: snap.gitRemoteUrl || '',
       sidecarTracked: snap.sidecarTracked !== undefined ? Boolean(snap.sidecarTracked) : true,
+      github: !snap.id ? normalizeGitHubSnapshotMeta(snap.github) : null,
       sourceRev: (this.current.sourceRev || 0) + 1,
       files: nextFiles,
     };
@@ -1067,6 +1296,28 @@ export class WorkspaceController {
       },
       { fitAfter: true, clearFiles: true, refreshList: false },
     );
+  }
+
+  async openGitHubRepository({ repo, ref = '', dir = '', file = '' } = {}, { clearDraft = true } = {}) {
+    this._abortPendingElaboration();
+    await this.flushPendingSave();
+    const snap = await api.openGitHubSnapshot({
+      repo,
+      ref,
+      dir,
+      file,
+      elaborate: true,
+    });
+    if (clearDraft && !this._hasDormantAuthenticatedDraftInStorage()) {
+      this.clearBrowserDraft();
+    }
+    await this._applySnapshot(snap, {
+      fitAfter: true,
+      clearFiles: true,
+      refreshList: false,
+      skipGitRefresh: false,
+    });
+    return snap;
   }
 
   async cloneGitRepository({ remoteUrl, branch = '', title = '', sidecarTracked = true }) {
@@ -1174,7 +1425,15 @@ export class WorkspaceController {
         });
       }
     }
-    const desiredTitle = String(title || '').trim() || this.current.title || 'Recovered Workspace';
+    let desiredTitle = String(title || '').trim();
+    if (!desiredTitle) {
+      const baseTitle = String(this.current.title || '').trim() || 'Recovered Workspace';
+      if (this.current.github && !baseTitle.endsWith(' (Fork)')) {
+        desiredTitle = `${baseTitle} (Fork)`;
+      } else {
+        desiredTitle = baseTitle;
+      }
+    }
     const snap = await api.importWorkspaceJson({
       title: desiredTitle,
       activeFile: this.current.activePath || undefined,
@@ -1198,6 +1457,7 @@ export class WorkspaceController {
     this.current.vcsMode = '';
     this.current.gitBranch = '';
     this.current.gitRemoteUrl = '';
+    this.current.github = null;
     for (const rec of this.current.files.values()) {
       rec.savedSource = '';
       rec.saving = false;
@@ -1328,6 +1588,7 @@ export class WorkspaceController {
         this.current.gitBranch = '';
         this.current.gitRemoteUrl = '';
         this.current.sidecarTracked = true;
+        this.current.github = null;
         this.cb.onWorkspaceCleared?.();
         this.cb.onWorkspaceListChanged?.();
         this.cb.onTreeChanged?.();

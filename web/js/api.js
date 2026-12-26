@@ -197,7 +197,10 @@ export class ApiError extends Error {
     const rawLabel = typeof options?.actionLabel === 'string' ? options.actionLabel.trim() : '';
     this.actionUrl = sanitizedAction && rawLabel ? sanitizedAction.href : '';
     this.actionLabel = this.actionUrl ? rawLabel : '';
-    this.actionExternal = Boolean(this.actionUrl && sanitizedAction?.external);
+    this.actionExternal =
+      options?.actionExternal !== undefined
+        ? Boolean(options.actionExternal)
+        : Boolean(this.actionUrl && sanitizedAction?.external && status !== 401);
     this.details = options?.details && typeof options.details === 'object' ? options.details : null;
     this.handled = false;
   }
@@ -519,6 +522,17 @@ export const api = {
       timeoutMs: ELABORATE_TIMEOUT_MS,
       body: payload,
     }),
+  openGitHubSnapshot: ({ repo, ref = '', dir = '', file = '', elaborate = true } = {}) => {
+    const params = new URLSearchParams();
+    params.set('repo', String(repo || '').trim());
+    if (ref) params.set('ref', String(ref).trim());
+    if (dir) params.set('dir', String(dir).trim());
+    if (file) params.set('file', String(file).trim());
+    if (!elaborate) params.set('elaborate', 'false');
+    return requestJSON(`/api/github/snapshot?${params.toString()}`, {
+      timeoutMs: elaborate ? ELABORATE_TIMEOUT_MS : DEFAULT_TIMEOUT_MS,
+    });
+  },
   getWorkspaceGitStatus: (wsId, { silent = false } = {}) =>
     requestJSON(`/api/workspaces/${encodeURIComponent(wsId)}/git/status`, { silent }),
   getWorkspaceGitHeadFile: (wsId, path, { silent = true } = {}) =>

@@ -15,7 +15,7 @@ COPY examples/ ./examples/
 
 RUN CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH} go build -ldflags="-s -w" -o /out/proof-forest .
 
-FROM alpine:3.21
+FROM alpine:3.25
 
 LABEL org.opencontainers.image.title="Proof Forest" \
       org.opencontainers.image.description="Interactive formal derivation whiteboard & API server for Lean 4" \

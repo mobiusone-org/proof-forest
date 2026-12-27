@@ -39,6 +39,7 @@ RUN apk add --no-cache git openssh-client ca-certificates \
 WORKDIR /app
 ENV PROOF_FOREST_WORKSPACES_DIR=/app/workspaces
 COPY LICENSE /usr/share/licenses/proof-forest/LICENSE
+COPY THIRD_PARTY_NOTICES.md /usr/share/licenses/proof-forest/THIRD_PARTY_NOTICES.md
 COPY --from=builder /out/proof-forest /usr/local/bin/proof-forest
 
 USER proofforest

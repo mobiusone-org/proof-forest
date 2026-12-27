@@ -16,6 +16,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/mobiusone-org/proof-forest/internal/buildinfo"
 	"github.com/mobiusone-org/proof-forest/internal/lean"
 	"github.com/mobiusone-org/proof-forest/internal/prover"
 )
@@ -37,6 +38,7 @@ func runHealthcheckProbe(listenAddr string) int {
 // proof mutations locally, and returning HTTP 503 immediately when all slots are busy so
 // fair queueing remains centralized in the API server.
 func main() {
+	showVersion := flag.Bool("version", false, "Print version, revision, license, and source URL and exit")
 	addr := flag.String("addr", "0.0.0.0:8421", "HTTP listen address inside worker container")
 	leanModeFlag := flag.String("lean-mode", "", "Worker mode: proof-only (default) | full")
 	envIDFlag := flag.String("env-id", "", "Optional environment ID advertised in /v1/info (or set PROOF_FOREST_ENV_ID)")
@@ -45,6 +47,11 @@ func main() {
 	procsFlag := flag.Int("procs", 0, "Number of persistent Lean extractor subprocesses (or set LEAN_WORKER_PROCS)")
 	healthcheck := flag.Bool("healthcheck", false, "Probe local /v1/info and exit 0 if healthy")
 	flag.Parse()
+
+	if *showVersion {
+		fmt.Println(buildinfo.Current("").FormatCLI("lean-worker"))
+		return
+	}
 
 	if *healthcheck {
 		os.Exit(runHealthcheckProbe(*addr))

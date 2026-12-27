@@ -8441,6 +8441,48 @@ select.flat-input.compact-input.ws-browser-select {
   color: var(--text-muted);
 }
 
+.about-meta-footer {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 12px;
+  border-block-start: 1px solid var(--border-subtle);
+  font-family: var(--font-mono);
+  font-size: var(--fs-2xs);
+  line-height: 1.4;
+  color: var(--text-muted);
+}
+
+.session-about-footer {
+  padding-block-start: 0.45rem;
+}
+
+.help-about-footer {
+  margin-block-start: 12px;
+  padding-block-start: 10px;
+}
+
+.about-meta-text {
+  min-inline-size: 0;
+  overflow-wrap: anywhere;
+}
+
+.about-meta-source-link {
+  flex: none;
+  color: var(--text-secondary);
+  text-decoration: underline;
+  text-decoration-color: var(--border-strong);
+  text-underline-offset: 2px;
+  transition: color 120ms ease, text-decoration-color 120ms ease;
+}
+
+.about-meta-source-link:hover,
+.about-meta-source-link:focus-visible {
+  color: var(--mint);
+  text-decoration-color: currentColor;
+}
+
 /* ==========================================================================
    Code View Navigation, Search, Hover, Expanded Outline & 2px Gutter Git Diff
    ========================================================================== */

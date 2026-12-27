@@ -22,6 +22,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/mobiusone-org/proof-forest/internal/buildinfo"
 	"github.com/mobiusone-org/proof-forest/internal/prover"
 	"github.com/mobiusone-org/proof-forest/internal/vcs"
 )
@@ -73,6 +74,7 @@ type serverBuildOptions struct {
 	vcsVault           vcs.Vault
 	githubCfg          *GitHubConfig
 	uiExtensionURL     string
+	sourceURL          string
 	statusDecorator    StatusDecoratorFunc
 	environmentPolicy  EnvironmentPolicyFunc
 }
@@ -138,6 +140,17 @@ func WithUIExtensionURL(rawURL string) ServerOption {
 	return func(o *serverBuildOptions) { o.uiExtensionURL = rawURL }
 }
 
+// WithSourceURL configures an optional public source-repository URL exposed in `/api/status` (`sourceUrl`)
+// so operators of modified network deployments can satisfy AGPL-3.0 Section 13.
+func WithSourceURL(rawURL string) ServerOption {
+	return func(o *serverBuildOptions) { o.sourceURL = rawURL }
+}
+
+// ValidateSourceURL validates an optional `https://` or `http://` source repository URL override.
+func ValidateSourceURL(raw string) (string, error) {
+	return buildinfo.ValidateSourceURL(raw)
+}
+
 // WithStatusDecorator configures an optional per-request callback to decorate `/api/status` responses.
 func WithStatusDecorator(fn StatusDecoratorFunc) ServerOption {
 	return func(o *serverBuildOptions) { o.statusDecorator = fn }
@@ -200,6 +213,7 @@ type Server struct {
 	vcsBroker         *vcs.CredentialBroker
 	github            *githubFetcher
 	uiExtensionURL    string
+	sourceURL         string
 	statusDecorator   StatusDecoratorFunc
 	environmentPolicy EnvironmentPolicyFunc
 	allowedHostsMu    sync.RWMutex
@@ -299,6 +313,13 @@ func NewWithWorkspaces(examplesFS fs.FS, workspacesDir string, opts ...ServerOpt
 		}
 		return nil, uErr
 	}
+	sourceURL, sErr := ValidateSourceURL(cfg.sourceURL)
+	if sErr != nil {
+		if autoWsStore != nil {
+			_ = autoWsStore.Close()
+		}
+		return nil, sErr
+	}
 
 	qCfg := QueueConfig{}
 	if cfg.queueCfg != nil {
@@ -339,6 +360,7 @@ func NewWithWorkspaces(examplesFS fs.FS, workspacesDir string, opts ...ServerOpt
 		vcsBroker:         vcsBroker,
 		github:            newGitHubFetcher(cfg.githubCfg),
 		uiExtensionURL:    uiExtURL,
+		sourceURL:         sourceURL,
 		statusDecorator:   cfg.statusDecorator,
 		environmentPolicy: cfg.environmentPolicy,
 		warmCtx:           warmCtx,
@@ -977,6 +999,10 @@ type UIPolicy struct {
 // StatusResponse exposes only UI-visible engine, environment catalog, and session capabilities without
 // internal worker URLs, host filesystem paths, CPU architecture, or worker slot counts.
 type StatusResponse struct {
+	Version              string                   `json:"version,omitempty"`
+	Revision             string                   `json:"revision,omitempty"`
+	SourceURL            string                   `json:"sourceUrl,omitempty"`
+	License              string                   `json:"license,omitempty"`
 	EngineMode           string                   `json:"engineMode,omitempty"`
 	LeanMode             string                   `json:"leanMode,omitempty"`
 	LeanDetected         bool                     `json:"leanDetected"`
@@ -1013,7 +1039,12 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 	} else if mode == AuthModeProxy && p.Authenticated {
 		displayLabel = p.DisplayLabel
 	}
+	bi := buildinfo.Current(s.sourceURL)
 	st := StatusResponse{
+		Version:            bi.Version,
+		Revision:           bi.Revision,
+		SourceURL:          bi.SourceURL,
+		License:            bi.License,
 		AuthMode:           mode,
 		Authenticated:      p.Authenticated,
 		UserID:             userID,

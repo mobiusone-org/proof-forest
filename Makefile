@@ -9,10 +9,24 @@ PROXY_COMPOSE := deploy/proxy-auth/compose.yaml
 MULTI_COMPOSE := compose.multi.yaml
 PROXY_MULTI_COMPOSE := deploy/proxy-auth/compose.multi.yaml
 
-.PHONY: help verify-up verify-up-multi verify-down verify-status up up-multi down up-auth up-auth-multi down-auth test
+VERSION ?= $(shell git describe --tags --exact-match 2>/dev/null || echo dev)
+REVISION ?= $(shell git rev-parse HEAD 2>/dev/null || echo "")
+ifneq ($(strip $(REVISION)),)
+ifneq ($(strip $(shell git status --porcelain 2>/dev/null)),)
+REVISION := $(REVISION)-dirty
+endif
+endif
+SOURCE_URL ?=
+BUILD_LDFLAGS := -s -w -X github.com/mobiusone-org/proof-forest/internal/buildinfo.Version=$(VERSION) -X github.com/mobiusone-org/proof-forest/internal/buildinfo.Revision=$(REVISION)
+ifneq ($(strip $(SOURCE_URL)),)
+BUILD_LDFLAGS += -X github.com/mobiusone-org/proof-forest/internal/buildinfo.SourceURL=$(SOURCE_URL)
+endif
+
+.PHONY: help build verify-up verify-up-multi verify-down verify-status up up-multi down up-auth up-auth-multi down-auth test
 
 help:
 	@echo "Proof Forest local verification targets:"
+	@echo "  make build            Build standalone ./proof-forest binary with embedded version & revision"
 	@echo "  make verify-up        Build & start BOTH local stacks (http://127.0.0.1:8080 + https://127.0.0.1:8443)"
 	@echo "  make verify-up-multi  Build & start BOTH stacks with multi-version, full & Mathlib workers (4.37.1 + 4.36.0 + 4.37.1-full + Mathlib)"
 	@echo "  make verify-status    Show container status & /api/status health for 8080 and 8443"
@@ -74,3 +88,6 @@ down-auth:
 
 test:
 	go test ./...
+
+build:
+	CGO_ENABLED=0 go build -ldflags="$(BUILD_LDFLAGS)" -o proof-forest .

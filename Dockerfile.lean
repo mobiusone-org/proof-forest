@@ -11,13 +11,17 @@
 FROM --platform=$BUILDPLATFORM golang:alpine AS go-builder
 ARG TARGETOS
 ARG TARGETARCH
+ARG VERSION=dev
+ARG REVISION=""
 
 WORKDIR /src
 COPY go.mod ./
 COPY internal/ ./internal/
 COPY cmd/lean-worker/ ./cmd/lean-worker/
 
-RUN CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH} go build -ldflags="-s -w" -o /out/lean-worker ./cmd/lean-worker
+RUN CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH} go build \
+    -ldflags="-s -w -X github.com/mobiusone-org/proof-forest/internal/buildinfo.Version=${VERSION} -X github.com/mobiusone-org/proof-forest/internal/buildinfo.Revision=${REVISION}" \
+    -o /out/lean-worker ./cmd/lean-worker
 
 # ─── Shared Toolchain Stage (cached solely by LEAN_VERSION + TARGETARCH) ───
 FROM debian:bookworm-slim AS lean-toolchain
@@ -132,10 +136,14 @@ RUN set -eux; \
 
 # ─── Optional Target: `worker-full` (includes `Lean` namespace & `bin/lean` for isolated full mode) ───
 FROM debian:bookworm-slim AS worker-full
+ARG VERSION=dev
+ARG REVISION=""
 
 LABEL org.opencontainers.image.title="Proof Forest Lean 4 Worker (Full)" \
       org.opencontainers.image.source="https://github.com/mobiusone-org/proof-forest" \
-      org.opencontainers.image.licenses="AGPL-3.0-or-later"
+      org.opencontainers.image.licenses="AGPL-3.0-or-later" \
+      org.opencontainers.image.version="${VERSION}" \
+      org.opencontainers.image.revision="${REVISION}"
 
 ARG LEAN_VERSION=4.37.1
 RUN useradd -m -u 10001 -s /sbin/nologin leanuser
@@ -163,10 +171,14 @@ CMD ["-addr", "0.0.0.0:8421"]
 
 # ─── Optional Target: `worker-mathlib` (bundles precompiled Mathlib4 + dependencies in isolated full mode) ───
 FROM debian:bookworm-slim AS worker-mathlib
+ARG VERSION=dev
+ARG REVISION=""
 
 LABEL org.opencontainers.image.title="Proof Forest Lean 4 Worker (Mathlib)" \
       org.opencontainers.image.source="https://github.com/mobiusone-org/proof-forest" \
-      org.opencontainers.image.licenses="AGPL-3.0-or-later"
+      org.opencontainers.image.licenses="AGPL-3.0-or-later" \
+      org.opencontainers.image.version="${VERSION}" \
+      org.opencontainers.image.revision="${REVISION}"
 
 ARG LEAN_VERSION=4.37.1
 RUN useradd -m -u 10001 -s /sbin/nologin leanuser
@@ -209,10 +221,14 @@ CMD ["-addr", "0.0.0.0:8421"]
 
 # ─── Default Target: `worker-slim` (lightweight `Init`+`Std` proof-only worker, full mode disabled) ───
 FROM debian:bookworm-slim AS worker-slim
+ARG VERSION=dev
+ARG REVISION=""
 
 LABEL org.opencontainers.image.title="Proof Forest Lean 4 Worker (Slim)" \
       org.opencontainers.image.source="https://github.com/mobiusone-org/proof-forest" \
-      org.opencontainers.image.licenses="AGPL-3.0-or-later"
+      org.opencontainers.image.licenses="AGPL-3.0-or-later" \
+      org.opencontainers.image.version="${VERSION}" \
+      org.opencontainers.image.revision="${REVISION}"
 
 ARG LEAN_VERSION=4.37.1
 RUN useradd -m -u 10001 -s /sbin/nologin leanuser

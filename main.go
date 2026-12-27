@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/mobiusone-org/proof-forest/examples"
+	"github.com/mobiusone-org/proof-forest/internal/buildinfo"
 	"github.com/mobiusone-org/proof-forest/internal/lean"
 	"github.com/mobiusone-org/proof-forest/internal/prover"
 	"github.com/mobiusone-org/proof-forest/internal/server"
@@ -84,6 +85,7 @@ func resolveConfiguredWorkerURLs(workersCSV, legacyLeanWorkerCSV string) string 
 }
 
 func main() {
+	showVersion := flag.Bool("version", false, "Print version, revision, license, and source URL and exit")
 	addr := flag.String("addr", "127.0.0.1:8420", "HTTP listen address")
 	bindAddrFlag := flag.String("bind-addr", "", "External/host bind address when running inside a container (or set PROOF_FOREST_BIND_ADDR)")
 	leanModeFlag := flag.String("lean-mode", "", "Local Lean backend mode: proof-only (default) | full (single-user loopback only)")
@@ -94,6 +96,7 @@ func main() {
 	authLoginURLFlag := flag.String("auth-login-url", "", "Optional sign-in navigation URL in proxy mode (e.g. /oauth2/sign_in, or set PROOF_FOREST_AUTH_LOGIN_URL)")
 	authLogoutURLFlag := flag.String("auth-logout-url", "", "Optional sign-out navigation URL in proxy mode (e.g. /oauth2/sign_out, or set PROOF_FOREST_AUTH_LOGOUT_URL)")
 	uiExtensionURLFlag := flag.String("ui-extension-url", "", "Optional same-origin UI extension ES module path, e.g. /ext/integration.js (or set PROOF_FOREST_UI_EXTENSION_URL)")
+	sourceURLFlag := flag.String("source-url", "", "Optional public source repository URL for AGPL-3.0 Section 13 notice (or set PROOF_FOREST_SOURCE_URL)")
 	allowPublicPlayground := flag.Bool("allow-public-playground", false, "Allow unauthenticated stateless playground access in proxy mode (or set PROOF_FOREST_ALLOW_PUBLIC_PLAYGROUND=1)")
 	allowPublicGitHubFlag := flag.String("allow-public-github", "", "Allow unauthenticated external GitHub repository snapshots (?gh=owner/repo): true|false (default false in proxy mode, true in public mode; or set PROOF_FOREST_ALLOW_PUBLIC_GITHUB)")
 	allowPublicListingFlag := flag.String("allow-public-listing", "", "Allow server-wide public workspace listing in shared auth modes (true|false, default true, or set PROOF_FOREST_ALLOW_PUBLIC_LISTING)")
@@ -112,6 +115,15 @@ func main() {
 	gitRestrictHostsFlag := flag.String("git-restrict-hosts", "", "Comma-separated allowlist of permitted outbound Git hosts or .domain suffixes (or set PROOF_FOREST_GIT_RESTRICT_HOSTS)")
 	gitSharedCfgFlag := flag.String("git-shared-config", "", "Path to server-shared Git credentials JSON file (or set PROOF_FOREST_GIT_SHARED_CONFIG)")
 	flag.Parse()
+
+	sourceURL, srcURLErr := server.ValidateSourceURL(firstNonEmpty(*sourceURLFlag, "PROOF_FOREST_SOURCE_URL"))
+	if srcURLErr != nil {
+		log.Fatalf("invalid PROOF_FOREST_SOURCE_URL / -source-url: %v", srcURLErr)
+	}
+	if *showVersion {
+		fmt.Println(buildinfo.Current(sourceURL).FormatCLI("proof-forest"))
+		return
+	}
 
 	if err := checkRemovedEnvVars(); err != nil {
 		log.Fatal(err)
@@ -255,6 +267,7 @@ func main() {
 			AllowUnauthenticated: allowPublicGitHub,
 		}),
 		server.WithUIExtensionURL(uiExtensionURL),
+		server.WithSourceURL(sourceURL),
 	}
 	if rawFlush := strings.TrimSpace(*cacheFlushFlag); rawFlush != "" {
 		flushDur, fErr := time.ParseDuration(rawFlush)

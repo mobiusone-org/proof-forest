@@ -31,11 +31,13 @@ const (
 	proofOnlyWorkerTimeout = 10 * time.Second
 	fullModeWorkerTimeout  = 25 * time.Second
 
-	maxAllowedWorkerProcs           = 16
-	defaultSubprocessMaxRSSBytes    = 1536 << 20 // 1.5 GiB hard kill limit during elaboration
-	defaultSubprocessRecycleRSSByte = 1024 << 20 // 1.0 GiB post-request soft recycle threshold
-	defaultSubprocessMaxRequests    = 250
-	rssPollInterval                 = 200 * time.Millisecond
+	maxAllowedWorkerProcs                = 16
+	defaultSubprocessMaxRSSBytes         = 1536 << 20 // 1.5 GiB hard kill limit during elaboration
+	defaultSubprocessRecycleRSSByte      = 1024 << 20 // 1.0 GiB post-request soft recycle threshold
+	fullModeInterpretedSubprocessMaxRSS  = 6144 << 20 // 6.0 GiB hard kill limit for `lean --run` in full mode (accounts for interpreter + `import Lean` heap)
+	fullModeInterpretedSubprocessRecycle = 4096 << 20 // 4.0 GiB post-request soft recycle threshold for `lean --run` in full mode
+	defaultSubprocessMaxRequests         = 250
+	rssPollInterval                      = 200 * time.Millisecond
 )
 
 var (
@@ -345,13 +347,22 @@ func setSubprocessLimitsForTest(maxRSSBytes, recycleRSSBytes int64, maxReqs int,
 func getSubprocessLimits() subprocessLimits {
 	configMu.RLock()
 	lim := configuredSubprocLim
+	fullInterpreted := configuredLeanMode == LeanModeFull && configuredExtractorBin == ""
 	configMu.RUnlock()
 
 	if lim.maxRSSBytes <= 0 {
-		lim.maxRSSBytes = defaultSubprocessMaxRSSBytes
+		if fullInterpreted {
+			lim.maxRSSBytes = fullModeInterpretedSubprocessMaxRSS
+		} else {
+			lim.maxRSSBytes = defaultSubprocessMaxRSSBytes
+		}
 	}
 	if lim.recycleRSSBytes <= 0 {
-		lim.recycleRSSBytes = defaultSubprocessRecycleRSSByte
+		if fullInterpreted {
+			lim.recycleRSSBytes = fullModeInterpretedSubprocessRecycle
+		} else {
+			lim.recycleRSSBytes = defaultSubprocessRecycleRSSByte
+		}
 	}
 	if lim.maxRequests <= 0 {
 		lim.maxRequests = defaultSubprocessMaxRequests

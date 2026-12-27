@@ -465,7 +465,7 @@ func ParseOptionalLimitEnv(name string) (limit int, unlimited bool, set bool, er
 	}
 	v, convErr := strconv.Atoi(raw)
 	if convErr != nil || v < 0 {
-		return 0, false, true, & InvalidLimitEnvError{Name: name, Value: raw}
+		return 0, false, true, &InvalidLimitEnvError{Name: name, Value: raw}
 	}
 	if v == 0 {
 		return -1, true, true, nil

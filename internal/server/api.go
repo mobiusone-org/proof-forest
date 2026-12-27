@@ -24,14 +24,14 @@ import (
 )
 
 const (
-	maxJSONRequestBytes            = prover.MaxWorkerRequestBytes // 40 MiB default (scales up with MaxWorkspaceBytes)
-	maxImportRequestBytes          = prover.MaxWorkerRequestBytes // 40 MiB default for JSON imports
-	defaultImmutableCacheEntries   = 512
-	defaultImmutableCacheMaxBytes  = 64 << 20 // 64 MiB shared cache for immutable commit / persisted / sample snapshots
-	maxUnauthStaticReadsGlobal     = 16
-	maxUnauthStaticReadsPerIP      = 4
-	maxWarmPublicFiles             = 12
-	defaultWebCSP                  = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'"
+	maxJSONRequestBytes           = prover.MaxWorkerRequestBytes // 40 MiB default (scales up with MaxWorkspaceBytes)
+	maxImportRequestBytes         = prover.MaxWorkerRequestBytes // 40 MiB default for JSON imports
+	defaultImmutableCacheEntries  = 512
+	defaultImmutableCacheMaxBytes = 64 << 20 // 64 MiB shared cache for immutable commit / persisted / sample snapshots
+	maxUnauthStaticReadsGlobal    = 16
+	maxUnauthStaticReadsPerIP     = 4
+	maxWarmPublicFiles            = 12
+	defaultWebCSP                 = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'"
 )
 
 // StatusDecoratorFunc optionally decorates `/api/status` responses per request
@@ -57,21 +57,21 @@ type EnvironmentPolicyFunc func(r *http.Request, p Principal, env prover.Environ
 type ServerOption func(*serverBuildOptions)
 
 type serverBuildOptions struct {
-	workspacesDir        *string
-	store                Store
-	storeCfg             *StoreConfig
-	auth                 Authenticator
-	registry             *prover.Registry
-	adapter              prover.Adapter
-	enableCache          *bool
-	cacheFlushInterval   time.Duration
-	queueCfg             *QueueConfig
-	vcsCfg               *VCSConfig
-	vcsVault             vcs.Vault
-	githubCfg            *GitHubConfig
-	uiExtensionURL       string
-	statusDecorator      StatusDecoratorFunc
-	environmentPolicy    EnvironmentPolicyFunc
+	workspacesDir      *string
+	store              Store
+	storeCfg           *StoreConfig
+	auth               Authenticator
+	registry           *prover.Registry
+	adapter            prover.Adapter
+	enableCache        *bool
+	cacheFlushInterval time.Duration
+	queueCfg           *QueueConfig
+	vcsCfg             *VCSConfig
+	vcsVault           vcs.Vault
+	githubCfg          *GitHubConfig
+	uiExtensionURL     string
+	statusDecorator    StatusDecoratorFunc
+	environmentPolicy  EnvironmentPolicyFunc
 }
 
 // WithWorkspacesDir overrides the filesystem root directory used when constructing the default
@@ -183,28 +183,28 @@ type elabFlight struct {
 }
 
 type Server struct {
-	store            Store
-	auth             Authenticator
-	registry         *prover.Registry
-	queue            *FairQueueScheduler
-	cache            *prover.ForestCache
-	immutableCache   *prover.ForestCache
-	forestWB         *forestWriteBehind
-	useCache         bool
-	elabFlightMu     sync.Mutex
-	elabFlights      map[string]*elabFlight
-	vcsEngine        *vcs.Engine
-	vcsBroker        *vcs.CredentialBroker
+	store             Store
+	auth              Authenticator
+	registry          *prover.Registry
+	queue             *FairQueueScheduler
+	cache             *prover.ForestCache
+	immutableCache    *prover.ForestCache
+	forestWB          *forestWriteBehind
+	useCache          bool
+	elabFlightMu      sync.Mutex
+	elabFlights       map[string]*elabFlight
+	vcsEngine         *vcs.Engine
+	vcsBroker         *vcs.CredentialBroker
 	github            *githubFetcher
 	uiExtensionURL    string
 	statusDecorator   StatusDecoratorFunc
 	environmentPolicy EnvironmentPolicyFunc
 	allowedHostsMu    sync.RWMutex
-	allowedHosts     []string
-	registeredRoutes []apiRouteSpec
-	unauthReadMu     sync.Mutex
-	unauthReadTotal  int
-	unauthReadByIP   map[string]int
+	allowedHosts      []string
+	registeredRoutes  []apiRouteSpec
+	unauthReadMu      sync.Mutex
+	unauthReadTotal   int
+	unauthReadByIP    map[string]int
 
 	warmMu     sync.Mutex
 	warmCtx    context.Context
@@ -323,23 +323,23 @@ func NewWithWorkspaces(examplesFS fs.FS, workspacesDir string, opts ...ServerOpt
 
 	warmCtx, warmCancel := context.WithCancel(context.Background())
 	return &Server{
-		store:           store,
-		auth:            auth,
-		registry:        reg,
-		queue:           queue,
-		cache:           cache,
-		immutableCache:  immutableCache,
-		forestWB:        newForestWriteBehind(store, flushInterval),
-		useCache:        useCache,
-		elabFlights:     make(map[string]*elabFlight),
-		vcsEngine:       vcsEngine,
-		vcsBroker:       vcsBroker,
+		store:             store,
+		auth:              auth,
+		registry:          reg,
+		queue:             queue,
+		cache:             cache,
+		immutableCache:    immutableCache,
+		forestWB:          newForestWriteBehind(store, flushInterval),
+		useCache:          useCache,
+		elabFlights:       make(map[string]*elabFlight),
+		vcsEngine:         vcsEngine,
+		vcsBroker:         vcsBroker,
 		github:            newGitHubFetcher(cfg.githubCfg),
 		uiExtensionURL:    uiExtURL,
 		statusDecorator:   cfg.statusDecorator,
 		environmentPolicy: cfg.environmentPolicy,
 		warmCtx:           warmCtx,
-		warmCancel:      warmCancel,
+		warmCancel:        warmCancel,
 	}, nil
 }
 

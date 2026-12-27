@@ -134,8 +134,14 @@ docker compose -f deploy/proxy-auth/compose.yaml up -d --build
 
 </details>
 
+## Contributing
+
+Contributions are welcome! Please read [`CONTRIBUTING.md`](CONTRIBUTING.md) for development setup, test commands, SPDX header rules, and our pull request process, and review [`CODE_OF_CONDUCT.md`](CODE_OF_CONDUCT.md). External contributions require signing the Individual Contributor License Agreement ([`CLA.md`](CLA.md)).
+
+To report a security vulnerability privately, please follow [`SECURITY.md`](SECURITY.md).
+
 ## License
 
 Proof Forest is licensed under the **GNU Affero General Public License v3.0 or later** (`AGPL-3.0-or-later`); see [`LICENSE`](LICENSE). Built-in Lean 4 sample files under [`examples/`](examples/) are licensed under **Apache-2.0** ([`examples/LICENSE`](examples/LICENSE)).
 
-See [`LICENSING.md`](LICENSING.md) for details on scope, user-authored proofs, Worker API v1 / Go embedding / UI extension boundaries, and commercial licensing inquiries (`licensing@mobiusone.org`).
+See [`LICENSING.md`](LICENSING.md) for details on scope, user-authored proofs, Worker API v1 / Go embedding / UI extension boundaries, and licensing inquiries (`licensing@mobiusone.org`).

@@ -1,0 +1,29 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 MobiusOne.org and contributors
+
+name: Feature Request
+description: Propose an enhancement, UI workflow improvement, or public API capability
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or Use Case
+      description: What workflow or limitation are you trying to solve? (e.g., teaching, research proof authoring, self-hosted lab deployment, or `proofforest` Go embedding)
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Solution
+      description: Describe the behavior, UI interaction, or API contract you would like to see.
+    validations:
+      required: true
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives & Additional Context (Optional)
+      description: Any workarounds, compatibility considerations, or design trade-offs you have considered.

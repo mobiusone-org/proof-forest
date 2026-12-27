@@ -1,0 +1,64 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 MobiusOne.org and contributors
+
+name: Bug Report
+description: Report a reproducible bug or unexpected behavior in Proof Forest
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for taking the time to report a bug!
+        **Security note:** Please do **not** report security vulnerabilities here — use [GitHub Private Vulnerability Reporting](https://github.com/mobiusone-org/proof-forest/security/advisories/new) or see `SECURITY.md`.
+
+  - type: textarea
+    id: summary
+    attributes:
+      label: Summary
+      description: Briefly describe what went wrong and what you expected to happen instead.
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to Reproduce
+      description: Minimal steps (and minimal `.lean` snippet, if applicable) to reproduce the issue.
+      placeholder: |
+        1. Start Proof Forest with ...
+        2. Open workspace / paste `.lean` code ...
+        3. Click ...
+    validations:
+      required: true
+
+  - type: dropdown
+    id: deployment
+    attributes:
+      label: Deployment Mode
+      options:
+        - Docker Compose (`compose.yaml` / `compose.multi.yaml`)
+        - Standalone binary (`proof-forest`)
+        - Embedded Go package (`github.com/mobiusone-org/proof-forest/proofforest`)
+        - Hosted instance
+    validations:
+      required: true
+
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment & Version
+      description: Proof Forest version/commit, Lean 4 version/mode (`proof-only` or `full`), OS, and browser.
+      placeholder: |
+        - Proof Forest: v0.1.0 (or commit SHA)
+        - Lean environment: Lean 4.37.1 (proof-only)
+        - OS / Browser: macOS / Chrome
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs or Diagnostic Output (Optional)
+      description: Relevant server/worker logs, browser console errors, or 1-click copied kernel diagnostics.
+      render: text

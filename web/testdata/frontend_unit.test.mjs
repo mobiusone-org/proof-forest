@@ -18,12 +18,16 @@ import {
 import { createSvgSpriteIcon } from '../js/math.js';
 import { ExtensionHost } from '../js/extension.js';
 import {
+  DEFAULT_LICENSE_SPDX,
+  DEFAULT_SOURCE_URL,
   WorkspaceController,
   chooseInitialWorkspaceFile,
+  formatBuildAboutMeta,
   githubDraftMatchesUrl,
   inferWorkspaceAutoEnvironment,
   normalizeGitHubSnapshotMeta,
   parseUrlGitHubParams,
+  sanitizeExternalSourceUrl,
   sourceHasProofDeclaration,
 } from '../js/workspace.js';
 
@@ -1076,6 +1080,63 @@ describe('Public GitHub read-only snapshot viewer, browser draft recovery, and a
     assert.match(brandGroupHtml, /id="btn-env-callout-close"[\s\S]*?<use href="#ico-close"><\/use>/);
     assert.doesNotMatch(brandGroupHtml, /id="btn-env-callout-change"/);
     assert.doesNotMatch(indexHtml, /id="toast-region"/);
+  });
+
+  it('formats version, revision, license, and AGPL Section 13 source links safely in UI footers', () => {
+    assert.equal(sanitizeExternalSourceUrl(''), DEFAULT_SOURCE_URL);
+    assert.equal(sanitizeExternalSourceUrl('javascript:alert(1)'), DEFAULT_SOURCE_URL);
+    assert.equal(sanitizeExternalSourceUrl('/relative/repo'), DEFAULT_SOURCE_URL);
+    assert.equal(sanitizeExternalSourceUrl('https://user:pass@git.example.edu/repo'), DEFAULT_SOURCE_URL);
+    assert.equal(
+      sanitizeExternalSourceUrl('https://git.example.edu/formal/proof-forest'),
+      'https://git.example.edu/formal/proof-forest',
+    );
+
+    const sha256Rev = 'f4772840123456789abcdef0123456789abcdef0123456789abcdef012345678';
+    const releaseMeta = formatBuildAboutMeta({
+      version: 'v0.1.0',
+      revision: sha256Rev,
+      license: 'AGPL-3.0-or-later',
+      sourceUrl: 'https://github.com/mobiusone-org/proof-forest/tree/v0.1.0',
+    });
+    assert.equal(releaseMeta.labelText, 'Proof Forest v0.1.0 · AGPL-3.0-or-later');
+    assert.equal(releaseMeta.shortRevision, 'f477284');
+    assert.equal(releaseMeta.sourceUrl, 'https://github.com/mobiusone-org/proof-forest/tree/v0.1.0');
+    assert.match(releaseMeta.titleText, /f4772840123456789abcdef/);
+
+    const devDirtyMeta = formatBuildAboutMeta({
+      version: 'dev',
+      revision: `${sha256Rev}-dirty`,
+      sourceUrl: 'javascript:evil()',
+    });
+    assert.equal(devDirtyMeta.labelText, `Proof Forest dev (f477284-dirty) · ${DEFAULT_LICENSE_SPDX}`);
+    assert.equal(devDirtyMeta.sourceUrl, DEFAULT_SOURCE_URL);
+
+    const ws = new WorkspaceController({ onActivateFile() {} });
+    ws.setSessionStatus({
+      version: 'v0.1.0',
+      revision: sha256Rev,
+      sourceUrl: 'https://git.example.edu/formal/proof-forest',
+      license: 'AGPL-3.0-or-later',
+    });
+    assert.equal(ws.session.version, 'v0.1.0');
+    assert.equal(ws.session.revision, sha256Rev);
+    assert.equal(ws.session.sourceUrl, 'https://git.example.edu/formal/proof-forest');
+    assert.equal(ws.session.license, 'AGPL-3.0-or-later');
+
+    const indexHtml = fs.readFileSync(
+      path.resolve(import.meta.dirname, '..', 'index.html'),
+      'utf8',
+    );
+    const sessionStart = indexHtml.indexOf('id="session-popover"');
+    const helpStart = indexHtml.indexOf('id="help-dialog"');
+    assert.ok(sessionStart >= 0 && helpStart > sessionStart);
+    const sessionHtml = indexHtml.slice(sessionStart, indexHtml.indexOf('</header>', sessionStart));
+    const helpHtml = indexHtml.slice(helpStart, indexHtml.indexOf('</dialog>', helpStart));
+    assert.match(sessionHtml, /id="session-about-footer"/);
+    assert.match(sessionHtml, /id="session-about-source"[^>]*rel="noopener noreferrer"/);
+    assert.match(helpHtml, /id="help-about-footer"/);
+    assert.match(helpHtml, /id="help-about-source"[^>]*rel="noopener noreferrer"/);
   });
 });
 

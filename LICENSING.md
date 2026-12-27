@@ -44,7 +44,7 @@ Proof Forest grants **no** additional permissions or exceptions under Section 7 
 
 ### Modified Network Deployments (AGPL-3.0 Section 13)
 
-If you modify Proof Forest and offer users remote interaction with your modified version over a computer network, Section 13 of AGPL-3.0 requires you to prominently offer all users of that deployment access to the Corresponding Source of your modified version under `AGPL-3.0-or-later`.
+If you modify Proof Forest and offer users remote interaction with your modified version over a computer network, Section 13 of AGPL-3.0 requires you to prominently offer all users of that deployment access to the Corresponding Source of your modified version under `AGPL-3.0-or-later`. Operators running a modified build can set `PROOF_FOREST_SOURCE_URL` (or `-source-url` / `proofforest.WithSourceURL`) so the built-in `Source` link in `/api/status` and the web UI points directly to their published modified source repository.
 
 ## 6. Historical Revisions
 

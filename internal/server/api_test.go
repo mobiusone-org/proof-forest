@@ -2157,3 +2157,56 @@ func TestWithEnvironmentPolicyPerPrincipalAuthorizationAndFallbacks(t *testing.T
 		t.Fatalf("expected default code environment_restricted, got %+v", minErr)
 	}
 }
+
+func TestStatusBuildInfoAndSourceURLOverride(t *testing.T) {
+	// 1. Invalid source URL schemes or relative paths are rejected on server construction.
+	rootFS, _ := fixtureAssetsFS(t)
+	for _, bad := range []string{"javascript:alert(1)", "/local/path", "//evil.example.com/repo", "ftp://example.com/src"} {
+		if _, err := NewWithWorkspaces(rootFS, t.TempDir(), WithSourceURL(bad)); err == nil {
+			t.Fatalf("expected NewWithWorkspaces to reject invalid WithSourceURL(%q)", bad)
+		}
+	}
+
+	// 2. Default server exposes version, license (`AGPL-3.0-or-later`), and upstream sourceUrl on `/api/status`
+	//    even for unauthenticated guests on a closed proxy deployment (AGPL-3.0 Section 13).
+	closedAuth, err := NewAuthenticator(AuthConfig{Mode: AuthModeProxy, AllowPublicPlayground: false})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defaultSrv, defaultMux := newTestServer(t, t.TempDir(), WithAuthenticator(closedAuth), WithStoreConfig(StoreConfig{SharedMode: true}))
+	defaultSrv.AddAllowedHosts("proof.example.edu")
+	recDefault := httptest.NewRecorder()
+	defaultMux.ServeHTTP(recDefault, newProxyReq(t, http.MethodGet, "/api/status", "", nil))
+	if recDefault.Code != http.StatusOK {
+		t.Fatalf("guest /api/status got %d: %s", recDefault.Code, recDefault.Body.String())
+	}
+	var defSt StatusResponse
+	if err := json.Unmarshal(recDefault.Body.Bytes(), &defSt); err != nil {
+		t.Fatalf("decode default /api/status: %v", err)
+	}
+	if defSt.Version == "" {
+		t.Fatalf("expected non-empty version in /api/status, got %+v", defSt)
+	}
+	if defSt.License != "AGPL-3.0-or-later" {
+		t.Fatalf("expected license AGPL-3.0-or-later, got %q", defSt.License)
+	}
+	if !strings.HasPrefix(defSt.SourceURL, "https://github.com/mobiusone-org/proof-forest") {
+		t.Fatalf("expected default sourceUrl under upstream repository, got %q", defSt.SourceURL)
+	}
+
+	// 3. Operator-configured `WithSourceURL` overrides `sourceUrl` cleanly.
+	customRepo := "https://git.example.edu/formal-methods/proof-forest-custom"
+	_, customMux := newTestServer(t, t.TempDir(), WithSourceURL(customRepo))
+	recCustom := httptest.NewRecorder()
+	customMux.ServeHTTP(recCustom, newJSONReq(t, http.MethodGet, "/api/status", nil))
+	if recCustom.Code != http.StatusOK {
+		t.Fatalf("custom /api/status got %d: %s", recCustom.Code, recCustom.Body.String())
+	}
+	var custSt StatusResponse
+	if err := json.Unmarshal(recCustom.Body.Bytes(), &custSt); err != nil {
+		t.Fatalf("decode custom /api/status: %v", err)
+	}
+	if custSt.SourceURL != customRepo || custSt.License != "AGPL-3.0-or-later" {
+		t.Fatalf("expected custom sourceUrl=%q and license=AGPL-3.0-or-later, got %+v", customRepo, custSt)
+	}
+}

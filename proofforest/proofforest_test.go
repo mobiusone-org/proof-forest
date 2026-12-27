@@ -100,6 +100,7 @@ func TestPublicEmbeddingPackageAssetsAndOptions(t *testing.T) {
 		pf.WithStoreConfig(pf.DefaultStoreConfig(pf.AuthModeProxy)),
 		pf.WithProverAdapter(stubEmbedAdapter{}),
 		pf.WithUIExtensionURL("/ext/host.js"),
+		pf.WithSourceURL("https://git.example.test/org/proof-forest-embedded"),
 		pf.WithStatusDecorator(func(_ *http.Request, p pf.Principal, st *pf.StatusResponse) {
 			if p.Authenticated {
 				st.SessionBadge = "Embedded"
@@ -149,6 +150,9 @@ func TestPublicEmbeddingPackageAssetsAndOptions(t *testing.T) {
 	}
 	if st.UIExtensionURL != "/ext/host.js" || st.SessionBadge != "Embedded" {
 		t.Fatalf("unexpected decorated status: %+v", st)
+	}
+	if st.SourceURL != "https://git.example.test/org/proof-forest-embedded" || st.License != "AGPL-3.0-or-later" || st.Version == "" {
+		t.Fatalf("expected WithSourceURL, license, and version in embedded /api/status, got %+v", st)
 	}
 }
 

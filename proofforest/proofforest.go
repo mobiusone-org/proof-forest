@@ -91,6 +91,7 @@ var (
 	WithVCSVault                 = server.WithVCSVault
 	WithGitHubConfig             = server.WithGitHubConfig
 	WithUIExtensionURL           = server.WithUIExtensionURL
+	WithSourceURL                = server.WithSourceURL
 	WithStatusDecorator          = server.WithStatusDecorator
 	WithEnvironmentPolicy        = server.WithEnvironmentPolicy
 )
@@ -126,6 +127,7 @@ var (
 	ValidateStartupConfig        = server.ValidateStartupConfig
 	ValidateAuthNavigationURL    = server.ValidateAuthNavigationURL
 	ValidateUIExtensionURL       = server.ValidateUIExtensionURL
+	ValidateSourceURL            = server.ValidateSourceURL
 	SanitizeDisplayLabel         = server.SanitizeDisplayLabel
 	CanWriteWorkspace            = server.CanWriteWorkspace
 	CanReadWorkspace             = server.CanReadWorkspace

@@ -62,7 +62,7 @@ import {
   clamp,
   createSvgSpriteIcon,
 } from './math.js';
-import { WorkspaceController, buildFolderTree, parseUrlGitHubParams } from './workspace.js';
+import { WorkspaceController, buildFolderTree, formatBuildAboutMeta, parseUrlGitHubParams } from './workspace.js';
 import { WorkspaceDashboardController } from './dashboard.js';
 import { GitController } from './git.js';
 import { CodeNavController } from './code-nav.js';
@@ -328,6 +328,10 @@ const sessionPopNote = document.getElementById('session-pop-note');
 const sessionPopActions = document.getElementById('session-pop-actions');
 const btnSessionGitCreds = document.getElementById('btn-session-git-creds');
 const sessionActionLink = document.getElementById('session-action-link');
+const sessionAboutLabel = document.getElementById('session-about-label');
+const sessionAboutSource = document.getElementById('session-about-source');
+const helpAboutLabel = document.getElementById('help-about-label');
+const helpAboutSource = document.getElementById('help-about-source');
 const btnFontSize = document.getElementById('btn-font-size');
 const fontSizePopover = document.getElementById('font-size-popover');
 const fontBtnLabel = document.getElementById('font-btn-label');
@@ -614,10 +618,25 @@ function notifyExtensionSelectionChanged() {
   extensionHost?.emitState('selection:changed', currentExtensionSelectionSnapshot());
 }
 
+function syncBuildAboutUI(statusRes = ws.session) {
+  const meta = formatBuildAboutMeta(statusRes);
+  for (const lbl of [sessionAboutLabel, helpAboutLabel]) {
+    if (!lbl) continue;
+    lbl.textContent = meta.labelText;
+    lbl.title = meta.titleText;
+  }
+  for (const link of [sessionAboutSource, helpAboutSource]) {
+    if (!link) continue;
+    link.href = meta.sourceUrl;
+    link.title = `Corresponding Source (${meta.license}): ${meta.sourceUrl}`;
+  }
+}
+
 function applySessionStatus(statusRes, { syncTopbar = true } = {}) {
   ws.setSessionStatus(statusRes);
   gitCtl?.syncTopbarAvailability();
   syncAuthSessionUI(statusRes);
+  syncBuildAboutUI(ws.session);
   syncEngineBadge(statusRes);
   if (syncTopbar) {
     syncCloudTopbarUI();

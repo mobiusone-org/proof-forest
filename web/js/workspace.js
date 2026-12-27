@@ -26,6 +26,66 @@ export const INTENTIONAL_NAV_GRACE_MS = 5_000;
 const DEFAULT_STARTER_LEAN_SOURCE =
   '-- Lean 4 Proof Forest Workspace\n\ntheorem starter_goal (P Q : Prop) (hp : P) (hpq : P → Q) : Q := by\n  sorry\n';
 
+export const DEFAULT_SOURCE_URL = 'https://github.com/mobiusone-org/proof-forest';
+export const DEFAULT_LICENSE_SPDX = 'AGPL-3.0-or-later';
+
+export function sanitizeExternalSourceUrl(rawUrl, fallback = DEFAULT_SOURCE_URL) {
+  if (typeof rawUrl !== 'string') return fallback;
+  const trimmed = rawUrl.trim();
+  if (!trimmed || trimmed.length > 2048 || /[\u0000-\u0020\u007f]/.test(trimmed)) {
+    return fallback;
+  }
+  try {
+    const u = new URL(trimmed);
+    if ((u.protocol !== 'https:' && u.protocol !== 'http:') || !u.host || u.username || u.password) {
+      return fallback;
+    }
+    return trimmed;
+  } catch {
+    return fallback;
+  }
+}
+
+export function formatBuildAboutMeta(status = {}) {
+  const version = typeof status?.version === 'string' && status.version.trim() ? status.version.trim() : 'dev';
+  const revision = typeof status?.revision === 'string' ? status.revision.trim() : '';
+  const license = typeof status?.license === 'string' && status.license.trim()
+    ? status.license.trim()
+    : DEFAULT_LICENSE_SPDX;
+  const sourceUrl = sanitizeExternalSourceUrl(status?.sourceUrl);
+
+  let shortRev = revision;
+  if (shortRev) {
+    const dirty = shortRev.endsWith('-dirty');
+    const clean = dirty ? shortRev.slice(0, -'-dirty'.length) : shortRev;
+    if (/^[0-9a-fA-F]{8,64}$/.test(clean)) {
+      shortRev = dirty ? `${clean.slice(0, 7)}-dirty` : clean.slice(0, 7);
+    }
+  }
+
+  let versionDisplay = version;
+  if (version === 'dev' && shortRev) {
+    versionDisplay = `dev (${shortRev})`;
+  } else if (version !== 'dev' && shortRev.endsWith('-dirty')) {
+    versionDisplay = `${version} (${shortRev})`;
+  }
+
+  const labelText = `Proof Forest ${versionDisplay} · ${license}`;
+  const titleText = revision
+    ? `Proof Forest ${version} (${revision}) — ${license}`
+    : `Proof Forest ${version} — ${license}`;
+
+  return {
+    version,
+    revision,
+    shortRevision: shortRev,
+    license,
+    sourceUrl,
+    labelText,
+    titleText,
+  };
+}
+
 export function hasModuleImports(source, filename = '') {
   if (!source) return false;
   const profile = resolveLanguageProfile({ filename });
@@ -345,6 +405,10 @@ export class WorkspaceController {
     this.samplesTotal = 0;
     this.collapsedFolders = new Set();
     this.session = {
+      version: 'dev',
+      revision: '',
+      sourceUrl: DEFAULT_SOURCE_URL,
+      license: DEFAULT_LICENSE_SPDX,
       authMode: 'none',
       authenticated: true,
       userId: '',
@@ -432,7 +496,12 @@ export class WorkspaceController {
         ? Boolean(rawPolicy.allowGitHubSnapshot)
         : true,
     };
+    const about = formatBuildAboutMeta(status);
     this.session = {
+      version: about.version,
+      revision: about.revision,
+      sourceUrl: about.sourceUrl,
+      license: about.license,
       authMode: status.authMode || 'none',
       authenticated: status.authenticated !== undefined ? Boolean(status.authenticated) : true,
       userId: status.userId || '',

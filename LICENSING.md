@@ -8,7 +8,7 @@ This document explains how licenses apply across the Proof Forest repository, it
 
 Proof Forest is free and open-source software licensed under the **GNU Affero General Public License, version 3 or (at your option) any later version** (`AGPL-3.0-or-later`). See [`LICENSE`](LICENSE) for the complete license text.
 
-Tracked files in this repository that cannot or do not carry inline comment headers — including Markdown documentation (`*.md`), images under `docs/images/`, JSON test fixtures (`*.json`), `go.mod`, `.gitignore`, `.dockerignore`, and `.mailmap` — are covered by `AGPL-3.0-or-later` unless explicitly stated otherwise below.
+Tracked files in this repository that cannot or do not carry inline comment headers — including project Markdown documentation, images under `docs/images/`, JSON test fixtures (`*.json`), `go.mod`, `.gitignore`, `.dockerignore`, and `.mailmap` — are covered by `AGPL-3.0-or-later` unless explicitly stated otherwise below. This excludes the verbatim license texts themselves ([`LICENSE`](LICENSE) and [`examples/LICENSE`](examples/LICENSE)), [`CODE_OF_CONDUCT.md`](CODE_OF_CONDUCT.md) (adapted from Contributor Covenant v2.1 under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)), and [`CLA.md`](CLA.md) (the legal agreement text governing contributions, adapted from the Apache Individual CLA v2.2).
 
 ## 2. Built-in Sample Proofs (`examples/` — `Apache-2.0`)
 
@@ -36,7 +36,7 @@ An external prover worker running as a separate process or container that commun
 
 ### Go Package Embedding (`proofforest`)
 
-Importing `github.com/mobiusone-org/proof-forest/proofforest` compiles and links Proof Forest directly into a combined Go executable. Any resulting combined program is subject to `AGPL-3.0-or-later` unless covered by a separate written commercial license agreement with MobiusOne.org.
+Importing `github.com/mobiusone-org/proof-forest/proofforest` compiles and links Proof Forest directly into a combined Go executable. Any resulting combined program is subject to `AGPL-3.0-or-later` unless covered by a separate written license agreement with MobiusOne.org.
 
 ### Same-Origin UI Extensions (`PROOF_FOREST_UI_EXTENSION_URL`)
 
@@ -52,6 +52,6 @@ All prior revisions in this repository's Git commit history are provided under t
 
 ## 7. Contributions & Inquiries
 
-External contributions to Proof Forest require signing the Proof Forest Contributor License Agreement (detailed in `CONTRIBUTING.md` and `CLA.md`).
+External contributions to Proof Forest require signing the Proof Forest Contributor License Agreement (detailed in [`CONTRIBUTING.md`](CONTRIBUTING.md) and [`CLA.md`](CLA.md)).
 
-For commercial licensing or other licensing questions, please contact `licensing@mobiusone.org`.
+For licensing questions or inquiries regarding alternative licensing arrangements, please contact `licensing@mobiusone.org`.

@@ -134,8 +134,14 @@ docker compose -f deploy/proxy-auth/compose.yaml up -d --build
 
 </details>
 
+## コントリビューション
+
+コントリビューションを歓迎します。開発環境の準備、テスト実行方法、SPDX ライセンスヘッダー規則、Pull Request の手順については [`CONTRIBUTING.md`](CONTRIBUTING.md) を、行動規範については [`CODE_OF_CONDUCT.md`](CODE_OF_CONDUCT.md) をご確認ください。外部からのコントリビューションの受け入れには個人向け CLA（[`CLA.md`](CLA.md)）への電子署名が必要です。
+
+セキュリティ上の脆弱性を発見された場合は、公開 Issue ではなく [`SECURITY.md`](SECURITY.md) の手順に従って非公開でご報告ください。
+
 ## ライセンス
 
 Proof Forest は **GNU Affero General Public License v3.0 or later**（`AGPL-3.0-or-later`）のもとで提供されています（全文は [`LICENSE`](LICENSE) を参照）。[`examples/`](examples/) 配下の組み込み Lean 4 サンプルファイルは **Apache-2.0**（[`examples/LICENSE`](examples/LICENSE)）で提供されており、ご自身のプロジェクトへ自由に取り込めます。
 
-適用範囲、利用者が作成した証明成果物の扱い、Worker API v1・Go パッケージ埋め込み・UI 拡張の境界、および商用ライセンス等の問い合わせ窓口（`licensing@mobiusone.org`）については [`LICENSING.md`](LICENSING.md) を参照してください。
+適用範囲、利用者が作成した証明成果物の扱い、Worker API v1・Go パッケージ埋め込み・UI 拡張の境界、およびライセンスに関する問い合わせ窓口（`licensing@mobiusone.org`）については [`LICENSING.md`](LICENSING.md) を参照してください。

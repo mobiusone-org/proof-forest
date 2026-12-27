@@ -156,6 +156,8 @@ ENV LEAN_VERSION="${LEAN_VERSION}" \
     PATH="/opt/lean/bin:${PATH}"
 
 COPY LICENSE /usr/share/licenses/proof-forest/LICENSE
+COPY examples/LICENSE /usr/share/licenses/proof-forest/Apache-2.0.txt
+COPY THIRD_PARTY_NOTICES.md /usr/share/licenses/proof-forest/THIRD_PARTY_NOTICES.md
 COPY --from=lean-builder /stage-slim/opt/lean /opt/lean
 COPY --from=lean-builder /stage-full/opt/lean /opt/lean
 COPY --from=go-builder /out/lean-worker /usr/local/bin/lean-worker
@@ -199,6 +201,8 @@ ENV LEAN_VERSION="${LEAN_VERSION}" \
     PATH="/opt/lean/bin:${PATH}"
 
 COPY LICENSE /usr/share/licenses/proof-forest/LICENSE
+COPY examples/LICENSE /usr/share/licenses/proof-forest/Apache-2.0.txt
+COPY THIRD_PARTY_NOTICES.md /usr/share/licenses/proof-forest/THIRD_PARTY_NOTICES.md
 COPY --from=mathlib-builder /stage-mathlib/opt/mathlib /opt/mathlib
 COPY --from=lean-builder /stage-slim/opt/lean /opt/lean
 COPY --from=lean-builder /stage-full/opt/lean /opt/lean
@@ -242,6 +246,8 @@ ENV LEAN_VERSION="${LEAN_VERSION}" \
     PATH="/opt/lean/bin:${PATH}"
 
 COPY LICENSE /usr/share/licenses/proof-forest/LICENSE
+COPY examples/LICENSE /usr/share/licenses/proof-forest/Apache-2.0.txt
+COPY THIRD_PARTY_NOTICES.md /usr/share/licenses/proof-forest/THIRD_PARTY_NOTICES.md
 COPY --from=lean-builder /stage-slim/opt/lean /opt/lean
 COPY --from=go-builder /out/lean-worker /usr/local/bin/lean-worker
 

@@ -36,7 +36,7 @@ Proof Forest follows [Semantic Versioning](https://semver.org/). While in `v0.x`
 ### Cutting a Release
 
 1. Ensure `main` is clean and all CI jobs (`test`, `lean`, `docker`) are green on the target commit.
-2. Review `THIRD_PARTY_NOTICES.md` (added with the release automation workflow) whenever `LEAN_VERSION` or container base images in [`Dockerfile`](../Dockerfile) / [`Dockerfile.lean`](../Dockerfile.lean) have changed.
+2. Review [`THIRD_PARTY_NOTICES.md`](../THIRD_PARTY_NOTICES.md) whenever `LEAN_VERSION` or container base images in [`Dockerfile`](../Dockerfile) / [`Dockerfile.lean`](../Dockerfile.lean) have changed.
 3. *(Recommended before major workflow changes or initial `v0.1.0`)* Test the release pipeline with an annotated pre-release tag first (e.g., `v0.1.0-rc.1`):
    ```bash
    git checkout main

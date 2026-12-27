@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 MobiusOne.org and contributors
+
 // Proof Forest — Zero-Dependency Lightweight IDE Engine for SourceStudio
 // Provides fast O(N) comment/string-safe lexical scanning, block/branch-scoped local binding
 // resolution, sequent-aware (Γ / φ) code completion, workspace-wide symbol rename planning,

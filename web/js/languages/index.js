@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 MobiusOne.org and contributors
+
 // Proof Forest — Prover-Agnostic LanguageProfile Registry
 // Routes `ProofForest.language` or workspace file extensions (`.lean`, `.v`, ...)
 // to compact declarative LanguageProfiles without duplicating tokenizer loops.

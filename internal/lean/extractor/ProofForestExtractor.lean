@@ -1,3 +1,6 @@
+-- SPDX-License-Identifier: AGPL-3.0-or-later
+-- Copyright (C) 2026 MobiusOne.org and contributors
+
 -- Proof Forest Embedded Lean 4 InfoTree Extractor Worker
 -- Bundled inside the Go binary (`//go:embed`) and executed via `lean --run`.
 -- Caches warm Environments in RAM so subsequent `.lean` elaborations complete in milliseconds,

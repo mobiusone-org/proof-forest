@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 MobiusOne.org and contributors
+
 # Container 1: Lightweight Proof Forest Web & API Server (zero Lean toolchain inside)
 FROM --platform=$BUILDPLATFORM golang:alpine AS builder
 ARG TARGETOS
@@ -14,6 +17,11 @@ RUN CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH} go build -ldflags
 
 FROM alpine:3.21
 
+LABEL org.opencontainers.image.title="Proof Forest" \
+      org.opencontainers.image.description="Interactive formal derivation whiteboard & API server for Lean 4" \
+      org.opencontainers.image.source="https://github.com/mobiusone-org/proof-forest" \
+      org.opencontainers.image.licenses="AGPL-3.0-or-later"
+
 RUN apk add --no-cache git openssh-client ca-certificates \
     && adduser -D -u 10001 proofforest \
     && mkdir -p /app/workspaces \
@@ -21,6 +29,7 @@ RUN apk add --no-cache git openssh-client ca-certificates \
 
 WORKDIR /app
 ENV PROOF_FOREST_WORKSPACES_DIR=/app/workspaces
+COPY LICENSE /usr/share/licenses/proof-forest/LICENSE
 COPY --from=builder /out/proof-forest /usr/local/bin/proof-forest
 
 USER proofforest

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 MobiusOne.org and contributors
+
 // Package proofforest provides the supported zero-dependency public Go API for embedding
 // the Proof Forest HTTP server, web assets, built-in Lean 4 sample suites, and pluggable
 // `Store`, `Vault`, `Authenticator`, and Worker API v1 `Registry` contracts in external Go modules.

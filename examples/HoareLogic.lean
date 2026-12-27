@@ -1,3 +1,6 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Copyright (C) 2026 MobiusOne.org and contributors
+
 -- Proof Forest Demo 02: Hoare Logic, Soundness & Loop Invariants
 -- Big-step operational semantics for an imperative language (IMP), kernel-verified
 -- soundness of Hoare inference rules, and syntax-directed program correctness trees

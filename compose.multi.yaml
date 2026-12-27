@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 MobiusOne.org and contributors
+
 # Multi-worker override for local review & self-hosting (layers onto compose.yaml)
 # Registers 4 selectable Lean 4 environments side-by-side on http://127.0.0.1:8080:
 #   1. lean4-4.37.1-proof-only — Lean 4.37.1 (Proof-Only, default worker-slim)

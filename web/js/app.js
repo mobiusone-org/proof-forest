@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 MobiusOne.org and contributors
+
 // Proof Forest — Interactive Derivation Whiteboard Controller
 // Supports resizable left/right Inspector panel, resizable & collapsible Overview minimap,
 // R-Tree spatial culling, and round-trip .lean elaboration.

@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 MobiusOne.org and contributors
+
 # Multi-worker override for proxy-auth stack (layers onto deploy/proxy-auth/compose.yaml)
 # Anonymous public-playground visitors receive the two Proof-Only environments (4.37.1 & 4.36.0);
 # signing in via Authelia unlocks both isolated Full workers (`Lean 4.37.1 · Full` & `Lean 4.37.1 · Mathlib`).

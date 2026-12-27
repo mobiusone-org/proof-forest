@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 MobiusOne.org and contributors
+
 // Authentic `bussproofs.sty` Derivation Forest Layout Engine
 // 1. Frameless typographic sequents stacked directly across crisp horizontal inference lines.
 // 2. Exact bounding-box + rule-label contour spacing so premises/labels NEVER collide.

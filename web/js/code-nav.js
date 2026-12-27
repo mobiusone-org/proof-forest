@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 MobiusOne.org and contributors
+
 // Proof Forest — Code Navigation, Search, Find/Replace & Git Diff Controller
 // Keeps `app.js` lean by encapsulating:
 //   1. Back / Forward navigation history stack (`Ctrl + -` / `Ctrl + Shift + -`)

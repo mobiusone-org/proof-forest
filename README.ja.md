@@ -133,3 +133,9 @@ docker compose -f deploy/proxy-auth/compose.yaml up -d --build
 | `PROOF_FOREST_GITHUB_TOKEN` | *(空)* | 公開 GitHub リポジトリ読み取り専用ビューア（`?gh=owner/repo`）のアーカイブ取得レート制限緩和用の任意トークン |
 
 </details>
+
+## ライセンス
+
+Proof Forest は **GNU Affero General Public License v3.0 or later**（`AGPL-3.0-or-later`）のもとで提供されています（全文は [`LICENSE`](LICENSE) を参照）。[`examples/`](examples/) 配下の組み込み Lean 4 サンプルファイルは **Apache-2.0**（[`examples/LICENSE`](examples/LICENSE)）で提供されており、ご自身のプロジェクトへ自由に取り込めます。
+
+適用範囲、利用者が作成した証明成果物の扱い、Worker API v1・Go パッケージ埋め込み・UI 拡張の境界、および商用ライセンス等の問い合わせ窓口（`licensing@mobiusone.org`）については [`LICENSING.md`](LICENSING.md) を参照してください。

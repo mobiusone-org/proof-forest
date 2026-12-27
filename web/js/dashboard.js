@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 MobiusOne.org and contributors
+
 // Proof Forest — Workspace Portal & Manager Modal Controller
 // Provides deterministic personal workspace management, server-wide `Members` / `Public` portal search,
 // environment filtering, and 1-click Quick Switcher pinning without perturbing active workspace state.

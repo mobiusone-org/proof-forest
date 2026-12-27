@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 MobiusOne.org and contributors
+
 // Proof Forest — Single-Path Undo / Redo History Controller
 // Stores only `(source, layout, selectedNodeId)` snapshots; ProofForest is always derived from source.
 

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 MobiusOne.org and contributors
+
 // Proof Forest — Lightweight Non-Modal Onboarding Tour Controller
 // Built for software engineers: non-blocking `popover="manual"` card tethered via CSS Anchor Positioning
 // (with viewport-clamped JS fallback), zero focus hijack on initial load, 1-click Skip / Esc dismissal,

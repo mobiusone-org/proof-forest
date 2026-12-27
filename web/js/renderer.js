@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 MobiusOne.org and contributors
+
 // Flat Modern `bussproofs.sty` Unified Canvas2D + Tree Mip-Tile Cache Renderer
 // Renders rich typographic proof trees (italic variables, upright operators, colored contexts,
 // metavariables, and 1px fraction bars) uniformly in Canvas2D across all zoom levels with

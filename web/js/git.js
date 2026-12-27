@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 MobiusOne.org and contributors
+
 // Proof Forest — Git / VCS Source Control UI Controller
 // Integrates local & remote Git workflows (GitHub, GitLab, Generic SSH/HTTPS) directly below the Files explorer.
 

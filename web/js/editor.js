@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 MobiusOne.org and contributors
+
 // Proof Forest — Kernel-Agnostic SourceStudio Controller
 // Provides zero-dependency syntax highlighting (CSS Custom Highlight API with DOM fallback),
 // focused theorem range brackets & background spotlight, inline diagnostic squiggles,

@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 MobiusOne.org and contributors
+
 # Local proxy-auth example (Caddy TLS + Authelia forward-auth + AUTH_MODE=proxy)
 # Usage: docker compose -f deploy/proxy-auth/compose.yaml up -d --build
 

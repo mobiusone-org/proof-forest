@@ -1,3 +1,6 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Copyright (C) 2026 MobiusOne.org and contributors
+
 import TypeSafety.Syntax
 
 -- Proof Forest Demo 04 (Module 2/3): Canonical Forms, Normal Forms & Progress

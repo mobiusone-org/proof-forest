@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 MobiusOne.org and contributors
+
 // Proof Forest — Unified HTTP API Client
 // Centralizes `fetch()`, `resp.ok` inspection, structured error causes, and declarative deadlines.
 

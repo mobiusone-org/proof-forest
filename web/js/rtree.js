@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 MobiusOne.org and contributors
+
 // Fast 2D R-Tree Spatial Index (STR-style bulk loading)
 // Enables O(log N + K) viewport culling and pointer hit-testing for thousands of proof nodes.
 

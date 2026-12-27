@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 MobiusOne.org and contributors
+
 // Proof Forest — Zero-Dependency Direct-Window High-DPI Code Minimap
 // Renders only the ~180–260 visible lines from packed `Uint32Array` micro-runs directly onto a single
 // opaque Canvas2D surface (0 offscreen IOSurface allocations, 0 layout reflow reads during scroll/drag,

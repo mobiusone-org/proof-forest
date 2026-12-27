@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 MobiusOne.org and contributors
+
 # DEMO ONLY: Preconfigured test users for `deploy/proxy-auth/compose.yaml`.
 # Password for all three demo accounts (`prof`, `alice`, `bob`): proof-forest-lab
 

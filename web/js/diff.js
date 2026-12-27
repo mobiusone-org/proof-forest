@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 MobiusOne.org and contributors
+
 // Proof Forest — Zero-Dependency Line Diff & Unified Hunk Builder
 // Provides sub-millisecond Myers O(ND) line diffing over 32-bit FNV-1a line hashes
 // with common prefix/suffix trimming and bounded fallback, shared by SourceStudio's

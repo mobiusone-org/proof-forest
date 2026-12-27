@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 MobiusOne.org and contributors
+
 // Proof Forest — Isabelle/HOL LanguageProfile (`isabelle` / `.thy`)
 // Compact declarative profile sharing `createProverTokenizer` for Isar / HOL theory files.
 

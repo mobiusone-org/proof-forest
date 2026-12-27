@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 MobiusOne.org and contributors
+
 // Proof Forest — Shared Prover Lexer & Header Comment Core
 // Pure leaf module imported by language profiles (`lean4.js`, `rocq.js`) and re-exported by `index.js`
 // so language profiles and the registry form a strict DAG without circular imports.

@@ -1,3 +1,6 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Copyright (C) 2026 MobiusOne.org and contributors
+
 -- Proof Forest Demo 01: Intuitionistic Logic & Gödel–Gentzen ¬¬ Translation
 -- Constructive natural deduction (NJ) derivations of double-negated classical laws,
 -- Brouwer's triple-negation collapse, coupled existential witness synthesis (`?w`),

@@ -1,3 +1,6 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Copyright (C) 2026 MobiusOne.org and contributors
+
 -- Proof Forest Demo 05: Large-Scale Verification & Rendering Benchmark (~1,650+ Nodes)
 -- Kernel-verified formal verification certificates combining:
 --   1. Haken's Pigeonhole Principle (PHP_3^2, PHP_4^3 ternary cut-free fan & polynomial `have`-cut reduction)

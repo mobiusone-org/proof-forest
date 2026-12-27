@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 MobiusOne.org and contributors
+
 // Proof Forest — Multi-File Workspace & File Tree Controller
 // Disk is the single source of truth for workspace files; layout lives strictly in SidecarLayout.
 

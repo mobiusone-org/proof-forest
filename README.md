@@ -133,3 +133,9 @@ docker compose -f deploy/proxy-auth/compose.yaml up -d --build
 | `PROOF_FOREST_GITHUB_TOKEN` | *(empty)* | Optional GitHub token to raise upstream archive download rate limits for the read-only `?gh=owner/repo` viewer |
 
 </details>
+
+## License
+
+Proof Forest is licensed under the **GNU Affero General Public License v3.0 or later** (`AGPL-3.0-or-later`); see [`LICENSE`](LICENSE). Built-in Lean 4 sample files under [`examples/`](examples/) are licensed under **Apache-2.0** ([`examples/LICENSE`](examples/LICENSE)).
+
+See [`LICENSING.md`](LICENSING.md) for details on scope, user-authored proofs, Worker API v1 / Go embedding / UI extension boundaries, and commercial licensing inquiries (`licensing@mobiusone.org`).

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 MobiusOne.org and contributors
+
 // Academic Sequent & Mathematical Typography Formatter (`bussproofs.sty` style)
 // Uses exact offscreen Canvas text measurement so horizontal inference bars
 // and sibling subtrees never collide by even a single pixel.

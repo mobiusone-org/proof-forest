@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 MobiusOne.org and contributors
+
 // Proof Forest — Lean 4 LanguageProfile (`lean4` / `.lean`)
 // Declarative Lean 4 profile built on the shared prover tokenizer core.
 

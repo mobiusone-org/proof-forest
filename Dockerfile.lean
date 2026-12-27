@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 MobiusOne.org and contributors
+
 # Container 2: Isolated Lean 4 InfoTree Kernel Worker (`lean-worker`)
 # Multi-stage build with three runtime targets:
 #   - `worker-slim`    (default): Precompiled extractor + `Init`/`Std` only (~0.9 GB, proof-only locked)
@@ -130,6 +133,10 @@ RUN set -eux; \
 # ─── Optional Target: `worker-full` (includes `Lean` namespace & `bin/lean` for isolated full mode) ───
 FROM debian:bookworm-slim AS worker-full
 
+LABEL org.opencontainers.image.title="Proof Forest Lean 4 Worker (Full)" \
+      org.opencontainers.image.source="https://github.com/mobiusone-org/proof-forest" \
+      org.opencontainers.image.licenses="AGPL-3.0-or-later"
+
 ARG LEAN_VERSION=4.37.1
 RUN useradd -m -u 10001 -s /sbin/nologin leanuser
 
@@ -140,6 +147,7 @@ ENV LEAN_VERSION="${LEAN_VERSION}" \
     LEAN_WORKER_PROCS="2" \
     PATH="/opt/lean/bin:${PATH}"
 
+COPY LICENSE /usr/share/licenses/proof-forest/LICENSE
 COPY --from=lean-builder /stage-slim/opt/lean /opt/lean
 COPY --from=lean-builder /stage-full/opt/lean /opt/lean
 COPY --from=go-builder /out/lean-worker /usr/local/bin/lean-worker
@@ -155,6 +163,10 @@ CMD ["-addr", "0.0.0.0:8421"]
 
 # ─── Optional Target: `worker-mathlib` (bundles precompiled Mathlib4 + dependencies in isolated full mode) ───
 FROM debian:bookworm-slim AS worker-mathlib
+
+LABEL org.opencontainers.image.title="Proof Forest Lean 4 Worker (Mathlib)" \
+      org.opencontainers.image.source="https://github.com/mobiusone-org/proof-forest" \
+      org.opencontainers.image.licenses="AGPL-3.0-or-later"
 
 ARG LEAN_VERSION=4.37.1
 RUN useradd -m -u 10001 -s /sbin/nologin leanuser
@@ -174,6 +186,7 @@ ENV LEAN_VERSION="${LEAN_VERSION}" \
     LEAN_SUBPROCESS_RECYCLE_RSS_MB="1792" \
     PATH="/opt/lean/bin:${PATH}"
 
+COPY LICENSE /usr/share/licenses/proof-forest/LICENSE
 COPY --from=mathlib-builder /stage-mathlib/opt/mathlib /opt/mathlib
 COPY --from=lean-builder /stage-slim/opt/lean /opt/lean
 COPY --from=lean-builder /stage-full/opt/lean /opt/lean
@@ -197,6 +210,10 @@ CMD ["-addr", "0.0.0.0:8421"]
 # ─── Default Target: `worker-slim` (lightweight `Init`+`Std` proof-only worker, full mode disabled) ───
 FROM debian:bookworm-slim AS worker-slim
 
+LABEL org.opencontainers.image.title="Proof Forest Lean 4 Worker (Slim)" \
+      org.opencontainers.image.source="https://github.com/mobiusone-org/proof-forest" \
+      org.opencontainers.image.licenses="AGPL-3.0-or-later"
+
 ARG LEAN_VERSION=4.37.1
 RUN useradd -m -u 10001 -s /sbin/nologin leanuser
 
@@ -208,6 +225,7 @@ ENV LEAN_VERSION="${LEAN_VERSION}" \
     LEAN_WORKER_PROCS="2" \
     PATH="/opt/lean/bin:${PATH}"
 
+COPY LICENSE /usr/share/licenses/proof-forest/LICENSE
 COPY --from=lean-builder /stage-slim/opt/lean /opt/lean
 COPY --from=go-builder /out/lean-worker /usr/local/bin/lean-worker
 

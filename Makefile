@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 MobiusOne.org and contributors
+
 # Local verification & development shortcuts for Proof Forest
 # - 8080 (HTTP,  AUTH_MODE=none)  -> http://127.0.0.1:8080
 # - 8443 (HTTPS, AUTH_MODE=proxy) -> https://127.0.0.1:8443 (demo users: prof / alice / bob, password: proof-forest-lab)

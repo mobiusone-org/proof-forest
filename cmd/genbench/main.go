@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 MobiusOne.org and contributors
+
 package main
 
 import (
@@ -52,6 +55,8 @@ func generateScaleVerificationSource(numPipelines int) string {
 	}
 
 	var b strings.Builder
+	b.WriteString("-- SPDX-License-Identifier: Apache-2.0\n")
+	b.WriteString("-- Copyright (C) 2026 MobiusOne.org and contributors\n\n")
 	b.WriteString("-- Proof Forest Demo 05: Large-Scale Verification & Rendering Benchmark (~1,650+ Nodes)\n")
 	b.WriteString("-- Kernel-verified formal verification certificates combining:\n")
 	b.WriteString("--   1. Haken's Pigeonhole Principle (PHP_3^2, PHP_4^3 ternary cut-free fan & polynomial `have`-cut reduction)\n")

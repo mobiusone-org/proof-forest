@@ -1,3 +1,6 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Copyright (C) 2026 MobiusOne.org and contributors
+
 -- Proof Forest Demo 03: McCarthy–Painter Verified Optimizing Compiler
 -- Compiles arithmetic expressions (including non-commutative subtraction) to a stack VM,
 -- proves stack-continuation semantics, verifies an algebraic/constant-folding optimizer,

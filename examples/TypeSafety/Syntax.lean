@@ -1,3 +1,6 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Copyright (C) 2026 MobiusOne.org and contributors
+
 -- Proof Forest Demo 04 (Module 1/3): Syntax, Call-by-Value Semantics & Typing Rules
 -- Defines a higher-order typed combinatory + arithmetic-boolean calculus (`Ty`, `Tm`),
 -- values (`IsVal`), small-step CBV reduction (`Step`), typing (`HasType`),

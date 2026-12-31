@@ -10339,6 +10339,7 @@ async function mutateProof(payload) {
       workspaceId: targetWsId || undefined,
       environmentId: ws.current.environmentId || undefined,
       workspaceFiles: ws.getPlaygroundOverlayFiles(curFile),
+      leanOptions: !targetWsId ? ws.current.github?.leanOptions : undefined,
       filename: curFile,
       source: sendingSource,
       sourceHash: sendingHash,

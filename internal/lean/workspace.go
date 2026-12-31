@@ -20,6 +20,7 @@ type WorkspaceResolution struct {
 	StdlibImports    []StdlibImport
 	Deps             []WorkspaceDep
 	CycleDiagnostics []Diagnostic
+	LeanOptions      []prover.LakeOptionEntry
 }
 
 // NormalizeWorkspacePath validates and normalizes a workspace-relative POSIX file path.
@@ -42,23 +43,7 @@ func NormalizeLeanWorkspacePath(raw string) (string, error) {
 // PathToModuleName converts a workspace-relative `.lean` path (e.g. `TypeSafety/Syntax.lean`)
 // into its hierarchical Lean 4 module name (`TypeSafety.Syntax`).
 func PathToModuleName(relPath string) string {
-	s := strings.TrimSpace(strings.ReplaceAll(relPath, "\\", "/"))
-	s = strings.TrimLeft(s, "/")
-	if strings.HasSuffix(strings.ToLower(s), ".lean") {
-		s = s[:len(s)-len(".lean")]
-	}
-	segs := strings.Split(s, "/")
-	out := make([]string, 0, len(segs))
-	for _, seg := range segs {
-		seg = strings.TrimSpace(seg)
-		if seg != "" && seg != "." {
-			out = append(out, seg)
-		}
-	}
-	if len(out) == 0 {
-		return "Scratchpad"
-	}
-	return strings.Join(out, ".")
+	return prover.LeanPathToModuleName(relPath)
 }
 
 func computeWorkspaceDepHash(module, cleanSource string, childHashes []string) string {

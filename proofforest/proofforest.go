@@ -90,6 +90,7 @@ var (
 	WithVCSConfig                = server.WithVCSConfig
 	WithVCSVault                 = server.WithVCSVault
 	WithGitHubConfig             = server.WithGitHubConfig
+	WithVerificationStore        = server.WithVerificationStore
 	WithUIExtensionURL           = server.WithUIExtensionURL
 	WithSourceURL                = server.WithSourceURL
 	WithStatusDecorator          = server.WithStatusDecorator
@@ -152,6 +153,11 @@ type (
 	GitHubConfig             = server.GitHubConfig
 	GitHubSnapshotMeta       = server.GitHubSnapshotMeta
 	GitHubRepoRequest        = server.GitHubRepoRequest
+	GitHubOriginHint         = server.GitHubOriginHint
+	VerificationMeta         = server.VerificationMeta
+	VerificationLookupQuery  = server.VerificationLookupQuery
+	VerificationLookupResult = server.VerificationLookupResult
+	VerificationStore        = server.VerificationStore
 	BatchFileUpdate          = server.BatchFileUpdate
 	RawUploadFile            = server.RawUploadFile
 	RecentWorkspaceRef       = server.RecentWorkspaceRef
@@ -176,6 +182,8 @@ var (
 	ValidateWorkspaceID                = server.ValidateWorkspaceID
 	ComputeWorkspaceForestSignature    = server.ComputeWorkspaceForestSignature
 	ComputeWorkspaceForestEnvSignature = server.ComputeWorkspaceForestEnvSignature
+	ComputeSnapshotFilesDigest         = server.ComputeSnapshotFilesDigest
+	NewBundleVerificationStore         = server.NewBundleVerificationStore
 	SourceMapFromEntries               = server.SourceMapFromEntries
 	SidecarRelPathForSource            = server.SidecarRelPathForSource
 	PairRawUploadFiles                 = server.PairRawUploadFiles
@@ -290,27 +298,29 @@ var (
 // ─── Prover Registry & Worker API v1 Contracts ───────────────────────────────
 
 type (
-	Registry           = prover.Registry
-	RegistrySnapshot   = prover.RegistrySnapshot
-	Adapter            = prover.Adapter
-	DispatchContext    = prover.DispatchContext
-	Capabilities       = prover.Capabilities
-	EnvironmentInfo    = prover.EnvironmentInfo
-	WorkerInfoResponse = prover.WorkerInfoResponse
-	ElaborateInput     = prover.ElaborateInput
-	MutateInput        = prover.MutateInput
-	MutateRequest      = prover.MutateRequest
-	MutateResponse     = prover.MutateResponse
-	ProofForest        = prover.ProofForest
-	DerivationTree     = prover.DerivationTree
-	DerivationNode     = prover.DerivationNode
-	Hypothesis         = prover.Hypothesis
-	Diagnostic         = prover.Diagnostic
-	ForestStats        = prover.ForestStats
-	SidecarLayout      = prover.SidecarLayout
-	BoardNote          = prover.BoardNote
-	Vec2               = prover.Vec2
-	LanguageSpec       = prover.LanguageSpec
+	Registry            = prover.Registry
+	RegistrySnapshot    = prover.RegistrySnapshot
+	Adapter             = prover.Adapter
+	DispatchContext     = prover.DispatchContext
+	Capabilities        = prover.Capabilities
+	EnvironmentInfo     = prover.EnvironmentInfo
+	WorkerInfoResponse  = prover.WorkerInfoResponse
+	ElaborateInput      = prover.ElaborateInput
+	MutateInput         = prover.MutateInput
+	MutateRequest       = prover.MutateRequest
+	MutateResponse      = prover.MutateResponse
+	ProofForest         = prover.ProofForest
+	DerivationTree      = prover.DerivationTree
+	DerivationNode      = prover.DerivationNode
+	Hypothesis          = prover.Hypothesis
+	Diagnostic          = prover.Diagnostic
+	ForestStats         = prover.ForestStats
+	SidecarLayout       = prover.SidecarLayout
+	BoardNote           = prover.BoardNote
+	Vec2                = prover.Vec2
+	LanguageSpec        = prover.LanguageSpec
+	LakeOptionEntry     = prover.LakeOptionEntry
+	LakeProjectMetadata = prover.LakeProjectMetadata
 )
 
 const (
@@ -331,7 +341,10 @@ var (
 	LanguageByID                   = prover.LanguageByID
 	LanguageForFilename            = prover.LanguageForFilename
 	ComputeSourceHash              = prover.ComputeSourceHash
+	ComputeSourceMapFilesDigest    = prover.ComputeSourceMapFilesDigest
 	BuildWorkspaceForestCacheKey   = prover.BuildWorkspaceForestCacheKey
+	ParseLakeProjectMetadata       = prover.ParseLakeProjectMetadata
+	CheckSupportedLeanToolchain    = prover.CheckSupportedLeanToolchain
 	StripCommentsForScan           = prover.StripCommentsForScan
 	NormalizeWorkspacePath         = prover.NormalizeWorkspacePath
 	NormalizeSourceWorkspacePath   = prover.NormalizeSourceWorkspacePath

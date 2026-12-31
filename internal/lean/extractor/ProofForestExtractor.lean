@@ -185,6 +185,13 @@ structure DepMod where
   depModules    : Option (List String) := none
   deriving FromJson
 
+structure LeanOptionItem where
+  name    : String := ""
+  boolVal : Option Bool := none
+  natVal  : Option Nat := none
+  strVal  : Option String := none
+  deriving FromJson
+
 structure ReqMsg where
   id            : Nat := 0
   module        : String := "Scratchpad"
@@ -192,6 +199,7 @@ structure ReqMsg where
   source        : String := ""
   stdlibImports : List StdImport := []
   deps          : List DepMod := []
+  leanOptions   : Option (List LeanOptionItem) := none
   deriving FromJson
 
 def strToLeanName (s : String) : Name :=
@@ -1034,12 +1042,27 @@ partial def findRootByGoal (ctxOpt : Option ContextInfo) (tree : InfoTree) : Opt
     | _, _ =>
       children.toList.findSome? (findRootByGoal ctxOpt)
 
+partial def collectTermInfoConstantsAndSorry (tree : InfoTree) : List Name × Bool :=
+  match tree with
+  | .context _ ch => collectTermInfoConstantsAndSorry ch
+  | .hole _ => ([], false)
+  | .node info children =>
+    let (hereConsts, hereSorry) := match info with
+      | .ofTermInfo ti => (ti.expr.getUsedConstants.toList, ti.expr.hasSorry)
+      | _ => ([], false)
+    children.toList.foldl (fun (cs, hs) ch =>
+      let (subCs, subHs) := collectTermInfoConstantsAndSorry ch
+      (cs ++ subCs, hs || subHs)
+    ) (hereConsts, hereSorry)
+
 partial def collectDeclCommandTrees (tree : InfoTree) : List (Syntax × InfoTree) :=
   match tree with
   | .context pctx child =>
     (collectDeclCommandTrees child).map fun (stx, sub) => (stx, .context pctx sub)
   | .node (.ofCommandInfo ci) children =>
-    if ci.stx.getKind == `Lean.Parser.Command.declaration then
+    let ck := ci.stx.getKind
+    let isLemma := match ck with | .str _ "lemma" => true | _ => false
+    if ck == `Lean.Parser.Command.declaration || isLemma then
       [(ci.stx, tree)]
     else
       children.toList.flatMap collectDeclCommandTrees
@@ -1048,28 +1071,41 @@ partial def collectDeclCommandTrees (tree : InfoTree) : List (Syntax × InfoTree
   | .hole _ => []
 
 def extractDeclHeader (stx : Syntax) : Option (String × String) := do
-  if stx.getKind != `Lean.Parser.Command.declaration then none
-  let decl := stx[1]
-  let dk := decl.getKind
-  let declKindOpt : Option String :=
-    if dk == `Lean.Parser.Command.theorem then
-      some "theorem"
-    else if dk == `Lean.Parser.Command.example then
-      some "example"
-    else if dk == `Lean.Parser.Command.definition || dk == `Lean.Parser.Command.abbrev then
-      let hasByBody := decl.getArgs.any fun a =>
-        a.getKind == `Lean.Parser.Command.declValSimple && a[1].getKind == `Lean.Parser.Term.byTactic
-      if hasByBody then some "def" else none
+  let sk := stx.getKind
+  let isTopLemma := match sk with | .str _ "lemma" => true | _ => false
+  if isTopLemma then
+    if stx.getNumArgs >= 2 then
+      let grp := stx[1]
+      let declId := if grp.getNumArgs >= 2 then grp[1] else grp
+      let idNode := if declId.getKind == `Lean.Parser.Command.declId then declId[0] else declId
+      let nm := idNode.getId.eraseMacroScopes.toString
+      if nm.isEmpty || nm == "[anonymous]" then none else some ("theorem", nm)
     else
       none
-  let declKind ← declKindOpt
-  if declKind == "example" then
-    some ("example", "example")
   else
-    let declId := decl[1]
-    let idNode := if declId.getKind == `Lean.Parser.Command.declId then declId[0] else declId
-    let nm := idNode.getId.toString
-    if nm.isEmpty || nm == "[anonymous]" then none else some (declKind, nm)
+    if sk != `Lean.Parser.Command.declaration then none
+    let decl := stx[1]
+    let dk := decl.getKind
+    let isDeclLemma := match dk with | .str _ "lemma" => true | _ => false
+    let declKindOpt : Option String :=
+      if dk == `Lean.Parser.Command.theorem || isDeclLemma then
+        some "theorem"
+      else if dk == `Lean.Parser.Command.example then
+        some "example"
+      else if dk == `Lean.Parser.Command.definition || dk == `Lean.Parser.Command.abbrev then
+        let hasByBody := decl.getArgs.any fun a =>
+          a.getKind == `Lean.Parser.Command.declValSimple && a[1].getKind == `Lean.Parser.Term.byTactic
+        if hasByBody then some "def" else none
+      else
+        none
+    let declKind ← declKindOpt
+    if declKind == "example" then
+      some ("example", "example")
+    else
+      let declId := decl[1]
+      let idNode := if declId.getKind == `Lean.Parser.Command.declId then declId[0] else declId
+      let nm := idNode.getId.toString
+      if nm.isEmpty || nm == "[anonymous]" then none else some (declKind, nm)
 
 structure CacheEntry where
   key              : String
@@ -1924,6 +1960,84 @@ def proofOnlyBaseOptions : Options :=
 def fullModeBaseOptions : Options :=
   Options.empty.set `Elab.async false
 
+def applyReqLeanOptions (mode : WorkerMode) (base : Options) (items : List LeanOptionItem) : Options :=
+  items.foldl (fun opts item =>
+    let clean := item.name.trimAscii.toString
+    if clean.isEmpty then opts
+    else
+      let k := strToLeanName clean
+      if k == `Elab.async then opts
+      else if mode == .proofOnly && (k == `maxHeartbeats || k == `doc.verso || !allowedSetOptions.contains k) then opts
+      else match item.boolVal with
+        | some b => opts.set k b
+        | none => match item.natVal with
+          | some n => opts.set k n
+          | none => match item.strVal with
+            | some s => opts.set k s
+            | none => opts
+  ) base
+
+def formatConstantSignature
+    (env : Environment)
+    (filePath : String)
+    (fileMap : FileMap)
+    (opts : Options)
+    (declType : Expr)
+    (includeTypeParams : Bool := false)
+    : IO (Option (List HypOut × List HypOut × String × String × String × Bool)) := do
+  let cmdSt := Command.mkState env {} opts
+  let cmdCtx : Command.Context := {
+    cmdPos    := 0
+    fileName  := filePath
+    fileMap   := fileMap
+    snap?     := none
+    cancelTk? := none
+  }
+  let fmtRes ← EIO.toIO' <| (Command.liftTermElabM do
+    Meta.forallTelescope declType fun xs body => do
+      let lctx ← getLCtx
+      let mut hyps : List HypOut := []
+      let mut typeParams : List HypOut := []
+      for x in xs do
+        if let some ld := lctx.find? x.fvarId! then
+          let tp ← instantiateMVars ld.type
+          let tpFmt ← ppExpr tp
+          let baseNm := ld.userName.eraseMacroScopes.toString
+          let accessible := !ld.userName.isAnonymous && !ld.userName.hasMacroScopes && !baseNm.isEmpty && baseNm != "[anonymous]"
+          if tp.isSort then
+            if includeTypeParams && accessible then
+              typeParams := typeParams ++ [{
+                name := ld.userName.toString
+                type := tpFmt.pretty
+              }]
+          else if ld.binderInfo.isExplicit then
+            let dispNm :=
+              if !includeTypeParams then baseNm
+              else if accessible then ld.userName.toString
+              else if baseNm.isEmpty || baseNm == "[anonymous]" then "x✝" else s!"{baseNm}✝"
+            hyps := hyps ++ [{
+              name           := dispNm
+              type           := tpFmt.pretty
+              typeHead       := exprGoalHead tp
+              conclusionHead := exprConclusionHead tp
+              isNew          := false
+            }]
+      let bodyInst ← instantiateMVars body
+      let isP ← Meta.isProp bodyInst
+      let stmtFmt ← ppExpr bodyInst
+      pure (hyps, typeParams, stmtFmt.pretty, exprGoalHead bodyInst, exprConclusionHead bodyInst, !isP)
+  ).run cmdCtx |>.run cmdSt
+  match fmtRes with
+  | .ok (res, _) => pure (some res)
+  | .error _     => pure none
+
+partial def findTypeSpecTerm (stx : Syntax) : Option Syntax :=
+  let k := stx.getKind
+  if (k == `Lean.Parser.Term.typeSpec || k == `Lean.Parser.Command.typeSpec) && stx.getNumArgs >= 2 then
+    some stx[1]
+  else
+    stx.getArgs.toList.findSome? findTypeSpecTerm
+
 def extractImportedTheoremsFromBundles
     (modName filePath : String)
     (fileMap : FileMap)
@@ -1945,35 +2059,7 @@ def extractImportedTheoremsFromBundles
           let rng := syntaxRangeOf fileMap thmStx false
           let sLn := match rng with | some r => r.startLine | none => 1
           let eLn := match rng with | some r => r.endLine | none => sLn
-          let cmdSt := Command.mkState bundle.envAfter {} proofOnlyBaseOptions
-          let cmdCtx : Command.Context := {
-            cmdPos   := 0
-            fileName := filePath
-            fileMap  := fileMap
-            snap?    := none
-            cancelTk? := none
-          }
-          let fmtRes ← EIO.toIO' <| (Command.liftTermElabM do
-            Meta.forallTelescope tval.type fun xs body => do
-              let lctx ← getLCtx
-              let mut hyps : List HypOut := []
-              for x in xs do
-                if let some ld := lctx.find? x.fvarId! then
-                  let tp ← instantiateMVars ld.type
-                  if ld.binderInfo.isExplicit && !tp.isSort then
-                    let tpFmt ← ppExpr tp
-                    hyps := hyps ++ [{
-                      name           := ld.userName.eraseMacroScopes.toString
-                      type           := tpFmt.pretty
-                      typeHead       := exprGoalHead tp
-                      conclusionHead := exprConclusionHead tp
-                      isNew          := false
-                    }]
-              let bodyInst ← instantiateMVars body
-              let stmtFmt ← ppExpr bodyInst
-              pure (hyps, stmtFmt.pretty, exprConclusionHead bodyInst)
-          ).run cmdCtx |>.run cmdSt
-          if let .ok ((hyps, stmtStr, cHead), _) := fmtRes then
+          if let some (hyps, _, stmtStr, _, cHead, _) ← formatConstantSignature bundle.envAfter filePath fileMap proofOnlyBaseOptions tval.type false then
             let axs := collectAxiomsPure bundle.envAfter c
             let hasSorry := axs.contains ``sorryAx
             let hasUserAx := axs.any fun a => a != ``sorryAx && !isStandardAxiom a
@@ -2039,10 +2125,12 @@ def runModuleCommandsStepwise
     (baseEnv : Environment)
     (initUserNotKinds : NameSet := {})
     (defaultPublicScope : Bool := false)
+    (extraOpts : List LeanOptionItem := [])
     : IO (Environment × NameSet × List CmdBundle × List DiagnosticOut) := do
-  let baseOpts : Options := match mode with
+  let rawBaseOpts : Options := match mode with
     | .proofOnly => proofOnlyBaseOptions
     | .full      => fullModeBaseOptions
+  let baseOpts := applyReqLeanOptions mode rawBaseOpts extraOpts
   -- Clear file-local `declRangeExt` entries inherited from upstream in-memory workspace modules so
   -- Lean / Mathlib linters (`dupNamespace`, `docPrime`, `declType`, etc.) never re-lint imported
   -- declarations against the current file's `FileMap`.
@@ -2262,6 +2350,7 @@ unsafe def elaborateToJson
   let isFullModule := mode == .full && !header.raw[0].isNone
   let reqLoadsRef ← IO.mkRef (0 : Nat)
 
+  let reqLeanOpts := req.leanOptions.getD []
   if req.deps.isEmpty then
     -- Single-file path: process the file's own header directly
     let rawHdrKey := (header.raw.reprint.getD "").trimAscii.toString
@@ -2466,7 +2555,7 @@ unsafe def elaborateToJson
                     if subDepMods.contains m then ks.foldl (fun a k => a.insert k) acc else acc
                   ) {}
                   let (subEnvOut, subOutNK, _, _) ←
-                    runModuleCommandsStepwise mode subCtx subPs (subBase.setMainModule (strToLeanName subDep.module)) subAllowedNK subLegacyPub
+                    runModuleCommandsStepwise mode subCtx subPs (subBase.setMainModule (strToLeanName subDep.module)) subAllowedNK subLegacyPub reqLeanOpts
                   let subNewNK := if mode == .proofOnly then subOutNK.toList.filter (fun k => !subAllowedNK.contains k) else []
                   isoSubNotKinds := isoSubNotKinds ++ [(subDep.module, subNewNK)]
                   isoEnv := subEnvOut
@@ -2476,7 +2565,7 @@ unsafe def elaborateToJson
               ) {}
               let isoBase := if depIsoMod then isoEnv.setExporting false else isoEnv
               let (isoEnvOut, _, isoBundles, isoExtraDiags) ←
-                runModuleCommandsStepwise mode depCtxIso depPsIso (isoBase.setMainModule (strToLeanName dep.module)) isoAllowedNK false
+                runModuleCommandsStepwise mode depCtxIso depPsIso (isoBase.setMainModule (strToLeanName dep.module)) isoAllowedNK false reqLeanOpts
               let mut isoErrs : List (Nat × String) := []
               for ed in isoExtraDiags do
                 if ed.severity == "error" then
@@ -2542,7 +2631,7 @@ unsafe def elaborateToJson
               let depEnvIn := depBaseEnv.setMainModule (strToLeanName dep.module)
               let depAllowedNK := buildNotKindsFor ownNotKindsByMod depAllowedMods
               let (depEnvOut, depOutNK, depBundles, depExtraDiags) ←
-                runModuleCommandsStepwise mode depCtx depParserState depEnvIn depAllowedNK depLegacyPublic
+                runModuleCommandsStepwise mode depCtx depParserState depEnvIn depAllowedNK depLegacyPublic reqLeanOpts
               let newNK := if mode == .proofOnly then depOutNK.toList.filter (fun k => !depAllowedNK.contains k) else []
               ownNotKindsByMod := ownNotKindsByMod ++ [(dep.module, newNK)]
               curEnv := depEnvOut
@@ -2579,7 +2668,7 @@ unsafe def elaborateToJson
   let mainBaseEnv := if isFullModule then curEnv.setExporting false else curEnv
   let mainEnv := mainBaseEnv.setMainModule (strToLeanName req.module)
   let (_, _, cmdBundles, bodyExtraDiags) ←
-    runModuleCommandsStepwise mode inputCtx parserState mainEnv curUserNotKinds
+    runModuleCommandsStepwise mode inputCtx parserState mainEnv curUserNotKinds false reqLeanOpts
 
   -- Collect diagnostics across all elaborated and skipped commands
   let mut diags : List DiagnosticOut := preDiags ++ bodyExtraDiags
@@ -2861,6 +2950,187 @@ unsafe def elaborateToJson
               endLine        := endLine
               rootId         := rootNodeId
               nodes          := builtNodes
+            }]
+          else if declKind == "theorem" || declKind == "example" then
+            -- Term-mode or equation-mode `theorem` / `lemma` / `example` (no `by` tactic block):
+            -- extract signature, proof term summary, transitive axioms, and `sorryAx` directly from kernel environment & InfoTree.
+            treeIdx := treeIdx + 1
+            let declName := if rawName == "example" then s!"example_{treeIdx}" else rawName
+            let cleanDeclId := (declName.replace "." "_").replace "'" "_"
+            let baseTreeId := s!"tree_{cleanDeclId}"
+            let treeId := if usedTreeIds.contains baseTreeId
+              then s!"{baseTreeId}_{treeIdx}"
+              else baseTreeId
+            usedTreeIds := usedTreeIds ++ [treeId]
+            let rootNodeId := s!"{treeId}_r"
+
+            let declRange := syntaxRangeOf inputCtx.fileMap cmdStx false
+            let startLine := match declRange with
+              | some r => r.startLine
+              | none => 1
+            let endLine := match declRange with
+              | some r => r.endLine
+              | none => startLine
+
+            let (termConsts, termHasSorry) := collectTermInfoConstantsAndSorry infoTree
+            let mut usedAxSet : NameSet := {}
+            let mut qualDeclName : String := ""
+            let mut primaryConst : Option Name := none
+
+            if declKind != "example" then
+              let matchedConsts := bundle.addedConsts.filter fun c =>
+                let userC := (Lean.privateToUserName? c).getD c
+                let cs := userC.eraseMacroScopes.toString
+                !userC.isAnonymous && !userC.hasMacroScopes && !hasInternalNameComponent userC && !isCompilerGeneratedAuxSuffix userC &&
+                  (cs == rawName || cs.endsWith ("." ++ rawName))
+              match matchedConsts.head? with
+              | some c0 =>
+                primaryConst := some c0
+                qualDeclName := ((Lean.privateToUserName? c0).getD c0).eraseMacroScopes.toString
+              | none =>
+                qualDeclName := match bundle.cmdOut with
+                  | some co => if co.nsPrefix.isEmpty then declName else s!"{co.nsPrefix}.{declName}"
+                  | none    => declName
+              let targetConsts := if matchedConsts.isEmpty then bundle.addedConsts else matchedConsts
+              for c in targetConsts do
+                for ax in collectAxiomsPure envAtCmd c do
+                  usedAxSet := usedAxSet.insert ax
+              if targetConsts.isEmpty then
+                for uc in termConsts do
+                  if (envAtCmd.setExporting false).find? uc matches some (.axiomInfo _) then
+                    usedAxSet := usedAxSet.insert uc
+                  for ax in collectAxiomsPure envAtCmd uc do
+                    usedAxSet := usedAxSet.insert ax
+            else
+              for uc in termConsts do
+                if (envAtCmd.setExporting false).find? uc matches some (.axiomInfo _) then
+                  usedAxSet := usedAxSet.insert uc
+                for ax in collectAxiomsPure envAtCmd uc do
+                  usedAxSet := usedAxSet.insert ax
+
+            let fmtBaseOpts := applyReqLeanOptions mode (match mode with | .proofOnly => proofOnlyBaseOptions | .full => fullModeBaseOptions) reqLeanOpts
+            let mut hyps : List HypOut := []
+            let mut typeParams : List HypOut := []
+            let mut rootGoalStr : String := "Prop"
+            let mut rootGoalHead : String := ""
+            let mut rootConclusionHead : String := ""
+            let mut nonProp : Bool := false
+
+            match primaryConst >>= (envAtCmd.setExporting false).find? with
+            | some cinfo =>
+              if let some (hs, tps, sStr, gHd, cHd, np) ← formatConstantSignature envAtCmd inputCtx.fileName inputCtx.fileMap fmtBaseOpts cinfo.type true then
+                hyps := hs
+                typeParams := tps
+                rootGoalStr := sStr
+                rootGoalHead := gHd
+                rootConclusionHead := cHd
+                nonProp := np
+            | none =>
+              let declBody := if cmdStx.getNumArgs >= 2 then cmdStx[1] else cmdStx
+              for a in declBody.getArgs do
+                if a.getKind == `Lean.Parser.Command.declSig || a.getKind == `Lean.Parser.Command.optDeclSig then
+                  if let some tyNode := findTypeSpecTerm a then
+                    let lbl := extractSyntaxCleanLabel inputCtx.fileMap tyNode
+                    if !lbl.isEmpty then
+                      rootGoalStr := lbl
+                    else if let (some sp, some ep) := (tyNode.getPos? false, tyNode.getTailPos? false) then
+                      let rawLbl := collapseWsLabel (String.Pos.Raw.extract inputCtx.fileMap.source sp ep)
+                      if !rawLbl.isEmpty then
+                        rootGoalStr := rawLbl
+
+            let declNode := if cmdStx.getNumArgs >= 2 then cmdStx[1] else cmdStx
+            let mut termRaw : String := ""
+            let mut termRange : Option SyntaxRangeOut := none
+            let mut termLine : Nat := startLine
+            for a in declNode.getArgs do
+              if a.getKind == `Lean.Parser.Command.declValSimple && a.getNumArgs >= 2 then
+                let termStx := a[1]
+                termRange := syntaxRangeOf inputCtx.fileMap termStx false
+                if let some r := termRange then
+                  termLine := r.startLine
+                match termStx.getPos? false, termStx.getTailPos? false with
+                | some sp, some ep =>
+                  termRaw := (String.Pos.Raw.extract inputCtx.fileMap.source sp ep).trimAscii.toString
+                | _, _ => pure ()
+
+            let msgsInDecl :=
+              if !multiDeclInBundle then msgsInBundle
+              else match declRange with
+                | some r => msgsInBundle.filter fun m => m.pos.line >= r.startLine && m.pos.line <= r.endLine
+                | none   => msgsInBundle
+            let declHasErr := msgsInDecl.any fun m =>
+              m.severity == .error && !isOpenObligationMsg inputCtx.fileMap m
+            let hasTransitiveSorry := usedAxSet.contains ``sorryAx || termHasSorry
+            let userAxioms : List String :=
+              (usedAxSet.toList.filter fun a => a != ``sorryAx && !isStandardAxiom a)
+                |>.map Name.toString
+                |>.mergeSort (· < ·)
+            let declHasOpenObligation :=
+              hasTransitiveSorry || msgsInDecl.any (isOpenObligationMsg inputCtx.fileMap)
+            let verdict :=
+              if declHasErr then "error"
+              else if declHasOpenObligation then "incomplete"
+              else if !userAxioms.isEmpty then "axiomatic"
+              else "verified"
+
+            let isBareSorry := termRaw == "sorry"
+            let nodeStatus := if isBareSorry then "open" else "closed"
+            let holeOpt : Option GoalHoleOut :=
+              if isBareSorry then
+                termRange.map fun r => {
+                  kind      := "sorry"
+                  startByte := r.startByte
+                  endByte   := r.endByte
+                  indent    := 0
+                }
+              else none
+            let tacLbl := if termRaw.isEmpty then "term" else firstLineClean termRaw
+            let rawTac := if termRaw.isEmpty then tacLbl else termRaw
+            let (rName, rKind) :=
+              if isBareSorry then ("sorry", "open")
+              else (s!"term ({truncateChars tacLbl 16})", "axiom")
+
+            totalNodes := totalNodes + 1
+            if nodeStatus == "open" then
+              openGoals := openGoals + 1
+
+            let rootNode : NodeOut := {
+              id          := rootNodeId
+              treeId      := treeId
+              parentId    := ""
+              premiseIds  := []
+              goal        := rootGoalStr
+              goalHead    := rootGoalHead
+              nonPropGoal := nonProp
+              tactic      := tacLbl
+              rawTactic   := rawTac
+              branchLabel := ""
+              ruleName    := rName
+              ruleKind    := rKind
+              status      := nodeStatus
+              range       := termRange
+              hole        := holeOpt
+              hypotheses  := hyps
+              typeParams  := typeParams
+              metaVars    := []
+              depth       := 0
+              sourceLine  := termLine
+            }
+
+            treesOut := treesOut ++ [{
+              id             := treeId
+              name           := declName
+              qualifiedName  := qualDeclName
+              declKind       := declKind
+              statement      := rootGoalStr
+              conclusionHead := rootConclusionHead
+              verdict        := verdict
+              usedAxioms     := userAxioms
+              range          := declRange
+              startLine      := startLine
+              endLine        := endLine
+              rootId         := rootNodeId
+              nodes          := [rootNode]
             }]
 
   let commandsOut := cmdBundles.filterMap (·.cmdOut)

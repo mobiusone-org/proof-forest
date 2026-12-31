@@ -52,6 +52,13 @@ go build -o proof-forest .
 
 Open `http://127.0.0.1:8420` in your browser.
 
+For headless CI quality gates, automated grading, or pre-generating derivation forest bundles without starting the web server, use `proof-forest verify` (supports Lean 4.36+; exits with code `3` / `unsupported_toolchain` on older toolchains):
+
+```bash
+./proof-forest verify -fail-on-sorry -fail-on-custom-axioms ./path/to/lean-project
+./proof-forest verify -out ./verified-bundle -json ./path/to/lean-project
+```
+
 ## Controls & Shortcuts
 
 | Input | Action |
@@ -76,7 +83,7 @@ Open `http://127.0.0.1:8420` in your browser.
 
 ### Architecture Summary
 
-- **Zero-dependency runtime & embeddable Go package**: Go standard library server (`CGO_ENABLED=0`) serving embedded vanilla ES modules, embeddable in external Go modules via `github.com/mobiusone-org/proof-forest/proofforest` with pluggable `Store` (plus optional `ForestCacheStore` / `GitWorkspaceStore`), VCS `Vault`, and `Authenticator` backends.
+- **Zero-dependency runtime & embeddable Go package**: Go standard library server (`CGO_ENABLED=0`) serving embedded vanilla ES modules, embeddable in external Go modules via `github.com/mobiusone-org/proof-forest/proofforest` with pluggable `Store` (plus optional `ForestCacheStore` / `GitWorkspaceStore`), read-only `VerificationStore`, VCS `Vault`, and `Authenticator` backends.
 - **Sandboxed Lean 4 verification**: Runs in **`proof-only` mode** by default inside a network-isolated, read-only `lean-worker` container (disallowing `#eval`, IO, and metaprogramming while tracking user `axiom` dependencies). For local single-user use requiring full Lean 4 metaprogramming or Mathlib, start with `LEAN_WORKER_TARGET=worker-full PROOF_FOREST_LEAN_MODE=full docker compose up -d --build` or `LEAN_WORKER_TARGET=worker-mathlib PROOF_FOREST_LEAN_MODE=full docker compose up -d --build` (or `-lean-mode full` on the binary). With Mathlib, prefer `import Mathlib.Tactic` (or specific submodules) or place `module` on line 1 before `import Mathlib` for fast, memory-efficient verification; unprefixed `import Mathlib` (e.g. for `#eval` without `meta import`) is also supported, and hosts with ample RAM can set `LEAN_WORKER_MEM_LIMIT=8g` (or `LEAN_MATHLIB_MEM_LIMIT=8g` in `compose.multi.yaml`).
 - **High-framerate rendering**: 2D R-Tree spatial culling, multi-resolution Canvas2D mip-tile caching, and virtualized source/minimap rendering sustain 60–120 FPS across thousand-node forests and multi-thousand-line files (inspectable under bottom-left `METRICS`).
 

@@ -950,6 +950,12 @@ func TestGitHubUnauthConcurrencyIsolationAndOutboundDownloadSemaphore(t *testing
 		t.Fatalf("alice publish workspace failed: %d: %s", recPubWs.Code, recPubWs.Body.String())
 	}
 
+	// 1. Launch 4 unauthenticated `?gh=` requests from the SAME IP (`203.0.113.10`) plus 2 authenticated
+	//    requests for distinct repositories (total 6 distinct cache-miss repos).
+	//    - Outbound concurrent downloads must cap at `defaultGitHubMaxConcurrentDownloads` (4).
+	//    - A 5th unauthenticated request from `203.0.113.10` must immediately return 429 + Retry-After: 1.
+	//    - Static public workspace read from the SAME IP (`203.0.113.10`) must still succeed (200 OK)!
+	//    - Cached repo request from a different IP (`203.0.113.99`) must return 200 OK immediately without waiting on downloadSem!
 	var wg sync.WaitGroup
 	guestRecs := make([]*httptest.ResponseRecorder, 4)
 	for i := 0; i < 4; i++ {
@@ -963,6 +969,7 @@ func TestGitHubUnauthConcurrencyIsolationAndOutboundDownloadSemaphore(t *testing
 		}()
 	}
 
+	// Wait until all 4 outbound download semaphore slots are occupied.
 	for i := 0; i < defaultGitHubMaxConcurrentDownloads; i++ {
 		select {
 		case <-downloadEntered:
@@ -987,6 +994,7 @@ func TestGitHubUnauthConcurrencyIsolationAndOutboundDownloadSemaphore(t *testing
 		t.Fatalf("outbound concurrent downloads exceeded semaphore cap %d: got %d", defaultGitHubMaxConcurrentDownloads, got)
 	}
 
+	// 5th unauthenticated request from `203.0.113.10` -> 429 Too Many Requests + Retry-After: 1.
 	recPerIP429 := httptest.NewRecorder()
 	mux.ServeHTTP(recPerIP429, newGuestGHReq("203.0.113.10", "org/fifth-from-same-ip"))
 	if recPerIP429.Code != http.StatusTooManyRequests || recPerIP429.Header().Get("Retry-After") != "1" {
@@ -999,6 +1007,7 @@ func TestGitHubUnauthConcurrencyIsolationAndOutboundDownloadSemaphore(t *testing
 		t.Fatalf("expected code=github_too_many_requests, got %+v", rateErr)
 	}
 
+	// Static public workspace read from the SAME IP (`203.0.113.10`) must NOT be starved by GitHub limiter!
 	staticReq := httptest.NewRequest(http.MethodGet, "https://proof.example.edu/api/workspaces/"+pubWs.ID, nil)
 	staticReq.RemoteAddr = "127.0.0.1:44321"
 	staticReq.Header.Set("X-Forwarded-Proto", "https")
@@ -1010,6 +1019,7 @@ func TestGitHubUnauthConcurrencyIsolationAndOutboundDownloadSemaphore(t *testing
 			recStatic.Code, recStatic.Body.String())
 	}
 
+	// Cached GitHub snapshot from another IP (`203.0.113.99`) must bypass downloadSem and return 200 OK immediately!
 	recCachedHit := httptest.NewRecorder()
 	mux.ServeHTTP(recCachedHit, newGuestGHReq("203.0.113.99", "cached/repo"))
 	if recCachedHit.Code != http.StatusOK {
@@ -1017,6 +1027,7 @@ func TestGitHubUnauthConcurrencyIsolationAndOutboundDownloadSemaphore(t *testing
 			recCachedHit.Code, recCachedHit.Body.String())
 	}
 
+	// Release blocked downloads and verify all 6 queued/in-flight requests finish cleanly within semaphore cap.
 	close(blockDownloads)
 	wg.Wait()
 
@@ -1052,6 +1063,10 @@ func TestGitHubProofOnlySkipsIncompatibleTransitiveMathlibAndFullImports(t *test
 		}),
 	}
 
+	// 1. Standalone `worker-slim` deployment (only `proof-only` registered):
+	//    - Transitive `Mathlib` import (`Level1.lean` -> `MyNat.Defs` -> `Mathlib.Tactic.Basic`) skips worker-slim (0 hits).
+	//    - Direct `Lean` import (`MetaTool.lean`) skips worker-slim (0 hits).
+	//    - Pure `Init`/`Std` file (`PureStd.lean`) inside the same repository elaborates normally (1 hit).
 	var slimHits atomic.Int32
 	slimAdapter := funcAdapter(func(_ context.Context, _ prover.DispatchContext, in prover.ElaborateInput) (*prover.ProofForest, error) {
 		slimHits.Add(1)
@@ -1098,6 +1113,8 @@ func TestGitHubProofOnlySkipsIncompatibleTransitiveMathlibAndFullImports(t *test
 			snapPure.Forest, snapPure.ElaborationSkipped, slimHits.Load())
 	}
 
+	// 2. Guest in `AUTH_MODE=proxy` (`AllowPublicPlayground` + `AllowUnauthenticated`) where `worker-mathlib`
+	//    is provisioned but restricted to signed-in users: skips slim worker with `"Sign in to use Lean 4.37.1 · Mathlib."`.
 	var guestSlimHits, guestMathlibHits atomic.Int32
 	reg := prover.NewRegistry()
 	reg.SetAllowUnrestricted(true)
@@ -1202,4 +1219,282 @@ func (a countedStaticEnvAdapter) Mutate(_ context.Context, _ prover.DispatchCont
 	f := syntheticForest(in.Request.Filename, in.Request.Source)
 	f.EnvironmentID = a.info.ID
 	return &prover.MutateResponse{Forest: f}, nil
+}
+
+func TestVerificationStoreZeroWorkerDeliveryFileSwitchEditFallbackAndBundleStore(t *testing.T) {
+	const verifiedSHA = "1111111111111111111111111111111111111111"
+	const unverifiedHeadSHA = "2222222222222222222222222222222222222222"
+
+	fileASrc := "import Mathlib.Tactic\ntheorem a_verified : True := trivial\n"
+	fileBSrc := "import Mathlib.Algebra.Group.Defs\ntheorem b_verified : True := trivial\n"
+	headFileASrc := "import Mathlib.Tactic\ntheorem a_wip : True := by\n  sorry\n"
+
+	verifiedZip := buildMockGitHubZip(t, "math-repo-"+verifiedSHA, verifiedSHA, map[string]string{
+		"lakefile.toml":  "name = \"MathRepo\"\nsrcDir = \"src\"\n",
+		"lean-toolchain": "leanprover/lean4:v4.37.1\n",
+		"src/Main.lean":  fileASrc,
+		"src/Sub.lean":   fileBSrc,
+	})
+	headZip := buildMockGitHubZip(t, "math-repo-"+unverifiedHeadSHA, unverifiedHeadSHA, map[string]string{
+		"lakefile.toml":  "name = \"MathRepo\"\nsrcDir = \"src\"\n",
+		"lean-toolchain": "leanprover/lean4:v4.37.1\n",
+		"src/Main.lean":  headFileASrc,
+		"src/Sub.lean":   fileBSrc,
+	})
+
+	mockClient := &http.Client{
+		Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			if strings.HasSuffix(req.URL.Path, "/"+verifiedSHA) {
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Body:       io.NopCloser(bytes.NewReader(verifiedZip)),
+					Header:     make(http.Header),
+				}, nil
+			}
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Body:       io.NopCloser(bytes.NewReader(headZip)),
+				Header:     make(http.Header),
+			}, nil
+		}),
+	}
+
+	// Build a directory bundle matching `proof-forest verify --out <bundleDir>` format and load via `NewBundleVerificationStore`.
+	bundleDir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(bundleDir, "forests"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	wantDigest := ComputeSnapshotFilesDigest([]WorkspaceFileEntry{
+		{Path: "Main.lean", Source: fileASrc},
+		{Path: "Sub.lean", Source: fileBSrc},
+	})
+	forestA := syntheticForest("Main.lean", fileASrc)
+	forestA.EngineMode = "lean4-kernel"
+	forestA.LeanVersion = "Lean 4.37.1"
+	forestA.Trees[0].Name = "a_verified"
+
+	forestB := syntheticForest("Sub.lean", fileBSrc)
+	forestB.EngineMode = "lean4-kernel"
+	forestB.LeanVersion = "Lean 4.37.1"
+	forestB.Trees[0].Name = "b_verified"
+
+	rawA, _ := json.Marshal(forestA)
+	rawB, _ := json.Marshal(forestB)
+	if err := os.WriteFile(filepath.Join(bundleDir, "forests", "a.json"), rawA, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(bundleDir, "forests", "b.json"), rawB, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	manifestObj := map[string]any{
+		"schema":        "pf-verify-v1",
+		"status":        "passed",
+		"repo":          "org/math-repo",
+		"commit":        verifiedSHA,
+		"leanToolchain": "leanprover/lean4:v4.37.1",
+		"leanVersion":   "Lean 4.37.1",
+		"filesDigest":   wantDigest,
+		"verifiedAt":    "2026-12-30T10:00:00Z",
+		"files": []map[string]any{
+			{
+				"path":       "Main.lean",
+				"sourceHash": prover.ComputeSourceHash(fileASrc),
+				"forestFile": "forests/a.json",
+			},
+			{
+				"path":       "Sub.lean",
+				"sourceHash": prover.ComputeSourceHash(fileBSrc),
+				"forestFile": "forests/b.json",
+			},
+		},
+	}
+	manifestRaw, _ := json.Marshal(manifestObj)
+	if err := os.WriteFile(filepath.Join(bundleDir, "manifest.json"), manifestRaw, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	vStore, err := NewBundleVerificationStore(bundleDir)
+	if err != nil {
+		t.Fatalf("NewBundleVerificationStore: %v", err)
+	}
+
+	var slimHits, mathlibHits atomic.Int32
+	reg := prover.NewRegistry()
+	reg.SetAllowUnrestricted(true)
+	reg.SetDefaultEnvironmentID("lean4-4.37.1-proof-only")
+	reg.RegisterLocalAdapter(countedStaticEnvAdapter{
+		hits: &slimHits,
+		info: prover.EnvironmentInfo{
+			ID:              "lean4-4.37.1-proof-only",
+			Language:        "lean4",
+			DisplayName:     "Lean 4.37.1",
+			EngineVersion:   "Lean 4.37.1",
+			EngineMode:      "lean4-proof-only",
+			Extensions:      []string{".lean"},
+			ExecutionPolicy: prover.PolicyProofOnly,
+			Capabilities:    prover.Capabilities{Diagnostics: true, Forest: true, Mutate: true},
+			Available:       true,
+		},
+	})
+	reg.RegisterLocalAdapter(countedStaticEnvAdapter{
+		hits: &mathlibHits,
+		info: prover.EnvironmentInfo{
+			ID:              "lean4-4.37.1-mathlib",
+			Language:        "lean4",
+			DisplayName:     "Lean 4.37.1",
+			EngineVersion:   "Lean 4.37.1",
+			EngineMode:      "lean4-kernel",
+			Extensions:      []string{".lean"},
+			ExecutionPolicy: prover.PolicyUnrestricted,
+			Capabilities:    prover.Capabilities{Diagnostics: true, Forest: true, Mutate: true},
+			Available:       true,
+		},
+	})
+
+	allowTrue := true
+	proxyAuth, err := NewAuthenticator(AuthConfig{
+		Mode:                     AuthModeProxy,
+		TrustedProxyCIDRs:        "127.0.0.1/32",
+		AllowPublicPlayground:    true,
+		AllowUnrestrictedWorkers: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv, mux := newTestServer(
+		t,
+		t.TempDir(),
+		WithAuthenticator(proxyAuth),
+		WithStoreConfig(StoreConfig{SharedMode: true}),
+		WithProverRegistry(reg),
+		WithVerificationStore(vStore),
+		WithGitHubConfig(GitHubConfig{
+			HTTPClient:           mockClient,
+			AllowUnauthenticated: &allowTrue,
+		}),
+	)
+	srv.AddAllowedHosts("proof.example.edu")
+
+	// 1. Unauthenticated guest opens verified Mathlib commit (`?gh=org/math-repo@<verifiedSHA>`):
+	//    serves pre-verified `a_verified` forest + `VerificationMeta` with ZERO worker invocations!
+	recSnap := httptest.NewRecorder()
+	mux.ServeHTTP(recSnap, newProxyReq(t, http.MethodGet, "/api/github/snapshot?repo=org/math-repo@"+verifiedSHA, "", nil))
+	if recSnap.Code != http.StatusOK {
+		t.Fatalf("expected verified snapshot 200 OK, got %d (%s)", recSnap.Code, recSnap.Body.String())
+	}
+	var snap WorkspaceSnapshot
+	_ = json.Unmarshal(recSnap.Body.Bytes(), &snap)
+	if snap.Forest == nil || len(snap.Forest.Trees) != 1 || snap.Forest.Trees[0].Name != "a_verified" {
+		t.Fatalf("expected pre-verified Main.lean forest served from VerificationStore, got %+v", snap.Forest)
+	}
+	if snap.Verification == nil || snap.Verification.Commit != verifiedSHA || snap.Verification.FilesDigest != wantDigest {
+		t.Fatalf("expected VerificationMeta populated on snapshot, got %+v", snap.Verification)
+	}
+	if slimHits.Load() != 0 || mathlibHits.Load() != 0 {
+		t.Fatalf("expected 0 worker hits on pre-verified snapshot, got slim=%d mathlib=%d", slimHits.Load(), mathlibHits.Load())
+	}
+
+	// 2. Guest switches to `Sub.lean` unedited (`POST /api/elaborate` with `githubOrigin` + unmodified `workspaceFiles`):
+	//    statelessly verifies `FilesDigest` + `SourceHash` and serves `b_verified` with ZERO worker invocations!
+	recSwitch := httptest.NewRecorder()
+	mux.ServeHTTP(recSwitch, newProxyReq(t, http.MethodPost, "/api/elaborate", "", map[string]any{
+		"filename": "Sub.lean",
+		"source":   fileBSrc,
+		"workspaceFiles": map[string]string{
+			"Main.lean": fileASrc,
+		},
+		"githubOrigin": map[string]string{
+			"owner":  "org",
+			"repo":   "math-repo",
+			"ref":    verifiedSHA,
+			"commit": verifiedSHA,
+		},
+	}))
+	if recSwitch.Code != http.StatusOK {
+		t.Fatalf("expected verified Sub.lean switch 200 OK, got %d (%s)", recSwitch.Code, recSwitch.Body.String())
+	}
+	var subForest prover.ProofForest
+	_ = json.Unmarshal(recSwitch.Body.Bytes(), &subForest)
+	if len(subForest.Trees) != 1 || subForest.Trees[0].Name != "b_verified" {
+		t.Fatalf("expected pre-verified Sub.lean forest b_verified, got %+v", subForest)
+	}
+	if slimHits.Load() != 0 || mathlibHits.Load() != 0 {
+		t.Fatalf("expected 0 worker hits on pre-verified file switch, got slim=%d mathlib=%d", slimHits.Load(), mathlibHits.Load())
+	}
+
+	// 3. Spoofing `githubOrigin` while modifying 1 character of source (and requesting restricted `lean4-4.37.1-mathlib`)
+	//    MUST miss `VerificationStore` digest validation and enforce live `EnvironmentPolicy` (401 Unauthorized)!
+	recTampered := httptest.NewRecorder()
+	mux.ServeHTTP(recTampered, newProxyReq(t, http.MethodPost, "/api/elaborate", "", map[string]any{
+		"environmentId": "lean4-4.37.1-mathlib",
+		"filename":      "Sub.lean",
+		"source":        fileBSrc + "-- 1-char edit\n",
+		"workspaceFiles": map[string]string{
+			"Main.lean": fileASrc,
+		},
+		"githubOrigin": map[string]string{
+			"owner":  "org",
+			"repo":   "math-repo",
+			"commit": verifiedSHA,
+		},
+	}))
+	if recTampered.Code != http.StatusUnauthorized {
+		t.Fatalf("expected modified source with restricted mathlib env to enforce 401 policy, got %d (%s)",
+			recTampered.Code, recTampered.Body.String())
+	}
+	if mathlibHits.Load() != 0 {
+		t.Fatalf("expected 0 mathlib hits on rejected tampered request, got %d", mathlibHits.Load())
+	}
+
+	// 4. Guest opens unverified `HEAD` (`org/math-repo` without `@sha`):
+	//    skips `proof-only` worker (`ElaborationSkipped`) AND surfaces `Verification.LatestVerifiedCommit == verifiedSHA`!
+	recHead := httptest.NewRecorder()
+	mux.ServeHTTP(recHead, newProxyReq(t, http.MethodGet, "/api/github/snapshot?repo=org/math-repo", "", nil))
+	if recHead.Code != http.StatusOK {
+		t.Fatalf("expected unverified HEAD snapshot 200 OK, got %d (%s)", recHead.Code, recHead.Body.String())
+	}
+	var headSnap WorkspaceSnapshot
+	_ = json.Unmarshal(recHead.Body.Bytes(), &headSnap)
+	if headSnap.Forest != nil || headSnap.ElaborationSkipped != "Sign in to use Lean 4.37.1 · Mathlib." {
+		t.Fatalf("expected unverified Mathlib HEAD to skip futile proof-only elaboration, got forest=%+v skipped=%q",
+			headSnap.Forest, headSnap.ElaborationSkipped)
+	}
+	if headSnap.Verification == nil || headSnap.Verification.LatestVerifiedCommit != verifiedSHA {
+		t.Fatalf("expected LatestVerifiedCommit hint %s on unverified HEAD, got %+v", verifiedSHA, headSnap.Verification)
+	}
+	if slimHits.Load() != 0 || mathlibHits.Load() != 0 {
+		t.Fatalf("expected 0 worker hits across entire VerificationStore scenario, got slim=%d mathlib=%d",
+			slimHits.Load(), mathlibHits.Load())
+	}
+
+	// 5. When `AllowUnauthenticated` is false (default in `AUTH_MODE=proxy`), an unauthenticated guest
+	//    cannot use `githubOrigin` on `POST /api/elaborate` to read external `VerificationStore` records.
+	srvNoGuestGH, muxNoGuestGH := newTestServer(
+		t,
+		t.TempDir(),
+		WithAuthenticator(proxyAuth),
+		WithStoreConfig(StoreConfig{SharedMode: true}),
+		WithProverRegistry(reg),
+		WithVerificationStore(vStore),
+		WithGitHubConfig(GitHubConfig{HTTPClient: mockClient}),
+	)
+	srvNoGuestGH.AddAllowedHosts("proof.example.edu")
+
+	recGuestBlockedOrigin := httptest.NewRecorder()
+	muxNoGuestGH.ServeHTTP(recGuestBlockedOrigin, newProxyReq(t, http.MethodPost, "/api/elaborate", "", map[string]any{
+		"filename": "Sub.lean",
+		"source":   fileBSrc,
+		"workspaceFiles": map[string]string{
+			"Main.lean": fileASrc,
+		},
+		"githubOrigin": map[string]string{
+			"owner":  "org",
+			"repo":   "math-repo",
+			"commit": verifiedSHA,
+		},
+	}))
+	if recGuestBlockedOrigin.Code != http.StatusOK || slimHits.Load() != 1 {
+		t.Fatalf("expected guest githubOrigin lookup bypassed when AllowUnauthenticated=false (falling back to proof-only slimHits=1), got code=%d slimHits=%d",
+			recGuestBlockedOrigin.Code, slimHits.Load())
+	}
 }

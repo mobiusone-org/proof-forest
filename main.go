@@ -24,6 +24,7 @@ import (
 	"github.com/mobiusone-org/proof-forest/internal/prover"
 	"github.com/mobiusone-org/proof-forest/internal/server"
 	"github.com/mobiusone-org/proof-forest/internal/vcs"
+	"github.com/mobiusone-org/proof-forest/internal/verify"
 	"github.com/mobiusone-org/proof-forest/web"
 )
 
@@ -85,6 +86,13 @@ func resolveConfiguredWorkerURLs(workersCSV, legacyLeanWorkerCSV string) string 
 }
 
 func main() {
+	if len(os.Args) > 1 && os.Args[1] == "verify" {
+		sigCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		code := verify.RunCLI(sigCtx, os.Args[2:], os.Stdout, os.Stderr)
+		stop()
+		os.Exit(code)
+	}
+
 	showVersion := flag.Bool("version", false, "Print version, revision, license, and source URL and exit")
 	addr := flag.String("addr", "127.0.0.1:8420", "HTTP listen address")
 	bindAddrFlag := flag.String("bind-addr", "", "External/host bind address when running inside a container (or set PROOF_FOREST_BIND_ADDR)")

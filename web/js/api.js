@@ -415,7 +415,10 @@ export async function uploadBinary(url, { contentType, headers = {}, body, timeo
 
 export const api = {
   fetchStatus: () => requestJSON('/api/status', { timeoutMs: 5_000 }),
-  elaborate: ({ workspaceId, environmentId, workspaceFiles, filename, source }, { signal } = {}) =>
+  elaborate: (
+    { workspaceId, environmentId, workspaceFiles, githubOrigin, leanOptions, filename, source },
+    { signal } = {},
+  ) =>
     requestJSON('/api/elaborate', {
       method: 'POST',
       timeoutMs: ELABORATE_TIMEOUT_MS,
@@ -424,6 +427,8 @@ export const api = {
         workspaceId: workspaceId || undefined,
         environmentId: environmentId || undefined,
         workspaceFiles: workspaceFiles || undefined,
+        githubOrigin: githubOrigin || undefined,
+        leanOptions: Array.isArray(leanOptions) && leanOptions.length > 0 ? leanOptions : undefined,
         filename,
         source,
       },

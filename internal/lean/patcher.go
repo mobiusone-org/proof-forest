@@ -71,7 +71,7 @@ type elaborateSourceFunc func(cleanSource string) (*ProofForest, error)
 
 // MutateLeanProof executes a span-based proof mutation against a Lean 4 file
 // using `dispatcher` so queue fairness, waiting cancellation, and workspace soft affinity apply consistently.
-func MutateLeanProof(ctx context.Context, meta DispatchContext, dispatcher WorkerDispatcher, req MutateRequest, workspaceFiles map[string]string) (*MutateResponse, error) {
+func MutateLeanProof(ctx context.Context, meta DispatchContext, dispatcher WorkerDispatcher, req MutateRequest, workspaceFiles map[string]string, leanOpts ...prover.LakeOptionEntry) (*MutateResponse, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -80,6 +80,9 @@ func MutateLeanProof(ctx context.Context, meta DispatchContext, dispatcher Worke
 	}
 	if meta.WorkspaceID == "" {
 		meta.WorkspaceID = strings.TrimSpace(req.WorkspaceID)
+	}
+	if len(leanOpts) == 0 {
+		leanOpts = req.LeanOptions
 	}
 
 	filename := strings.TrimSpace(req.Filename)
@@ -104,9 +107,9 @@ func MutateLeanProof(ctx context.Context, meta DispatchContext, dispatcher Worke
 			err    error
 		)
 		if useBaseCache {
-			forest, err = elaborateLeanSourceForMutateBase(ctx, meta, dispatcher, filename, src, workspaceFiles)
+			forest, err = elaborateLeanSourceForMutateBase(ctx, meta, dispatcher, filename, src, workspaceFiles, leanOpts...)
 		} else {
-			forest, err = elaborateLeanSourceStrict(ctx, meta, dispatcher, filename, src, workspaceFiles)
+			forest, err = elaborateLeanSourceStrict(ctx, meta, dispatcher, filename, src, workspaceFiles, leanOpts...)
 		}
 		if err != nil {
 			return nil, err
@@ -165,7 +168,75 @@ type sorrySpan struct {
 	indent    int
 }
 
-// scaffoldHole ensures an open GoalHole has a concrete `sorry` token in `cleanSource`
+func lineLeadingSpacesIndent(cleanSource string, byteOffset int) int {
+	if byteOffset < 0 {
+		byteOffset = 0
+	}
+	if byteOffset > len(cleanSource) {
+		byteOffset = len(cleanSource)
+	}
+	lineStart := strings.LastIndexByte(cleanSource[:byteOffset], '\n') + 1
+	cols := 0
+	for i := lineStart; i < len(cleanSource); i++ {
+		if cleanSource[i] == ' ' {
+			cols++
+		} else if cleanSource[i] == '\t' {
+			cols += 2
+		} else {
+			break
+		}
+	}
+	return cols
+}
+
+// isDirectDeclValTermSpan reports whether `startByte` is the direct RHS `<term>` of a `:= <term>`
+// declaration value (not yet inside a `by` block), returning the indentation to use for a `by\n  ...` block.
+func isDirectDeclValTermSpan(cleanSource string, startByte int) (int, bool) {
+	if startByte < 2 || startByte > len(cleanSource) {
+		return 0, false
+	}
+	pos := startByte
+	for pos > 0 {
+		// Skip trailing whitespace before `pos`.
+		for pos > 0 && isASCIIWhitespace(cleanSource[pos-1]) {
+			pos--
+		}
+		// Skip trailing block comment `/- ... -/`.
+		if pos >= 4 && cleanSource[pos-2:pos] == "-/" {
+			depth := 1
+			j := pos - 2
+			for j > 0 && depth > 0 {
+				if j >= 2 && cleanSource[j-2:j] == "-/" {
+					depth++
+					j -= 2
+				} else if j >= 2 && cleanSource[j-2:j] == "/-" {
+					depth--
+					j -= 2
+				} else {
+					j--
+				}
+			}
+			if depth == 0 {
+				pos = j
+				continue
+			}
+		}
+		// Check if the line up to `pos` has a `--` line comment outside strings.
+		lineStart := strings.LastIndexByte(cleanSource[:pos], '\n') + 1
+		if cIdx := strings.Index(cleanSource[lineStart:pos], "--"); cIdx >= 0 {
+			pos = lineStart + cIdx
+			continue
+		}
+		break
+	}
+	if pos >= 2 && cleanSource[pos-2:pos] == ":=" {
+		assignByte := pos - 2
+		return lineLeadingSpacesIndent(cleanSource, assignByte) + 2, true
+	}
+	return 0, false
+}
+
+// scaffoldHole ensures an open GoalHole has a concrete tactic-mode `sorry` token in `cleanSource`
 // and returns the patched source together with the target `sorry` token's byte span and indent.
 func scaffoldHole(cleanSource string, hole *GoalHole) (string, sorrySpan, error) {
 	if hole == nil {
@@ -174,6 +245,17 @@ func scaffoldHole(cleanSource string, hole *GoalHole) (string, sorrySpan, error)
 	if hole.Kind == "sorry" {
 		if hole.StartByte < 0 || hole.EndByte < hole.StartByte || hole.EndByte > len(cleanSource) {
 			return "", sorrySpan{}, fmt.Errorf("invalid sorry byte range [%d..%d]", hole.StartByte, hole.EndByte)
+		}
+		if tacIndent, isTermVal := isDirectDeclValTermSpan(cleanSource, hole.StartByte); isTermVal {
+			pad := strings.Repeat(" ", tacIndent)
+			prefix := "by\n" + pad
+			patched := cleanSource[:hole.StartByte] + prefix + "sorry" + cleanSource[hole.EndByte:]
+			sStart := hole.StartByte + len(prefix)
+			return patched, sorrySpan{
+				startByte: sStart,
+				endByte:   sStart + len("sorry"),
+				indent:    tacIndent,
+			}, nil
 		}
 		return cleanSource, sorrySpan{
 			startByte: hole.StartByte,
@@ -311,16 +393,28 @@ func applyTacticMutationWithForest(elabFn elaborateSourceFunc, cleanSource strin
 		if !ok || subRange == nil {
 			return nil, errors.New("cannot replace errored tactic without a distinct syntax span")
 		}
-		resetIndent := runeIndentAtByte(cleanSource, subRange.StartByte)
-		resetSrc, rErr := replaceByteRange(cleanSource, subRange.StartByte, subRange.EndByte, resetIndent, "sorry")
-		if rErr != nil {
-			return nil, rErr
-		}
-		cleanSource = resetSrc
-		directSpan = &sorrySpan{
-			startByte: subRange.StartByte,
-			endByte:   subRange.StartByte + len("sorry"),
-			indent:    resetIndent,
+		if tacIndent, isTermVal := isDirectDeclValTermSpan(cleanSource, subRange.StartByte); isTermVal {
+			pad := strings.Repeat(" ", tacIndent)
+			prefix := "by\n" + pad
+			cleanSource = cleanSource[:subRange.StartByte] + prefix + "sorry" + cleanSource[subRange.EndByte:]
+			sStart := subRange.StartByte + len(prefix)
+			directSpan = &sorrySpan{
+				startByte: sStart,
+				endByte:   sStart + len("sorry"),
+				indent:    tacIndent,
+			}
+		} else {
+			resetIndent := runeIndentAtByte(cleanSource, subRange.StartByte)
+			resetSrc, rErr := replaceByteRange(cleanSource, subRange.StartByte, subRange.EndByte, resetIndent, "sorry")
+			if rErr != nil {
+				return nil, rErr
+			}
+			cleanSource = resetSrc
+			directSpan = &sorrySpan{
+				startByte: subRange.StartByte,
+				endByte:   subRange.StartByte + len("sorry"),
+				indent:    resetIndent,
+			}
 		}
 	}
 
@@ -559,9 +653,15 @@ func pruneNodeMutation(elabFn elaborateSourceFunc, cleanSource string, req Mutat
 		return nil, errors.New("cannot reset tactic whose syntax overlaps another branch")
 	}
 
-	patched, err := replaceByteRange(cleanSource, subRange.StartByte, subRange.EndByte, runeIndentAtByte(cleanSource, subRange.StartByte), "sorry")
-	if err != nil {
-		return nil, err
+	var patched string
+	if tacIndent, isTermVal := isDirectDeclValTermSpan(cleanSource, subRange.StartByte); isTermVal {
+		pad := strings.Repeat(" ", tacIndent)
+		patched = cleanSource[:subRange.StartByte] + "by\n" + pad + "sorry" + cleanSource[subRange.EndByte:]
+	} else {
+		patched, err = replaceByteRange(cleanSource, subRange.StartByte, subRange.EndByte, runeIndentAtByte(cleanSource, subRange.StartByte), "sorry")
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	nextForest, err := elabFn(patched)

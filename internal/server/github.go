@@ -8,7 +8,7 @@ import (
 	"bytes"
 	"container/list"
 	"context"
-	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -16,7 +16,6 @@ import (
 	"net/url"
 	"path"
 	"regexp"
-	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -44,8 +43,6 @@ var (
 	ghRepoRe          = regexp.MustCompile(`^[A-Za-z0-9._-]{1,100}$`)
 	ghHexCommitRe     = regexp.MustCompile(`^[0-9a-fA-F]{7,40}$`)
 	ghFullHexCommitRe = regexp.MustCompile(`^[0-9a-fA-F]{40}$`)
-	lakeTomlSrcDirRe  = regexp.MustCompile(`(?m)^\s*srcDir\s*=\s*"([^"\r\n]+)"`)
-	lakeLeanSrcDirRe  = regexp.MustCompile(`(?m)\bsrcDir\s*:=\s*(?:⟨\s*)?"([^"\r\n]+)"`)
 	leanSemverRe      = regexp.MustCompile(`(?:^|[^0-9.])v?(\d+)\.(\d+)\.(\d+)(?:-rc(\d+))?(?:$|[^0-9.])`)
 )
 
@@ -75,16 +72,17 @@ func WithGitHubConfig(cfg GitHubConfig) ServerOption {
 
 // GitHubSnapshotMeta describes the resolved public GitHub repository origin attached to a read-only `WorkspaceSnapshot`.
 type GitHubSnapshotMeta struct {
-	Owner         string `json:"owner"`
-	Repo          string `json:"repo"`
-	Ref           string `json:"ref,omitempty"`
-	Commit        string `json:"commit,omitempty"`
-	Subdir        string `json:"subdir,omitempty"`
-	SrcDir        string `json:"srcDir,omitempty"`
-	LeanToolchain string `json:"leanToolchain,omitempty"`
-	WebURL        string `json:"webUrl"`
-	CloneURL      string `json:"cloneUrl"`
-	CanonicalSpec string `json:"canonicalSpec"`
+	Owner         string                   `json:"owner"`
+	Repo          string                   `json:"repo"`
+	Ref           string                   `json:"ref,omitempty"`
+	Commit        string                   `json:"commit,omitempty"`
+	Subdir        string                   `json:"subdir,omitempty"`
+	SrcDir        string                   `json:"srcDir,omitempty"`
+	LeanToolchain string                   `json:"leanToolchain,omitempty"`
+	LeanOptions   []prover.LakeOptionEntry `json:"leanOptions,omitempty"`
+	WebURL        string                   `json:"webUrl"`
+	CloneURL      string                   `json:"cloneUrl"`
+	CanonicalSpec string                   `json:"canonicalSpec"`
 }
 
 // GitHubRepoRequest holds the parsed and validated parameters for opening a public GitHub repository snapshot.
@@ -97,29 +95,7 @@ type GitHubRepoRequest struct {
 }
 
 func cleanRelativeSubdir(raw string) (string, error) {
-	trimmed := strings.TrimSpace(strings.ReplaceAll(raw, "\\", "/"))
-	trimmed = strings.Trim(trimmed, "/")
-	if trimmed == "" || trimmed == "." {
-		return "", nil
-	}
-	parts := strings.Split(trimmed, "/")
-	out := make([]string, 0, len(parts))
-	for _, seg := range parts {
-		seg = strings.TrimSpace(seg)
-		if seg == "" || seg == "." {
-			continue
-		}
-		if seg == ".." || strings.HasPrefix(seg, ".") {
-			return "", fmt.Errorf("invalid subdirectory path %q", raw)
-		}
-		for _, r := range seg {
-			if r < 0x20 || r == 0x7f || r == ':' {
-				return "", fmt.Errorf("invalid character in subdirectory path %q", raw)
-			}
-		}
-		out = append(out, seg)
-	}
-	return strings.Join(out, "/"), nil
+	return prover.CleanRelativeSubdir(raw)
 }
 
 func validateGitHubRef(raw string) (string, error) {
@@ -325,54 +301,19 @@ func newGitHubFetcher(opt *GitHubConfig) *githubFetcher {
 }
 
 func hashCleanSourceFileSet(overridePath, overrideCleanSrc string, files map[string]string) [32]byte {
-	type fileDigest struct {
-		path string
-		sum  [32]byte
-	}
-	normTarget := ""
-	if overridePath != "" {
-		normTarget = overridePath
-		if n, err := prover.NormalizeSourceWorkspacePath(overridePath); err == nil {
-			normTarget = n
-		}
-	}
-	items := make([]fileDigest, 0, len(files)+1)
-	seenTarget := false
-	for k, v := range files {
-		nk := k
-		if n, err := prover.NormalizeSourceWorkspacePath(k); err == nil {
-			nk = n
-		}
-		src := prover.StripEmbeddedLayout(nk, v)
-		if normTarget != "" && nk == normTarget {
-			src = overrideCleanSrc
-			seenTarget = true
-		}
-		items = append(items, fileDigest{
-			path: nk,
-			sum:  sha256.Sum256([]byte(src)),
-		})
-	}
-	if !seenTarget && normTarget != "" {
-		items = append(items, fileDigest{
-			path: normTarget,
-			sum:  sha256.Sum256([]byte(overrideCleanSrc)),
-		})
-	}
-	sort.Slice(items, func(i, j int) bool { return items[i].path < items[j].path })
-	h := sha256.New()
-	for _, it := range items {
-		_, _ = h.Write([]byte(it.path))
-		_, _ = h.Write([]byte{0})
-		_, _ = h.Write(it.sum[:])
-	}
-	var out [32]byte
-	copy(out[:], h.Sum(nil))
-	return out
+	return prover.HashCleanSourceFileSet(overridePath, overrideCleanSrc, files)
 }
 
 func computeSnapshotFilesDigest(entries []WorkspaceFileEntry) [32]byte {
 	return hashCleanSourceFileSet("", "", SourceMapFromEntries(entries))
+}
+
+// ComputeSnapshotFilesDigest returns the 64-character lowercase hex SHA-256 digest over `entries`
+// using the exact path and layout-stripped clean-source normalization used by `?gh=` snapshots and
+// `VerificationStore` verification lookups.
+func ComputeSnapshotFilesDigest(entries []WorkspaceFileEntry) string {
+	sum := computeSnapshotFilesDigest(entries)
+	return hex.EncodeToString(sum[:])
 }
 
 func computeRequestFilesDigest(filename, cleanSource string, files map[string]string) [32]byte {
@@ -732,25 +673,12 @@ func (gf *githubFetcher) fetchArchiveBytes(ctx context.Context, guard *vcs.NetGu
 	}
 }
 
-func detectLakeSrcDir(lakeToml, lakeLean string) string {
-	for _, match := range [][]string{
-		lakeTomlSrcDirRe.FindStringSubmatch(lakeToml),
-		lakeLeanSrcDirRe.FindStringSubmatch(lakeLean),
-	} {
-		if len(match) == 2 {
-			if clean, err := cleanRelativeSubdir(match[1]); err == nil && clean != "" {
-				return clean
-			}
-		}
-	}
-	return ""
-}
-
 type extractedGitHubRepo struct {
 	Entries       []WorkspaceFileEntry
 	EffectiveDir  string
 	DetectedSrc   string
 	LeanToolchain string
+	LeanOptions   []prover.LakeOptionEntry
 }
 
 func extractScopedGitHubArchive(zipBytes []byte, subdir string, maxFiles int, maxBytes int64) (extractedGitHubRepo, error) {
@@ -821,8 +749,10 @@ func extractScopedGitHubArchive(zipBytes []byte, subdir string, maxFiles int, ma
 			rootLeanToolchain = readSmallMeta(zf, 256)
 		}
 	}
-	rootDetectedSrc := detectLakeSrcDir(rootLakeToml, rootLakeLean)
+	rootMeta := prover.ParseLakeProjectMetadata(rootLakeToml, rootLakeLean)
+	rootDetectedSrc := rootMeta.SrcDir
 	detectedSrc := rootDetectedSrc
+	leanOptions := rootMeta.LeanOptions
 	leanToolchain := rootLeanToolchain
 
 	cleanSubdir, dErr := cleanRelativeSubdir(subdir)
@@ -891,7 +821,11 @@ func extractScopedGitHubArchive(zipBytes []byte, subdir string, maxFiles int, ma
 		if subToolchain != "" {
 			leanToolchain = subToolchain
 		}
-		subDetectedSrc = detectLakeSrcDir(subLakeToml, subLakeLean)
+		subMeta := prover.ParseLakeProjectMetadata(subLakeToml, subLakeLean)
+		subDetectedSrc = subMeta.SrcDir
+		if hasSubProjectMeta && (subLakeToml != "" || subLakeLean != "") {
+			leanOptions = subMeta.LeanOptions
+		}
 	}
 
 	var totalRead int64
@@ -984,63 +918,20 @@ func extractScopedGitHubArchive(zipBytes []byte, subdir string, maxFiles int, ma
 		}
 	}
 
-	if hasSubProjectMeta && selectedPrefix != "" {
-		// Scoped subdirectory is an independent Lake subproject root (e.g. `NaturalNumbers/` or `SubSrcProject/`),
-		// so strip the subproject directory prefix directly before applying its own `srcDir` (if any).
-		detectedSrc = subDetectedSrc
-		for i := range rawFiles {
-			rawFiles[i].Path = strings.TrimPrefix(rawFiles[i].Path, selectedPrefix)
-		}
-	} else {
-		// 1. Strip Lake `srcDir` prefix (e.g. `src/`) so workspace-relative paths align with Lean module imports.
-		rawFiles = stripUnreferencedSrcDirPrefix(rawFiles, detectedSrc)
-
-		// 2. When `cleanSubdir` was requested, strip any remaining leading subdir segments that are NOT used
-		// as module import prefixes (e.g. `dir=examples` where `examples/TypeSafety/Preservation.lean` imports `TypeSafety.Syntax`),
-		// while keeping segments that ARE imported (e.g. `dir=MyLib/Core` where files `import MyLib.Core.Basic`).
-		if cleanSubdir != "" {
-			remSubdir := cleanSubdir
-			if detectedSrc != "" && strings.HasPrefix(remSubdir, detectedSrc+"/") {
-				remSubdir = strings.TrimPrefix(remSubdir, detectedSrc+"/")
-			} else if remSubdir == detectedSrc {
-				remSubdir = ""
-			}
-			for remSubdir != "" {
-				segs := strings.SplitN(remSubdir, "/", 2)
-				head := segs[0]
-				headPfx := head + "/"
-				allHaveHead := true
-				refsHead := false
-				for _, rf := range rawFiles {
-					if !strings.HasPrefix(rf.Path, headPfx) {
-						allHaveHead = false
-						break
-					}
-					if prover.SourceReferencesRootModule(rf.Path, rf.Content, head) {
-						refsHead = true
-						break
-					}
-				}
-				if !allHaveHead || refsHead {
-					break
-				}
-				for i := range rawFiles {
-					rawFiles[i].Path = strings.TrimPrefix(rawFiles[i].Path, headPfx)
-				}
-				if len(segs) == 2 {
-					remSubdir = segs[1]
-				} else {
-					remSubdir = ""
-				}
-			}
-		}
+	scopedFiles := make([]prover.ScopedSourceFile, len(rawFiles))
+	for i, rf := range rawFiles {
+		scopedFiles[i] = prover.ScopedSourceFile{Path: rf.Path, Content: rf.Content}
 	}
-
-	// 3. When a scoped subdirectory defines its own `lakefile` `srcDir` (e.g. `Subproj/lakefile.toml`
-	// with `srcDir = "src"`), strip that nested `srcDir` prefix after removing `selectedPrefix`.
-	if subDetectedSrc != "" {
-		detectedSrc = subDetectedSrc
-		rawFiles = stripUnreferencedSrcDirPrefix(rawFiles, subDetectedSrc)
+	scopedFiles, detectedSrc = prover.NormalizeScopedLakePaths(
+		scopedFiles,
+		selectedPrefix,
+		cleanSubdir,
+		rootDetectedSrc,
+		subDetectedSrc,
+		hasSubProjectMeta,
+	)
+	for i, sf := range scopedFiles {
+		rawFiles[i].Path = sf.Path
 	}
 
 	_, entries, pErr := PairRawUploadFilesWithOptions(rawFiles, false)
@@ -1057,6 +948,7 @@ func extractScopedGitHubArchive(zipBytes []byte, subdir string, maxFiles int, ma
 		EffectiveDir:  effDir,
 		DetectedSrc:   detectedSrc,
 		LeanToolchain: leanToolchain,
+		LeanOptions:   leanOptions,
 	}, nil
 }
 
@@ -1162,37 +1054,17 @@ func scanLeanImportHeaderRoots(source string) []string {
 	return roots
 }
 
-func leanWorkspacePathToModuleName(relPath string) string {
-	s := strings.TrimSpace(strings.ReplaceAll(relPath, "\\", "/"))
-	s = strings.TrimLeft(s, "/")
-	if strings.HasSuffix(strings.ToLower(s), ".lean") {
-		s = s[:len(s)-len(".lean")]
-	}
-	segs := strings.Split(s, "/")
-	out := make([]string, 0, len(segs))
-	for _, seg := range segs {
-		seg = strings.TrimSpace(seg)
-		if seg != "" && seg != "." {
-			out = append(out, seg)
-		}
-	}
-	if len(out) == 0 {
-		return "Scratchpad"
-	}
-	return strings.Join(out, ".")
-}
-
 func detectTransitiveLeanExternalRoots(targetPath, targetSource string, wsFiles map[string]string) (mathlibRoot, fullRoot string) {
 	modToSrc := make(map[string]string, len(wsFiles)+1)
 	for relPath, src := range wsFiles {
 		if prover.LanguageForFilename(relPath).ID != "lean4" {
 			continue
 		}
-		if mod := leanWorkspacePathToModuleName(relPath); mod != "" {
+		if mod := prover.LeanPathToModuleName(relPath); mod != "" {
 			modToSrc[mod] = src
 		}
 	}
-	startMod := leanWorkspacePathToModuleName(targetPath)
+	startMod := prover.LeanPathToModuleName(targetPath)
 	if startMod == "" {
 		startMod = "__target__"
 	}
@@ -1626,26 +1498,6 @@ func pickInitialActiveEntryFromPool(pool []WorkspaceFileEntry) string {
 	return pool[0].Path
 }
 
-func stripUnreferencedSrcDirPrefix(rawFiles []RawUploadFile, srcDir string) []RawUploadFile {
-	if srcDir == "" || len(rawFiles) == 0 {
-		return rawFiles
-	}
-	srcPfx := srcDir + "/"
-	topSrcSeg := strings.SplitN(srcDir, "/", 2)[0]
-	for _, rf := range rawFiles {
-		if !strings.HasPrefix(rf.Path, srcPfx) {
-			return rawFiles
-		}
-		if prover.SourceReferencesRootModule(rf.Path, rf.Content, topSrcSeg) {
-			return rawFiles
-		}
-	}
-	for i := range rawFiles {
-		rawFiles[i].Path = strings.TrimPrefix(rawFiles[i].Path, srcPfx)
-	}
-	return rawFiles
-}
-
 func chooseInitialActiveFile(preferred string, entries []WorkspaceFileEntry) string {
 	if len(entries) == 0 {
 		return ""
@@ -1771,7 +1623,9 @@ func (s *Server) handleGitHubSnapshot(w http.ResponseWriter, r *http.Request) {
 
 	// Register this commit scope's file-set digest as an authentic immutable snapshot so subsequent
 	// file switches across users populate the shared `immutableCache` without allowing client spoofing.
-	s.github.recordImmutableDigest(computeSnapshotFilesDigest(extracted.Entries))
+	snapshotDigest := computeSnapshotFilesDigest(extracted.Entries)
+	s.github.recordImmutableDigest(snapshotDigest)
+	snapshotDigestHex := hex.EncodeToString(snapshotDigest[:])
 
 	activeFile := chooseInitialActiveFile(ghReq.File, extracted.Entries)
 	matchedEnvID, autoEnvReason := s.matchEnvironmentForWorkspace(r.Context(), p, extracted.LeanToolchain, activeFile, extracted.Entries)
@@ -1813,6 +1667,7 @@ func (s *Server) handleGitHubSnapshot(w http.ResponseWriter, r *http.Request) {
 			Subdir:        ghReq.Dir,
 			SrcDir:        extracted.DetectedSrc,
 			LeanToolchain: extracted.LeanToolchain,
+			LeanOptions:   extracted.LeanOptions,
 			WebURL:        webURL,
 			CloneURL:      webBase + ".git",
 			CanonicalSpec: BuildCanonicalGitHubSpec(ghReq.Owner, ghReq.Repo, ghReq.Ref),
@@ -1820,7 +1675,39 @@ func (s *Server) handleGitHubSnapshot(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if shouldElaborateWorkspaceQuery(r) {
-		s.elaborateActiveSnapshot(r, snap)
+		servedPreverified := false
+		if s.verificationStore != nil && len(snap.Files) > 0 {
+			var activeEntry *WorkspaceFileEntry
+			for i := range snap.Files {
+				if snap.Files[i].Path == snap.ActiveFile {
+					activeEntry = &snap.Files[i]
+					break
+				}
+			}
+			if activeEntry == nil {
+				activeEntry = &snap.Files[0]
+			}
+			cleanActive := prover.StripEmbeddedLayout(activeEntry.Path, activeEntry.Source)
+			activeHash := prover.ComputeSourceHash(cleanActive)
+			vForest, vMeta, hit := s.lookupVerifiedGitHubSnapshot(
+				r.Context(),
+				snap.GitHub,
+				snapshotDigestHex,
+				activeEntry.Path,
+				cleanActive,
+				activeHash,
+			)
+			if vMeta != nil {
+				snap.Verification = vMeta
+			}
+			if hit && vForest != nil {
+				snap.Forest = vForest
+				servedPreverified = true
+			}
+		}
+		if !servedPreverified {
+			s.elaborateActiveSnapshot(r, snap)
+		}
 	}
 	if r.Context().Err() != nil {
 		return

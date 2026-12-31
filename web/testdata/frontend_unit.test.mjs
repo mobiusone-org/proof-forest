@@ -1277,6 +1277,102 @@ describe('Public GitHub read-only snapshot viewer, browser draft recovery, and a
     assert.equal(extSnap.github?.canonicalSpec, 'org/mixed@main');
     assert.equal(extSnap.gitRemoteUrl, '');
   });
+
+  it('forwards githubOrigin on pre-verified read-only file switches and drops it immediately upon source edits', async () => {
+    globalThis.localStorage = createMemoryStorage();
+    const commitSha = 'abcdef0123456789abcdef0123456789abcdef01';
+    const files = [
+      { path: 'Main.lean', source: 'import Mathlib.Tactic\ntheorem a : True := trivial\n' },
+      { path: 'Sub.lean', source: 'import Mathlib.Tactic\ntheorem b : True := trivial\n' },
+    ];
+    const observedElaborates = [];
+    globalThis.fetch = async (url, init = {}) => {
+      if (url.startsWith('/api/github/snapshot?')) {
+        return createFakeResponse({
+          jsonValue: {
+            id: '',
+            title: 'org/verified-math',
+            environmentId: '',
+            canWrite: false,
+            activeFile: 'Main.lean',
+            files,
+            github: {
+              owner: 'org',
+              repo: 'verified-math',
+              ref: 'main',
+              commit: commitSha,
+              canonicalSpec: 'org/verified-math@main',
+              webUrl: 'https://github.com/org/verified-math/tree/main',
+              cloneUrl: 'https://github.com/org/verified-math.git',
+            },
+            verification: {
+              source: 'ci',
+              commit: commitSha,
+              filesDigest: '1'.repeat(64),
+              leanVersion: 'Lean 4.37.1',
+            },
+            forest: {
+              filename: 'Main.lean',
+              source: files[0].source,
+              trees: [],
+            },
+          },
+        });
+      }
+      if (url === '/api/elaborate') {
+        const payload = JSON.parse(init.body);
+        observedElaborates.push(payload);
+        return createFakeResponse({
+          jsonValue: {
+            filename: payload.filename,
+            source: payload.source,
+            trees: [],
+          },
+        });
+      }
+      throw new Error(`Unexpected fetch URL: ${url}`);
+    };
+
+    const ws = new WorkspaceController({ onActivateFile() {} });
+    ws.setSessionStatus({
+      canExecute: true,
+      canPersist: false,
+      defaultEnvironmentId: 'lean4-4.37.1-proof-only',
+      environments: [
+        {
+          id: 'lean4-4.37.1-proof-only',
+          language: 'lean4',
+          displayName: 'Lean 4.37.1',
+          executionPolicy: 'proof-only',
+          extensions: ['.lean'],
+          available: true,
+        },
+      ],
+    });
+
+    await ws.openGitHubRepository({ repo: 'org/verified-math@main' });
+    const extSnap = buildWorkspaceSnapshot(ws.current, { canWrite: false, dirty: false });
+    assert.equal(extSnap.verification?.commit, commitSha);
+    assert.equal(extSnap.verification?.filesDigest, '1'.repeat(64));
+
+    // Clean switch to `Sub.lean` forwards `githubOrigin` instead of passively skipping!
+    await ws.switchFile('Sub.lean');
+    assert.equal(observedElaborates.length, 1);
+    assert.deepEqual(observedElaborates[0].githubOrigin, {
+      owner: 'org',
+      repo: 'verified-math',
+      ref: 'main',
+      commit: commitSha,
+    });
+
+    // Editing `Sub.lean` marks it dirty and omits `githubOrigin` on subsequent elaboration.
+    const subRec = ws.current.files.get('Sub.lean');
+    subRec.source += '-- edited\n';
+    subRec.dirty = true;
+    await ws._elaborateAndActivate(subRec, { fitAfter: false });
+    assert.equal(observedElaborates.length, 2);
+    assert.equal(observedElaborates[1].githubOrigin, undefined);
+  });
 });
 
 import './ide_and_diff.test.mjs';

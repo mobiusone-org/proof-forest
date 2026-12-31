@@ -1548,3 +1548,81 @@ func TestLeanSyntaxOwnRawTacticBranchLabelsAndScopedLemmaRefs(t *testing.T) {
 		t.Fatalf("expected empty `case inr hq =>` arm to carry branchLabel 'case inr hq', got %+v", ecInr)
 	}
 }
+
+func TestTermModeTheoremsEquationSafetyAndTacticUpgradeMutations(t *testing.T) {
+	src := strings.Join([]string{
+		"theorem term_open (P Q : Prop) (hp : P) (hq : Q) : P ∧ Q := sorry",
+		"",
+		"theorem term_closed (P : Prop) (hp : P) : P := hp",
+		"",
+		"theorem term_err : True := nonexistent_term_ident",
+		"",
+		"example : 1 + 1 = 2 := rfl",
+		"",
+		"theorem eq_thm : Nat → True",
+		"  | 0 => True.intro",
+		"  | _ + 1 => True.intro",
+		"",
+	}, "\n")
+
+	f0 := mustElaborateLean(t, "TermMode.lean", src, nil)
+	if len(f0.Trees) != 5 {
+		t.Fatalf("expected 5 trees (4 term-mode + 1 equation-mode), got %d: %+v", len(f0.Trees), f0.Trees)
+	}
+	if f0.Trees[3].DeclKind != "example" || f0.Trees[3].Statement != "1 + 1 = 2" || f0.Trees[3].Verdict != "verified" {
+		t.Fatalf("expected term-mode example statement '1 + 1 = 2' and verdict 'verified', got %+v", f0.Trees[3])
+	}
+	// Equation-mode theorem (`| 0 => ...`) has no `declValSimple` span and MUST NOT allow `CanPrune` header corruption.
+	_, eqRoot := f0.FindNode("tree_eq_thm_r")
+	if eqRoot == nil || eqRoot.CanEdit || eqRoot.CanPrune || f0.Trees[4].Verdict != "verified" {
+		t.Fatalf("expected equation-mode theorem to be verified & non-prunable, got tree=%+v root=%+v", f0.Trees[4], eqRoot)
+	}
+
+	// 1. Applying `constructor` onto term-mode `:= sorry` transitions seamlessly into `:= by\n  constructor`!
+	m1 := mustMutateLean(t, MutateRequest{
+		Filename:   "TermMode.lean",
+		Source:     f0.Source,
+		SourceHash: f0.SourceHash,
+		Operation:  "apply_tactic",
+		NodeID:     "tree_term_open_r",
+		ActionID:   "constructor_and",
+		Tactic:     "constructor",
+	})
+	if !strings.Contains(m1.Forest.Source, ":= by\n  constructor") || len(m1.Forest.Trees[0].Nodes) != 3 {
+		t.Fatalf("expected `:= sorry` upgraded to `:= by\\n  constructor` with 2 subgoals, got:\n%s", m1.Forest.Source)
+	}
+
+	// 2. Resetting term-mode `:= hp` (`prune_node`) transitions into `:= by\n  sorry` so tactics can be applied!
+	m2 := mustMutateLean(t, MutateRequest{
+		Filename:   "TermMode.lean",
+		Source:     m1.Forest.Source,
+		SourceHash: m1.Forest.SourceHash,
+		Operation:  "prune_node",
+		NodeID:     "tree_term_closed_r",
+	})
+	m3 := mustMutateLean(t, MutateRequest{
+		Filename:   "TermMode.lean",
+		Source:     m2.Forest.Source,
+		SourceHash: m2.Forest.SourceHash,
+		Operation:  "apply_tactic",
+		NodeID:     "tree_term_closed_r",
+		Tactic:     "exact hp",
+	})
+	if m3.Forest.Trees[1].Verdict != "verified" {
+		t.Fatalf("expected pruned & re-proved term_closed to be verified, got %+v", m3.Forest.Trees[1])
+	}
+
+	// 3. Replacing errored term-mode `:= nonexistent_term_ident` with tactic `trivial` transitions into `:= by\n  trivial`!
+	m4 := mustMutateLean(t, MutateRequest{
+		Filename:   "TermMode.lean",
+		Source:     m3.Forest.Source,
+		SourceHash: m3.Forest.SourceHash,
+		Operation:  "apply_tactic",
+		NodeID:     "tree_term_err_r",
+		Tactic:     "trivial",
+	})
+	if m4.Forest.Trees[2].Verdict != "verified" {
+		t.Fatalf("expected errored term_err replaced with `trivial` to be verified, got %+v (diags=%+v)",
+			m4.Forest.Trees[2], m4.Forest.Diagnostics)
+	}
+}

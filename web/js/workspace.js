@@ -411,13 +411,26 @@ export function normalizeGitHubSnapshotMeta(raw) {
   const subdir = typeof raw.subdir === 'string' ? raw.subdir.trim() : '';
   const srcDir = typeof raw.srcDir === 'string' ? raw.srcDir.trim() : '';
   const leanToolchain = typeof raw.leanToolchain === 'string' ? raw.leanToolchain.trim() : '';
+  const leanOptions =
+    Array.isArray(raw.leanOptions) && raw.leanOptions.length > 0
+      ? raw.leanOptions
+          .filter((o) => o && typeof o === 'object' && typeof o.name === 'string' && o.name.trim())
+          .map((o) => {
+            const ent = { name: o.name.trim() };
+            if (typeof o.boolVal === 'boolean') ent.boolVal = o.boolVal;
+            else if (typeof o.natVal === 'number' && Number.isInteger(o.natVal) && o.natVal >= 0) ent.natVal = o.natVal;
+            else if (typeof o.strVal === 'string') ent.strVal = o.strVal;
+            return ent;
+          })
+          .filter((o) => 'boolVal' in o || 'natVal' in o || 'strVal' in o)
+      : undefined;
   const webUrl = typeof raw.webUrl === 'string' ? raw.webUrl.trim() : `https://github.com/${owner}/${repo}`;
   const cloneUrl = typeof raw.cloneUrl === 'string' ? raw.cloneUrl.trim() : `https://github.com/${owner}/${repo}.git`;
   const canonicalSpec =
     typeof raw.canonicalSpec === 'string' && raw.canonicalSpec.trim()
       ? raw.canonicalSpec.trim()
       : (ref && ref.toUpperCase() !== 'HEAD' ? `${owner}/${repo}@${ref}` : `${owner}/${repo}`);
-  return {
+  const out = {
     owner,
     repo,
     ref,
@@ -429,6 +442,10 @@ export function normalizeGitHubSnapshotMeta(raw) {
     cloneUrl,
     canonicalSpec,
   };
+  if (leanOptions && leanOptions.length > 0) {
+    out.leanOptions = leanOptions;
+  }
+  return out;
 }
 
 function parseClientGitHubSpec(rawSpec = '', refOverride = '', dirOverride = '') {
@@ -1515,6 +1532,10 @@ export class WorkspaceController {
       gitRemoteUrl: snap.gitRemoteUrl || '',
       sidecarTracked: snap.sidecarTracked !== undefined ? Boolean(snap.sidecarTracked) : true,
       github: !snap.id ? normalizeGitHubSnapshotMeta(snap.github) : null,
+      verification:
+        !snap.id && snap.verification && typeof snap.verification === 'object'
+          ? { ...snap.verification }
+          : null,
       sourceRev: (this.current.sourceRev || 0) + 1,
       files: nextFiles,
     };
@@ -1527,6 +1548,10 @@ export class WorkspaceController {
         active.elaboratedAtRev = this.current.sourceRev;
       }
     }
+  }
+
+  hasPreverifiedSnapshotRecord() {
+    return Boolean(!this.current.id && this.current.github && this.current.verification?.filesDigest);
   }
 
   _workspaceIdentityKey() {
@@ -1594,7 +1619,10 @@ export class WorkspaceController {
     } else if (active && snap.elaborationSkipped) {
       this.cb.onActivateFile(active, { fitAfter: false, elaborationSkipped: snap.elaborationSkipped });
     } else if (active) {
-      const passiveSkip = !active.dirty ? this.resolveUneditedElaborationSkipReason(active) : '';
+      const canUsePreverified = this.hasPreverifiedSnapshotRecord() && !this.hasAnyUnsaved();
+      const passiveSkip = !active.dirty && !canUsePreverified
+        ? this.resolveUneditedElaborationSkipReason(active)
+        : '';
       if (passiveSkip) {
         this.cb.onActivateFile(active, { fitAfter: false, elaborationSkipped: passiveSkip });
       } else {
@@ -1809,6 +1837,7 @@ export class WorkspaceController {
     this.current.gitBranch = '';
     this.current.gitRemoteUrl = '';
     this.current.github = null;
+    this.current.verification = null;
     for (const rec of this.current.files.values()) {
       rec.savedSource = '';
       rec.saving = false;
@@ -1942,6 +1971,7 @@ export class WorkspaceController {
         this.current.gitRemoteUrl = '';
         this.current.sidecarTracked = true;
         this.current.github = null;
+        this.current.verification = null;
         this.cb.onWorkspaceCleared?.();
         this.cb.onWorkspaceListChanged?.();
         this.cb.onTreeChanged?.();
@@ -2502,7 +2532,8 @@ export class WorkspaceController {
       return;
     }
 
-    if (!next.dirty) {
+    const canUsePreverified = this.hasPreverifiedSnapshotRecord() && !this.hasAnyUnsaved();
+    if (!next.dirty && !canUsePreverified) {
       const skipReason = this.resolveUneditedElaborationSkipReason(next);
       if (skipReason) {
         this.cb.onActivateFile(next, { fitAfter: false, elaborationSkipped: skipReason });
@@ -2531,12 +2562,24 @@ export class WorkspaceController {
     const sendingSource = rec.source;
     const ctl = new AbortController();
     this._elabAbort = ctl;
+    const cleanReadOnlyGh =
+      !targetWsId && this.current.github && !rec.dirty && !this.hasAnyUnsaved()
+        ? {
+            owner: this.current.github.owner,
+            repo: this.current.github.repo,
+            ref: this.current.github.ref || undefined,
+            commit: this.current.github.commit || undefined,
+            subdir: this.current.github.subdir || undefined,
+          }
+        : undefined;
     try {
       const forest = await api.elaborate(
         {
           workspaceId: targetWsId,
           environmentId: this.current.environmentId || undefined,
           workspaceFiles: this.getPlaygroundOverlayFiles(rec.path),
+          githubOrigin: cleanReadOnlyGh,
+          leanOptions: !targetWsId ? this.current.github?.leanOptions : undefined,
           filename: rec.path,
           source: sendingSource,
         },

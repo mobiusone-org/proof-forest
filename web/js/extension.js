@@ -89,6 +89,27 @@ export function buildSelectionSnapshot(node, { activeFile = '', boardStale = fal
   };
 }
 
+export function buildWorkspaceSnapshot(
+  cur,
+  { effectiveEnvironmentId = '', canWrite = false, dirty = false } = {},
+) {
+  const wsCur = cur || {};
+  const gh =
+    wsCur.github && typeof wsCur.github === 'object' ? { ...wsCur.github } : null;
+  return {
+    id: wsCur.id || '',
+    title: wsCur.title || '',
+    visibility: wsCur.visibility || 'private',
+    environmentId: effectiveEnvironmentId || wsCur.environmentId || '',
+    activeFile: wsCur.activePath || wsCur.activeFile || '',
+    canWrite: Boolean(canWrite),
+    dirty: Boolean(dirty),
+    gitBranch: wsCur.gitBranch || '',
+    gitRemoteUrl: wsCur.gitRemoteUrl || '',
+    github: gh,
+  };
+}
+
 export function buildGitSnapshot(rawStatus) {
   const st = rawStatus || null;
   return {

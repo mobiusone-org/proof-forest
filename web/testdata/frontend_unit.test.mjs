@@ -16,7 +16,7 @@ import {
   validateSameOriginRelativePath,
 } from '../js/api.js';
 import { createSvgSpriteIcon } from '../js/math.js';
-import { ExtensionHost } from '../js/extension.js';
+import { ExtensionHost, buildWorkspaceSnapshot } from '../js/extension.js';
 import {
   DEFAULT_LICENSE_SPDX,
   DEFAULT_SOURCE_URL,
@@ -27,6 +27,7 @@ import {
   inferWorkspaceAutoEnvironment,
   normalizeGitHubSnapshotMeta,
   parseUrlGitHubParams,
+  resolvePassiveElaborationSkipReason,
   sanitizeExternalSourceUrl,
   sourceHasProofDeclaration,
 } from '../js/workspace.js';
@@ -1137,6 +1138,144 @@ describe('Public GitHub read-only snapshot viewer, browser draft recovery, and a
     assert.match(sessionHtml, /id="session-about-source"[^>]*rel="noopener noreferrer"/);
     assert.match(helpHtml, /id="help-about-footer"/);
     assert.match(helpHtml, /id="help-about-source"[^>]*rel="noopener noreferrer"/);
+  });
+
+  it('skips futile proof-only elaboration on unedited Mathlib/Full file switches while elaborating pure Std siblings', async () => {
+    globalThis.localStorage = createMemoryStorage();
+    const files = [
+      { path: 'MyNat/Defs.lean', source: 'import Mathlib.Tactic.Basic\ndef z : Nat := 0\n' },
+      { path: 'Level1.lean', source: 'import MyNat.Defs\ntheorem lvl1 : True := trivial\n' },
+      { path: 'Level2.lean', source: 'import MyNat.Defs\ntheorem lvl2 : True := trivial\n' },
+      { path: 'PureStd.lean', source: 'theorem pure_ok : True := trivial\n' },
+    ];
+    const envsWithRestrictedMathlib = [
+      {
+        id: 'lean4-4.37.1-proof-only',
+        language: 'lean4',
+        displayName: 'Lean 4.37.1',
+        executionPolicy: 'proof-only',
+        extensions: ['.lean'],
+        available: true,
+      },
+      {
+        id: 'lean4-4.37.1-mathlib',
+        language: 'lean4',
+        displayName: 'Lean 4.37.1',
+        executionPolicy: 'unrestricted',
+        extensions: ['.lean'],
+        available: true,
+        restricted: true,
+        restrictionMessage: 'Sign in to use Lean 4.37.1 · Mathlib.',
+      },
+    ];
+
+    assert.equal(
+      resolvePassiveElaborationSkipReason({
+        targetPath: 'Level2.lean',
+        targetSource: files[2].source,
+        filesMap: files,
+        environments: envsWithRestrictedMathlib,
+        effectiveEnv: envsWithRestrictedMathlib[0],
+      }),
+      'Sign in to use Lean 4.37.1 · Mathlib.',
+    );
+    assert.equal(
+      resolvePassiveElaborationSkipReason({
+        targetPath: 'PureStd.lean',
+        targetSource: files[3].source,
+        filesMap: files,
+        environments: envsWithRestrictedMathlib,
+        effectiveEnv: envsWithRestrictedMathlib[0],
+      }),
+      '',
+    );
+
+    const elabRequests = [];
+    globalThis.fetch = async (url, init = {}) => {
+      if (url.startsWith('/api/github/snapshot?')) {
+        return createFakeResponse({
+          jsonValue: {
+            id: '',
+            title: 'org/mixed',
+            environmentId: '',
+            canWrite: false,
+            activeFile: 'Level1.lean',
+            elaborationSkipped: 'Sign in to use Lean 4.37.1 · Mathlib.',
+            files,
+            github: {
+              owner: 'org',
+              repo: 'mixed',
+              ref: 'main',
+              commit: '0123456789abcdef0123456789abcdef01234567',
+              canonicalSpec: 'org/mixed@main',
+              webUrl: 'https://github.com/org/mixed/tree/main',
+              cloneUrl: 'https://github.com/org/mixed.git',
+            },
+          },
+        });
+      }
+      if (url === '/api/elaborate') {
+        const payload = JSON.parse(init.body);
+        elabRequests.push(payload.filename);
+        return createFakeResponse({
+          jsonValue: {
+            filename: payload.filename,
+            source: payload.source,
+            trees: [],
+          },
+        });
+      }
+      throw new Error(`Unexpected fetch URL: ${url}`);
+    };
+
+    const activations = [];
+    const ws = new WorkspaceController({
+      onActivateFile(rec, opts = {}) {
+        activations.push({
+          path: rec.path,
+          skipped: opts.elaborationSkipped || '',
+          verifying: Boolean(opts.verifying),
+          hasForest: Boolean(rec.forest),
+        });
+      },
+    });
+    ws.setSessionStatus({
+      canExecute: true,
+      canPersist: false,
+      defaultEnvironmentId: 'lean4-4.37.1-proof-only',
+      environments: envsWithRestrictedMathlib,
+    });
+
+    await ws.openGitHubRepository({ repo: 'org/mixed@main' });
+    // Switching to another transitive Mathlib file (`Level2.lean`) must NOT call `/api/elaborate`.
+    await ws.switchFile('Level2.lean');
+    assert.deepEqual(elabRequests, []);
+    assert.equal(activations.at(-1)?.path, 'Level2.lean');
+    assert.equal(activations.at(-1)?.skipped, 'Sign in to use Lean 4.37.1 · Mathlib.');
+
+    // Switching to a pure Std file (`PureStd.lean`) in the same repo DOES elaborate normally.
+    await ws.switchFile('PureStd.lean');
+    assert.deepEqual(elabRequests, ['PureStd.lean']);
+    assert.equal(activations.at(-1)?.path, 'PureStd.lean');
+    assert.equal(activations.at(-1)?.hasForest, true);
+
+    // ExtensionHost.getWorkspace() exposes frozen `github`, `gitRemoteUrl`, and `gitBranch` metadata.
+    const host = new ExtensionHost({
+      getWorkspace: () =>
+        buildWorkspaceSnapshot(ws.current, {
+          effectiveEnvironmentId: ws.resolveEffectiveEnvironment()?.id || '',
+          canWrite: ws.canWriteCurrent,
+          dirty: ws.hasAnyUnsaved(),
+        }),
+    });
+    const extSnap = host.facade.getWorkspace();
+    assert.equal(Object.isFrozen(extSnap), true);
+    assert.equal(Object.isFrozen(extSnap.github), true);
+    assert.equal(extSnap.github?.owner, 'org');
+    assert.equal(extSnap.github?.repo, 'mixed');
+    assert.equal(extSnap.github?.commit, '0123456789abcdef0123456789abcdef01234567');
+    assert.equal(extSnap.github?.canonicalSpec, 'org/mixed@main');
+    assert.equal(extSnap.gitRemoteUrl, '');
   });
 });
 

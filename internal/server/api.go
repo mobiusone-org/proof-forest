@@ -34,6 +34,8 @@ const (
 	defaultImmutableCacheMaxBytes = 64 << 20 // 64 MiB shared cache for immutable commit / persisted / sample snapshots
 	maxUnauthStaticReadsGlobal    = 16
 	maxUnauthStaticReadsPerIP     = 4
+	maxUnauthGitHubReadsGlobal    = 16
+	maxUnauthGitHubReadsPerIP     = 4
 	maxWarmPublicFiles            = 12
 	defaultWebCSP                 = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'"
 )
@@ -219,9 +221,8 @@ type Server struct {
 	allowedHostsMu    sync.RWMutex
 	allowedHosts      []string
 	registeredRoutes  []apiRouteSpec
-	unauthReadMu      sync.Mutex
-	unauthReadTotal   int
-	unauthReadByIP    map[string]int
+	unauthReadSlots   unauthSlotLimiter
+	unauthGitHubSlots unauthSlotLimiter
 
 	warmMu     sync.Mutex
 	warmCtx    context.Context
@@ -2242,10 +2243,29 @@ func (s *Server) elaborateSnapshotFile(r *http.Request, snap *WorkspaceSnapshot,
 	wsMap := SourceMapFromEntries(snap.Files)
 	cleanSrc := prover.StripEmbeddedLayout(targetEntry.Path, targetEntry.Source)
 
-	if snap.ID != "" && snap.OwnerID != OwnerSystem && s.useCache {
-		if _, envInfo, rErr := s.resolveEnvironmentForPrincipal(r.Context(), snap.EnvironmentID, targetEntry.Path); rErr == nil && envInfo.Available {
+	if _, envInfo, rErr := s.resolveEnvironmentForPrincipal(r.Context(), snap.EnvironmentID, targetEntry.Path); rErr == nil && envInfo.Available {
+		if snap.ID != "" && snap.OwnerID != OwnerSystem && s.useCache {
 			if cachedForest, ok := s.tryReadLiveL2Forest(r.Context(), snap.ID, snap.EnvironmentID, targetEntry.Path, cleanSrc, wsMap, snap.CanWrite, envInfo); ok {
 				return cachedForest
+			}
+		}
+		if recordSkipped {
+			leanToolchain := ""
+			if snap.GitHub != nil {
+				leanToolchain = snap.GitHub.LeanToolchain
+			}
+			if skipMsg := s.proofOnlySkipReasonForLeanFile(
+				r.Context(),
+				r,
+				principalFromContext(r.Context()),
+				envInfo,
+				leanToolchain,
+				targetEntry.Path,
+				cleanSrc,
+				wsMap,
+			); skipMsg != "" {
+				snap.ElaborationSkipped = skipMsg
+				return nil
 			}
 		}
 	}
@@ -2367,39 +2387,71 @@ func (s *Server) touchUserRecentWorkspace(ctx context.Context, p Principal, wsID
 	_, _ = s.store.UpdateUserWorkspacePrefs(ctx, p.UserID, UserWorkspacePrefsUpdate{TouchRecentID: wsID})
 }
 
-func (s *Server) acquireUnauthStaticReadSlot(w http.ResponseWriter, r *http.Request) (func(), bool) {
+type unauthSlotLimiter struct {
+	mu      sync.Mutex
+	total   int
+	byActor map[string]int
+}
+
+func (l *unauthSlotLimiter) tryAcquire(actorKey string, maxGlobal, maxPerActor int) (func(), bool) {
+	l.mu.Lock()
+	if l.byActor == nil {
+		l.byActor = make(map[string]int)
+	}
+	if l.total >= maxGlobal || l.byActor[actorKey] >= maxPerActor {
+		l.mu.Unlock()
+		return nil, false
+	}
+	l.total++
+	l.byActor[actorKey]++
+	l.mu.Unlock()
+
+	return func() {
+		l.mu.Lock()
+		if l.total > 0 {
+			l.total--
+		}
+		if cur := l.byActor[actorKey]; cur <= 1 {
+			delete(l.byActor, actorKey)
+		} else {
+			l.byActor[actorKey] = cur - 1
+		}
+		l.mu.Unlock()
+	}, true
+}
+
+func (s *Server) resolveUnauthActorKey(r *http.Request) string {
 	actorKey := directPeerActor(r).Key
 	if s.auth != nil {
 		if ak := strings.TrimSpace(s.auth.ResolveActor(r).Key); ak != "" {
 			actorKey = ak
 		}
 	}
-	s.unauthReadMu.Lock()
-	if s.unauthReadByIP == nil {
-		s.unauthReadByIP = make(map[string]int)
-	}
-	if s.unauthReadTotal >= maxUnauthStaticReadsGlobal || s.unauthReadByIP[actorKey] >= maxUnauthStaticReadsPerIP {
-		s.unauthReadMu.Unlock()
+	return actorKey
+}
+
+func (s *Server) acquireUnauthStaticReadSlot(w http.ResponseWriter, r *http.Request) (func(), bool) {
+	release, ok := s.unauthReadSlots.tryAcquire(s.resolveUnauthActorKey(r), maxUnauthStaticReadsGlobal, maxUnauthStaticReadsPerIP)
+	if !ok {
 		w.Header().Set("Retry-After", "1")
 		writeError(w, http.StatusTooManyRequests, "too many concurrent public workspace requests")
 		return nil, false
 	}
-	s.unauthReadTotal++
-	s.unauthReadByIP[actorKey]++
-	s.unauthReadMu.Unlock()
+	return release, true
+}
 
-	return func() {
-		s.unauthReadMu.Lock()
-		if s.unauthReadTotal > 0 {
-			s.unauthReadTotal--
-		}
-		if cur := s.unauthReadByIP[actorKey]; cur <= 1 {
-			delete(s.unauthReadByIP, actorKey)
-		} else {
-			s.unauthReadByIP[actorKey] = cur - 1
-		}
-		s.unauthReadMu.Unlock()
-	}, true
+func (s *Server) acquireUnauthGitHubSnapshotSlot(w http.ResponseWriter, r *http.Request) (func(), bool) {
+	release, ok := s.unauthGitHubSlots.tryAcquire(s.resolveUnauthActorKey(r), maxUnauthGitHubReadsGlobal, maxUnauthGitHubReadsPerIP)
+	if !ok {
+		writeStructuredAPIError(w, &APIError{
+			Status:     http.StatusTooManyRequests,
+			Code:       "github_too_many_requests",
+			RetryAfter: 1,
+			Message:    "too many concurrent public GitHub snapshot requests",
+		})
+		return nil, false
+	}
+	return release, true
 }
 
 func (s *Server) handleGetUserWorkspacePrefs(w http.ResponseWriter, r *http.Request) {

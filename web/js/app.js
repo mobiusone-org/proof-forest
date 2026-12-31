@@ -6,7 +6,12 @@
 // R-Tree spatial culling, and round-trip .lean elaboration.
 
 import { api, isAbortError, renderActionableErrorBanner, setApiErrorObserver } from './api.js';
-import { ExtensionHost, buildGitSnapshot, buildSelectionSnapshot } from './extension.js';
+import {
+  ExtensionHost,
+  buildGitSnapshot,
+  buildSelectionSnapshot,
+  buildWorkspaceSnapshot,
+} from './extension.js';
 import {
   HistoryController,
   createEmptyLayout,
@@ -590,15 +595,11 @@ function reportClientError(err, fallbackPrefix = '') {
 }
 
 function buildExtensionWorkspaceSnapshot() {
-  return {
-    id: ws.current.id || '',
-    title: ws.current.title || '',
-    visibility: ws.current.visibility || 'private',
-    environmentId: ws.resolveEffectiveEnvironment()?.id || ws.current.environmentId || '',
-    activeFile: ws.current.activePath || '',
+  return buildWorkspaceSnapshot(ws.current, {
+    effectiveEnvironmentId: ws.resolveEffectiveEnvironment()?.id || '',
     canWrite: ws.canWriteCurrent,
     dirty: ws.hasAnyUnsaved(),
-  };
+  });
 }
 
 function currentExtensionSelectionSnapshot() {

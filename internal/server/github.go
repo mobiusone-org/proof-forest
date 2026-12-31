@@ -27,15 +27,16 @@ import (
 )
 
 const (
-	defaultGitHubArchiveBaseURL  = "https://codeload.github.com"
-	defaultGitHubRefCacheTTL     = 2 * time.Minute
-	defaultGitHubCommitCacheTTL  = 30 * time.Minute
-	defaultGitHubArchiveMaxItems = 32
-	defaultGitHubArchiveMaxBytes = 64 << 20 // 64 MiB compressed archive cache budget
-	defaultGitHubDownloadMinCap  = 64 << 20 // Allow downloading >=64 MiB raw archive before subdir filtering
-	defaultGitHubKnownDigestsMax = 1024
-	maxGitHubMetaFileBytes       = 64 << 10 // 64 KiB cap for lakefile.toml / lakefile.lean inspection
-	defaultGitHubFetchTimeout    = 30 * time.Second
+	defaultGitHubArchiveBaseURL         = "https://codeload.github.com"
+	defaultGitHubRefCacheTTL            = 2 * time.Minute
+	defaultGitHubCommitCacheTTL         = 30 * time.Minute
+	defaultGitHubArchiveMaxItems        = 32
+	defaultGitHubArchiveMaxBytes        = 64 << 20 // 64 MiB compressed archive cache budget
+	defaultGitHubDownloadMinCap         = 64 << 20 // Allow downloading >=64 MiB raw archive before subdir filtering
+	defaultGitHubMaxConcurrentDownloads = 4        // Hard cap on concurrent cache-miss outbound ZIP downloads
+	defaultGitHubKnownDigestsMax        = 1024
+	maxGitHubMetaFileBytes              = 64 << 10 // 64 KiB cap for lakefile.toml / lakefile.lean inspection
+	defaultGitHubFetchTimeout           = 30 * time.Second
 )
 
 var (
@@ -266,10 +267,16 @@ type archiveFetchFlight struct {
 	zipBytes []byte
 	commit   string
 	err      error
+
+	// Guarded by `githubFetcher.mu` so singleflight join, last-waiter cancellation, and eviction are atomic.
+	waiters  int
+	canceled bool
+	cancel   context.CancelFunc
 }
 
 type githubFetcher struct {
-	cfg GitHubConfig
+	cfg         GitHubConfig
+	downloadSem chan struct{}
 
 	mu           sync.Mutex
 	archiveLRU   *list.List
@@ -309,6 +316,7 @@ func newGitHubFetcher(opt *GitHubConfig) *githubFetcher {
 	}
 	return &githubFetcher{
 		cfg:          cfg,
+		downloadSem:  make(chan struct{}, defaultGitHubMaxConcurrentDownloads),
 		archiveLRU:   list.New(),
 		archiveByKey: make(map[string]*list.Element, cfg.MaxCachedRepos),
 		flights:      make(map[string]*archiveFetchFlight),
@@ -514,173 +522,212 @@ func (gf *githubFetcher) fetchArchiveBytes(ctx context.Context, guard *vcs.NetGu
 	}
 
 	gf.mu.Lock()
-	if fl, active := gf.flights[lookupKey]; active {
-		gf.mu.Unlock()
-		select {
-		case <-fl.done:
-			return fl.zipBytes, fl.commit, fl.err
-		case <-ctx.Done():
-			return nil, "", ctx.Err()
-		}
+	fl, active := gf.flights[lookupKey]
+	if active && fl.canceled {
+		delete(gf.flights, lookupKey)
+		active = false
 	}
-	fl := &archiveFetchFlight{done: make(chan struct{})}
-	gf.flights[lookupKey] = fl
-	gf.mu.Unlock()
-
-	go func() {
-		defer func() {
-			gf.mu.Lock()
-			delete(gf.flights, lookupKey)
-			gf.mu.Unlock()
-			close(fl.done)
-		}()
-
-		fetchCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), defaultGitHubFetchTimeout)
-		defer cancel()
-
-		effRef := ref
-		if effRef == "" {
-			effRef = "HEAD"
+	if active {
+		fl.waiters++
+		gf.mu.Unlock()
+	} else {
+		flightBaseCtx, cancelFlight := context.WithCancel(context.WithoutCancel(ctx))
+		fl = &archiveFetchFlight{
+			done:    make(chan struct{}),
+			waiters: 1,
+			cancel:  cancelFlight,
 		}
-		escapedSegments := strings.Split(effRef, "/")
-		for i, seg := range escapedSegments {
-			escapedSegments[i] = url.PathEscape(seg)
-		}
-		targetURL := fmt.Sprintf("%s/%s/%s/zip/%s",
-			gf.cfg.ArchiveBaseURL,
-			url.PathEscape(owner),
-			url.PathEscape(repo),
-			strings.Join(escapedSegments, "/"),
-		)
+		gf.flights[lookupKey] = fl
+		gf.mu.Unlock()
 
-		httpReq, err := http.NewRequestWithContext(fetchCtx, http.MethodGet, targetURL, nil)
-		if err != nil {
-			fl.err = err
-			return
-		}
-		httpReq.Header.Set("User-Agent", "Proof-Forest-GitHub-Viewer")
-		httpReq.Header.Set("Accept", "application/zip, application/octet-stream")
-		if tok := strings.TrimSpace(gf.cfg.Token); tok != "" {
-			httpReq.Header.Set("Authorization", "Bearer "+tok)
-		}
-
-		client := gf.cfg.HTTPClient
-		var ownedTransport *http.Transport
-		if client == nil {
-			if guard != nil {
-				ownedTransport = &http.Transport{
-					DialContext:       guard.DialValidated(true),
-					DisableKeepAlives: true,
+		go func() {
+			defer func() {
+				gf.mu.Lock()
+				if gf.flights[lookupKey] == fl {
+					delete(gf.flights, lookupKey)
 				}
-				client = &http.Client{
-					Timeout:   defaultGitHubFetchTimeout,
-					Transport: ownedTransport,
-					CheckRedirect: func(nextReq *http.Request, via []*http.Request) error {
-						if len(via) >= 3 {
-							return errors.New("too many redirects from GitHub archive endpoint")
-						}
-						h := strings.ToLower(nextReq.URL.Hostname())
-						if h != "codeload.github.com" && h != "github.com" {
-							return fmt.Errorf("%w: unexpected redirect host %q", vcs.ErrDisallowedRemote, h)
-						}
-						return nil
-					},
-				}
-			} else {
-				client = &http.Client{Timeout: defaultGitHubFetchTimeout}
-			}
-		}
-		if ownedTransport != nil {
-			defer ownedTransport.CloseIdleConnections()
-		}
+				gf.mu.Unlock()
+				cancelFlight()
+				close(fl.done)
+			}()
 
-		resp, doErr := client.Do(httpReq)
-		if doErr != nil {
-			fl.err = fmt.Errorf("failed to download GitHub archive: %w", doErr)
-			return
-		}
-		defer resp.Body.Close()
+			fetchCtx, cancel := context.WithTimeout(flightBaseCtx, defaultGitHubFetchTimeout)
+			defer cancel()
 
-		switch resp.StatusCode {
-		case http.StatusOK:
-		case http.StatusNotFound:
-			if ref != "" {
-				fl.err = &APIError{
-					Status:  http.StatusNotFound,
-					Code:    "github_not_found",
-					Message: fmt.Sprintf("public GitHub repository %s/%s (ref %q) was not found", owner, repo, ref),
-				}
-			} else {
-				fl.err = &APIError{
-					Status:  http.StatusNotFound,
-					Code:    "github_not_found",
-					Message: fmt.Sprintf("public GitHub repository %s/%s was not found (private repositories require Clone Git with credentials)", owner, repo),
+			if gf.downloadSem != nil {
+				select {
+				case gf.downloadSem <- struct{}{}:
+					defer func() { <-gf.downloadSem }()
+				case <-fetchCtx.Done():
+					fl.err = fetchCtx.Err()
+					return
 				}
 			}
-			return
-		case http.StatusTooManyRequests, http.StatusForbidden:
-			fl.err = &APIError{
-				Status:     http.StatusBadGateway,
-				Code:       "github_rate_limited",
-				RetryAfter: 10,
-				Message:    "GitHub archive download was rate-limited; please retry shortly",
-			}
-			return
-		default:
-			fl.err = &APIError{
-				Status:  http.StatusBadGateway,
-				Code:    "github_upstream_error",
-				Message: fmt.Sprintf("GitHub archive endpoint returned HTTP %d", resp.StatusCode),
-			}
-			return
-		}
 
-		var zipBytes []byte
-		var readErr error
-		if maxDownloadBytes > 0 {
-			zipBytes, readErr = io.ReadAll(io.LimitReader(resp.Body, maxDownloadBytes+1))
-			if readErr == nil && int64(len(zipBytes)) > maxDownloadBytes {
-				fl.err = fmt.Errorf("%w: GitHub repository archive exceeds %s download limit", ErrWorkspaceSizeLimit, formatByteLimitLabel(maxDownloadBytes))
+			if data, commit, ok := gf.lookupArchive(lookupKey, time.Now()); ok {
+				fl.zipBytes = data
+				fl.commit = commit
 				return
 			}
-		} else {
-			zipBytes, readErr = io.ReadAll(resp.Body)
-		}
-		if readErr != nil {
-			fl.err = fmt.Errorf("failed to read GitHub archive stream: %w", readErr)
-			return
-		}
-		if len(zipBytes) == 0 {
-			fl.err = errors.New("received empty archive from GitHub")
-			return
-		}
 
-		commit := extractCommitSHAFromZipOrHeaders(zipBytes, resp)
-		if ghFullHexCommitRe.MatchString(ref) && commit == "" {
-			commit = strings.ToLower(ref)
-		}
-
-		storeNow := time.Now()
-		ttl := gf.cfg.RefCacheTTL
-		if ghFullHexCommitRe.MatchString(ref) {
-			ttl = gf.cfg.CommitCacheTTL
-		}
-		gf.putArchive(lookupKey, commit, zipBytes, ttl, storeNow)
-		if commit != "" {
-			commitKey := archiveCacheKey(owner, repo, commit)
-			if commitKey != lookupKey {
-				gf.putArchive(commitKey, commit, zipBytes, gf.cfg.CommitCacheTTL, storeNow)
+			effRef := ref
+			if effRef == "" {
+				effRef = "HEAD"
 			}
-		}
+			escapedSegments := strings.Split(effRef, "/")
+			for i, seg := range escapedSegments {
+				escapedSegments[i] = url.PathEscape(seg)
+			}
+			targetURL := fmt.Sprintf("%s/%s/%s/zip/%s",
+				gf.cfg.ArchiveBaseURL,
+				url.PathEscape(owner),
+				url.PathEscape(repo),
+				strings.Join(escapedSegments, "/"),
+			)
 
-		fl.zipBytes = zipBytes
-		fl.commit = commit
-	}()
+			httpReq, err := http.NewRequestWithContext(fetchCtx, http.MethodGet, targetURL, nil)
+			if err != nil {
+				fl.err = err
+				return
+			}
+			httpReq.Header.Set("User-Agent", "Proof-Forest-GitHub-Viewer")
+			httpReq.Header.Set("Accept", "application/zip, application/octet-stream")
+			if tok := strings.TrimSpace(gf.cfg.Token); tok != "" {
+				httpReq.Header.Set("Authorization", "Bearer "+tok)
+			}
+
+			client := gf.cfg.HTTPClient
+			var ownedTransport *http.Transport
+			if client == nil {
+				if guard != nil {
+					ownedTransport = &http.Transport{
+						DialContext:       guard.DialValidated(true),
+						DisableKeepAlives: true,
+					}
+					client = &http.Client{
+						Timeout:   defaultGitHubFetchTimeout,
+						Transport: ownedTransport,
+						CheckRedirect: func(nextReq *http.Request, via []*http.Request) error {
+							if len(via) >= 3 {
+								return errors.New("too many redirects from GitHub archive endpoint")
+							}
+							h := strings.ToLower(nextReq.URL.Hostname())
+							if h != "codeload.github.com" && h != "github.com" {
+								return fmt.Errorf("%w: unexpected redirect host %q", vcs.ErrDisallowedRemote, h)
+							}
+							return nil
+						},
+					}
+				} else {
+					client = &http.Client{Timeout: defaultGitHubFetchTimeout}
+				}
+			}
+			if ownedTransport != nil {
+				defer ownedTransport.CloseIdleConnections()
+			}
+
+			resp, doErr := client.Do(httpReq)
+			if doErr != nil {
+				fl.err = fmt.Errorf("failed to download GitHub archive: %w", doErr)
+				return
+			}
+			defer resp.Body.Close()
+
+			switch resp.StatusCode {
+			case http.StatusOK:
+			case http.StatusNotFound:
+				if ref != "" {
+					fl.err = &APIError{
+						Status:  http.StatusNotFound,
+						Code:    "github_not_found",
+						Message: fmt.Sprintf("public GitHub repository %s/%s (ref %q) was not found", owner, repo, ref),
+					}
+				} else {
+					fl.err = &APIError{
+						Status:  http.StatusNotFound,
+						Code:    "github_not_found",
+						Message: fmt.Sprintf("public GitHub repository %s/%s was not found (private repositories require Clone Git with credentials)", owner, repo),
+					}
+				}
+				return
+			case http.StatusTooManyRequests, http.StatusForbidden:
+				fl.err = &APIError{
+					Status:     http.StatusBadGateway,
+					Code:       "github_rate_limited",
+					RetryAfter: 10,
+					Message:    "GitHub archive download was rate-limited; please retry shortly",
+				}
+				return
+			default:
+				fl.err = &APIError{
+					Status:  http.StatusBadGateway,
+					Code:    "github_upstream_error",
+					Message: fmt.Sprintf("GitHub archive endpoint returned HTTP %d", resp.StatusCode),
+				}
+				return
+			}
+
+			var zipBytes []byte
+			var readErr error
+			if maxDownloadBytes > 0 {
+				zipBytes, readErr = io.ReadAll(io.LimitReader(resp.Body, maxDownloadBytes+1))
+				if readErr == nil && int64(len(zipBytes)) > maxDownloadBytes {
+					fl.err = fmt.Errorf("%w: GitHub repository archive exceeds %s download limit", ErrWorkspaceSizeLimit, formatByteLimitLabel(maxDownloadBytes))
+					return
+				}
+			} else {
+				zipBytes, readErr = io.ReadAll(resp.Body)
+			}
+			if readErr != nil {
+				fl.err = fmt.Errorf("failed to read GitHub archive stream: %w", readErr)
+				return
+			}
+			if len(zipBytes) == 0 {
+				fl.err = errors.New("received empty archive from GitHub")
+				return
+			}
+
+			commit := extractCommitSHAFromZipOrHeaders(zipBytes, resp)
+			if ghFullHexCommitRe.MatchString(ref) && commit == "" {
+				commit = strings.ToLower(ref)
+			}
+
+			storeNow := time.Now()
+			ttl := gf.cfg.RefCacheTTL
+			if ghFullHexCommitRe.MatchString(ref) {
+				ttl = gf.cfg.CommitCacheTTL
+			}
+			gf.putArchive(lookupKey, commit, zipBytes, ttl, storeNow)
+			if commit != "" {
+				commitKey := archiveCacheKey(owner, repo, commit)
+				if commitKey != lookupKey {
+					gf.putArchive(commitKey, commit, zipBytes, gf.cfg.CommitCacheTTL, storeNow)
+				}
+			}
+
+			fl.zipBytes = zipBytes
+			fl.commit = commit
+		}()
+	}
 
 	select {
 	case <-fl.done:
 		return fl.zipBytes, fl.commit, fl.err
 	case <-ctx.Done():
+		var cancelFn context.CancelFunc
+		gf.mu.Lock()
+		fl.waiters--
+		if fl.waiters <= 0 && !fl.canceled {
+			fl.canceled = true
+			if gf.flights[lookupKey] == fl {
+				delete(gf.flights, lookupKey)
+			}
+			cancelFn = fl.cancel
+		}
+		gf.mu.Unlock()
+		if cancelFn != nil {
+			cancelFn()
+		}
 		return nil, "", ctx.Err()
 	}
 }
@@ -1054,10 +1101,10 @@ func extractLeanToolchainVersionTag(raw string) string {
 	return s
 }
 
-func scanLeanImportHeaderRoots(source string) []string {
+func scanLeanImportHeaderModules(source string) []string {
 	stripped := prover.StripCommentsForScan("Scratchpad.lean", source)
 	fields := strings.Fields(stripped)
-	var roots []string
+	var modules []string
 	seen := map[string]bool{}
 	pos := 0
 	for pos < len(fields) {
@@ -1086,13 +1133,9 @@ func scanLeanImportHeaderRoots(source string) []string {
 				reachedBody = true
 				break
 			}
-			root := tok
-			if dot := strings.IndexByte(tok, '.'); dot >= 0 {
-				root = tok[:dot]
-			}
-			if root != "" && !seen[root] {
-				seen[root] = true
-				roots = append(roots, root)
+			if tok != "" && !seen[tok] {
+				seen[tok] = true
+				modules = append(modules, tok)
 			}
 			pos++
 		}
@@ -1100,7 +1143,171 @@ func scanLeanImportHeaderRoots(source string) []string {
 			break
 		}
 	}
+	return modules
+}
+
+func scanLeanImportHeaderRoots(source string) []string {
+	var roots []string
+	seen := map[string]bool{}
+	for _, mod := range scanLeanImportHeaderModules(source) {
+		root := mod
+		if dot := strings.IndexByte(mod, '.'); dot >= 0 {
+			root = mod[:dot]
+		}
+		if root != "" && !seen[root] {
+			seen[root] = true
+			roots = append(roots, root)
+		}
+	}
 	return roots
+}
+
+func leanWorkspacePathToModuleName(relPath string) string {
+	s := strings.TrimSpace(strings.ReplaceAll(relPath, "\\", "/"))
+	s = strings.TrimLeft(s, "/")
+	if strings.HasSuffix(strings.ToLower(s), ".lean") {
+		s = s[:len(s)-len(".lean")]
+	}
+	segs := strings.Split(s, "/")
+	out := make([]string, 0, len(segs))
+	for _, seg := range segs {
+		seg = strings.TrimSpace(seg)
+		if seg != "" && seg != "." {
+			out = append(out, seg)
+		}
+	}
+	if len(out) == 0 {
+		return "Scratchpad"
+	}
+	return strings.Join(out, ".")
+}
+
+func detectTransitiveLeanExternalRoots(targetPath, targetSource string, wsFiles map[string]string) (mathlibRoot, fullRoot string) {
+	modToSrc := make(map[string]string, len(wsFiles)+1)
+	for relPath, src := range wsFiles {
+		if prover.LanguageForFilename(relPath).ID != "lean4" {
+			continue
+		}
+		if mod := leanWorkspacePathToModuleName(relPath); mod != "" {
+			modToSrc[mod] = src
+		}
+	}
+	startMod := leanWorkspacePathToModuleName(targetPath)
+	if startMod == "" {
+		startMod = "__target__"
+	}
+	modToSrc[startMod] = targetSource
+
+	visited := map[string]bool{startMod: true}
+	queue := []string{startMod}
+	for len(queue) > 0 {
+		curMod := queue[0]
+		queue = queue[1:]
+		for _, impMod := range scanLeanImportHeaderModules(modToSrc[curMod]) {
+			if _, isLocal := modToSrc[impMod]; isLocal {
+				if !visited[impMod] {
+					visited[impMod] = true
+					queue = append(queue, impMod)
+				}
+				continue
+			}
+			root := impMod
+			if dot := strings.IndexByte(impMod, '.'); dot >= 0 {
+				root = impMod[:dot]
+			}
+			if leanMathlibEcosystemRoots[root] {
+				if mathlibRoot == "" || root == "Mathlib" {
+					mathlibRoot = root
+				}
+			} else if leanFullModeRoots[root] && fullRoot == "" {
+				fullRoot = root
+			}
+		}
+	}
+	return mathlibRoot, fullRoot
+}
+
+func (s *Server) proofOnlySkipReasonForLeanFile(
+	ctx context.Context,
+	r *http.Request,
+	p Principal,
+	resolvedEnv prover.EnvironmentInfo,
+	leanToolchain string,
+	targetPath string,
+	cleanSrc string,
+	wsFiles map[string]string,
+) string {
+	if s == nil || s.registry == nil {
+		return ""
+	}
+	if resolvedEnv.ExecutionPolicy == prover.PolicyUnrestricted {
+		return ""
+	}
+	if prover.LanguageForFilename(targetPath).ID != "lean4" {
+		return ""
+	}
+	mathlibRoot, fullRoot := detectTransitiveLeanExternalRoots(targetPath, cleanSrc, wsFiles)
+	if mathlibRoot == "" && fullRoot == "" {
+		return ""
+	}
+
+	regSnap := s.registry.Snapshot(ctx)
+	envs, _, _ := s.catalogForPrincipal(r, p, regSnap)
+	ver := extractLeanToolchainVersionTag(leanToolchain)
+
+	restrictionReason := func(env prover.EnvironmentInfo) string {
+		if msg := strings.TrimSpace(env.RestrictionMessage); msg != "" {
+			return msg
+		}
+		if !p.Authenticated {
+			return fmt.Sprintf("Sign in to use %s.", env.QualifiedDisplayName())
+		}
+		return fmt.Sprintf("%s is restricted for this session.", env.QualifiedDisplayName())
+	}
+
+	if mathlibRoot != "" {
+		var restrictedMathlib []prover.EnvironmentInfo
+		anyAvailableMathlib := false
+		for _, env := range envs {
+			if !env.Available || !isMathlibEnvironmentInfo(env) {
+				continue
+			}
+			anyAvailableMathlib = true
+			if env.Restricted {
+				restrictedMathlib = append(restrictedMathlib, env)
+			}
+		}
+		if chosen, _, ok := pickClosestLeanEnv(restrictedMathlib, ver, func(prover.EnvironmentInfo) bool { return true }); ok {
+			return restrictionReason(chosen)
+		}
+		if !anyAvailableMathlib {
+			return fmt.Sprintf("import %s requires a Mathlib prover environment, which is not available on this server.", mathlibRoot)
+		}
+		return ""
+	}
+
+	var restrictedFull []prover.EnvironmentInfo
+	anyAvailableFull := false
+	for _, env := range envs {
+		if !env.Available || env.ExecutionPolicy != prover.PolicyUnrestricted {
+			continue
+		}
+		anyAvailableFull = true
+		if env.Restricted {
+			restrictedFull = append(restrictedFull, env)
+		}
+	}
+	isPureFull := func(e prover.EnvironmentInfo) bool { return !isMathlibEnvironmentInfo(e) }
+	if chosen, _, ok := pickClosestLeanEnv(restrictedFull, ver, isPureFull); ok {
+		return restrictionReason(chosen)
+	}
+	if chosen, _, ok := pickClosestLeanEnv(restrictedFull, ver, func(prover.EnvironmentInfo) bool { return true }); ok {
+		return restrictionReason(chosen)
+	}
+	if !anyAvailableFull {
+		return fmt.Sprintf("import %s requires an unrestricted Full prover environment, which is not available on this server.", fullRoot)
+	}
+	return ""
 }
 
 func sourceHasProofDeclaration(filename, source string) bool {
@@ -1524,6 +1731,13 @@ func (s *Server) handleGitHubSnapshot(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
+	}
+	if !p.Authenticated {
+		releaseSlot, ok := s.acquireUnauthGitHubSnapshotSlot(w, r)
+		if !ok {
+			return
+		}
+		defer releaseSlot()
 	}
 
 	maxFiles, maxBytes := s.effectiveWorkspaceLimits()

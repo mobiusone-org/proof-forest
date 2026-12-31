@@ -1915,7 +1915,8 @@ func TestWithEnvironmentPolicyPerPrincipalAuthorizationAndFallbacks(t *testing.T
 	assertForbiddenPolicyErr("PATCH /api/workspaces/{ws}", recBobPatch)
 
 	// 3. Auto-selection (`GET /api/github/snapshot`, `POST /api/workspaces/import`, `POST /api/workspaces/clone`)
-	//    on sources with `import Mathlib` never selects or invokes `lean4-4.37.1-mathlib` for Bob.
+	//    on sources with `import Mathlib` never selects or invokes `lean4-4.37.1-mathlib` for Bob, and skips
+	//    futile `proof-only` fallback elaboration with the Mathlib restriction message (`ElaborationSkipped`).
 	recBobGH := httptest.NewRecorder()
 	mux.ServeHTTP(recBobGH, makeReq(http.MethodGet, "/api/github/snapshot?gh=demo/mathlib-repo", "bob", "student", nil))
 	if recBobGH.Code != http.StatusOK {
@@ -1927,8 +1928,9 @@ func TestWithEnvironmentPolicyPerPrincipalAuthorizationAndFallbacks(t *testing.T
 		t.Fatalf("expected GitHub snapshot for restricted user to auto-select lean4-4.36.0-proof-only via toolchain without Mathlib, got env=%q reason=%q",
 			bobGHSnap.EnvironmentID, bobGHSnap.AutoEnvironmentReason)
 	}
-	if bobGHSnap.Forest == nil || bobGHSnap.Forest.EnvironmentID != "lean4-4.36.0-proof-only" {
-		t.Fatalf("expected GitHub snapshot elaborated on lean4-4.36.0-proof-only, got %+v", bobGHSnap.Forest)
+	if bobGHSnap.Forest != nil || bobGHSnap.ElaborationSkipped != "Mathlib verification requires faculty access." {
+		t.Fatalf("expected GitHub snapshot with import Mathlib to skip futile proof-only elaboration with restriction reason, got forest=%+v skipped=%q",
+			bobGHSnap.Forest, bobGHSnap.ElaborationSkipped)
 	}
 
 	recBobAutoImport := httptest.NewRecorder()
@@ -1944,9 +1946,9 @@ func TestWithEnvironmentPolicyPerPrincipalAuthorizationAndFallbacks(t *testing.T
 	}
 	var bobImpSnap WorkspaceSnapshot
 	_ = json.Unmarshal(recBobAutoImport.Body.Bytes(), &bobImpSnap)
-	if bobImpSnap.EnvironmentID == "lean4-4.37.1-mathlib" || bobImpSnap.Forest == nil || bobImpSnap.Forest.EnvironmentID != "lean4-4.37.1-proof-only" {
-		t.Fatalf("expected auto-import to avoid restricted Mathlib worker and verify on lean4-4.37.1-proof-only, got env=%q forest=%+v",
-			bobImpSnap.EnvironmentID, bobImpSnap.Forest)
+	if bobImpSnap.EnvironmentID == "lean4-4.37.1-mathlib" || bobImpSnap.Forest != nil || bobImpSnap.ElaborationSkipped != "Mathlib verification requires faculty access." {
+		t.Fatalf("expected auto-import to avoid restricted Mathlib worker and skip futile proof-only elaboration, got env=%q forest=%+v skipped=%q",
+			bobImpSnap.EnvironmentID, bobImpSnap.Forest, bobImpSnap.ElaborationSkipped)
 	}
 
 	if vcs.DetectGit() {
@@ -1992,10 +1994,10 @@ func TestWithEnvironmentPolicyPerPrincipalAuthorizationAndFallbacks(t *testing.T
 		}
 		_ = json.Unmarshal(recBobClone.Body.Bytes(), &cloneRes)
 		if cloneRes.Workspace.EnvironmentID != "lean4-4.36.0-proof-only" ||
-			cloneRes.Workspace.Forest == nil ||
-			cloneRes.Workspace.Forest.EnvironmentID != "lean4-4.36.0-proof-only" {
-			t.Fatalf("expected clone for restricted user to auto-select lean4-4.36.0-proof-only, got env=%q forest=%+v",
-				cloneRes.Workspace.EnvironmentID, cloneRes.Workspace.Forest)
+			cloneRes.Workspace.Forest != nil ||
+			cloneRes.Workspace.ElaborationSkipped != "Mathlib verification requires faculty access." {
+			t.Fatalf("expected clone for restricted user to auto-select lean4-4.36.0-proof-only and skip futile proof-only elaboration, got env=%q forest=%+v skipped=%q",
+				cloneRes.Workspace.EnvironmentID, cloneRes.Workspace.Forest, cloneRes.Workspace.ElaborationSkipped)
 		}
 	}
 

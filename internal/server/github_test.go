@@ -852,3 +852,354 @@ func TestGitHubSubdirConfigProofFileSelectionAndMathlibEnvironmentAutoSelect(t *
 			oldSnap.EnvironmentID, oldSnap.AutoEnvironmentReason)
 	}
 }
+
+func TestGitHubUnauthConcurrencyIsolationAndOutboundDownloadSemaphore(t *testing.T) {
+	demoZip := buildMockGitHubZip(t, "repo-main", "", map[string]string{
+		"Main.lean": "theorem demo_ok : True := trivial\n",
+	})
+
+	var curDownloads atomic.Int32
+	var maxObservedDownloads atomic.Int32
+	blockDownloads := make(chan struct{})
+	downloadEntered := make(chan string, 32)
+
+	mockClient := &http.Client{
+		Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			if strings.Contains(req.URL.Path, "/cached/repo/") {
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Body:       io.NopCloser(bytes.NewReader(demoZip)),
+					Header:     make(http.Header),
+				}, nil
+			}
+			cur := curDownloads.Add(1)
+			for {
+				prev := maxObservedDownloads.Load()
+				if cur <= prev || maxObservedDownloads.CompareAndSwap(prev, cur) {
+					break
+				}
+			}
+			downloadEntered <- req.URL.Path
+			defer curDownloads.Add(-1)
+			select {
+			case <-blockDownloads:
+			case <-req.Context().Done():
+				return nil, req.Context().Err()
+			}
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Body:       io.NopCloser(bytes.NewReader(demoZip)),
+				Header:     make(http.Header),
+			}, nil
+		}),
+	}
+
+	allowTrue := true
+	proxyAuth, err := NewAuthenticator(AuthConfig{
+		Mode:                  AuthModeProxy,
+		TrustedProxyCIDRs:     "127.0.0.1/32",
+		AllowPublicPlayground: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv, mux := newTestServer(
+		t,
+		t.TempDir(),
+		WithAuthenticator(proxyAuth),
+		WithStoreConfig(StoreConfig{SharedMode: true}),
+		WithProverAdapter(defaultMockAdapter()),
+		WithGitHubConfig(GitHubConfig{
+			HTTPClient:           mockClient,
+			AllowUnauthenticated: &allowTrue,
+		}),
+	)
+	srv.AddAllowedHosts("proof.example.edu")
+
+	newGuestGHReq := func(clientIP, repoSpec string) *http.Request {
+		r := httptest.NewRequest(http.MethodGet, "https://proof.example.edu/api/github/snapshot?repo="+repoSpec, nil)
+		r.RemoteAddr = "127.0.0.1:44321"
+		r.Header.Set("X-Forwarded-Proto", "https")
+		r.Header.Set("X-Forwarded-For", clientIP)
+		return r
+	}
+
+	// Pre-populate one cached repository before blocking slow downloads.
+	recWarm := httptest.NewRecorder()
+	mux.ServeHTTP(recWarm, newGuestGHReq("198.51.100.1", "cached/repo"))
+	if recWarm.Code != http.StatusOK {
+		t.Fatalf("expected warm cache populate 200 OK, got %d: %s", recWarm.Code, recWarm.Body.String())
+	}
+
+	// Create a public persisted workspace owned by `alice` to verify static workspace reads
+	// do not share or starve behind slow unauthenticated `?gh=` snapshot downloads.
+	recCreateWs := httptest.NewRecorder()
+	mux.ServeHTTP(recCreateWs, newProxyReq(t, http.MethodPost, "/api/workspaces", "alice@example.edu", map[string]any{
+		"title": "Public Local Proof",
+	}))
+	if recCreateWs.Code != http.StatusCreated {
+		t.Fatalf("alice create workspace failed: %d: %s", recCreateWs.Code, recCreateWs.Body.String())
+	}
+	var pubWs WorkspaceSnapshot
+	_ = json.Unmarshal(recCreateWs.Body.Bytes(), &pubWs)
+	recPubWs := httptest.NewRecorder()
+	mux.ServeHTTP(recPubWs, newProxyReq(t, http.MethodPatch, "/api/workspaces/"+pubWs.ID, "alice@example.edu", map[string]any{
+		"visibility": VisibilityPublic,
+	}))
+	if recPubWs.Code != http.StatusOK {
+		t.Fatalf("alice publish workspace failed: %d: %s", recPubWs.Code, recPubWs.Body.String())
+	}
+
+	var wg sync.WaitGroup
+	guestRecs := make([]*httptest.ResponseRecorder, 4)
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		idx := i
+		go func() {
+			defer wg.Done()
+			rec := httptest.NewRecorder()
+			guestRecs[idx] = rec
+			mux.ServeHTTP(rec, newGuestGHReq("203.0.113.10", fmt.Sprintf("org/guest-repo-%d", idx)))
+		}()
+	}
+
+	for i := 0; i < defaultGitHubMaxConcurrentDownloads; i++ {
+		select {
+		case <-downloadEntered:
+		case <-time.After(3 * time.Second):
+			t.Fatalf("timed out waiting for download slot %d to enter", i)
+		}
+	}
+
+	authRecs := make([]*httptest.ResponseRecorder, 2)
+	for i := 0; i < 2; i++ {
+		wg.Add(1)
+		idx := i
+		go func() {
+			defer wg.Done()
+			rec := httptest.NewRecorder()
+			authRecs[idx] = rec
+			mux.ServeHTTP(rec, newProxyReq(t, http.MethodGet, fmt.Sprintf("/api/github/snapshot?repo=org/auth-repo-%d", idx), "alice@example.edu", nil))
+		}()
+	}
+	time.Sleep(25 * time.Millisecond)
+	if got := curDownloads.Load(); got > defaultGitHubMaxConcurrentDownloads {
+		t.Fatalf("outbound concurrent downloads exceeded semaphore cap %d: got %d", defaultGitHubMaxConcurrentDownloads, got)
+	}
+
+	recPerIP429 := httptest.NewRecorder()
+	mux.ServeHTTP(recPerIP429, newGuestGHReq("203.0.113.10", "org/fifth-from-same-ip"))
+	if recPerIP429.Code != http.StatusTooManyRequests || recPerIP429.Header().Get("Retry-After") != "1" {
+		t.Fatalf("expected 429 with Retry-After=1 on 5th unauthenticated request from same IP, got %d hdr=%v body=%s",
+			recPerIP429.Code, recPerIP429.Header(), recPerIP429.Body.String())
+	}
+	var rateErr APIErrorResponse
+	_ = json.Unmarshal(recPerIP429.Body.Bytes(), &rateErr)
+	if rateErr.Code != "github_too_many_requests" {
+		t.Fatalf("expected code=github_too_many_requests, got %+v", rateErr)
+	}
+
+	staticReq := httptest.NewRequest(http.MethodGet, "https://proof.example.edu/api/workspaces/"+pubWs.ID, nil)
+	staticReq.RemoteAddr = "127.0.0.1:44321"
+	staticReq.Header.Set("X-Forwarded-Proto", "https")
+	staticReq.Header.Set("X-Forwarded-For", "203.0.113.10")
+	recStatic := httptest.NewRecorder()
+	mux.ServeHTTP(recStatic, staticReq)
+	if recStatic.Code != http.StatusOK {
+		t.Fatalf("expected static public workspace read to remain 200 OK while GitHub slots are full, got %d: %s",
+			recStatic.Code, recStatic.Body.String())
+	}
+
+	recCachedHit := httptest.NewRecorder()
+	mux.ServeHTTP(recCachedHit, newGuestGHReq("203.0.113.99", "cached/repo"))
+	if recCachedHit.Code != http.StatusOK {
+		t.Fatalf("expected cached GitHub archive hit to succeed while downloadSem is full, got %d: %s",
+			recCachedHit.Code, recCachedHit.Body.String())
+	}
+
+	close(blockDownloads)
+	wg.Wait()
+
+	for i, rec := range guestRecs {
+		if rec.Code != http.StatusOK {
+			t.Fatalf("guest request %d failed: %d (%s)", i, rec.Code, rec.Body.String())
+		}
+	}
+	for i, rec := range authRecs {
+		if rec.Code != http.StatusOK {
+			t.Fatalf("authenticated queued request %d failed: %d (%s)", i, rec.Code, rec.Body.String())
+		}
+	}
+	if got := maxObservedDownloads.Load(); got > defaultGitHubMaxConcurrentDownloads {
+		t.Fatalf("max observed concurrent outbound downloads = %d, want <= %d", got, defaultGitHubMaxConcurrentDownloads)
+	}
+}
+
+func TestGitHubProofOnlySkipsIncompatibleTransitiveMathlibAndFullImports(t *testing.T) {
+	mixedZip := buildMockGitHubZip(t, "mixed-repo-main", "", map[string]string{
+		"MyNat/Defs.lean": "import Mathlib.Tactic.Basic\ndef myZero : Nat := 0\n",
+		"Level1.lean":     "import MyNat.Defs\ntheorem level1_ok : True := trivial\n",
+		"MetaTool.lean":   "import Lean\ntheorem meta_ok : True := trivial\n",
+		"PureStd.lean":    "theorem pure_std_ok : True := trivial\n",
+	})
+	mockClient := &http.Client{
+		Transport: roundTripFunc(func(_ *http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Body:       io.NopCloser(bytes.NewReader(mixedZip)),
+				Header:     make(http.Header),
+			}, nil
+		}),
+	}
+
+	var slimHits atomic.Int32
+	slimAdapter := funcAdapter(func(_ context.Context, _ prover.DispatchContext, in prover.ElaborateInput) (*prover.ProofForest, error) {
+		slimHits.Add(1)
+		return syntheticForest(in.Filename, in.Source), nil
+	})
+	_, slimMux := newTestServer(
+		t,
+		t.TempDir(),
+		WithProverAdapter(slimAdapter),
+		WithGitHubConfig(GitHubConfig{HTTPClient: mockClient}),
+	)
+
+	recLevel1 := httptest.NewRecorder()
+	slimMux.ServeHTTP(recLevel1, newLoopbackReq(http.MethodGet, "/api/github/snapshot?repo=org/mixed&file=Level1.lean", nil, ""))
+	if recLevel1.Code != http.StatusOK {
+		t.Fatalf("Level1 snapshot failed: %d (%s)", recLevel1.Code, recLevel1.Body.String())
+	}
+	var snapLevel1 WorkspaceSnapshot
+	_ = json.Unmarshal(recLevel1.Body.Bytes(), &snapLevel1)
+	if snapLevel1.Forest != nil || !strings.Contains(snapLevel1.ElaborationSkipped, "import Mathlib requires a Mathlib prover environment") {
+		t.Fatalf("expected transitive Mathlib import to skip slim worker, got forest=%+v skipped=%q", snapLevel1.Forest, snapLevel1.ElaborationSkipped)
+	}
+	if slimHits.Load() != 0 {
+		t.Fatalf("expected 0 slim worker hits on transitive Mathlib file, got %d", slimHits.Load())
+	}
+
+	recMeta := httptest.NewRecorder()
+	slimMux.ServeHTTP(recMeta, newLoopbackReq(http.MethodGet, "/api/github/snapshot?repo=org/mixed&file=MetaTool.lean", nil, ""))
+	var snapMeta WorkspaceSnapshot
+	_ = json.Unmarshal(recMeta.Body.Bytes(), &snapMeta)
+	if snapMeta.Forest != nil || !strings.Contains(snapMeta.ElaborationSkipped, "import Lean requires an unrestricted Full prover environment") {
+		t.Fatalf("expected Lean metaprogramming import to skip slim worker, got forest=%+v skipped=%q", snapMeta.Forest, snapMeta.ElaborationSkipped)
+	}
+	if slimHits.Load() != 0 {
+		t.Fatalf("expected 0 slim worker hits on Lean import file, got %d", slimHits.Load())
+	}
+
+	recPure := httptest.NewRecorder()
+	slimMux.ServeHTTP(recPure, newLoopbackReq(http.MethodGet, "/api/github/snapshot?repo=org/mixed&file=PureStd.lean", nil, ""))
+	var snapPure WorkspaceSnapshot
+	_ = json.Unmarshal(recPure.Body.Bytes(), &snapPure)
+	if snapPure.Forest == nil || snapPure.ElaborationSkipped != "" || slimHits.Load() != 1 {
+		t.Fatalf("expected pure Std file in mixed repo to elaborate on slim worker (hits=1), got forest=%+v skipped=%q hits=%d",
+			snapPure.Forest, snapPure.ElaborationSkipped, slimHits.Load())
+	}
+
+	var guestSlimHits, guestMathlibHits atomic.Int32
+	reg := prover.NewRegistry()
+	reg.SetAllowUnrestricted(true)
+	reg.SetDefaultEnvironmentID("lean4-4.37.1-proof-only")
+	reg.RegisterLocalAdapter(countedStaticEnvAdapter{
+		hits: &guestSlimHits,
+		info: prover.EnvironmentInfo{
+			ID:              "lean4-4.37.1-proof-only",
+			Language:        "lean4",
+			DisplayName:     "Lean 4.37.1",
+			EngineVersion:   "Lean 4.37.1",
+			EngineMode:      "lean4-proof-only",
+			Extensions:      []string{".lean"},
+			ExecutionPolicy: prover.PolicyProofOnly,
+			Capabilities:    prover.Capabilities{Diagnostics: true, Forest: true, Mutate: true},
+			Available:       true,
+		},
+	})
+	reg.RegisterLocalAdapter(countedStaticEnvAdapter{
+		hits: &guestMathlibHits,
+		info: prover.EnvironmentInfo{
+			ID:              "lean4-4.37.1-mathlib",
+			Language:        "lean4",
+			DisplayName:     "Lean 4.37.1",
+			EngineVersion:   "Lean 4.37.1",
+			EngineMode:      "lean4-kernel",
+			Extensions:      []string{".lean"},
+			ExecutionPolicy: prover.PolicyUnrestricted,
+			Capabilities:    prover.Capabilities{Diagnostics: true, Forest: true, Mutate: true},
+			Available:       true,
+		},
+	})
+
+	allowTrue := true
+	proxyAuth, err := NewAuthenticator(AuthConfig{
+		Mode:                     AuthModeProxy,
+		TrustedProxyCIDRs:        "127.0.0.1/32",
+		AllowPublicPlayground:    true,
+		AllowUnrestrictedWorkers: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	guestSrv, guestMux := newTestServer(
+		t,
+		t.TempDir(),
+		WithAuthenticator(proxyAuth),
+		WithStoreConfig(StoreConfig{SharedMode: true}),
+		WithProverRegistry(reg),
+		WithGitHubConfig(GitHubConfig{
+			HTTPClient:           mockClient,
+			AllowUnauthenticated: &allowTrue,
+		}),
+	)
+	guestSrv.AddAllowedHosts("proof.example.edu")
+
+	recGuestMathlib := httptest.NewRecorder()
+	guestMux.ServeHTTP(recGuestMathlib, newProxyReq(t, http.MethodGet, "/api/github/snapshot?repo=org/mixed&file=Level1.lean", "", nil))
+	if recGuestMathlib.Code != http.StatusOK {
+		t.Fatalf("guest Mathlib snapshot failed: %d (%s)", recGuestMathlib.Code, recGuestMathlib.Body.String())
+	}
+	var guestSnap WorkspaceSnapshot
+	_ = json.Unmarshal(recGuestMathlib.Body.Bytes(), &guestSnap)
+	if guestSnap.Forest != nil || guestSnap.ElaborationSkipped != "Sign in to use Lean 4.37.1 · Mathlib." {
+		t.Fatalf("expected guest Mathlib snapshot to skip with sign-in message, got forest=%+v skipped=%q",
+			guestSnap.Forest, guestSnap.ElaborationSkipped)
+	}
+	if guestSlimHits.Load() != 0 || guestMathlibHits.Load() != 0 {
+		t.Fatalf("expected 0 worker hits (slim=%d mathlib=%d) on skipped guest Mathlib snapshot",
+			guestSlimHits.Load(), guestMathlibHits.Load())
+	}
+}
+
+type countedStaticEnvAdapter struct {
+	info prover.EnvironmentInfo
+	hits *atomic.Int32
+}
+
+func (a countedStaticEnvAdapter) Info(_ context.Context) prover.WorkerInfoResponse {
+	return prover.WorkerInfoResponse{
+		OK:              true,
+		ProtocolVersion: prover.ProtocolVersion,
+		Environment:     a.info,
+		WorkerActive:    true,
+		WorkerSlots:     1,
+	}
+}
+
+func (a countedStaticEnvAdapter) Elaborate(_ context.Context, _ prover.DispatchContext, in prover.ElaborateInput) (*prover.ProofForest, error) {
+	if a.hits != nil {
+		a.hits.Add(1)
+	}
+	f := syntheticForest(in.Filename, in.Source)
+	f.EnvironmentID = a.info.ID
+	return f, nil
+}
+
+func (a countedStaticEnvAdapter) Mutate(_ context.Context, _ prover.DispatchContext, in prover.MutateInput) (*prover.MutateResponse, error) {
+	if a.hits != nil {
+		a.hits.Add(1)
+	}
+	f := syntheticForest(in.Request.Filename, in.Request.Source)
+	f.EnvironmentID = a.info.ID
+	return &prover.MutateResponse{Forest: f}, nil
+}

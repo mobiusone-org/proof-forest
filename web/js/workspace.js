@@ -105,6 +105,112 @@ const LEAN_MATHLIB_IMPORT_ROOTS = new Set([
 
 const LEAN_FULL_IMPORT_ROOTS = new Set(['Lean', 'Lake']);
 
+function leanWorkspacePathToModuleName(relPath = '') {
+  let clean = String(relPath || '').trim().replaceAll('\\', '/').replace(/^\/+/, '');
+  if (clean.toLowerCase().endsWith('.lean')) {
+    clean = clean.slice(0, -'.lean'.length);
+  }
+  return clean
+    .split('/')
+    .map((s) => s.trim())
+    .filter((s) => s && s !== '.')
+    .join('.');
+}
+
+export function resolvePassiveElaborationSkipReason({
+  targetPath = '',
+  targetSource = '',
+  filesMap = null,
+  environments = [],
+  effectiveEnv = null,
+} = {}) {
+  if (effectiveEnv?.restricted) {
+    return (
+      String(effectiveEnv.restrictionMessage || '').trim() ||
+      `${effectiveEnv.displayName || effectiveEnv.id || 'Selected prover environment'} is restricted for this session.`
+    );
+  }
+  if (effectiveEnv?.executionPolicy === 'unrestricted') {
+    return '';
+  }
+  const leanProfile = resolveLanguageProfile({ filename: targetPath });
+  if (leanProfile.id !== 'lean4' || typeof leanProfile.parseImports !== 'function') {
+    return '';
+  }
+
+  const modToSrc = new Map();
+  if (filesMap instanceof Map) {
+    for (const [p, rec] of filesMap.entries()) {
+      if (resolveLanguageProfile({ filename: p }).id !== 'lean4') continue;
+      const mod = leanWorkspacePathToModuleName(p);
+      if (mod) modToSrc.set(mod, typeof rec === 'string' ? rec : String(rec?.source || ''));
+    }
+  } else if (Array.isArray(filesMap)) {
+    for (const ent of filesMap) {
+      if (!ent?.path || resolveLanguageProfile({ filename: ent.path }).id !== 'lean4') continue;
+      const mod = leanWorkspacePathToModuleName(ent.path);
+      if (mod) modToSrc.set(mod, String(ent.source || ''));
+    }
+  }
+  const startMod = leanWorkspacePathToModuleName(targetPath) || '__target__';
+  modToSrc.set(startMod, String(targetSource || ''));
+
+  let mathlibRoot = '';
+  let fullRoot = '';
+  const visited = new Set([startMod]);
+  const queue = [startMod];
+  while (queue.length > 0) {
+    const curMod = queue.shift();
+    const curSrc = modToSrc.get(curMod) || '';
+    for (const imp of leanProfile.parseImports(curSrc, null)) {
+      const impMod = String(imp.moduleName || '').trim();
+      if (!impMod) continue;
+      if (modToSrc.has(impMod)) {
+        if (!visited.has(impMod)) {
+          visited.add(impMod);
+          queue.push(impMod);
+        }
+        continue;
+      }
+      const root = impMod.split('.')[0];
+      if (LEAN_MATHLIB_IMPORT_ROOTS.has(root)) {
+        if (!mathlibRoot || root === 'Mathlib') mathlibRoot = root;
+      } else if (LEAN_FULL_IMPORT_ROOTS.has(root) && !fullRoot) {
+        fullRoot = root;
+      }
+    }
+  }
+  if (!mathlibRoot && !fullRoot) {
+    return '';
+  }
+
+  const availEnvs = Array.isArray(environments)
+    ? environments.filter((e) => e && e.available !== false && String(e.language || 'lean4').toLowerCase() === 'lean4')
+    : [];
+  const isMathlib = (e) => /(?:^|[^a-z0-9])mathlib(?:$|[^a-z0-9])/i.test(String(e.id || ''));
+  const formatRestriction = (e) =>
+    String(e.restrictionMessage || '').trim() ||
+    `${e.displayName || e.id || 'Selected prover environment'} is restricted for this session.`;
+
+  if (mathlibRoot) {
+    const mathlibEnvs = availEnvs.filter(isMathlib);
+    const restrictedHit = mathlibEnvs.find((e) => e.restricted);
+    if (restrictedHit) return formatRestriction(restrictedHit);
+    if (mathlibEnvs.length === 0) {
+      return `import ${mathlibRoot} requires a Mathlib prover environment, which is not available on this server.`;
+    }
+    return '';
+  }
+
+  const fullEnvs = availEnvs.filter((e) => e.executionPolicy === 'unrestricted');
+  const restrictedFull = fullEnvs.find((e) => e.restricted && !isMathlib(e)) || fullEnvs.find((e) => e.restricted);
+  if (restrictedFull) return formatRestriction(restrictedFull);
+  if (fullEnvs.length === 0) {
+    return `import ${fullRoot} requires an unrestricted Full prover environment, which is not available on this server.`;
+  }
+  return '';
+}
+
 export function sourceHasProofDeclaration(path = '', source = '') {
   const src = String(source || '');
   if (!src.trim()) return false;
@@ -591,6 +697,17 @@ export class WorkspaceController {
       }
     }
     return this.resolveAutoEnvironment(filename);
+  }
+
+  resolveUneditedElaborationSkipReason(rec = this.activeFile) {
+    if (!rec) return '';
+    return resolvePassiveElaborationSkipReason({
+      targetPath: rec.path,
+      targetSource: rec.source,
+      filesMap: this.current.files,
+      environments: this.session.environments || [],
+      effectiveEnv: this.resolveEffectiveEnvironment(rec.path),
+    });
   }
 
   get preferredFileExtension() {
@@ -1477,8 +1594,13 @@ export class WorkspaceController {
     } else if (active && snap.elaborationSkipped) {
       this.cb.onActivateFile(active, { fitAfter: false, elaborationSkipped: snap.elaborationSkipped });
     } else if (active) {
-      this.cb.onActivateFile(active, { fitAfter: false, verifying: true });
-      await this._elaborateAndActivate(active, { fitAfter: shouldFit, stage2: true });
+      const passiveSkip = !active.dirty ? this.resolveUneditedElaborationSkipReason(active) : '';
+      if (passiveSkip) {
+        this.cb.onActivateFile(active, { fitAfter: false, elaborationSkipped: passiveSkip });
+      } else {
+        this.cb.onActivateFile(active, { fitAfter: false, verifying: true });
+        await this._elaborateAndActivate(active, { fitAfter: shouldFit, stage2: true });
+      }
     }
 
     if (listRefreshPromise) {
@@ -2378,6 +2500,14 @@ export class WorkspaceController {
         }
       }
       return;
+    }
+
+    if (!next.dirty) {
+      const skipReason = this.resolveUneditedElaborationSkipReason(next);
+      if (skipReason) {
+        this.cb.onActivateFile(next, { fitAfter: false, elaborationSkipped: skipReason });
+        return;
+      }
     }
 
     this.cb.onActivateFile(next, { fitAfter: false, verifying: true });

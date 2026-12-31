@@ -56,7 +56,7 @@ func (a *Adapter) Elaborate(ctx context.Context, meta prover.DispatchContext, in
 	disp, release := a.makeRequestDispatcher(meta)
 	defer release()
 
-	forest, err := elaborateLeanSourceStrict(ctx, meta, disp, filename, in.Source, in.Files)
+	forest, err := elaborateLeanSourceStrict(ctx, meta, disp, filename, in.Source, in.Files, in.LeanOptions...)
 	if err != nil {
 		return nil, err
 	}
@@ -90,7 +90,11 @@ func (a *Adapter) Mutate(ctx context.Context, meta prover.DispatchContext, in pr
 	disp, release := a.makeRequestDispatcher(meta)
 	defer release()
 
-	res, err := MutateLeanProof(ctx, meta, disp, in.Request, in.Files)
+	opts := in.LeanOptions
+	if len(opts) == 0 {
+		opts = in.Request.LeanOptions
+	}
+	res, err := MutateLeanProof(ctx, meta, disp, in.Request, in.Files, opts...)
 	if err != nil {
 		return nil, err
 	}

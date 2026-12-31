@@ -655,6 +655,13 @@ func dumpSyntaxRegistry() ([]byte, error) {
 	return bytes.TrimSpace(out), nil
 }
 
+// EnsureVerifiedExtractorScript materializes and SHA-256-verifies the embedded
+// `ProofForestExtractor.lean` script in `os.TempDir()` so headless batch CLI runners
+// (such as `proof-forest verify` executing under `lake env`) can invoke it safely.
+func EnsureVerifiedExtractorScript() (string, error) {
+	return ensureVerifiedExtractorScript()
+}
+
 // ensureVerifiedExtractorScript guarantees the embedded extractor `.lean` file in `os.TempDir()`
 // is a regular non-symlink file whose contents match `sha256(embeddedExtractorLean)` byte-for-byte,
 // atomically replacing it whenever missing, modified, or symlinked.
@@ -1345,14 +1352,18 @@ func (w *leanWorkerSlot) elaborateOnceLocked(ctx context.Context, leanBin, filen
 	if deps == nil {
 		deps = []WorkspaceDep{}
 	}
-	payload, err := json.Marshal(map[string]any{
+	reqObj := map[string]any{
 		"id":            reqID,
 		"module":        mainMod,
 		"filename":      filename,
 		"source":        cleanSource,
 		"stdlibImports": stdImps,
 		"deps":          deps,
-	})
+	}
+	if len(res.LeanOptions) > 0 {
+		reqObj["leanOptions"] = res.LeanOptions
+	}
+	payload, err := json.Marshal(reqObj)
 	if err != nil {
 		return nil, err, false
 	}

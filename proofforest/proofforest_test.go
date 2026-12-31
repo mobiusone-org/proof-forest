@@ -339,6 +339,31 @@ func (externalProverAdapter) Mutate(_ context.Context, _ pf.DispatchContext, _ p
 	return nil, pf.ErrMutateUnsupported
 }
 
+type externalVerificationStore struct {
+	digest string
+	hash   string
+	raw    json.RawMessage
+}
+
+var _ pf.VerificationStore = (*externalVerificationStore)(nil)
+
+func (vs *externalVerificationStore) LookupVerifiedForest(_ context.Context, q pf.VerificationLookupQuery) (*pf.VerificationLookupResult, bool, error) {
+	if q.FilesDigest == vs.digest && q.SourceHash == vs.hash {
+		return &pf.VerificationLookupResult{
+			FilesDigest: vs.digest,
+			SourceHash:  vs.hash,
+			Forest:      vs.raw,
+			Meta: &pf.VerificationMeta{
+				Source:      "ci",
+				Commit:      q.Commit,
+				FilesDigest: vs.digest,
+				LeanVersion: "Lean 4.37.1",
+			},
+		}, true, nil
+	}
+	return nil, false, nil
+}
+
 func TestDownstreamEmbedding(t *testing.T) {
 	order, snaps, err := pf.BuildSystemSampleSnapshots(pf.ExamplesFS())
 	if err != nil {
@@ -375,11 +400,31 @@ func TestDownstreamEmbedding(t *testing.T) {
 		},
 	})
 
+	preSrc := "import Mathlib.Tactic\ntheorem pre_ok : True := trivial\n"
+	preDigest := pf.ComputeSnapshotFilesDigest([]pf.WorkspaceFileEntry{{Path: "Pre.lean", Source: preSrc}})
+	if preDigest != pf.ComputeSourceMapFilesDigest(map[string]string{"Pre.lean": preSrc}) {
+		t.Fatalf("expected ComputeSnapshotFilesDigest and ComputeSourceMapFilesDigest to match")
+	}
+	preForestRaw, _ := json.Marshal(pf.ProofForest{
+		EnvironmentID: "lean4-mathlib",
+		Language:      "lean4",
+		FileExt:       ".lean",
+		Filename:      "Pre.lean",
+		EngineMode:    "lean4-kernel",
+		LeanVersion:   "Lean 4.37.1",
+	})
+	vs := &externalVerificationStore{
+		digest: preDigest,
+		hash:   pf.ComputeSourceHash(preSrc),
+		raw:    preForestRaw,
+	}
+
 	srv, err := pf.NewServer(
 		pf.WithAuthenticator(externalAuth{}),
 		pf.WithStore(st),
 		pf.WithVCSVault(vt),
 		pf.WithProverRegistry(reg),
+		pf.WithVerificationStore(vs),
 		pf.WithEnvironmentPolicy(func(r *http.Request, p pf.Principal, env pf.EnvironmentInfo) *pf.EnvironmentRestriction {
 			if p.Authenticated && env.ExecutionPolicy == pf.PolicyUnrestricted && (r == nil || r.Header.Get("X-Tier") != "pro") {
 				return &pf.EnvironmentRestriction{
@@ -456,6 +501,25 @@ func TestDownstreamEmbedding(t *testing.T) {
 	mux.ServeHTTP(recCred, reqCred)
 	if recCred.Code != http.StatusOK || len(vt.saved) != 1 {
 		t.Fatalf("expected externalVault upsert 200 OK, got %d: %s", recCred.Code, recCred.Body.String())
+	}
+
+	// Verify WithVerificationStore serves pre-verified Mathlib commit on clean read-only file switch even for non-Pro principal
+	recPreElab := httptest.NewRecorder()
+	prePayload, _ := json.Marshal(map[string]any{
+		"filename": "Pre.lean",
+		"source":   preSrc,
+		"githubOrigin": pf.GitHubOriginHint{
+			Owner:  "org",
+			Repo:   "mathlib-proj",
+			Commit: "0123456789abcdef0123456789abcdef01234567",
+		},
+	})
+	reqPreElab := httptest.NewRequest(http.MethodPost, "/api/elaborate", bytes.NewReader(prePayload))
+	reqPreElab.Host = "127.0.0.1:8420"
+	reqPreElab.Header.Set("Content-Type", "application/json")
+	mux.ServeHTTP(recPreElab, reqPreElab)
+	if recPreElab.Code != http.StatusOK {
+		t.Fatalf("expected pre-verified elaborate 200 OK for non-Pro reader, got %d: %s", recPreElab.Code, recPreElab.Body.String())
 	}
 }
 `

@@ -96,6 +96,10 @@ export function buildWorkspaceSnapshot(
   const wsCur = cur || {};
   const gh =
     wsCur.github && typeof wsCur.github === 'object' ? { ...wsCur.github } : null;
+  const ver =
+    wsCur.verification && typeof wsCur.verification === 'object'
+      ? { ...wsCur.verification }
+      : null;
   return {
     id: wsCur.id || '',
     title: wsCur.title || '',
@@ -107,6 +111,7 @@ export function buildWorkspaceSnapshot(
     gitBranch: wsCur.gitBranch || '',
     gitRemoteUrl: wsCur.gitRemoteUrl || '',
     github: gh,
+    verification: ver,
   };
 }
 

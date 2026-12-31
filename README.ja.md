@@ -52,6 +52,13 @@ go build -o proof-forest .
 
 ブラウザで `http://127.0.0.1:8420` を開いてください。
 
+Web サーバを起動せずに CI 品質ゲート・演習課題の自動採点・事前検証済み導出木バンドルの生成を行う場合は `proof-forest verify` サブコマンドを利用できます（Lean 4.36+ 対応、非対応の `lean-toolchain` は終了コード `3` / `unsupported_toolchain` でスキップ）：
+
+```bash
+./proof-forest verify -fail-on-sorry -fail-on-custom-axioms ./path/to/lean-project
+./proof-forest verify -out ./verified-bundle -json ./path/to/lean-project
+```
+
 ## 主な操作・ショートカット
 
 | 操作 | 動作 |
@@ -76,7 +83,7 @@ go build -o proof-forest .
 
 ### アーキテクチャ概要
 
-- **外部依存ゼロの単一バイナリ＆埋め込み公開パッケージ**: Go 標準ライブラリ（`CGO_ENABLED=0`）のサーバとバニラ ES モジュールのフロントエンドのみで動作し、`github.com/mobiusone-org/proof-forest/proofforest` パッケージからカスタム `Store`（および任意の `ForestCacheStore` / `GitWorkspaceStore`）・VCS `Vault`・`Authenticator` を注入して外部 Go モジュールへ埋め込むことも可能です。
+- **外部依存ゼロの単一バイナリ＆埋め込み公開パッケージ**: Go 標準ライブラリ（`CGO_ENABLED=0`）のサーバとバニラ ES モジュールのフロントエンドのみで動作し、`github.com/mobiusone-org/proof-forest/proofforest` パッケージからカスタム `Store`（および任意の `ForestCacheStore` / `GitWorkspaceStore`）・読み取り専用 `VerificationStore`・VCS `Vault`・`Authenticator` を注入して外部 Go モジュールへ埋め込むことも可能です。
 - **サンドボックス化された Lean 4 検証**: 既定では外部通信遮断・読み取り専用ルート FS の `lean-worker` コンテナ上で **`proof-only` モード**として動作し、`#eval`・任意 IO・メタ拡張を遮断しつつユーザ定義 `axiom` への依存を検出します。ローカル単一ユーザ環境でフルメタプログラミング機能や Mathlib を使う場合は `LEAN_WORKER_TARGET=worker-full PROOF_FOREST_LEAN_MODE=full docker compose up -d --build` または `LEAN_WORKER_TARGET=worker-mathlib PROOF_FOREST_LEAN_MODE=full docker compose up -d --build`（単一バイナリ時は `-lean-mode full`）を指定してください。Mathlib 利用時は `import Mathlib.Tactic` 等の個別指定や 1 行目に `module` を置く `module` + `import Mathlib` が省メモリ・高速で推奨されます。非 `meta` 定義の `#eval` 等を含む従来互換の `import Mathlib` も利用でき、メモリに余裕がある環境では `LEAN_WORKER_MEM_LIMIT=8g`（`compose.multi.yaml` 利用時は `LEAN_MATHLIB_MEM_LIMIT=8g`）の指定でキャッシュ常駐性を高められます。
 - **高速描画**: 2D R-Tree 空間インデックス・マルチ解像度 Canvas2D ミップタイルキャッシュ・仮想化されたソース／コードミニマップ描画により、1,000 ノード超の導出木群や数千行規模のファイルでも 60〜120 FPS を維持します（左下 `METRICS` で確認可能）。
 

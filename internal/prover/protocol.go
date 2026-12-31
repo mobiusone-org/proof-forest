@@ -206,6 +206,7 @@ type ElaborateInput struct {
 	Filename    string            `json:"filename"`
 	Source      string            `json:"source"`
 	Files       map[string]string `json:"files,omitempty"`
+	LeanOptions []LakeOptionEntry `json:"leanOptions,omitempty"`
 }
 
 // WorkerElaborateResponse is the wire response returned by `POST /v1/elaborate`.
@@ -223,6 +224,7 @@ type MutateInput struct {
 	AffinityKey string            `json:"affinityKey,omitempty"`
 	Request     MutateRequest     `json:"request"`
 	Files       map[string]string `json:"files,omitempty"`
+	LeanOptions []LakeOptionEntry `json:"leanOptions,omitempty"`
 }
 
 // WorkerMutateResponse is the wire response returned by `POST /v1/mutate`.

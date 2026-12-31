@@ -56,8 +56,74 @@ func buildForestCacheKey(backendKey, filename, cleanSource string, res Workspace
 		b.WriteByte(0)
 		b.WriteString(cd.Message)
 	}
+	for _, opt := range res.LeanOptions {
+		b.WriteByte(0)
+		b.WriteString("opt:")
+		b.WriteString(opt.Name)
+		b.WriteByte('=')
+		switch {
+		case opt.BoolVal != nil:
+			if *opt.BoolVal {
+				b.WriteString("true")
+			} else {
+				b.WriteString("false")
+			}
+		case opt.NatVal != nil:
+			b.WriteString(fmt.Sprintf("%d", *opt.NatVal))
+		case opt.StrVal != nil:
+			b.WriteString(*opt.StrVal)
+		}
+	}
 	sum := sha256.Sum256([]byte(b.String()))
 	return hex.EncodeToString(sum[:])
+}
+
+// FinalizeRawLeanForest normalizes UTF-16 source coordinates, synthesizes interactive proof rule
+// actions, populates external theorem links, and stamps canonical language/hash metadata onto a raw
+// ProofForest returned by `ProofForestExtractor.lean`.
+func FinalizeRawLeanForest(filename, cleanSource string, cycleDiags []Diagnostic, forest *ProofForest) *ProofForest {
+	if forest == nil {
+		return nil
+	}
+	forest.Language = "lean4"
+	forest.FileExt = ".lean"
+	forest.Filename = filename
+	forest.Source = cleanSource
+	forest.SourceHash = ComputeSourceHash(cleanSource)
+	if len(forest.ImportedTheorems) > 0 && len(forest.ExternalTheorems) == 0 {
+		seenExt := make(map[string]bool, len(forest.ImportedTheorems))
+		for _, thm := range forest.ImportedTheorems {
+			if seenExt[thm.Name] {
+				continue
+			}
+			seenExt[thm.Name] = true
+			forest.ExternalTheorems = append(forest.ExternalTheorems, ExternalTheoremRef{
+				Name:      thm.Name,
+				ShortName: shortDeclName(thm.Name),
+				Module:    thm.OriginModule,
+				FilePath:  thm.OriginFile,
+				DeclKind:  thm.DeclKind,
+				Statement: thm.Statement,
+				StartLine: thm.StartLine,
+				EndLine:   thm.EndLine,
+			})
+		}
+	}
+	if len(cycleDiags) > 0 {
+		forest.Diagnostics = append(append([]Diagnostic{}, cycleDiags...), forest.Diagnostics...)
+	}
+	if forest.Trees == nil {
+		forest.Trees = []DerivationTree{}
+	}
+	if forest.LemmaLinks == nil {
+		forest.LemmaLinks = []LemmaLink{}
+	}
+	if forest.MetaLinks == nil {
+		forest.MetaLinks = []MetaLink{}
+	}
+	prover.NormalizePositionsAndDiagnostics(cleanSource, forest)
+	enrichForestForEditing(forest)
+	return forest
 }
 
 func usesKernelBackend(d WorkerDispatcher) bool {
@@ -72,21 +138,21 @@ func usesKernelBackend(d WorkerDispatcher) bool {
 // (supporting fair queueing, waiting cancellation, and workspace soft affinity).
 // Cache hits and workspace import-cycle diagnostics return immediately without entering the worker queue.
 func ElaborateLeanSource(ctx context.Context, meta DispatchContext, dispatcher WorkerDispatcher, filename, source string, workspaceFiles map[string]string) (*ProofForest, error) {
-	return elaborateLeanSource(ctx, meta, dispatcher, filename, source, workspaceFiles, false, false)
+	return elaborateLeanSource(ctx, meta, dispatcher, filename, source, workspaceFiles, nil, false, false)
 }
 
 // elaborateLeanSourceStrict elaborates a .lean file for interactive proof mutations, propagating
 // all worker/infrastructure failures (`ErrWorkerTimeout`, `ErrWorkerMemoryLimit`, `ErrLeanToolchainNotFound`,
 // `ErrWorkerUnavailable`) as `err != nil` rather than converting them into a 0-tree diagnostic forest.
-func elaborateLeanSourceStrict(ctx context.Context, meta DispatchContext, dispatcher WorkerDispatcher, filename, source string, workspaceFiles map[string]string) (*ProofForest, error) {
-	return elaborateLeanSource(ctx, meta, dispatcher, filename, source, workspaceFiles, true, false)
+func elaborateLeanSourceStrict(ctx context.Context, meta DispatchContext, dispatcher WorkerDispatcher, filename, source string, workspaceFiles map[string]string, leanOpts ...prover.LakeOptionEntry) (*ProofForest, error) {
+	return elaborateLeanSource(ctx, meta, dispatcher, filename, source, workspaceFiles, leanOpts, true, false)
 }
 
-func elaborateLeanSourceForMutateBase(ctx context.Context, meta DispatchContext, dispatcher WorkerDispatcher, filename, source string, workspaceFiles map[string]string) (*ProofForest, error) {
-	return elaborateLeanSource(ctx, meta, dispatcher, filename, source, workspaceFiles, true, true)
+func elaborateLeanSourceForMutateBase(ctx context.Context, meta DispatchContext, dispatcher WorkerDispatcher, filename, source string, workspaceFiles map[string]string, leanOpts ...prover.LakeOptionEntry) (*ProofForest, error) {
+	return elaborateLeanSource(ctx, meta, dispatcher, filename, source, workspaceFiles, leanOpts, true, true)
 }
 
-func elaborateLeanSource(ctx context.Context, meta DispatchContext, dispatcher WorkerDispatcher, filename, source string, workspaceFiles map[string]string, strict, allowFullBaseCacheRead bool) (*ProofForest, error) {
+func elaborateLeanSource(ctx context.Context, meta DispatchContext, dispatcher WorkerDispatcher, filename, source string, workspaceFiles map[string]string, leanOptions []prover.LakeOptionEntry, strict, allowFullBaseCacheRead bool) (*ProofForest, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -95,8 +161,8 @@ func elaborateLeanSource(ctx context.Context, meta DispatchContext, dispatcher W
 	}
 
 	clean := StripEmbeddedLayout(source)
-	sourceHash := ComputeSourceHash(clean)
 	res := ResolveWorkspaceImports(filename, clean, workspaceFiles)
+	res.LeanOptions = leanOptions
 
 	activeMode := GetLeanMode()
 	backendTag := "local:" + activeMode
@@ -138,44 +204,7 @@ func elaborateLeanSource(ctx context.Context, meta DispatchContext, dispatcher W
 	}
 
 	finalize := func(forest *ProofForest, cacheable bool) *ProofForest {
-		forest.Language = "lean4"
-		forest.FileExt = ".lean"
-		forest.Filename = filename
-		forest.Source = clean
-		forest.SourceHash = sourceHash
-		if len(forest.ImportedTheorems) > 0 && len(forest.ExternalTheorems) == 0 {
-			seenExt := make(map[string]bool, len(forest.ImportedTheorems))
-			for _, thm := range forest.ImportedTheorems {
-				if seenExt[thm.Name] {
-					continue
-				}
-				seenExt[thm.Name] = true
-				forest.ExternalTheorems = append(forest.ExternalTheorems, ExternalTheoremRef{
-					Name:      thm.Name,
-					ShortName: shortDeclName(thm.Name),
-					Module:    thm.OriginModule,
-					FilePath:  thm.OriginFile,
-					DeclKind:  thm.DeclKind,
-					Statement: thm.Statement,
-					StartLine: thm.StartLine,
-					EndLine:   thm.EndLine,
-				})
-			}
-		}
-		if len(res.CycleDiagnostics) > 0 {
-			forest.Diagnostics = append(append([]Diagnostic{}, res.CycleDiagnostics...), forest.Diagnostics...)
-		}
-		if forest.Trees == nil {
-			forest.Trees = []DerivationTree{}
-		}
-		if forest.LemmaLinks == nil {
-			forest.LemmaLinks = []LemmaLink{}
-		}
-		if forest.MetaLinks == nil {
-			forest.MetaLinks = []MetaLink{}
-		}
-		prover.NormalizePositionsAndDiagnostics(clean, forest)
-		enrichForestForEditing(forest)
+		FinalizeRawLeanForest(filename, clean, res.CycleDiagnostics, forest)
 		if useCacheWrite && cacheable {
 			globalForestLRU.Put(cacheKey, forest)
 		}

@@ -75,6 +75,7 @@ type serverBuildOptions struct {
 	vcsCfg             *VCSConfig
 	vcsVault           vcs.Vault
 	githubCfg          *GitHubConfig
+	verificationStore  VerificationStore
 	uiExtensionURL     string
 	sourceURL          string
 	statusDecorator    StatusDecoratorFunc
@@ -214,6 +215,7 @@ type Server struct {
 	vcsEngine         *vcs.Engine
 	vcsBroker         *vcs.CredentialBroker
 	github            *githubFetcher
+	verificationStore VerificationStore
 	uiExtensionURL    string
 	sourceURL         string
 	statusDecorator   StatusDecoratorFunc
@@ -360,6 +362,7 @@ func NewWithWorkspaces(examplesFS fs.FS, workspacesDir string, opts ...ServerOpt
 		vcsEngine:         vcsEngine,
 		vcsBroker:         vcsBroker,
 		github:            newGitHubFetcher(cfg.githubCfg),
+		verificationStore: cfg.verificationStore,
 		uiExtensionURL:    uiExtURL,
 		sourceURL:         sourceURL,
 		statusDecorator:   cfg.statusDecorator,
@@ -1130,6 +1133,20 @@ func (s *Server) readDiskSources(ctx context.Context, workspaceID string) map[st
 	return m
 }
 
+func (s *Server) resolveEffectiveLeanOptions(ctx context.Context, workspaceID string, fallback []prover.LakeOptionEntry) []prover.LakeOptionEntry {
+	wsID := strings.TrimSpace(workspaceID)
+	if wsID != "" && s.store != nil {
+		if lOptStore, ok := s.store.(interface {
+			ReadWorkspaceLakeOptions(context.Context, string) []prover.LakeOptionEntry
+		}); ok {
+			if diskOpts := lOptStore.ReadWorkspaceLakeOptions(ctx, wsID); len(diskOpts) > 0 {
+				return diskOpts
+			}
+		}
+	}
+	return prover.SanitizeLakeOptions(fallback)
+}
+
 func decodeJSONBody(w http.ResponseWriter, r *http.Request, dst any, invalidMsg string) bool {
 	return decodeJSONBodyMode(w, r, dst, invalidMsg, false)
 }
@@ -1657,7 +1674,7 @@ func finalizeElaboratedForest(filename, clean, sourceHash string, spec prover.La
 	return forest
 }
 
-func (s *Server) stageL2Forest(wsID, metaEnvID, normPath, cleanSrc string, cleanFiles map[string]string, env prover.EnvironmentInfo, forest *prover.ProofForest) {
+func (s *Server) stageL2Forest(wsID, metaEnvID, normPath, cleanSrc string, cleanFiles map[string]string, leanOptions []prover.LakeOptionEntry, env prover.EnvironmentInfo, forest *prover.ProofForest) {
 	if s == nil || s.forestWB == nil || wsID == "" || wsID == OwnerSystem || normPath == "" {
 		return
 	}
@@ -1666,7 +1683,7 @@ func (s *Server) stageL2Forest(wsID, metaEnvID, normPath, cleanSrc string, clean
 		return
 	}
 	filesSig := ComputeWorkspaceForestSignature(metaEnvID, normPath, cleanSrc, cleanFiles)
-	envSig := ComputeWorkspaceForestEnvSignature(filesSig, env)
+	envSig := ComputeWorkspaceForestEnvSignature(filesSig+formatLeanOptionsCacheTag(leanOptions), env)
 	s.forestWB.Stage(wsID, ForestCacheEntry{
 		Path:            normPath,
 		FilesSignature:  filesSig,
@@ -1676,7 +1693,7 @@ func (s *Server) stageL2Forest(wsID, metaEnvID, normPath, cleanSrc string, clean
 	})
 }
 
-func (s *Server) tryReadLiveL2Forest(ctx context.Context, wsID, metaEnvID, normPath, cleanSrc string, cleanFiles map[string]string, canWrite bool, env prover.EnvironmentInfo) (*prover.ProofForest, bool) {
+func (s *Server) tryReadLiveL2Forest(ctx context.Context, wsID, metaEnvID, normPath, cleanSrc string, cleanFiles map[string]string, leanOptions []prover.LakeOptionEntry, canWrite bool, env prover.EnvironmentInfo) (*prover.ProofForest, bool) {
 	if s == nil || !s.useCache || s.forestWB == nil || wsID == "" || wsID == OwnerSystem || !env.Available {
 		return nil, false
 	}
@@ -1685,7 +1702,7 @@ func (s *Server) tryReadLiveL2Forest(ctx context.Context, wsID, metaEnvID, normP
 		return nil, false
 	}
 	filesSig := ComputeWorkspaceForestSignature(metaEnvID, normPath, cleanSrc, cleanFiles)
-	envSig := ComputeWorkspaceForestEnvSignature(filesSig, env)
+	envSig := ComputeWorkspaceForestEnvSignature(filesSig+formatLeanOptionsCacheTag(leanOptions), env)
 	raw, ok, err := s.forestWB.ReadThrough(ctx, wsID, normPath, filesSig, envSig)
 	if err != nil || !ok || len(raw) == 0 {
 		return nil, false
@@ -1751,10 +1768,42 @@ func cloneForestPayload(rawJSON []byte, fallback *prover.ProofForest) *prover.Pr
 }
 
 func (s *Server) elaborateSource(ctx context.Context, meta prover.DispatchContext, filename, source string, workspaceFiles map[string]string) (*prover.ProofForest, prover.EnvironmentInfo, bool, error) {
-	return s.elaborateSourceWithHint(ctx, meta, filename, source, workspaceFiles, false)
+	return s.elaborateSourceWithOptions(ctx, meta, filename, source, workspaceFiles, nil, false)
 }
 
 func (s *Server) elaborateSourceWithHint(ctx context.Context, meta prover.DispatchContext, filename, source string, workspaceFiles map[string]string, immutableHint bool) (*prover.ProofForest, prover.EnvironmentInfo, bool, error) {
+	return s.elaborateSourceWithOptions(ctx, meta, filename, source, workspaceFiles, nil, immutableHint)
+}
+
+func formatLeanOptionsCacheTag(opts []prover.LakeOptionEntry) string {
+	if len(opts) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	for _, opt := range opts {
+		b.WriteString("|opt:")
+		b.WriteString(opt.Name)
+		b.WriteByte('=')
+		switch {
+		case opt.BoolVal != nil:
+			b.WriteString(strconv.FormatBool(*opt.BoolVal))
+		case opt.NatVal != nil:
+			b.WriteString(strconv.FormatUint(*opt.NatVal, 10))
+		case opt.StrVal != nil:
+			b.WriteString(*opt.StrVal)
+		}
+	}
+	return b.String()
+}
+
+func (s *Server) elaborateSourceWithOptions(
+	ctx context.Context,
+	meta prover.DispatchContext,
+	filename, source string,
+	workspaceFiles map[string]string,
+	leanOptions []prover.LakeOptionEntry,
+	immutableHint bool,
+) (*prover.ProofForest, prover.EnvironmentInfo, bool, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -1793,6 +1842,7 @@ func (s *Server) elaborateSourceWithHint(ctx context.Context, meta prover.Dispat
 			Filename:    filename,
 			Source:      clean,
 			Files:       workspaceFiles,
+			LeanOptions: leanOptions,
 		})
 		if err != nil {
 			return nil, env, false, err
@@ -1810,6 +1860,7 @@ func (s *Server) elaborateSourceWithHint(ctx context.Context, meta prover.Dispat
 			Filename:    filename,
 			Source:      clean,
 			Files:       workspaceFiles,
+			LeanOptions: leanOptions,
 		})
 		release(execErr)
 		if execErr != nil {
@@ -1839,7 +1890,8 @@ func (s *Server) elaborateSourceWithHint(ctx context.Context, meta prover.Dispat
 
 	cacheKey := ""
 	if s.useCache && (s.cache != nil || s.immutableCache != nil) && env.Available && env.ExecutionPolicy != prover.PolicyUnrestricted {
-		cacheKey = prover.BuildWorkspaceForestCacheKey(env.ID+":"+env.EngineMode+":"+env.EngineVersion, filename, clean, workspaceFiles)
+		envKey := env.ID + ":" + env.EngineMode + ":" + env.EngineVersion + formatLeanOptionsCacheTag(leanOptions)
+		cacheKey = prover.BuildWorkspaceForestCacheKey(envKey, filename, clean, workspaceFiles)
 		if cached := s.lookupMemoryForestCache(cacheKey); cached != nil {
 			return cached, env, true, nil
 		}
@@ -1972,10 +2024,12 @@ func (s *Server) mutateSource(ctx context.Context, meta prover.DispatchContext, 
 	}
 
 	req.Source = clean
+	req.LeanOptions = prover.SanitizeLakeOptions(req.LeanOptions)
 	res, execErr := ad.Mutate(ctx, meta, prover.MutateInput{
 		AffinityKey: meta.WorkspaceID,
 		Request:     req,
 		Files:       workspaceFiles,
+		LeanOptions: req.LeanOptions,
 	})
 	release(execErr)
 	if execErr != nil {
@@ -2001,7 +2055,8 @@ func (s *Server) mutateSource(ctx context.Context, meta prover.DispatchContext, 
 		}
 	}
 	if s.useCache && s.cache != nil && env.Available && env.ExecutionPolicy != prover.PolicyUnrestricted {
-		cacheKey := prover.BuildWorkspaceForestCacheKey(env.ID+":"+env.EngineMode+":"+env.EngineVersion, req.Filename, res.Forest.Source, postFiles)
+		envKey := env.ID + ":" + env.EngineMode + ":" + env.EngineVersion + formatLeanOptionsCacheTag(req.LeanOptions)
+		cacheKey := prover.BuildWorkspaceForestCacheKey(envKey, req.Filename, res.Forest.Source, postFiles)
 		s.cache.Put(cacheKey, res.Forest)
 	}
 	return res, env, nil
@@ -2010,11 +2065,13 @@ func (s *Server) mutateSource(ctx context.Context, meta prover.DispatchContext, 
 func (s *Server) handleElaborate(w http.ResponseWriter, r *http.Request) {
 	p := principalFromContext(r.Context())
 	var req struct {
-		WorkspaceID    string            `json:"workspaceId,omitempty"`
-		EnvironmentID  string            `json:"environmentId,omitempty"`
-		WorkspaceFiles map[string]string `json:"workspaceFiles,omitempty"`
-		Filename       string            `json:"filename"`
-		Source         string            `json:"source"`
+		WorkspaceID    string                   `json:"workspaceId,omitempty"`
+		EnvironmentID  string                   `json:"environmentId,omitempty"`
+		WorkspaceFiles map[string]string        `json:"workspaceFiles,omitempty"`
+		GitHubOrigin   *GitHubOriginHint        `json:"githubOrigin,omitempty"`
+		LeanOptions    []prover.LakeOptionEntry `json:"leanOptions,omitempty"`
+		Filename       string                   `json:"filename"`
+		Source         string                   `json:"source"`
 	}
 	if !decodeJSONBody(w, r, &req, "invalid JSON payload") {
 		return
@@ -2051,6 +2108,16 @@ func (s *Server) handleElaborate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	cleanReqSrc := prover.StripEmbeddedLayout(req.Filename, req.Source)
+	if wsID == "" && req.GitHubOrigin != nil && s.verificationStore != nil && s.canOpenGitHubSnapshot(p) {
+		reqDigest := computeRequestFilesDigest(req.Filename, cleanReqSrc, mergedFiles)
+		reqDigestHex := hex.EncodeToString(reqDigest[:])
+		reqSourceHash := prover.ComputeSourceHash(cleanReqSrc)
+		if vForest, ok := s.lookupVerifiedOriginElaborate(r.Context(), *req.GitHubOrigin, reqDigestHex, req.Filename, cleanReqSrc, reqSourceHash); ok {
+			writeJSON(w, http.StatusOK, vForest)
+			return
+		}
+	}
+	effLeanOpts := s.resolveEffectiveLeanOptions(r.Context(), wsID, req.LeanOptions)
 	matchesPersistedDisk := canReadWs && wsID != "" && len(req.WorkspaceFiles) == 0 && strings.TrimSpace(envID) == strings.TrimSpace(metaEnvID)
 	if matchesPersistedDisk {
 		if diskSrc, exists := wsFiles[req.Filename]; !exists || cleanReqSrc != diskSrc {
@@ -2060,7 +2127,7 @@ func (s *Server) handleElaborate(w http.ResponseWriter, r *http.Request) {
 	// For deterministic `proof-only` elaborations matching persisted workspace state, consult L2 cache on L1 miss.
 	if matchesPersistedDisk && s.useCache {
 		if _, envInfo, rErr := s.resolveEnvironmentForPrincipal(r.Context(), envID, req.Filename); rErr == nil && envInfo.Available && envInfo.ExecutionPolicy != prover.PolicyUnrestricted {
-			if l2Forest, ok := s.tryReadLiveL2Forest(r.Context(), wsID, metaEnvID, req.Filename, cleanReqSrc, wsFiles, isOwnerWritable, envInfo); ok {
+			if l2Forest, ok := s.tryReadLiveL2Forest(r.Context(), wsID, metaEnvID, req.Filename, cleanReqSrc, wsFiles, effLeanOpts, isOwnerWritable, envInfo); ok {
 				writeJSON(w, http.StatusOK, l2Forest)
 				return
 			}
@@ -2068,13 +2135,13 @@ func (s *Server) handleElaborate(w http.ResponseWriter, r *http.Request) {
 	}
 
 	isImmutableSnapshot := matchesPersistedDisk || s.isKnownImmutableSnapshotFiles(req.Filename, cleanReqSrc, mergedFiles)
-	forest, resolvedEnv, cacheable, err := s.elaborateSourceWithHint(r.Context(), s.dispatchContext(r, wsID, envID), req.Filename, req.Source, mergedFiles, isImmutableSnapshot)
+	forest, resolvedEnv, cacheable, err := s.elaborateSourceWithOptions(r.Context(), s.dispatchContext(r, wsID, envID), req.Filename, req.Source, mergedFiles, effLeanOpts, isImmutableSnapshot)
 	if err != nil {
 		writeDispatchOrMutateError(w, r, err)
 		return
 	}
 	if cacheable && isOwnerWritable && matchesPersistedDisk && forest != nil {
-		s.stageL2Forest(wsID, metaEnvID, req.Filename, cleanReqSrc, wsFiles, resolvedEnv, forest)
+		s.stageL2Forest(wsID, metaEnvID, req.Filename, cleanReqSrc, wsFiles, effLeanOpts, resolvedEnv, forest)
 	}
 	if r.Context().Err() != nil {
 		return
@@ -2121,6 +2188,7 @@ func (s *Server) handleMutate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	req.LeanOptions = s.resolveEffectiveLeanOptions(r.Context(), wsID, req.LeanOptions)
 	res, resolvedEnv, err := s.mutateSource(r.Context(), s.dispatchContext(r, wsID, envID), req, mergedFiles)
 	if err != nil {
 		writeDispatchOrMutateError(w, r, err)
@@ -2161,7 +2229,7 @@ func (s *Server) handleMutate(w http.ResponseWriter, r *http.Request) {
 			postFiles := SourceMapFromEntries(savedSnap.Files)
 			cleanMutSrc := prover.StripEmbeddedLayout(req.Filename, res.Forest.Source)
 			if diskSrc, exists := postFiles[req.Filename]; exists && cleanMutSrc == diskSrc {
-				s.stageL2Forest(wsID, savedSnap.EnvironmentID, req.Filename, diskSrc, postFiles, resolvedEnv, res.Forest)
+				s.stageL2Forest(wsID, savedSnap.EnvironmentID, req.Filename, diskSrc, postFiles, req.LeanOptions, resolvedEnv, res.Forest)
 			}
 			if normVis, vErr := NormalizeVisibility(savedSnap.Visibility); vErr == nil && normVis == VisibilityPublic {
 				s.scheduleAsyncPublicWarmup(r, savedSnap, p)
@@ -2243,9 +2311,15 @@ func (s *Server) elaborateSnapshotFile(r *http.Request, snap *WorkspaceSnapshot,
 	wsMap := SourceMapFromEntries(snap.Files)
 	cleanSrc := prover.StripEmbeddedLayout(targetEntry.Path, targetEntry.Source)
 
+	var snapLeanOpts []prover.LakeOptionEntry
+	if snap.GitHub != nil {
+		snapLeanOpts = snap.GitHub.LeanOptions
+	}
+	snapLeanOpts = s.resolveEffectiveLeanOptions(r.Context(), snap.ID, snapLeanOpts)
+
 	if _, envInfo, rErr := s.resolveEnvironmentForPrincipal(r.Context(), snap.EnvironmentID, targetEntry.Path); rErr == nil && envInfo.Available {
 		if snap.ID != "" && snap.OwnerID != OwnerSystem && s.useCache {
-			if cachedForest, ok := s.tryReadLiveL2Forest(r.Context(), snap.ID, snap.EnvironmentID, targetEntry.Path, cleanSrc, wsMap, snap.CanWrite, envInfo); ok {
+			if cachedForest, ok := s.tryReadLiveL2Forest(r.Context(), snap.ID, snap.EnvironmentID, targetEntry.Path, cleanSrc, wsMap, snapLeanOpts, snap.CanWrite, envInfo); ok {
 				return cachedForest
 			}
 		}
@@ -2270,7 +2344,7 @@ func (s *Server) elaborateSnapshotFile(r *http.Request, snap *WorkspaceSnapshot,
 		}
 	}
 
-	forest, resolvedEnv, cacheable, err := s.elaborateSourceWithHint(r.Context(), s.dispatchContext(r, snap.ID, snap.EnvironmentID), targetEntry.Path, targetEntry.Source, wsMap, true)
+	forest, resolvedEnv, cacheable, err := s.elaborateSourceWithOptions(r.Context(), s.dispatchContext(r, snap.ID, snap.EnvironmentID), targetEntry.Path, targetEntry.Source, wsMap, snapLeanOpts, true)
 	if err != nil {
 		if !errors.Is(err, context.Canceled) && recordSkipped {
 			snap.ElaborationSkipped = err.Error()
@@ -2278,7 +2352,7 @@ func (s *Server) elaborateSnapshotFile(r *http.Request, snap *WorkspaceSnapshot,
 		return nil
 	}
 	if cacheable && snap.CanWrite && snap.ID != "" && snap.OwnerID != OwnerSystem && forest != nil {
-		s.stageL2Forest(snap.ID, snap.EnvironmentID, targetEntry.Path, cleanSrc, wsMap, resolvedEnv, forest)
+		s.stageL2Forest(snap.ID, snap.EnvironmentID, targetEntry.Path, cleanSrc, wsMap, snapLeanOpts, resolvedEnv, forest)
 	}
 	return forest
 }
@@ -2299,6 +2373,7 @@ func (s *Server) warmPublicWorkspaceCacheSync(ctx context.Context, actorKey stri
 		limit = maxWarmPublicFiles
 	}
 	reqCtx := context.WithValue(ctx, principalContextKey{}, p)
+	snapLeanOpts := s.resolveEffectiveLeanOptions(reqCtx, snap.ID, nil)
 	for i := 0; i < limit; i++ {
 		if reqCtx.Err() != nil {
 			return
@@ -2306,7 +2381,11 @@ func (s *Server) warmPublicWorkspaceCacheSync(ctx context.Context, actorKey stri
 		f := snap.Files[i]
 		cleanSrc := prover.StripEmbeddedLayout(f.Path, f.Source)
 		filesSig := ComputeWorkspaceForestSignature(snap.EnvironmentID, f.Path, cleanSrc, wsMap)
-		if _, ok, _ := s.forestWB.ReadThrough(reqCtx, snap.ID, f.Path, filesSig, ""); ok {
+		wantEnvSig := ""
+		if _, envInfo, rErr := s.resolveEnvironmentForPrincipal(reqCtx, snap.EnvironmentID, f.Path); rErr == nil && envInfo.Available {
+			wantEnvSig = ComputeWorkspaceForestEnvSignature(filesSig+formatLeanOptionsCacheTag(snapLeanOpts), envInfo)
+		}
+		if _, ok, _ := s.forestWB.ReadThrough(reqCtx, snap.ID, f.Path, filesSig, wantEnvSig); ok {
 			continue
 		}
 		dMeta := prover.DispatchContext{
@@ -2314,9 +2393,9 @@ func (s *Server) warmPublicWorkspaceCacheSync(ctx context.Context, actorKey stri
 			WorkspaceID:   snap.ID,
 			EnvironmentID: snap.EnvironmentID,
 		}
-		forest, resolvedEnv, cacheable, err := s.elaborateSourceWithHint(reqCtx, dMeta, f.Path, f.Source, wsMap, true)
+		forest, resolvedEnv, cacheable, err := s.elaborateSourceWithOptions(reqCtx, dMeta, f.Path, f.Source, wsMap, snapLeanOpts, true)
 		if err == nil && cacheable && forest != nil {
-			s.stageL2Forest(snap.ID, snap.EnvironmentID, f.Path, cleanSrc, wsMap, resolvedEnv, forest)
+			s.stageL2Forest(snap.ID, snap.EnvironmentID, f.Path, cleanSrc, wsMap, snapLeanOpts, resolvedEnv, forest)
 		}
 	}
 	if flushNow {

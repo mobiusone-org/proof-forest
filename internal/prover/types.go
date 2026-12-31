@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"os"
 	"slices"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -300,6 +301,7 @@ type MutateRequest struct {
 	WorkspaceID    string            `json:"workspaceId,omitempty"`
 	EnvironmentID  string            `json:"environmentId,omitempty"`
 	WorkspaceFiles map[string]string `json:"workspaceFiles,omitempty"`
+	LeanOptions    []LakeOptionEntry `json:"leanOptions,omitempty"`
 	Filename       string            `json:"filename"`
 	Source         string            `json:"source"`
 	SourceHash     string            `json:"sourceHash,omitempty"`
@@ -494,4 +496,62 @@ func EnvPositiveDuration(name string) time.Duration {
 		}
 	}
 	return 0
+}
+
+// HashCleanSourceFileSet computes the canonical SHA-256 digest over a workspace or snapshot file set
+// (sorted normalized relative paths + NUL + SHA-256 of each file's layout-stripped clean source),
+// optionally overriding `overridePath` with `overrideCleanSrc` when non-empty.
+func HashCleanSourceFileSet(overridePath, overrideCleanSrc string, files map[string]string) [32]byte {
+	type fileDigest struct {
+		path string
+		sum  [32]byte
+	}
+	normTarget := ""
+	if overridePath != "" {
+		normTarget = overridePath
+		if n, err := NormalizeSourceWorkspacePath(overridePath); err == nil {
+			normTarget = n
+		}
+	}
+	items := make([]fileDigest, 0, len(files)+1)
+	seenTarget := false
+	for k, v := range files {
+		nk := k
+		if n, err := NormalizeSourceWorkspacePath(k); err == nil {
+			nk = n
+		}
+		src := StripEmbeddedLayout(nk, v)
+		if normTarget != "" && nk == normTarget {
+			src = overrideCleanSrc
+			seenTarget = true
+		}
+		items = append(items, fileDigest{
+			path: nk,
+			sum:  sha256.Sum256([]byte(src)),
+		})
+	}
+	if !seenTarget && normTarget != "" {
+		items = append(items, fileDigest{
+			path: normTarget,
+			sum:  sha256.Sum256([]byte(overrideCleanSrc)),
+		})
+	}
+	sort.Slice(items, func(i, j int) bool { return items[i].path < items[j].path })
+	h := sha256.New()
+	for _, it := range items {
+		_, _ = h.Write([]byte(it.path))
+		_, _ = h.Write([]byte{0})
+		_, _ = h.Write(it.sum[:])
+	}
+	var out [32]byte
+	copy(out[:], h.Sum(nil))
+	return out
+}
+
+// ComputeSourceMapFilesDigest returns the 64-character lowercase hex SHA-256 digest of `files`
+// using the canonical path and layout-stripped clean-source normalization shared by `?gh=` snapshots
+// and `proof-forest verify`.
+func ComputeSourceMapFilesDigest(files map[string]string) string {
+	sum := HashCleanSourceFileSet("", "", files)
+	return hex.EncodeToString(sum[:])
 }

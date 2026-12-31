@@ -100,6 +100,7 @@ type WorkspaceSnapshot struct {
 	Files                 []WorkspaceFileEntry `json:"files"`
 	Forest                *prover.ProofForest  `json:"forest,omitempty"`
 	GitHub                *GitHubSnapshotMeta  `json:"github,omitempty"`
+	Verification          *VerificationMeta    `json:"verification,omitempty"`
 	AutoEnvironmentReason string               `json:"autoEnvironmentReason,omitempty"`
 	ElaborationSkipped    string               `json:"elaborationSkipped,omitempty"`
 }
@@ -1076,6 +1077,43 @@ func SourceMapFromEntries(files []WorkspaceFileEntry) map[string]string {
 		out[f.Path] = f.Source
 	}
 	return out
+}
+
+// ReadWorkspaceLakeOptions statically reads any `leanOptions` declared in a persisted workspace's
+// `lakefile.toml` or `lakefile.lean` (for example, in Git-cloned Lake repositories) without executing code.
+func (s *WorkspaceStore) ReadWorkspaceLakeOptions(ctx context.Context, wsID string) []prover.LakeOptionEntry {
+	if err := checkStoreContext(ctx); err != nil || s == nil || s.rootDir == "" || wsID == "" {
+		return nil
+	}
+	if _, isSys := s.systemSnaps[wsID]; isSys {
+		return nil
+	}
+	wsDir, unlock, err := s.acquireExistingWorkspaceLock(wsID, false)
+	if err != nil {
+		return nil
+	}
+	defer unlock()
+
+	readCap := func(name string) string {
+		full := filepath.Join(wsDir, name)
+		info, lErr := os.Lstat(full)
+		if lErr != nil || !info.Mode().IsRegular() {
+			return ""
+		}
+		f, oErr := os.Open(full)
+		if oErr != nil {
+			return ""
+		}
+		defer f.Close()
+		b, _ := io.ReadAll(io.LimitReader(f, 64<<10))
+		return strings.TrimSpace(string(b))
+	}
+	tomlTxt := readCap("lakefile.toml")
+	leanTxt := readCap("lakefile.lean")
+	if tomlTxt == "" && leanTxt == "" {
+		return nil
+	}
+	return prover.ParseLakeProjectMetadata(tomlTxt, leanTxt).LeanOptions
 }
 
 func (s *WorkspaceStore) writeWorkspaceFile(wsDir, rawSrcPath, source string, layout *prover.SidecarLayout, updateLayout bool) error {

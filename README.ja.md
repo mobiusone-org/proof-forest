@@ -2,6 +2,12 @@
 
 [English](README.md) · **日本語**
 
+[![CI](https://github.com/mobiusone-org/proof-forest/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/mobiusone-org/proof-forest/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/mobiusone-org/proof-forest?include_prereleases&label=release)](https://github.com/mobiusone-org/proof-forest/releases)
+[![Lean 4](https://img.shields.io/badge/Lean_4-%E2%89%A5_4.36-2563eb)](https://lean-lang.org/)
+[![Go Reference](https://pkg.go.dev/badge/github.com/mobiusone-org/proof-forest/proofforest.svg)](https://pkg.go.dev/github.com/mobiusone-org/proof-forest/proofforest)
+[![License: AGPL-3.0-or-later](https://img.shields.io/badge/license-AGPL--3.0--or--later-blue)](LICENSING.md)
+
 ブラウザ上の無限ホワイトボードで形式証明の導出木を可視化・対話的に構築し、**Lean 4**（`.lean`）の証明スクリプトと双方向に同期する証明支援環境です。
 
 ![Proof Forest — 導出木ホワイトボード・推論規則インスペクタ・Lean 4 ソースエディタ](docs/images/whiteboard-dark.png)

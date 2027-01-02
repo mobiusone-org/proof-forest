@@ -2,6 +2,12 @@
 
 **English** · [日本語](README.ja.md)
 
+[![CI](https://github.com/mobiusone-org/proof-forest/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/mobiusone-org/proof-forest/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/mobiusone-org/proof-forest?include_prereleases&label=release)](https://github.com/mobiusone-org/proof-forest/releases)
+[![Lean 4](https://img.shields.io/badge/Lean_4-%E2%89%A5_4.36-2563eb)](https://lean-lang.org/)
+[![Go Reference](https://pkg.go.dev/badge/github.com/mobiusone-org/proof-forest/proofforest.svg)](https://pkg.go.dev/github.com/mobiusone-org/proof-forest/proofforest)
+[![License: AGPL-3.0-or-later](https://img.shields.io/badge/license-AGPL--3.0--or--later-blue)](LICENSING.md)
+
 An interactive proof environment for **Lean 4** that visualizes and builds formal derivation trees on an infinite browser whiteboard, synchronized two-way with `.lean` proof scripts.
 
 ![Proof Forest — Interactive derivation whiteboard, rule inspector, and synchronized Lean 4 source](docs/images/whiteboard-dark.png)
